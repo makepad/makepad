@@ -1,0 +1,1156 @@
+// Elementwise, RMS-norm, RoPE, KV-cache, fused QKV and argmax kernels for
+// the CUDA backend. Each kernel keeps the arithmetic of the CUDA C++ kernel
+// it replaced: plain f32 operations where its compiler left them for the
+// assembler to contract, explicit fma where it fused, rounded operations
+// where it emitted rounded ones, and the same per-thread striding and
+// reduction trees wherever the result depends on the summation order.
+let Ops = {
+    workgroup_size: 256
+    // Truncate to bf16 precision, kept as f32.
+    bf16r: fn(x: f32) -> f32 { return asfloat(asuint(x) & 4294901760u) }
+    // f32 -> bf16 bits, round to nearest even; a NaN stays a quiet NaN.
+    bf16_rn: fn(x: f32) -> u32 {
+        let b = asuint(x)
+        if (b & 2147483647u) > 2139095040u { return (b >> 16u) | 64u }
+        return (b + 32767u + ((b >> 16u) & 1u)) >> 16u
+    }
+    from_bf16: fn(h: u32) -> f32 { return asfloat(h << 16u) }
+    // a > b ? a : b, as the CUDA reductions select it.
+    // One predicated select, as nvcc emits for `a > b ? a : b`.
+    pick_max: fn(a: f32, b: f32) -> f32 {
+        var r = b
+        if a > b { r = a }
+        return r
+    }
+    warp_sum: fn(v: f32) -> f32 {
+        var s = v + subgroup_shuffle_down(v, 16)
+        s = s + subgroup_shuffle_down(s, 8)
+        s = s + subgroup_shuffle_down(s, 4)
+        s = s + subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+    // rounded products and sums that ptxas must not contract
+    mul_rn: fn(a: f32, b: f32) -> f32 { return fma(a, b, -0.0) }
+    add_rn: fn(a: f32, b: f32) -> f32 { return fma(a, 1.0, b) }
+    sub_rn: fn(a: f32, b: f32) -> f32 { return fma(b, -1.0, a) }
+    // nvcc's tanhf: 1 - 2/(e^2|x| + 1) above 0.6, an odd polynomial below.
+    // nvcc takes an approximate reciprocal; this divides exactly (tanh.approx
+    // moves the bf16 GELU by two steps, past the parity contract).
+    tanhf: fn(x: f32) -> f32 {
+        let a = abs(x)
+        let e = exp2(a * asfloat(1077455419u))
+        var big = fma(1.0 / (e + 1.0), -2.0, 1.0)
+        if a >= asfloat(1091579060u) { big = 1.0 }
+        big = asfloat((asuint(big) & 2147483647u) | (asuint(x) & 2147483648u))
+        let s = x * x
+        var p = fma(s, asfloat(1015083138u), asfloat(3176545454u))
+        p = fma(p, s, asfloat(1040734529u))
+        p = fma(p, s, asfloat(3198855661u))
+        p = fma(p, s, 0.0)
+        let small = fma(p, x, x)
+        if a >= asfloat(1058642330u) { return big }
+        return small
+    }
+    // The tanh-approximated GELU with every step rounded to bf16.
+    gelu_bf16: fn(v: f32) -> f32 {
+        let squared = self.bf16r(v * v)
+        let cubic = self.bf16r(squared * v)
+        let poly = self.bf16r(v + self.bf16r(cubic * asfloat(1027024659u)))
+        let t = self.bf16r(self.tanhf(self.bf16r(poly * asfloat(1061962282u))))
+        let half_v = self.bf16r(v * 0.5)
+        return self.bf16r(half_v * self.bf16r(t + 1.0))
+    }
+    // Payne-Hanek reduction of |x| >= 105615 by pi/2 with nvcc's 192-bit
+    // 2/pi table; returns (r, quadrant bits). nvcc scales the 64-bit
+    // remainder in f64; this splits it into exact f32 parts and a two-part
+    // pi/2 * 2^-64, which rounds the same way short of a near tie.
+    payne_hanek: fn(x: f32) -> vec2f {
+        let bits = asuint(x)
+        let m = u64((bits << 8u) | 2147483648u)
+        var p = u64(1011060801u) * m
+        p = u64(3680671129u) * m + (p >> u64(32))
+        let r1 = u32(p)
+        p = u64(4113882560u) * m + (p >> u64(32))
+        let r2 = u32(p)
+        p = u64(4230436817u) * m + (p >> u64(32))
+        let r3 = u32(p)
+        p = u64(1313084713u) * m + (p >> u64(32))
+        let r4 = u32(p)
+        p = u64(2734261102u) * m + (p >> u64(32))
+        let r5 = u32(p)
+        let r6 = u32(p >> u64(32))
+        let e = bits >> 23u
+        let idx = ((e & 224u) - 128u) >> 5u
+        let sh = e & 31u
+        var hi = r6
+        var mid = r5
+        var nxt = r4
+        if idx == 1u {
+            hi = r5
+            mid = r4
+            nxt = r3
+        }
+        if idx == 2u {
+            hi = r4
+            mid = r3
+            nxt = r2
+        }
+        if idx == 3u {
+            hi = r3
+            mid = r2
+            nxt = r1
+        }
+        if sh != 0u {
+            let hi0 = hi
+            hi = (hi0 << sh) | (mid >> (32u - sh))
+            mid = (mid << sh) | (nxt >> (32u - sh))
+        }
+        let t = (hi << 2u) | (mid >> 30u)
+        let lo = mid << 2u
+        var q = (hi >> 30u) + (t >> 31u)
+        if x < 0.0 { q = 0u - q }
+        let mask = u32(i32(t) >> 31)
+        let a = t ^ mask
+        let b = lo ^ mask
+        let f1 = float(a & 4294967040u) * 4294967296.0
+        let f2 = float(((a & 255u) << 16u) | (b >> 16u)) * 65536.0
+        let f3 = float(b & 65535u)
+        let ch = asfloat(533270491u)
+        let cl = asfloat(2470165806u)
+        let p1 = fma(f1, ch, -0.0)
+        var low = fma(f1, ch, -p1)
+        low = fma(f1, cl, low)
+        low = fma(f2, ch, low)
+        low = fma(f2, cl, low)
+        low = fma(f3, ch, low)
+        var r = p1 + low
+        if i32(t ^ bits) < 0 { r = -r }
+        return vec2f(r, asfloat(q))
+    }
+    // nvcc's sin/cos kernel polynomial: the cosine one when cosine != 0.
+    sc_poly: fn(r: f32, s: f32, cosine: u32) -> f32 {
+        var t = r
+        var w = asfloat(3108847955u)
+        var c = asfloat(1007191524u)
+        var c2 = asfloat(3190467240u)
+        if cosine != 0u {
+            t = 1.0
+            w = fma(s, asfloat(936094720u), asfloat(3132491757u))
+            c = asfloat(1026206395u)
+            c2 = asfloat(3204448255u)
+        }
+        let u = fma(s, t, 0.0)
+        w = fma(w, s, c)
+        w = fma(w, s, c2)
+        return fma(w, u, t)
+    }
+    // (sinf(x), cosf(x)) as nvcc computes them: a three-part Cody-Waite
+    // reduction by pi/2, Payne-Hanek from 105615 up.
+    sincos: fn(x: f32) -> vec2f {
+        var q = u32(i32(round(x * asfloat(1059256707u))))
+        let jf = float(i32(q))
+        var r = fma(jf, asfloat(3217625050u), x)
+        r = fma(jf, asfloat(3013747048u), r)
+        r = fma(jf, asfloat(2814522565u), r)
+        let ax = abs(x)
+        if ax >= asfloat(1204701056u) {
+            if ax == asfloat(2139095040u) {
+                r = x * 0.0
+                q = 0u
+            } else {
+                let ph = self.payne_hanek(x)
+                r = ph.x
+                q = asuint(ph.y)
+            }
+        }
+        let s = fma(r, r, -0.0)
+        var sn = self.sc_poly(r, s, q & 1u)
+        if (q & 2u) != 0u { sn = 0.0 - sn }
+        let qc = q + 1u
+        var cs = self.sc_poly(r, s, qc & 1u)
+        if (qc & 2u) != 0u { cs = 0.0 - cs }
+        return vec2f(sn, cs)
+    }
+    // nvcc's powf(x, y) for the RoPE exponents (y is 0 or a negative
+    // non-integer): log2 in double-float, then an exp2 polynomial.
+    // nvcc takes an approximate reciprocal; this divides exactly, and the
+    // correction term absorbs the difference.
+    powf: fn(x: f32, y: f32) -> f32 {
+        let ax = abs(x)
+        var xs = ax
+        var sub = 0.0
+        if ax < asfloat(8388608u) {
+            xs = ax * 16777216.0
+            sub = -24.0
+        }
+        let xb = asuint(xs)
+        let eb = (xb + 3234528013u) & 4286578688u
+        let m = asfloat(xb - eb)
+        let ef = fma(float(i32(eb)), asfloat(872415232u), sub)
+        let a = m - 1.0
+        let b = m + 1.0
+        let rc = 1.0 / b
+        let q = (a + a) * rc
+        let s = q * q
+        let dq = a - q
+        let d = dq + dq
+        let corr = self.mul_rn(rc, fma(-q, a, d))
+        var poly = fma(s, asfloat(975975140u), asfloat(995289051u))
+        poly = fma(poly, s, asfloat(1016314739u))
+        poly = fma(poly, s, asfloat(1039546447u))
+        poly = self.mul_rn(poly, s)
+        let hi = fma(q, asfloat(1069066811u), ef)
+        let t1 = ef - hi
+        let t2 = fma(q, asfloat(1069066811u), t1)
+        let t3 = fma(corr, asfloat(1069066811u), t2)
+        let t4 = fma(q, asfloat(849698356u), t3)
+        let t5 = poly * 3.0
+        let t6 = fma(t5, corr, t4)
+        let t7 = fma(poly, q, t6)
+        let hh = self.add_rn(hi, t7)
+        let ll = self.sub_rn(t7, self.sub_rn(hh, hi))
+        let pp = self.mul_rn(hh, y)
+        let e1 = fma(hh, y, -pp)
+        let e2 = fma(ll, y, e1)
+        let n = round(pp)
+        let f = (pp - n) + e2
+        var pf = fma(f, asfloat(958385038u), asfloat(984581613u))
+        pf = fma(pf, f, asfloat(1008572502u))
+        pf = fma(pf, f, asfloat(1029920699u))
+        pf = fma(pf, f, asfloat(1047920108u))
+        pf = fma(pf, f, asfloat(1060205080u))
+        pf = fma(pf, f, 1.0)
+        let ni = i32(n)
+        var adj = 2197815296u
+        if n > 0.0 { adj = 0u }
+        let r1 = pf * asfloat(adj + 2130706432u)
+        var r = r1 * asfloat(u32(ni << 23) - adj)
+        if abs(pp) > 152.0 {
+            if pp < 0.0 { r = 0.0 } else { r = asfloat(2139095040u) }
+        }
+        if x == 1.0 || y == 0.0 { return 1.0 }
+        if isnan(x) || isnan(y) { return x + y }
+        if x == 0.0 || ax == asfloat(2139095040u) {
+            // 0^y and inf^y for the non-odd y used here
+            var z = x + x
+            if y < 0.0 { z = asfloat(asuint(z) ^ 2139095040u) }
+            return asfloat(asuint(z) & 2147483647u)
+        }
+        if x < 0.0 {
+            if floor(y) != y { return asfloat(2147483647u) }
+            let yh = trunc(y * 0.5)
+            if abs(y - (yh + yh)) == 1.0 { return -r }
+        }
+        return r
+    }
+    // RoPE angle of pair c: (sin, cos) of position * base^(-2c / head_dim).
+    rope_sincos: fn(c: u32, head_dim: u32, base: f32, position: u32) -> vec2f {
+        let e = (float(c) * -2.0) / float(head_dim)
+        let inv_freq = self.powf(base, e)
+        return self.sincos(inv_freq * float(position))
+    }
+}
+
+// One CTA per row: the CUDA block reduction (warp shuffle-down trees, then
+// warp 0 over the per-warp partials) and rsqrtf(sum / n + eps) in thread 0.
+let RowReduce = Ops{
+    partial: shader.workgroup(f32, 32)
+    // The block sum of v (warp trees, then warp 0's tree over the per-warp
+    // partials, run by every warp alike) and rsqrt(sum / n + eps) for every
+    // thread behind one barrier. Once per CTA.
+    inv_rms_sum: fn(v: f32, n: u32, eps: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let s = self.warp_sum(v)
+        if lane == 0u { self.partial[local_id().x >> 5u] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if lane * 32u < u32(self.workgroup_size) { t = self.partial[lane] }
+        let total = self.warp_sum(t)
+        return subgroup_first(inverseSqrt(total / float(n) + eps))
+    }
+}
+
+// The ten RMS norms. wsrc: 0 bf16 weights, 1 f32 weights, 2 none.
+// form: 0 bf16(bf16(x * inv) * w), 1 x * inv * w, 2 w * bf16(x * inv),
+// 3 bf16(x * inv), 4 x * inv. slab: groups read out of a bf16 column slab,
+// 1 on a (row group, group) grid, 2 on a flat grid of groups.
+let Rms = RowReduce{
+    wsrc: 0
+    form: 0
+    slab: 0
+    x: shader.buffer(f32)
+    x16: shader.buffer(u16)
+    w: shader.buffer(f32)
+    w16: shader.buffer(u16)
+    out: shader.buffer_rw(f32)
+    rows: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    n: shader.uniform(u32)
+    groups_per_row: shader.uniform(u32)
+    in_stride: shader.uniform(u32)
+    col_off: shader.uniform(u32)
+    eps: shader.uniform(f32)
+    load: fn(at: u64) -> f32 {
+        if self.slab != 0 { return self.from_bf16(u32(self.x16[at])) }
+        return self.x[at]
+    }
+    weight: fn(i: u32) -> f32 {
+        if self.wsrc == 0 { return self.from_bf16(u32(self.w16[i])) }
+        return self.w[i]
+    }
+    store_norm: fn(at: u64, i: u32, v: f32, inv: f32) {
+        var o = v * inv
+        if self.form == 0 { o = self.bf16r(self.bf16r(v * inv) * self.weight(i)) }
+        if self.form == 1 { o = v * inv * self.weight(i) }
+        if self.form == 2 { o = self.weight(i) * self.bf16r(v * inv) }
+        if self.form == 3 { o = self.bf16r(v * inv) }
+        self.out[at] = o
+    }
+    main: fn() {
+        var row = group_id().x
+        if self.slab == 1 { row = group_id().x * self.groups_per_row + group_id().y }
+        if row >= self.rows { return }
+        var ib = u64(row * self.row_stride)
+        var ob = ib
+        if self.slab != 0 {
+            var r = group_id().x
+            var sub = group_id().y
+            if self.slab == 2 {
+                r = row / self.groups_per_row
+                sub = row - r * self.groups_per_row
+            }
+            ib = u64(r) * u64(self.in_stride) + u64(self.col_off) + u64(sub) * u64(self.n)
+            ob = u64(row) * u64(self.n)
+        }
+        let step = u32(self.workgroup_size)
+        let t = local_id().x
+        if self.n <= step {
+            // One element per thread: one read, held in a register.
+            var v = 0.0
+            if t < self.n { v = self.load(ib + u64(t)) }
+            let inv = self.inv_rms_sum(fma(v, v, 0.0), self.n, self.eps)
+            if t < self.n { self.store_norm(ob + u64(t), t, v, inv) }
+            return
+        }
+        var sum = 0.0
+        var i = t
+        while i < self.n {
+            let v = self.load(ib + u64(i))
+            sum = fma(v, v, sum)
+            i += step
+        }
+        let inv = self.inv_rms_sum(sum, self.n, self.eps)
+        i = t
+        while i < self.n {
+            self.store_norm(ob + u64(i), i, self.load(ib + u64(i)), inv)
+            i += step
+        }
+    }
+}
+
+// Fused per-token Q/K RMS norm with bf16 weights, RoPE, and the K/V cache
+// append; one CTA per Q, K or V head row (rows: a (token, head row) grid).
+// from_device: the position (and, for rows, the start slot) are device u32s.
+let Qkv = RowReduce{
+    rows_mode: 0
+    from_device: 0
+    qkv: shader.buffer(f32)
+    qw16: shader.buffer(u16)
+    kw16: shader.buffer(u16)
+    q_out: shader.buffer_rw(f32)
+    key_cache: shader.buffer_rw(u16)
+    value_cache: shader.buffer_rw(u16)
+    position_ptr: shader.buffer(u32)
+    slot_ptr: shader.buffer(u32)
+    q_heads: shader.uniform(u32)
+    k_heads: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    qkv_stride: shader.uniform(u32)
+    q_out_stride: shader.uniform(u32)
+    q_offset: shader.uniform(u32)
+    k_offset: shader.uniform(u32)
+    v_offset: shader.uniform(u32)
+    rotary_dim: shader.uniform(u32)
+    position: shader.uniform(u32)
+    slot: shader.uniform(u32)
+    max_tokens: shader.uniform(u32)
+    row_count: shader.uniform(u32)
+    base: shader.uniform(f32)
+    eps: shader.uniform(f32)
+    norm_buf: shader.workgroup(f32, 256)
+    norm_w: fn(at: u32, i: u32, kind: u32, inv: f32) -> f32 {
+        var w = 0u
+        if kind == 0u { w = u32(self.qw16[i]) } else { w = u32(self.kw16[i]) }
+        return self.bf16r(self.bf16r(self.qkv[at] * inv) * self.from_bf16(w))
+    }
+    // A Q row to q_out, a K row to the key cache (bf16 bits).
+    put: fn(kind: u32, qb: u32, ckb: u32, i: u32, o: f32) {
+        if kind == 0u {
+            self.q_out[qb + i] = o
+        } else {
+            self.key_cache[ckb + i] = u16(asuint(o) >> 16u)
+        }
+    }
+    main: fn() {
+        var pb = self.position
+        var sb = self.slot
+        if self.from_device == 1 {
+            pb = self.position_ptr[0]
+            if self.rows_mode == 1 { sb = self.slot_ptr[0] } else { sb = pb }
+        }
+        let rpt = self.q_heads + 2u * self.k_heads
+        var token = 0u
+        var row = group_id().x
+        if self.rows_mode == 1 {
+            token = group_id().x
+            row = group_id().y
+            if token >= self.row_count { return }
+        }
+        if row >= rpt { return }
+        let position = pb + token
+        let slot = (sb + token) % self.max_tokens
+        var kind = 0u
+        var lr = row
+        var so = self.q_offset
+        if row >= self.q_heads {
+            if row < self.q_heads + self.k_heads {
+                kind = 1u
+                lr = row - self.q_heads
+                so = self.k_offset
+            } else {
+                kind = 2u
+                lr = row - self.q_heads - self.k_heads
+                so = self.v_offset
+            }
+        }
+        let hd = self.head_dim
+        let rb = token * self.qkv_stride + so + lr * hd
+        let half = hd >> 1u
+        let pairs = self.rotary_dim >> 1u
+        let chb = lr * self.max_tokens * hd
+        let ckb = chb + slot * hd
+        let qb = token * self.q_out_stride + lr * hd
+        let step = u32(self.workgroup_size)
+        let t = local_id().x
+        if hd <= step {
+            // One element per thread, read once; RoPE pairs (t, t + half)
+            // computed once, by thread t, the partner read from shared memory.
+            // The loads first, then the RoPE angle (it needs no data), all
+            // ahead of the reduction barrier.
+            var v = 0.0
+            if t < hd { v = self.qkv[rb + t] }
+            var w = 0u
+            if kind != 2u && t < hd {
+                if kind == 0u { w = u32(self.qw16[t]) } else { w = u32(self.kw16[t]) }
+            }
+            var sc = vec2f(0.0, 0.0)
+            if kind != 2u && t < pairs { sc = self.rope_sincos(t, hd, self.base, position) }
+            let inv = self.inv_rms_sum(fma(v, v, 0.0), hd, self.eps)
+            if kind == 2u {
+                if t < hd { self.value_cache[chb + t * self.max_tokens + slot] = u16(asuint(v * inv) >> 16u) }
+                return
+            }
+            let nv = self.bf16r(self.bf16r(v * inv) * self.from_bf16(w))
+            self.norm_buf[t] = nv
+            workgroup_barrier()
+            if t < pairs {
+                let right = self.norm_buf[t + half]
+                self.put(kind, qb, ckb, t, self.bf16r(nv * sc.y - right * sc.x))
+                self.put(kind, qb, ckb, t + half, self.bf16r(fma(right, sc.y, nv * sc.x)))
+            } else if t < hd && (t < half || t >= half + pairs) {
+                self.put(kind, qb, ckb, t, nv)
+            }
+            return
+        }
+        var sum = 0.0
+        var i = t
+        while i < hd {
+            let v = self.qkv[rb + i]
+            sum = fma(v, v, sum)
+            i += step
+        }
+        let inv = self.inv_rms_sum(sum, hd, self.eps)
+        i = t
+        while i < hd {
+            if kind == 2u {
+                self.value_cache[chb + i * self.max_tokens + slot] = u16(asuint(self.qkv[rb + i] * inv) >> 16u)
+            } else {
+                var o = 0.0
+                if i < pairs {
+                    let sc = self.rope_sincos(i, hd, self.base, position)
+                    let left = self.norm_w(rb + i, i, kind, inv)
+                    let right = self.norm_w(rb + half + i, half + i, kind, inv)
+                    o = self.bf16r(left * sc.y - right * sc.x)
+                } else if i >= half && i < half + pairs {
+                    let pair = i - half
+                    let sc = self.rope_sincos(pair, hd, self.base, position)
+                    let left = self.norm_w(rb + pair, pair, kind, inv)
+                    let right = self.norm_w(rb + i, i, kind, inv)
+                    o = self.bf16r(fma(right, sc.y, left * sc.x))
+                } else {
+                    o = self.norm_w(rb + i, i, kind, inv)
+                }
+                self.put(kind, qb, ckb, i, o)
+            }
+            i += step
+        }
+    }
+}
+
+// Four elements per thread: a vec4 access when the buffers allow it.
+let Elem = Ops{
+    n: shader.uniform(u32)
+    aligned4: shader.uniform(u32)
+    first: fn() -> u32 { return (group_id().x * 256u + local_id().x) * 4u }
+    whole4: fn(i: u32) -> bool { return self.aligned4 != 0u && i + 4u <= self.n }
+}
+
+// out = a + b, a * b (both rounded to bf16) or a copy of a.
+let Binary = Elem{
+    op: 0
+    a: shader.buffer(f32)
+    a4: shader.buffer(vec4f)
+    b: shader.buffer(f32)
+    b4: shader.buffer(vec4f)
+    out: shader.buffer_rw(f32)
+    out4: shader.buffer_rw(vec4f)
+    apply: fn(x: f32, y: f32) -> f32 {
+        if self.op == 0 { return self.bf16r(x + y) }
+        if self.op == 1 { return self.bf16r(x * y) }
+        return x
+    }
+    main: fn() {
+        let i = self.first()
+        if i >= self.n { return }
+        if self.whole4(i) {
+            let x = self.a4[i >> 2u]
+            var y = vec4f(0.0)
+            if self.op != 2 { y = self.b4[i >> 2u] }
+            self.out4[i >> 2u] = vec4f(self.apply(x.x, y.x), self.apply(x.y, y.y),
+                                       self.apply(x.z, y.z), self.apply(x.w, y.w))
+        } else {
+            for j in 0..4 {
+                let k = i + u32(j)
+                if k < self.n {
+                    var y = 0.0
+                    if self.op != 2 { y = self.b[k] }
+                    self.out[k] = self.apply(self.a[k], y)
+                }
+            }
+        }
+    }
+}
+
+// values *= scale in place, rounded to bf16; the scale is a host value or
+// scales[scale_index].
+let Scale = Elem{
+    from_device: 0
+    v: shader.buffer_rw(f32)
+    v4: shader.buffer_rw(vec4f)
+    scales: shader.buffer(f32)
+    scale: shader.uniform(f32)
+    scale_index: shader.uniform(u32)
+    main: fn() {
+        var s = self.scale
+        if self.from_device == 1 { s = self.scales[self.scale_index] }
+        let i = self.first()
+        if i >= self.n { return }
+        if self.whole4(i) {
+            let x = self.v4[i >> 2u]
+            self.v4[i >> 2u] = vec4f(self.bf16r(x.x * s), self.bf16r(x.y * s),
+                                     self.bf16r(x.z * s), self.bf16r(x.w * s))
+        } else {
+            for j in 0..4 {
+                let k = i + u32(j)
+                if k < self.n { self.v[k] = self.bf16r(self.v[k] * s) }
+            }
+        }
+    }
+}
+
+// Rows of RoPE over a 1D index: row = idx / row_stride over
+// row_count * head_dim indices, as the CUDA kernel maps them.
+let Rope = Ops{
+    from_device: 0
+    x: shader.buffer(f32)
+    out: shader.buffer_rw(f32)
+    position_ptr: shader.buffer(u32)
+    row_count: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    rotary_dim: shader.uniform(u32)
+    position: shader.uniform(u32)
+    base: shader.uniform(f32)
+    main: fn() {
+        var position = self.position
+        if self.from_device == 1 { position = self.position_ptr[0] }
+        let idx = group_id().x * 256u + local_id().x
+        if idx >= self.row_count * self.head_dim { return }
+        let row = idx / self.row_stride
+        let col = idx - row * self.row_stride
+        if row >= self.row_count || col >= self.head_dim { return }
+        let half = self.head_dim >> 1u
+        let pairs = self.rotary_dim >> 1u
+        let rb = row * self.row_stride
+        if col < pairs {
+            let sc = self.rope_sincos(col, self.head_dim, self.base, position)
+            let left = self.x[rb + col]
+            let right = self.x[rb + half + col]
+            self.out[rb + col] = self.bf16r(left * sc.y - right * sc.x)
+        } else if col >= half && col < half + pairs {
+            let pair = col - half
+            let sc = self.rope_sincos(pair, self.head_dim, self.base, position)
+            let left = self.x[rb + pair]
+            let right = self.x[rb + col]
+            self.out[rb + col] = self.bf16r(fma(right, sc.y, left * sc.x))
+        } else {
+            self.out[rb + col] = self.x[rb + col]
+        }
+    }
+}
+
+// keys / values of every KV head to bf16 (truncated): keys row-major at
+// the slot, values transposed (dim-major). A (head, dim block) grid; both
+// loads issue before either store.
+let KvAppend = Ops{
+    workgroup_size: 128
+    from_device: 0
+    keys: shader.buffer(f32)
+    values: shader.buffer(f32)
+    key_cache: shader.buffer_rw(u16)
+    value_cache: shader.buffer_rw(u16)
+    slot_ptr: shader.buffer(u32)
+    kv_heads: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    max_tokens: shader.uniform(u32)
+    slot: shader.uniform(u32)
+    main: fn() {
+        var slot = self.slot
+        if self.from_device == 1 {
+            slot = self.slot_ptr[0]
+            if slot >= self.max_tokens { return }
+        }
+        let head = group_id().x
+        let dim = group_id().y * 128u + local_id().x
+        if head >= self.kv_heads || dim >= self.head_dim { return }
+        let idx = head * self.head_dim + dim
+        let k = self.keys[idx]
+        let v = self.values[idx]
+        let rb = head * self.max_tokens * self.head_dim
+        self.key_cache[rb + slot * self.head_dim + dim] = u16(asuint(k) >> 16u)
+        self.value_cache[rb + dim * self.max_tokens + slot] = u16(asuint(v) >> 16u)
+    }
+}
+
+// GELU on input[i], or GEGLU gelu(gate) * up with gate/up split_offset
+// apart, flat (one row of n) or in rows of row_stride (n per row). A
+// (column block, row) grid, rows striding by the grid height; four
+// columns per thread, as vec4 when the buffers allow it.
+let Gelu = Ops{
+    geglu: 0
+    rows_mode: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    out: shader.buffer_rw(f32)
+    out4: shader.buffer_rw(vec4f)
+    n: shader.uniform(u32)
+    row_count: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    split_offset: shader.uniform(u32)
+    aligned4: shader.uniform(u32)
+    act: fn(g: f32, u: f32) -> f32 {
+        let a = self.gelu_bf16(g)
+        if self.geglu == 0 { return a }
+        return self.bf16r(a * u)
+    }
+    main: fn() {
+        let col = (group_id().x * 256u + local_id().x) * 4u
+        if col >= self.n { return }
+        var row = group_id().y
+        while row < self.row_count {
+            var at = col
+            var ob = col
+            if self.rows_mode == 1 {
+                at = row * self.row_stride + col
+                ob = row * self.n + col
+            }
+            if self.aligned4 != 0u && col + 4u <= self.n {
+                // Both loads issue before the gelu chains.
+                let g = self.input4[at >> 2u]
+                var u = vec4f(0.0)
+                if self.geglu == 1 { u = self.input4[(at + self.split_offset) >> 2u] }
+                self.out4[ob >> 2u] = vec4f(self.act(g.x, u.x), self.act(g.y, u.y),
+                                            self.act(g.z, u.z), self.act(g.w, u.w))
+            } else {
+                for j in 0..4 {
+                    let k = u32(j)
+                    if col + k < self.n {
+                        let g = self.input[at + k]
+                        var u = 0.0
+                        if self.geglu == 1 { u = self.input[at + k + self.split_offset] }
+                        self.out[ob + k] = self.act(g, u)
+                    }
+                }
+            }
+            row += group_count().y
+        }
+    }
+}
+
+// Argmax over the CUDA kernels' order: the largest value, the lowest index
+// among equals; NaN is never taken, and index 0 when nothing beats -inf.
+// That result does not depend on the visit order, so the loads go wide.
+let Argmax = Ops{
+    workgroup_size: 1024
+    best_v: shader.workgroup(f32, 32)
+    best_i: shader.workgroup(u32, 32)
+    logits: shader.buffer(f32)
+    logits4: shader.buffer(vec4f)
+    out_index: shader.buffer_rw(u32)
+    n: shader.uniform(u32)
+    aligned4: shader.uniform(u32)
+    take: fn(cv: f32, ci: u32, bv: f32, bi: u32) -> bool {
+        return cv > bv || (cv == bv && ci < bi)
+    }
+    main: fn() {
+        let t = local_id().x
+        var bv = asfloat(4286578688u)
+        var bi = 0u
+        var tail = 0u
+        if self.aligned4 != 0u {
+            let n4 = self.n >> 2u
+            var j = t
+            while j < n4 {
+                let v = self.logits4[j]
+                let k = j * 4u
+                if self.take(v.x, k, bv, bi) {
+                    bv = v.x
+                    bi = k
+                }
+                if self.take(v.y, k + 1u, bv, bi) {
+                    bv = v.y
+                    bi = k + 1u
+                }
+                if self.take(v.z, k + 2u, bv, bi) {
+                    bv = v.z
+                    bi = k + 2u
+                }
+                if self.take(v.w, k + 3u, bv, bi) {
+                    bv = v.w
+                    bi = k + 3u
+                }
+                j += 1024u
+            }
+            tail = n4 * 4u
+        }
+        var k = tail + t
+        while k < self.n {
+            let v = self.logits[k]
+            if self.take(v, k, bv, bi) {
+                bv = v
+                bi = k
+            }
+            k += 1024u
+        }
+        for o in 0..5 {
+            let off = 16u >> u32(o)
+            let ov = subgroup_shuffle_down(bv, off)
+            let oi = subgroup_shuffle_down(bi, off)
+            if self.take(ov, oi, bv, bi) {
+                bv = ov
+                bi = oi
+            }
+        }
+        let lane = t & 31u
+        if lane == 0u {
+            self.best_v[t >> 5u] = bv
+            self.best_i[t >> 5u] = bi
+        }
+        workgroup_barrier()
+        if t < 32u {
+            bv = self.best_v[lane]
+            bi = self.best_i[lane]
+            for o in 0..5 {
+                let off = 16u >> u32(o)
+                let ov = subgroup_shuffle_down(bv, off)
+                let oi = subgroup_shuffle_down(bi, off)
+                if self.take(ov, oi, bv, bi) {
+                    bv = ov
+                    bi = oi
+                }
+            }
+            if t == 0u { self.out_index[0] = bi }
+        }
+    }
+}
+
+// Masked argmax with the CUDA kernel's 512-thread striding and shuffle
+// trees (a NaN can win per thread, so the order is kept). The disallowed
+// ids go into a shared bitmap, each word written only by the thread that
+// owns it; past the bitmap the list is scanned per index as before.
+let MaskedArgmax = Ops{
+    workgroup_size: 512
+    from_device: 0
+    bitmap: shader.workgroup(u32, 12224)
+    best_v: shader.workgroup(f32, 32)
+    best_i: shader.workgroup(u32, 32)
+    logits: shader.buffer(f32)
+    ids: shader.buffer(u32)
+    count_ptr: shader.buffer(u32)
+    out_index: shader.buffer_rw(u32)
+    n: shader.uniform(u32)
+    count: shader.uniform(u32)
+    take: fn(cv: f32, ci: u32, bv: f32, bi: u32) -> bool {
+        if ci == 4294967295u { return false }
+        if bi == 4294967295u { return true }
+        return cv > bv || (cv == bv && ci < bi)
+    }
+    listed: fn(k: u32, count: u32) -> bool {
+        var j = 0u
+        while j < count {
+            if self.ids[j] == k { return true }
+            j += 1u
+        }
+        return false
+    }
+    reduce: fn(v: f32, i: u32) -> vec2f {
+        var bv = v
+        var bi = i
+        for o in 0..5 {
+            let off = 16u >> u32(o)
+            let ov = subgroup_shuffle_down(bv, off)
+            let oi = subgroup_shuffle_down(bi, off)
+            if self.take(ov, oi, bv, bi) {
+                bv = ov
+                bi = oi
+            }
+        }
+        return vec2f(bv, asfloat(bi))
+    }
+    main: fn() {
+        var count = self.count
+        if self.from_device == 1 { count = self.count_ptr[0] }
+        let t = local_id().x
+        let n = self.n
+        let words = (n >> 5u) + 1u
+        let mapped = words <= 12224u
+        if mapped {
+            var w = t
+            while w < words {
+                self.bitmap[w] = 0u
+                w += 512u
+            }
+            var j = 0u
+            while j < count {
+                let id = self.ids[j]
+                if id < n && ((id >> 5u) & 511u) == t {
+                    self.bitmap[id >> 5u] = self.bitmap[id >> 5u] | (1u << (id & 31u))
+                }
+                j += 1u
+            }
+            workgroup_barrier()
+        }
+        var bv = asfloat(4286578688u)
+        var bi = 4294967295u
+        var k = t
+        while k < n {
+            var skip = false
+            if mapped {
+                skip = (self.bitmap[k >> 5u] & (1u << (k & 31u))) != 0u
+            } else {
+                skip = self.listed(k, count)
+            }
+            if skip == false {
+                let v = self.logits[k]
+                if self.take(v, k, bv, bi) {
+                    bv = v
+                    bi = k
+                }
+            }
+            k += 512u
+        }
+        let r = self.reduce(bv, bi)
+        let lane = t & 31u
+        if lane == 0u {
+            self.best_v[t >> 5u] = r.x
+            self.best_i[t >> 5u] = asuint(r.y)
+        }
+        workgroup_barrier()
+        if t < 32u {
+            var v = asfloat(4286578688u)
+            var i = 4294967295u
+            if lane < 16u {
+                v = self.best_v[lane]
+                i = self.best_i[lane]
+            }
+            let f = self.reduce(v, i)
+            if t == 0u { self.out_index[0] = asuint(f.y) }
+        }
+    }
+}
+
+{
+    // q8_1 blocks (f16 d, f16 sum * d, 32 i8): one warp per block, eight
+    // blocks per CTA; whole-warp max and sum, ties-to-even rounding.
+    ops_quantize_q8_1: Ops{
+        x: shader.buffer(f32)
+        q: shader.buffer_rw(u8)
+        q32: shader.buffer_rw(u32)
+        blocks: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let lane = local_id().x & 31u
+            let block = group_id().x * 8u + (local_id().x >> 5u)
+            if block >= self.blocks { return }
+            let xi = self.x[block * 32u + lane]
+            var amax = abs(xi)
+            amax = self.pick_max(amax, subgroup_shuffle_xor(amax, 16))
+            amax = self.pick_max(amax, subgroup_shuffle_xor(amax, 8))
+            amax = self.pick_max(amax, subgroup_shuffle_xor(amax, 4))
+            amax = self.pick_max(amax, subgroup_shuffle_xor(amax, 2))
+            amax = self.pick_max(amax, subgroup_shuffle_xor(amax, 1))
+            let d = amax / 127.0
+            var id = 0.0
+            if d != 0.0 { id = 1.0 / d }
+            var qi = 0
+            if amax != 0.0 { qi = i32(round(xi * id)) }
+            let qb = u32(qi) & 255u
+            let sum = subgroup_add(i32(qb << 24u) >> 24)
+            let header = pack_half2(vec2f(d, float(sum) * d))
+            let base = u64(block) * u64(36)
+            if self.aligned4 != 0u {
+                let src = (lane * 4u) & 31u
+                let b0 = subgroup_shuffle(qb, src)
+                let b1 = subgroup_shuffle(qb, src + 1u)
+                let b2 = subgroup_shuffle(qb, src + 2u)
+                let b3 = subgroup_shuffle(qb, src + 3u)
+                let wb = u64(block) * u64(9)
+                if lane < 8u { self.q32[wb + u64(1u + lane)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u) }
+                if lane == 0u { self.q32[wb] = header }
+            } else {
+                self.q[base + u64(4u + lane)] = u8(qb)
+                if lane < 4u { self.q[base + u64(lane)] = u8(header >> (lane * 8u)) }
+            }
+        }
+    }
+    ops_scale: Scale{}
+    ops_scale_device: Scale{from_device: 1}
+    ops_add: Binary{op: 0}
+    ops_mul: Binary{op: 1}
+    ops_copy: Binary{op: 2}
+    // f32 -> bf16 bits, round to nearest even.
+    ops_f32_to_bf16: Elem{
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        h: shader.buffer_rw(u16)
+        h2: shader.buffer_rw(vec2u)
+        main: fn() {
+            let i = self.first()
+            if i >= self.n { return }
+            if self.whole4(i) {
+                let v = self.x4[i >> 2u]
+                self.h2[i >> 2u] = vec2u(self.bf16_rn(v.x) | (self.bf16_rn(v.y) << 16u),
+                                         self.bf16_rn(v.z) | (self.bf16_rn(v.w) << 16u))
+            } else {
+                for j in 0..4 {
+                    let k = i + u32(j)
+                    if k < self.n { self.h[k] = u16(self.bf16_rn(self.x[k])) }
+                }
+            }
+        }
+    }
+    ops_bf16_to_f32: Elem{
+        h: shader.buffer(u16)
+        h2: shader.buffer(vec2u)
+        out: shader.buffer_rw(f32)
+        out4: shader.buffer_rw(vec4f)
+        main: fn() {
+            let i = self.first()
+            if i >= self.n { return }
+            if self.whole4(i) {
+                let v = self.h2[i >> 2u]
+                self.out4[i >> 2u] = vec4f(asfloat(v.x << 16u), asfloat(v.x & 4294901760u),
+                                           asfloat(v.y << 16u), asfloat(v.y & 4294901760u))
+            } else {
+                for j in 0..4 {
+                    let k = i + u32(j)
+                    if k < self.n { self.out[k] = self.from_bf16(u32(self.h[k])) }
+                }
+            }
+        }
+    }
+    // Michelangelo FourierEmbedder(num_freqs 8, include_input) rows plus
+    // normals: [xyz, sin(xyz * 2^0..7), cos(xyz * 2^0..7), normals].
+    ops_fourier: Ops{
+        precise_math: true
+        cond: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        rows: shader.uniform(u32)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx >= self.rows * 54u { return }
+            let row = idx / 54u
+            let col = idx - row * 54u
+            let rb = row * 6u
+            if col < 3u {
+                self.out[idx] = self.cond[rb + col]
+            } else if col >= 51u {
+                self.out[idx] = self.cond[rb + col - 48u]
+            } else {
+                let tc = col - 3u
+                var comp = tc
+                if tc >= 24u { comp = tc - 24u }
+                let angle = self.cond[rb + (comp >> 3u)] * asfloat(((comp & 7u) + 127u) << 23u)
+                let sc = self.sincos(angle)
+                if tc >= 24u { self.out[idx] = sc.y } else { self.out[idx] = sc.x }
+            }
+        }
+    }
+    // output[row] = bf16(sum_slot batched[slot * rows + row] * weights[slot]),
+    // in slot order. Four rows per thread, as vec4 when the buffers allow it,
+    // eight slots in flight.
+    ops_weighted_sum_rows: Elem{
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        w: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        out4: shader.buffer_rw(vec4f)
+        row_count: shader.uniform(u32)
+        input_count: shader.uniform(u32)
+        acc4: fn(total: vec4f, v: vec4f, w: f32) -> vec4f {
+            return vec4f(fma(v.x, w, total.x), fma(v.y, w, total.y), fma(v.z, w, total.z), fma(v.w, w, total.w))
+        }
+        main: fn() {
+            let row = self.first()
+            if row >= self.row_count { return }
+            if self.whole4(row) {
+                let stride4 = self.row_count >> 2u
+                let row4 = row >> 2u
+                var total = vec4f(0.0)
+                var slot = 0u
+                while slot + 8u <= self.input_count {
+                    let w0 = self.w[slot]
+                    let w1 = self.w[slot + 1u]
+                    let w2 = self.w[slot + 2u]
+                    let w3 = self.w[slot + 3u]
+                    let w4 = self.w[slot + 4u]
+                    let w5 = self.w[slot + 5u]
+                    let w6 = self.w[slot + 6u]
+                    let w7 = self.w[slot + 7u]
+                    let v0 = self.x4[slot * stride4 + row4]
+                    let v1 = self.x4[(slot + 1u) * stride4 + row4]
+                    let v2 = self.x4[(slot + 2u) * stride4 + row4]
+                    let v3 = self.x4[(slot + 3u) * stride4 + row4]
+                    let v4 = self.x4[(slot + 4u) * stride4 + row4]
+                    let v5 = self.x4[(slot + 5u) * stride4 + row4]
+                    let v6 = self.x4[(slot + 6u) * stride4 + row4]
+                    let v7 = self.x4[(slot + 7u) * stride4 + row4]
+                    total = self.acc4(total, v0, w0)
+                    total = self.acc4(total, v1, w1)
+                    total = self.acc4(total, v2, w2)
+                    total = self.acc4(total, v3, w3)
+                    total = self.acc4(total, v4, w4)
+                    total = self.acc4(total, v5, w5)
+                    total = self.acc4(total, v6, w6)
+                    total = self.acc4(total, v7, w7)
+                    slot += 8u
+                }
+                while slot + 4u <= self.input_count {
+                    let w0 = self.w[slot]
+                    let w1 = self.w[slot + 1u]
+                    let w2 = self.w[slot + 2u]
+                    let w3 = self.w[slot + 3u]
+                    let v0 = self.x4[slot * stride4 + row4]
+                    let v1 = self.x4[(slot + 1u) * stride4 + row4]
+                    let v2 = self.x4[(slot + 2u) * stride4 + row4]
+                    let v3 = self.x4[(slot + 3u) * stride4 + row4]
+                    total = self.acc4(total, v0, w0)
+                    total = self.acc4(total, v1, w1)
+                    total = self.acc4(total, v2, w2)
+                    total = self.acc4(total, v3, w3)
+                    slot += 4u
+                }
+                while slot < self.input_count {
+                    total = self.acc4(total, self.x4[slot * stride4 + row4], self.w[slot])
+                    slot += 1u
+                }
+                self.out4[row4] = vec4f(self.bf16r(total.x), self.bf16r(total.y), self.bf16r(total.z), self.bf16r(total.w))
+            } else {
+                for j in 0..4 {
+                    let r = row + u32(j)
+                    if r < self.row_count {
+                        var total = 0.0
+                        var slot = 0u
+                        while slot < self.input_count {
+                            total = fma(self.x[slot * self.row_count + r], self.w[slot], total)
+                            slot += 1u
+                        }
+                        self.out[r] = self.bf16r(total)
+                    }
+                }
+            }
+        }
+    }
+    // Per-row slot weights: weights[row * input_count + slot].
+    ops_weighted_sum_rows_grouped: Ops{
+        x: shader.buffer(f32)
+        w: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        row_count: shader.uniform(u32)
+        row_stride: shader.uniform(u32)
+        input_count: shader.uniform(u32)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            let total = self.row_count * self.row_stride
+            if idx >= total { return }
+            let row = idx / self.row_stride
+            var acc = 0.0
+            var slot = 0u
+            while slot < self.input_count {
+                acc = fma(self.x[slot * total + idx], self.w[row * self.input_count + slot], acc)
+                slot += 1u
+            }
+            self.out[idx] = self.bf16r(acc)
+        }
+    }
+    // out = bf16(out + bf16(input * scale[row])); indexed: the scale sits at
+    // scales[row * scale_row_stride + scale_column].
+    ops_add_scaled_rows: Ops{
+        x: shader.buffer(f32)
+        scales: shader.buffer(f32)
+        out: shader.buffer_rw(f32)
+        row_count: shader.uniform(u32)
+        row_stride: shader.uniform(u32)
+        scale_row_stride: shader.uniform(u32)
+        scale_column: shader.uniform(u32)
+        main: fn() {
+            let idx = group_id().x * 256u + local_id().x
+            if idx >= self.row_count * self.row_stride { return }
+            let row = idx / self.row_stride
+            let product = self.bf16r(self.x[idx] * self.scales[row * self.scale_row_stride + self.scale_column])
+            self.out[idx] = self.bf16r(self.out[idx] + product)
+        }
+    }
+    ops_gelu: Gelu{}
+    ops_geglu: Gelu{geglu: 1}
+    ops_geglu_rows: Gelu{geglu: 1 rows_mode: 1}
+    ops_rms_128: Rms{workgroup_size: 128}
+    ops_rms_256: Rms{workgroup_size: 256}
+    ops_rms_1024: Rms{workgroup_size: 1024}
+    ops_rope: Rope{}
+    ops_rope_device: Rope{from_device: 1}
+    ops_kv_append: KvAppend{}
+    ops_kv_append_device: KvAppend{from_device: 1}
+    ops_qkv: Qkv{}
+    ops_qkv_device: Qkv{from_device: 1}
+    ops_qkv_rows: Qkv{rows_mode: 1}
+    ops_qkv_rows_device: Qkv{rows_mode: 1 from_device: 1}
+    // head_dim <= 128: no idle half CTA.
+    ops_qkv_128: Qkv{workgroup_size: 128}
+    ops_qkv_device_128: Qkv{workgroup_size: 128 from_device: 1}
+    ops_qkv_rows_128: Qkv{workgroup_size: 128 rows_mode: 1}
+    ops_qkv_rows_device_128: Qkv{workgroup_size: 128 rows_mode: 1 from_device: 1}
+    ops_argmax: Argmax{}
+    ops_masked_argmax: MaskedArgmax{}
+    ops_masked_argmax_device: MaskedArgmax{from_device: 1}
+}

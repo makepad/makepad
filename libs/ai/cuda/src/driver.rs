@@ -1,6 +1,6 @@
 #![allow(non_camel_case_types)]
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ffi::{c_int, c_uint, c_void, CStr};
 use std::fmt;
 use std::ptr::{self, NonNull};
 
@@ -89,207 +89,13 @@ pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES:
 pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES:
     cublasLtMatmulPreferenceAttributes_t = 8;
 
-// The CUDA runtime + cuBLAS entry points. Declared through `cuda_ffi!` (see
-// `link_gate.rs`) so that a build without kernels references no `cuda*`
-// symbol at all and still links.
-cuda_ffi! {
-    pub fn cudaGetDeviceCount(count: *mut c_int) -> cudaError_t;
-    pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t;
-    pub fn cudaSetDevice(device: c_int) -> cudaError_t;
-    pub fn cudaSetDeviceFlags(flags: c_uint) -> cudaError_t;
-    pub fn cudaDeviceReset() -> cudaError_t;
-    pub fn cudaGetDevice(device: *mut c_int) -> cudaError_t;
-    pub fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> cudaError_t;
-    pub fn cudaFree(dev_ptr: *mut c_void) -> cudaError_t;
-    pub fn cudaHostAlloc(host_ptr: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t;
-    pub fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t;
-    pub fn cudaHostGetDevicePointer(
-        device_ptr: *mut *mut c_void,
-        host_ptr: *mut c_void,
-        flags: c_uint,
-    ) -> cudaError_t;
-    pub fn cudaMemcpyAsync(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    pub fn cudaMemsetAsync(
-        dst: *mut c_void,
-        value: c_int,
-        count: usize,
-        stream: cudaStream_t,
-    ) -> cudaError_t;
-    pub fn cudaMemcpy(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-    ) -> cudaError_t;
-    pub fn cudaStreamCreateWithFlags(stream: *mut cudaStream_t, flags: c_uint) -> cudaError_t;
-    pub fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaEventCreate(event: *mut cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventDestroy(event: cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventRecord(event: cudaEvent_t, stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaStreamWaitEvent(
-        stream: cudaStream_t,
-        event: cudaEvent_t,
-        flags: c_uint,
-    ) -> cudaError_t;
-    pub fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> cudaError_t;
-    pub fn cudaStreamBeginCapture(stream: cudaStream_t, mode: cudaStreamCaptureMode)
-        -> cudaError_t;
-    pub fn cudaStreamEndCapture(stream: cudaStream_t, graph: *mut cudaGraph_t) -> cudaError_t;
-    pub fn cudaDeviceSynchronize() -> cudaError_t;
-    pub fn cudaGraphInstantiate(
-        graph_exec: *mut cudaGraphExec_t,
-        graph: cudaGraph_t,
-        flags: u64,
-    ) -> cudaError_t;
-    pub fn cudaGraphLaunch(graph_exec: cudaGraphExec_t, stream: cudaStream_t) -> cudaError_t;
-    pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
-    pub fn cudaGraphExecDestroy(graph_exec: cudaGraphExec_t) -> cudaError_t;
-    pub fn cudaGetErrorString(error: cudaError_t) -> *const c_char;
+// The CUDA runtime's entry points, written over the Driver API (`driver_rt.rs`): the
+// same names and signatures the runtime library exported.
+pub use crate::driver_rt::*;
 
-    pub fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasStatus_t;
-    pub fn cublasDestroy_v2(handle: cublasHandle_t) -> cublasStatus_t;
-    pub fn cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t) -> cublasStatus_t;
-    pub fn cublasSetWorkspace_v2(
-        handle: cublasHandle_t,
-        workspace: *mut c_void,
-        workspace_size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasSgemm_v2(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const f32,
-        a: *const f32,
-        lda: c_int,
-        b: *const f32,
-        ldb: c_int,
-        beta: *const f32,
-        c: *mut f32,
-        ldc: c_int,
-    ) -> cublasStatus_t;
-    pub fn cublasGemmStridedBatchedEx(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const c_void,
-        a: *const c_void,
-        atype: cudaDataType,
-        lda: c_int,
-        stride_a: i64,
-        b: *const c_void,
-        btype: cudaDataType,
-        ldb: c_int,
-        stride_b: i64,
-        beta: *const c_void,
-        c: *mut c_void,
-        ctype: cudaDataType,
-        ldc: c_int,
-        stride_c: i64,
-        batch_count: c_int,
-        compute_type: cublasComputeType_t,
-        algo: cublasGemmAlgo_t,
-    ) -> cublasStatus_t;
-    pub fn cublasGemmEx(
-        handle: cublasHandle_t,
-        transa: cublasOperation_t,
-        transb: cublasOperation_t,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-        alpha: *const c_void,
-        a: *const c_void,
-        atype: cudaDataType,
-        lda: c_int,
-        b: *const c_void,
-        btype: cudaDataType,
-        ldb: c_int,
-        beta: *const c_void,
-        c: *mut c_void,
-        ctype: cudaDataType,
-        ldc: c_int,
-        compute_type: cublasComputeType_t,
-        algo: cublasGemmAlgo_t,
-    ) -> cublasStatus_t;
-
-    pub fn cublasLtCreate(handle: *mut cublasLtHandle_t) -> cublasStatus_t;
-    pub fn cublasLtDestroy(handle: cublasLtHandle_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescCreate(
-        desc: *mut cublasLtMatmulDesc_t,
-        compute_type: cublasComputeType_t,
-        scale_type: cudaDataType,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescDestroy(desc: cublasLtMatmulDesc_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulDescSetAttribute(
-        desc: cublasLtMatmulDesc_t,
-        attr: cublasLtMatmulDescAttributes_t,
-        value: *const c_void,
-        size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatrixLayoutCreate(
-        layout: *mut cublasLtMatrixLayout_t,
-        data_type: cudaDataType,
-        rows: u64,
-        cols: u64,
-        ld: i64,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatrixLayoutDestroy(layout: cublasLtMatrixLayout_t) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceCreate(
-        preference: *mut cublasLtMatmulPreference_t,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceDestroy(
-        preference: cublasLtMatmulPreference_t,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulPreferenceSetAttribute(
-        preference: cublasLtMatmulPreference_t,
-        attr: cublasLtMatmulPreferenceAttributes_t,
-        value: *const c_void,
-        size_in_bytes: usize,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmulAlgoGetHeuristic(
-        handle: cublasLtHandle_t,
-        operation_desc: cublasLtMatmulDesc_t,
-        a_desc: cublasLtMatrixLayout_t,
-        b_desc: cublasLtMatrixLayout_t,
-        c_desc: cublasLtMatrixLayout_t,
-        d_desc: cublasLtMatrixLayout_t,
-        preference: cublasLtMatmulPreference_t,
-        requested_algo_count: c_int,
-        heuristic_results: *mut cublasLtMatmulHeuristicResult_t,
-        returned_algo_count: *mut c_int,
-    ) -> cublasStatus_t;
-    pub fn cublasLtMatmul(
-        handle: cublasLtHandle_t,
-        operation_desc: cublasLtMatmulDesc_t,
-        alpha: *const c_void,
-        a: *const c_void,
-        a_desc: cublasLtMatrixLayout_t,
-        b: *const c_void,
-        b_desc: cublasLtMatrixLayout_t,
-        beta: *const c_void,
-        c: *const c_void,
-        c_desc: cublasLtMatrixLayout_t,
-        d: *mut c_void,
-        d_desc: cublasLtMatrixLayout_t,
-        algo: *const cublasLtMatmulAlgo_t,
-        workspace: *mut c_void,
-        workspace_size_in_bytes: usize,
-        stream: cudaStream_t,
-    ) -> cublasStatus_t;
-}
+// The cuBLAS and cuBLASLt entry points, over the libraries loaded at run time
+// (`cublas_rt.rs`): the names and signatures the libraries export.
+pub use crate::cublas_rt::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CudaError {
@@ -332,8 +138,12 @@ impl CublasError {
 }
 
 impl fmt::Display for CublasError {
+    /// The code, and when cuBLAS did not load, why: every entry point then answers 1.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cuBLAS error code {}", self.code)
+        match crate::cublas_rt::load_failure() {
+            Some(why) => write!(f, "cuBLAS error code {} ({why})", self.code),
+            None => write!(f, "cuBLAS error code {}", self.code),
+        }
     }
 }
 
@@ -1039,10 +849,9 @@ mod tests {
     }
 
     /// A build with no kernels must answer the device questions itself
-    /// rather than call into a CUDA runtime that is not there. If the FFI
-    /// ever stops going through `cuda_ffi!` this test still passes — but the
-    /// build it passes in has already failed to link on Windows, which is
-    /// what makes it worth stating out loud here.
+    /// rather than call into a CUDA driver or library that is not there:
+    /// every entry point is the stub of `cuda_rt!`, and cuBLAS answers 100
+    /// without a library being looked for.
     #[cfg(not(makepad_ai_cuda_kernels))]
     #[test]
     fn a_kernel_less_build_reports_no_device_and_says_why() {
@@ -1053,5 +862,7 @@ mod tests {
             "unhelpful stub message: {}",
             err.message()
         );
+        assert_eq!(cublas_create().unwrap_err().code(), 100, "cuBLAS in a build without kernels");
+        assert!(cublas_runtime().unwrap_err().contains("built without kernels"));
     }
 }

@@ -1,0 +1,461 @@
+// Diffusion elementwise kernels for the CUDA backend: f32, f16 and bf16
+// conversions, precise elementwise arithmetic, row and plane broadcasts,
+// gated residuals, AdaLN, DyT, Snake, strided copies and the GLU splits.
+//
+// Every kernel keeps the arithmetic of the CUDA C++ kernel it replaced
+// (diffusion_ops.cu): precise_math rounds each mul and add on its own, and
+// an explicit fma stands wherever nvcc contracted one. expf, tanhf and sinf
+// follow nvcc's own sequences, so most results agree bit for bit.
+//
+// Work split: flat kernels give each thread one element (or one vec4 quad
+// when `vec4` is set); row kernels put columns on x and loop rows on y, or
+// run flat over rows * cols when rows are short (`flat`). Masks are decimal:
+// Splash has no hex literals.
+
+let Math = {
+    // expf as nvcc emits it: an exact power-of-two split of x*log2(e) with
+    // a two-term log2(e), so the approximate exp2 sees a reduced argument.
+    expf: fn(x: f32) -> f32 {
+        let t = clamp(fma(x, asfloat(1002150045u), 0.5), 0.0, 1.0)
+        let p = t * 252.0
+        var k = floor(p)
+        if k == p && fma(t, 252.0, -p) < 0.0 { k = k - 1.0 }
+        var f = fma(x, asfloat(1069066811u), 126.0 - k)
+        f = fma(x, asfloat(849703008u), f)
+        return exp2(f) * asfloat(u32(k + 1.0) << 23)
+    }
+    // tanh to a few ulp: an odd series near zero, 1 - 2/(e^2x + 1) above.
+    tanhf: fn(x: f32) -> f32 {
+        let a = abs(x)
+        var r = 0.0
+        if a >= 0.55 {
+            r = 1.0 - 2.0 / (self.expf(2.0 * a) + 1.0)
+        } else {
+            let s = a * a
+            var p = fma(-0.0014558344, s, 0.0035921280)
+            p = fma(p, s, -0.0088632355)
+            p = fma(p, s, 0.021869488)
+            p = fma(p, s, -0.053968254)
+            p = fma(p, s, 0.13333334)
+            p = fma(p, s, -0.33333334)
+            r = fma(a * s, p, a)
+        }
+        if isnan(x) { return x }
+        if x < 0.0 { return -r }
+        return r
+    }
+    // sinf with a three-part Cody-Waite reduction by pi/2.
+    sinf: fn(x: f32) -> f32 {
+        let j = round(x * 0.636619747)
+        var r = fma(j, -1.57079601, x)
+        r = fma(j, -3.13916473e-7, r)
+        r = fma(j, -5.39030253e-15, r)
+        let s = r * r
+        var p = fma(2.86567956e-6, s, -1.98559923e-4)
+        p = fma(p, s, 8.33338592e-3)
+        p = fma(p, s, -1.66666672e-1)
+        var sn = fma(p, r * s, r)
+        var q = fma(2.44677067e-5, s, -1.38877297e-3)
+        q = fma(q, s, 4.16666567e-2)
+        q = fma(q, s, -0.5)
+        let cs = fma(q, s, 1.0)
+        let k = u32(i32(j)) & 3u
+        if (k & 1u) != 0u { sn = cs }
+        if (k & 2u) != 0u { sn = -sn }
+        return sn
+    }
+    silu: fn(x: f32) -> f32 {
+        return x / (1.0 + self.expf(-x))
+    }
+    // 0.5 x (1 + tanh(sqrt(2/pi) x (1 + 0.044715 x^2))), nvcc's contraction.
+    gelu_tanh: fn(x: f32) -> f32 {
+        let inner = (0.7978845608 * x) * fma(0.044715 * x, x, 1.0)
+        return (0.5 * x) * (1.0 + self.tanhf(inner))
+    }
+    // The f32 of bf16(x), round to nearest even.
+    bf16r: fn(x: f32) -> f32 {
+        return asfloat(pack_bf16x2(vec2f(x, 0.0)) << 16)
+    }
+    bf16_bits: fn(x: f32) -> u32 {
+        return pack_bf16x2(vec2f(x, 0.0)) & 65535u
+    }
+    f16_bits: fn(x: f32) -> u32 {
+        return pack_half2(vec2f(x, 0.0)) & 65535u
+    }
+    half: fn(h) -> f32 {
+        return unpack_half2(u32(h)).x
+    }
+    bf16: fn(h) -> f32 {
+        return asfloat(u32(h) << 16)
+    }
+    // Four f16 (or bf16) in two words as a vec4f.
+    halves4: fn(w: vec2u) -> vec4f {
+        let a = unpack_half2(w.x)
+        let b = unpack_half2(w.y)
+        return vec4f(a.x, a.y, b.x, b.y)
+    }
+    bf16s4: fn(w: vec2u) -> vec4f {
+        return vec4f(asfloat(w.x << 16), asfloat(w.x & 4294901760u),
+                     asfloat(w.y << 16), asfloat(w.y & 4294901760u))
+    }
+    pack_halves4: fn(v: vec4f) -> vec2u {
+        return vec2u(pack_half2(vec2f(v.x, v.y)), pack_half2(vec2f(v.z, v.w)))
+    }
+    pack_bf16s4: fn(v: vec4f) -> vec2u {
+        return vec2u(pack_bf16x2(vec2f(v.x, v.y)), pack_bf16x2(vec2f(v.z, v.w)))
+    }
+}
+
+// One element (or one quad) per thread over `n` elements. With vec4 set,
+// threads [0, n/4) take quads and the next n%4 threads the tail.
+let Flat = Math{
+    workgroup_size: 256
+    precise_math: true
+    n: shader.uniform(u32)
+    vec4: shader.uniform(u32)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        if self.vec4 != 0u {
+            let q = self.n >> 2u
+            if i < q {
+                self.quad(i)
+            } else {
+                let j = (q << 2u) + (i - q)
+                if j < self.n { self.one(j) }
+            }
+        } else {
+            if i < self.n { self.one(i) }
+        }
+    }
+}
+
+// Columns (units of one element, or of a quad with vec4) on x, rows looped
+// on y; or, with `flat`, one unit per thread over rows * cols.
+let Rows = Math{
+    workgroup_size: 256
+    precise_math: true
+    rows: shader.uniform(u32)
+    cols: shader.uniform(u32)
+    flat: shader.uniform(u32)
+    vec4: shader.uniform(u32)
+    main: fn() {
+        if self.flat != 0u {
+            let i = group_id().x * 256u + local_id().x
+            let r = i / self.cols
+            if r < self.rows { self.unit(r, i - r * self.cols) }
+        } else {
+            let c = group_id().x * 256u + local_id().x
+            if c < self.cols {
+                var r = group_id().y
+                while r < self.rows {
+                    self.unit(r, c)
+                    r += group_count().y
+                }
+            }
+        }
+    }
+    unit: fn(r, c) {
+        if self.vec4 != 0u { self.quad(r, c) } else { self.one(r, c) }
+    }
+}
+
+{
+    // Unary f32 ops. f32 out: 0 bf16 round, 1 gelu (tanh), 2 gelu (erf),
+    // 3 silu. 16-bit out: 4 f16, 5 bf16, 6 f16 of bf16 (RN), 7 f16 of bf16
+    // (truncated).
+    diff_unary: Flat{
+        op: 0
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        h: shader.buffer_rw(u16)
+        h4: shader.buffer_rw(vec2u)
+        f: fn(v: f32) -> f32 {
+            if self.op == 0 { return self.bf16r(v) }
+            if self.op == 1 { return self.gelu_tanh(v) }
+            if self.op == 2 { return (0.5 * v) * (1.0 + erf(v * 0.70710677)) }
+            return self.silu(v)
+        }
+        pre: fn(v: f32) -> f32 {
+            if self.op == 6 { return self.bf16r(v) }
+            if self.op == 7 { return asfloat(asuint(v) & 4294901760u) }
+            return v
+        }
+        pack: fn(a: f32, b: f32) -> u32 {
+            if self.op == 5 { return pack_bf16x2(vec2f(a, b)) }
+            return pack_half2(vec2f(self.pre(a), self.pre(b)))
+        }
+        one: fn(i) {
+            let v = self.x[i]
+            if self.op < 4 {
+                self.y[i] = self.f(v)
+            } else {
+                self.h[i] = u16(self.pack(v, 0.0) & 65535u)
+            }
+        }
+        quad: fn(i) {
+            let v = self.x4[i]
+            if self.op < 4 {
+                self.y4[i] = vec4f(self.f(v.x), self.f(v.y), self.f(v.z), self.f(v.w))
+            } else {
+                self.h4[i] = vec2u(self.pack(v.x, v.y), self.pack(v.z, v.w))
+            }
+        }
+    }
+
+    // Binary f32 ops: 0 add, 1 add then bf16 round, 2 mul,
+    // 3 bf16(bf16(silu(a)) * b).
+    diff_binary: Flat{
+        op: 0
+        a: shader.buffer(f32)
+        a4: shader.buffer(vec4f)
+        b: shader.buffer(f32)
+        b4: shader.buffer(vec4f)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        f: fn(l: f32, r: f32) -> f32 {
+            if self.op == 0 { return l + r }
+            if self.op == 1 { return self.bf16r(l + r) }
+            if self.op == 2 { return l * r }
+            return self.bf16r(self.bf16r(self.silu(l)) * r)
+        }
+        one: fn(i) {
+            self.y[i] = self.f(self.a[i], self.b[i])
+        }
+        quad: fn(i) {
+            let l = self.a4[i]
+            let r = self.b4[i]
+            self.y4[i] = vec4f(self.f(l.x, r.x), self.f(l.y, r.y), self.f(l.z, r.z), self.f(l.w, r.w))
+        }
+    }
+
+    // f16 to f32, exact.
+    diff_f16_to_f32: Flat{
+        h: shader.buffer(u16)
+        h4: shader.buffer(vec2u)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        one: fn(i) {
+            self.y[i] = self.half(self.h[i])
+        }
+        quad: fn(i) {
+            self.y4[i] = self.halves4(self.h4[i])
+        }
+    }
+
+    // Row-broadcast ops on contiguous (rows, cols) data: `a` and `b` are
+    // row tensors, `v` and `w` column vectors (`v` a row vector for op 9).
+    //  0 a + v               1 a * v                2 fma(v, b, a)
+    //  3 bf16(fma(v, b, a))  4 bf16(a + bf16(fma(v, b, 0)))
+    //  5 AdaLN fma(w, 1, fma(1 + v, a, 0))         6 DyT fma(tanh(alpha a), v, w)
+    //  7 Snake a + w sin(v a)^2                    8 Snake a + sin(v a)^2 / (v + 1e-9)
+    //  9 a + v[row]          10 fma(gate, b, a), the gate row picked by idx[row]
+    // 11 f32(h) + v          12 h = f16(f32(h) + v)  13 f16(gelu(f32(h) [+ v]))
+    diff_bcast: Rows{
+        op: 0
+        a: shader.buffer(f32)
+        a4: shader.buffer(vec4f)
+        b: shader.buffer(f32)
+        b4: shader.buffer(vec4f)
+        v: shader.buffer(f32)
+        v4: shader.buffer(vec4f)
+        w: shader.buffer(f32)
+        w4: shader.buffer(vec4f)
+        idx: shader.buffer(u32)
+        h: shader.buffer(u16)
+        h4: shader.buffer(vec2u)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        y16: shader.buffer_rw(u16)
+        y16x4: shader.buffer_rw(vec2u)
+        alpha: shader.uniform(f32)
+        table_stride: shader.uniform(u32)
+        table_off: shader.uniform(u32)
+        has_bias: shader.uniform(u32)
+        f: fn(x: f32, u: f32, p: f32, q: f32) -> f32 {
+            if self.op == 0 { return x + p }
+            if self.op == 1 { return x * p }
+            if self.op == 2 { return fma(p, u, x) }
+            if self.op == 3 { return self.bf16r(fma(p, u, x)) }
+            if self.op == 4 { return self.bf16r(x + self.bf16r(fma(p, u, 0.0))) }
+            if self.op == 5 { return fma(q, 1.0, fma(1.0 + p, x, 0.0)) }
+            if self.op == 6 { return fma(self.tanhf(self.alpha * x), p, q) }
+            if self.op == 7 {
+                let s = self.sinf(p * x)
+                return fma(q * s, s, x)
+            }
+            if self.op == 8 {
+                let s = self.sinf(p * x)
+                return fma((1.0 / (p + 1e-9)) * s, s, x)
+            }
+            if self.op == 9 { return x + p }
+            if self.op == 10 { return fma(p, u, x) }
+            if self.op == 11 { return x + p }
+            if self.op == 12 { return x + p }
+            if self.has_bias != 0u { return self.gelu_tanh(x + p) }
+            return self.gelu_tanh(x)
+        }
+        // Element offset of the column vector's row for op 10.
+        gate_row: fn(r) -> u64 {
+            return u64(self.idx[r]) * u64(self.table_stride) + u64(self.table_off)
+        }
+        one: fn(r, c) {
+            let at = u64(r) * u64(self.cols) + u64(c)
+            var x = 0.0
+            if self.op >= 11 { x = self.half(self.h[at]) } else { x = self.a[at] }
+            var u = 0.0
+            if self.op >= 2 && self.op <= 4 || self.op == 10 { u = self.b[at] }
+            var p = 0.0
+            if self.op == 9 {
+                p = self.v[r]
+            } else if self.op == 10 {
+                p = self.v[self.gate_row(r) + u64(c)]
+            } else if self.op != 13 || self.has_bias != 0u {
+                p = self.v[c]
+            }
+            var q = 0.0
+            if self.op == 5 || self.op == 6 || self.op == 7 { q = self.w[c] }
+            let o = self.f(x, u, p, q)
+            if self.op >= 12 { self.y16[at] = u16(self.f16_bits(o)) } else { self.y[at] = o }
+        }
+        quad: fn(r, c) {
+            let at = u64(r) * u64(self.cols) + u64(c)
+            var x = vec4f(0.0)
+            if self.op >= 11 { x = self.halves4(self.h4[at]) } else { x = self.a4[at] }
+            var u = vec4f(0.0)
+            if self.op >= 2 && self.op <= 4 || self.op == 10 { u = self.b4[at] }
+            var p = vec4f(0.0)
+            if self.op == 9 {
+                p = vec4f(self.v[r])
+            } else if self.op == 10 {
+                p = self.v4[(self.gate_row(r) >> u64(2)) + u64(c)]
+            } else if self.op != 13 || self.has_bias != 0u {
+                p = self.v4[c]
+            }
+            var q = vec4f(0.0)
+            if self.op == 5 || self.op == 6 || self.op == 7 { q = self.w4[c] }
+            let o = vec4f(self.f(x.x, u.x, p.x, q.x), self.f(x.y, u.y, p.y, q.y),
+                          self.f(x.z, u.z, p.z, q.z), self.f(x.w, u.w, p.w, q.w))
+            if self.op >= 12 { self.y16x4[at] = self.pack_halves4(o) } else { self.y4[at] = o }
+        }
+    }
+
+    // Strided copies over (rows, cols); strides in units.
+    //  0 f32 rows: dst[r, c] = src[r, c]
+    //  1 bf16 slab to f32 (the column offset folded into the source)
+    //  2 [bf16(a) | b] per row: bf16 words, a_cols + b_cols wide
+    diff_copy: Rows{
+        op: 0
+        src: shader.buffer(f32)
+        src4: shader.buffer(vec4f)
+        s16: shader.buffer(u16)
+        s16x4: shader.buffer(vec2u)
+        b16: shader.buffer(u16)
+        b16x4: shader.buffer(vec2u)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        y16: shader.buffer_rw(u16)
+        y16x4: shader.buffer_rw(vec2u)
+        src_stride: shader.uniform(u32)
+        dst_stride: shader.uniform(u32)
+        a_cols: shader.uniform(u32)
+        one: fn(r, c) {
+            let to = u64(r) * u64(self.dst_stride) + u64(c)
+            if self.op == 0 {
+                self.y[to] = self.src[u64(r) * u64(self.src_stride) + u64(c)]
+            } else if self.op == 1 {
+                self.y[to] = self.bf16(self.s16[u64(r) * u64(self.src_stride) + u64(c)])
+            } else {
+                let bc = self.dst_stride - self.a_cols
+                if c < self.a_cols {
+                    self.y16[to] = u16(self.bf16_bits(self.src[u64(r) * u64(self.a_cols) + u64(c)]))
+                } else {
+                    self.y16[to] = self.b16[u64(r) * u64(bc) + u64(c - self.a_cols)]
+                }
+            }
+        }
+        quad: fn(r, c) {
+            let to = u64(r) * u64(self.dst_stride) + u64(c)
+            if self.op == 0 {
+                self.y4[to] = self.src4[u64(r) * u64(self.src_stride) + u64(c)]
+            } else if self.op == 1 {
+                self.y4[to] = self.bf16s4(self.s16x4[u64(r) * u64(self.src_stride) + u64(c)])
+            } else {
+                let a4 = self.a_cols >> 2u
+                let b4 = self.dst_stride - a4
+                if c < a4 {
+                    self.y16x4[to] = self.pack_bf16s4(self.src4[u64(r) * u64(a4) + u64(c)])
+                } else {
+                    self.y16x4[to] = self.b16x4[u64(r) * u64(b4) + u64(c - a4)]
+                }
+            }
+        }
+    }
+
+    // GLU splits over (rows, n): lo = in[r, c], hi = in[r, n + c] with the
+    // row stride `in_stride` (elements); out is contiguous (rows, n).
+    //  0 SwiGLU value first, f32     1 SwiGLU value first, f16 in and out
+    //  2 SwiGLU gate first, f32      3 SwiGLU gate first, bf16 in and out
+    //  4 GeGLU (tanh) value first    5 WaveNet tanh(lo) * sigmoid(hi)
+    diff_glu: Rows{
+        op: 0
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        x16: shader.buffer(u16)
+        x16x4: shader.buffer(vec2u)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        y16: shader.buffer_rw(u16)
+        y16x4: shader.buffer_rw(vec2u)
+        in_stride: shader.uniform(u32)
+        half_n: shader.uniform(u32)
+        f: fn(lo: f32, hi: f32) -> f32 {
+            if self.op == 0 || self.op == 1 { return lo * self.silu(hi) }
+            if self.op == 2 || self.op == 3 { return hi * self.silu(lo) }
+            if self.op == 4 {
+                let g3 = hi * hi * hi
+                let inner = 0.7978845608 * fma(0.044715, g3, hi)
+                return lo * ((0.5 * hi) * (1.0 + self.tanhf(inner)))
+            }
+            return self.tanhf(lo) * (1.0 / (1.0 + self.expf(-hi)))
+        }
+        one: fn(r, c) {
+            let at = u64(r) * u64(self.in_stride) + u64(c)
+            let to = u64(r) * u64(self.cols) + u64(c)
+            let off = u64(self.half_n)
+            if self.op == 1 {
+                self.y16[to] = u16(self.f16_bits(self.f(self.half(self.x16[at]), self.half(self.x16[at + off]))))
+            } else if self.op == 3 {
+                self.y16[to] = u16(self.bf16_bits(self.f(self.bf16(self.x16[at]), self.bf16(self.x16[at + off]))))
+            } else {
+                self.y[to] = self.f(self.x[at], self.x[at + off])
+            }
+        }
+        quad: fn(r, c) {
+            let at = u64(r) * u64(self.in_stride >> 2u) + u64(c)
+            let to = u64(r) * u64(self.cols) + u64(c)
+            let off = u64(self.half_n >> 2u)
+            var lo = vec4f(0.0)
+            var hi = vec4f(0.0)
+            if self.op == 1 {
+                lo = self.halves4(self.x16x4[at])
+                hi = self.halves4(self.x16x4[at + off])
+            } else if self.op == 3 {
+                lo = self.bf16s4(self.x16x4[at])
+                hi = self.bf16s4(self.x16x4[at + off])
+            } else {
+                lo = self.x4[at]
+                hi = self.x4[at + off]
+            }
+            let o = vec4f(self.f(lo.x, hi.x), self.f(lo.y, hi.y), self.f(lo.z, hi.z), self.f(lo.w, hi.w))
+            if self.op == 1 {
+                self.y16x4[to] = self.pack_halves4(o)
+            } else if self.op == 3 {
+                self.y16x4[to] = self.pack_bf16s4(o)
+            } else {
+                self.y4[to] = o
+            }
+        }
+    }
+}

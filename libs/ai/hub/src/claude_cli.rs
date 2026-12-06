@@ -1355,6 +1355,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(all(test, feature = "server"))]
     #[test]
     fn a_hub_never_serves_claude_cli_unless_enabled_on_a_lan_bind() {
         // Never enabled in this test process: a registry entry alone is inert.

@@ -516,9 +516,7 @@ fn disable_thinking(system: &mut Option<String>) {
     system.push_str("/no_think");
 }
 
-pub(crate) fn requested_tokens(requested: Option<u32>) -> u32 {
-    requested.unwrap_or(512).max(16)
-}
+pub(crate) use crate::protocol::requested_tokens;
 
 fn generation_budget(model: &str, requested: u32, chat: bool) -> u32 {
     if crate::protocol::model_uses_open_think(model) {

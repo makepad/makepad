@@ -667,7 +667,7 @@ fn iq_dequant_row(ty: TensorType, row: &[u8], k: usize) -> Vec<f32> {
     out
 }
 
-/// What `mkllm_quantize_q81` (mmvq path) leaves the vec_dot to reconstruct:
+/// What `quantize_q81` (mmvq path) leaves the vec_dot to reconstruct:
 /// per 32 values `d = amax/127` in f32 for the rounding, but the scale is
 /// STORED AS F16, so the effective activation is `round(x/d) * f16(d)`.
 fn q81_round_row(x: &[f32]) -> Vec<f32> {
@@ -684,7 +684,7 @@ fn q81_round_row(x: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Same for `mkllm_quantize_mmq_{ds4,d4}`, which computes the reciprocal
+/// Same for `quantize_mmq_{ds4,d4}`, which computes the reciprocal
 /// first (`d_inv = 127/amax`, `d = 1/d_inv`) — a different last ulp than
 /// `amax/127`, so it gets its own model rather than sharing the one above.
 fn mmq_round_row(x: &[f32]) -> Vec<f32> {
@@ -2327,7 +2327,7 @@ fn quant_activation_source_overwrite_canary(exec: &CudaExecRuntime, rng: &mut Rn
 ///     for plain decode, `m = draft + 1` for a speculative verify batch.
 ///   * `m <= MMV_MAX_COLUMNS`, Q8_0 — hand-written `mmv_quant`, f32
 ///     activations (Q8_0 is deliberately off the official route; see
-///     `mkllm_kind_route_mask`).
+///     `llm_ops::quant_kind_routes`).
 ///   * `m > MMV_MAX_COLUMNS` — dequant slab + cuBLAS, bf16 on both sides.
 ///
 /// Because each case's reference encodes its route, the reference is also the

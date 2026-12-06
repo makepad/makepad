@@ -1,12 +1,18 @@
 //! Inactivity reporting. Elapsed job time is deliberately not a failure signal.
 
-use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+#[cfg(any(feature = "server", test))]
+use std::{
+    io::Read,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
+};
 use std::time::{Duration, Instant};
 
 /// Generous silence threshold for subprocesses and device release work.
 pub(crate) const STALL_AFTER: Duration = Duration::from_secs(10 * 60);
+#[cfg(feature = "server")]
 pub(crate) const POLL: Duration = Duration::from_millis(200);
 
 pub(crate) struct ProgressWatch {
@@ -38,11 +44,13 @@ impl ProgressWatch {
 
 /// Count raw stdout AND stderr reads before assembling protocol lines. A
 /// partial line, carriage-return progress bar, or stderr-only worker is active.
+#[cfg(feature = "server")]
 pub(crate) struct ProcessOutput {
     pub(crate) lines: mpsc::Receiver<String>,
     bytes: Arc<AtomicU64>,
 }
 
+#[cfg(feature = "server")]
 impl ProcessOutput {
     pub(crate) fn new(stdout: impl Read + Send + 'static, stderr: impl Read + Send + 'static) -> Self {
         let (tx, lines) = mpsc::channel();
@@ -59,6 +67,7 @@ impl ProcessOutput {
     }
 }
 
+#[cfg(any(feature = "server", test))]
 fn read_output(mut pipe: impl Read, bytes: Arc<AtomicU64>, lines: Option<mpsc::Sender<String>>) {
     let mut buffer = [0u8; 8192];
     let mut pending = Vec::new();

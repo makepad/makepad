@@ -30,7 +30,7 @@ depth-native = ["makepad-ai-hub/depth-native"]
 segment-native = ["makepad-ai-hub/segment-native"]
 upscale-native = ["makepad-ai-hub/upscale-native"]
 body-native = ["makepad-ai-hub/body-native"]
-# The CUDA kernels (Linux/Windows, where MAKEPAD_CUDA_ROOT names a toolkit). The hub is the one
+# The CUDA kernels (Linux/Windows; the build needs no CUDA file, cuBLAS loads at run time). The hub is the one
 # app with them: apps stay CPU-only, so their builds never share a unit with this one.
 cuda = ["makepad-ai-hub/cuda"]
 # A makepad WM node's hub (the WM starts the app with `--features node`): every local model
@@ -51,7 +51,7 @@ makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-large-alloc = { path = "../../libs/large_alloc" }
 makepad-shell-kit = { path = "../../libs/shell_kit" }
 makepad-ai-hub-panel = { path = "../../libs/ai/hub_panel" }
-makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, features = ["kernel"] }
+makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, features = ["server", "kernel"] }
 makepad-compute-program-gpu = { path = "../../libs/compute_program_gpu" }
 makepad-network = { path = "../../platform/network" }
 makepad-strict-json = { path = "../../libs/strict_json" }

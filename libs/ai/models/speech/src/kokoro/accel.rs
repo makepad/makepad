@@ -61,7 +61,7 @@ pub fn matmul_nn(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Option<V
     if !worth_it(m, k, n) {
         return None;
     }
-    makepad_ai_common::backend::metal::try_matmul_nn_f32(a, b, m, k, n)
+    makepad_ai_metal::try_matmul_nn_f32(a, b, m, k, n)
 }
 
 /// `C[m, n] = A[m, k] * B^T`, with `bt` stored `[n, k]` row-major — PyTorch's
@@ -71,7 +71,7 @@ pub fn matmul_nt(a: &[f32], bt: &[f32], m: usize, k: usize, n: usize) -> Option<
     if !worth_it(m, k, n) {
         return None;
     }
-    makepad_ai_common::backend::metal::try_matmul_nt_f32(a, bt, m, k, n)
+    makepad_ai_metal::try_matmul_nt_f32(a, bt, m, k, n)
 }
 
 /// Linear product with a resident right-hand weight on Metal.
@@ -82,7 +82,7 @@ pub fn linear_w(x: &[f32], w: &WeightData, m: usize, k: usize, n: usize) -> Opti
             return None;
         }
         if let Some(weight) = w.resident() {
-            return makepad_ai_common::backend::metal::try_matmul_nt_f32_weight(x, weight, m, k, n);
+            return makepad_ai_metal::try_matmul_nt_f32_weight(x, weight, m, k, n);
         }
     }
     matmul_nt(x, w, m, k, n)
@@ -102,7 +102,7 @@ pub fn conv_patches_w(
             return None;
         }
         if let Some(weight) = w.resident() {
-            return makepad_ai_common::backend::metal::try_matmul_nt_f32_weight_left(
+            return makepad_ai_metal::try_matmul_nt_f32_weight_left(
                 weight,
                 patches,
                 out_channels,
@@ -135,7 +135,7 @@ pub fn conv_transpose_taps_w(
                     bt[j * in_channels + i] = x.data[i * time + j];
                 }
             }
-            return makepad_ai_common::backend::metal::try_matmul_nt_f32_weight_left(
+            return makepad_ai_metal::try_matmul_nt_f32_weight_left(
                 taps,
                 &bt,
                 out_channels * kernel,

@@ -1,0 +1,624 @@
+// One GGUF Q8_0 block is a binary16 scale and 32 signed bytes.
+let Helpers = {
+    warp_sum: fn(x) {
+        var s = x + subgroup_shuffle_down(x, 16)
+        s += subgroup_shuffle_down(s, 8)
+        s += subgroup_shuffle_down(s, 4)
+        s += subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+}
+let Gemv = Helpers{
+    x4: shader.buffer(vec4f)
+    w4: shader.buffer(vec4u)
+    w16: shader.buffer(u16)
+    out: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    out_stride: shader.uniform(u32)
+    aligned16: shader.uniform(u32)
+    store4: fn(at, v) {
+        self.tile[at] = v.x
+        self.tile[at+1] = v.y
+        self.tile[at+2] = v.z
+        self.tile[at+3] = v.w
+    }
+    stage: fn(slot, block, count, lane) {
+        if self.aligned16 != 0 && (count & 7) == 0 {
+            let base = (block >> u64(3))*u64(17)
+            if count == 64 {
+                let at = base+u64(lane)
+                let v0 = self.w4[at]
+                let v1 = self.w4[at+u64(32)]
+                let v2 = self.w4[at+u64(64)]
+                let v3 = self.w4[at+u64(96)]
+                let t = slot+4*lane
+                self.store4(t, v0)
+                self.store4(t+128, v1)
+                self.store4(t+256, v2)
+                self.store4(t+384, v3)
+                if lane < 8 { self.store4(t+512, self.w4[at+u64(128)]) }
+            } else {
+                let vecs = (count >> 3)*17
+                var i = lane
+                while i < vecs {
+                    self.store4(slot+4*i, self.w4[base+u64(i)])
+                    i += 32
+                }
+            }
+        } else {
+            let halfwords = count * 17
+            var i = lane
+            while 2*i < halfwords {
+                let at = block*u64(17)+u64(2*i)
+                var w = u32(self.w16[at])
+                if 2*i+1 < halfwords { w |= u32(self.w16[at+u64(1)]) << 16 }
+                self.tile[slot+i] = w
+                i += 32
+            }
+        }
+        // The aligned PRMT case also fetches the following word.
+        if lane == 0 { self.tile[slot + ((count*17+1) >> 1)] = 0u }
+    }
+    codes: fn(slot, blk, lane, sel) {
+        let half_at = blk*17
+        let d = self.tile[slot+(half_at >> 1)] >> ((half_at & 1)*16)
+        let at = slot+((half_at+1+(lane & 3)*4) >> 1)
+        let w0 = self.tile[at]
+        let w1 = self.tile[at+1]
+        let w2 = self.tile[at+2]
+        return vec3u(byte_perm(w0,w1,sel), byte_perm(w1,w2,sel), d)
+    }
+    weights4: fn(q, d) {
+        return vec4f(float(extract_bits(i32(q),0,8)), float(extract_bits(i32(q),8,8)),
+                     float(extract_bits(i32(q),16,8)), float(extract_bits(i32(q),24,8)))*d
+    }
+    dot4: fn(w, x, acc) {
+        var v = fma(w.x, asfloat(asuint(x.x) & 4294901760u), acc)
+        v = fma(w.y, asfloat(asuint(x.y) & 4294901760u), v)
+        v = fma(w.z, asfloat(asuint(x.z) & 4294901760u), v)
+        return fma(w.w, asfloat(asuint(x.w) & 4294901760u), v)
+    }
+    gated: fn(v, row, take, warp, lane) { return v }
+    main: fn() {
+        let lane = local_id().x & 31
+        let warp = local_id().x >> 5
+        let row = (group_id().x*u32(self.warps)+warp)*u32(self.rows)
+        if row >= self.n { return }
+        let take = min(u32(self.rows), self.n-row)
+        let v = self.gated(self.dot_rows(row,take,warp,lane), row,take,warp,lane)
+        if lane == 0 { self.store(row,take,v) }
+    }
+}
+let GemvR1M1 = Gemv{
+    rows: 1
+    dot_rows: fn(row,take,warp,lane) {
+        let blocks = self.k >> 5
+        let slot = warp*u32(self.rows*548)
+        let sel = 12816u + (((lane >> 2) & 1) ^ 1)*8738u
+        var s00 = 0.0
+        var first = 0u
+        while first < blocks {
+            let count = min(64u, blocks-first)
+            let base = u64(row)*u64(blocks)+u64(first)
+            self.stage(slot,base,count,lane)
+            subgroup_barrier()
+            var b = 0u
+            while b < count {
+                let blk = b+(lane >> 2)
+                if blk < count {
+                    let col = u64(first+blk)*u64(8)+u64((lane & 3)*2)
+                    let a0 = self.x4[col]
+                    let b0 = self.x4[col+u64(1)]
+                    let q0 = self.codes(slot+0, blk,lane,sel)
+                    let d0 = unpack_half2(q0.z).x
+                    let lo0 = self.weights4(q0.x,d0)
+                    let hi0 = self.weights4(q0.y,d0)
+                    s00 = self.dot4(hi0, b0, self.dot4(lo0, a0, s00))
+                }
+                b += 8
+            }
+            subgroup_barrier()
+            first += count
+        }
+        return vec4f(self.warp_sum(s00), 0.0, 0.0, 0.0)
+    }
+    store: fn(row,take,v) {
+        self.out[row] = v.x
+    }
+}
+let GemvR1M2 = Gemv{
+    rows: 1
+    dot_rows: fn(row,take,warp,lane) {
+        let blocks = self.k >> 5
+        let slot = warp*u32(self.rows*548)
+        let sel = 12816u + (((lane >> 2) & 1) ^ 1)*8738u
+        let xstride = u64(self.k >> 2)
+        var s00 = 0.0
+        var s01 = 0.0
+        var first = 0u
+        while first < blocks {
+            let count = min(64u, blocks-first)
+            let base = u64(row)*u64(blocks)+u64(first)
+            self.stage(slot,base,count,lane)
+            subgroup_barrier()
+            var b = 0u
+            while b < count {
+                let blk = b+(lane >> 2)
+                if blk < count {
+                    let col = u64(first+blk)*u64(8)+u64((lane & 3)*2)
+                    let a0 = self.x4[col]
+                    let b0 = self.x4[col+u64(1)]
+                    let a1 = self.x4[col+xstride]
+                    let b1 = self.x4[col+xstride+u64(1)]
+                    let q0 = self.codes(slot+0, blk,lane,sel)
+                    let d0 = unpack_half2(q0.z).x
+                    let lo0 = self.weights4(q0.x,d0)
+                    let hi0 = self.weights4(q0.y,d0)
+                    s00 = self.dot4(hi0, b0, self.dot4(lo0, a0, s00))
+                    s01 = self.dot4(hi0, b1, self.dot4(lo0, a1, s01))
+                }
+                b += 8
+            }
+            subgroup_barrier()
+            first += count
+        }
+        return vec4f(self.warp_sum(s00), self.warp_sum(s01), 0.0, 0.0)
+    }
+    store: fn(row,take,v) {
+        self.out[row] = v.x
+        self.out[u64(self.out_stride)+u64(row)] = v.y
+    }
+}
+let GemvR2M1 = Gemv{
+    rows: 2
+    dot_rows: fn(row,take,warp,lane) {
+        let blocks = self.k >> 5
+        let slot = warp*u32(self.rows*548)
+        let sel = 12816u + (((lane >> 2) & 1) ^ 1)*8738u
+        var s00 = 0.0
+        var s10 = 0.0
+        var first = 0u
+        while first < blocks {
+            let count = min(64u, blocks-first)
+            let base = u64(row)*u64(blocks)+u64(first)
+            self.stage(slot,base,count,lane)
+            if take == 2 { self.stage(slot+548,base+u64(blocks),count,lane) }
+            subgroup_barrier()
+            var b = 0u
+            while b < count {
+                let blk = b+(lane >> 2)
+                if blk < count {
+                    let col = u64(first+blk)*u64(8)+u64((lane & 3)*2)
+                    let a0 = self.x4[col]
+                    let b0 = self.x4[col+u64(1)]
+                    let q0 = self.codes(slot+0, blk,lane,sel)
+                    let d0 = unpack_half2(q0.z).x
+                    let lo0 = self.weights4(q0.x,d0)
+                    let hi0 = self.weights4(q0.y,d0)
+                    s00 = self.dot4(hi0, b0, self.dot4(lo0, a0, s00))
+                    if take == 2 {
+                        let q1 = self.codes(slot+548, blk,lane,sel)
+                        let d1 = unpack_half2(q1.z).x
+                        let lo1 = self.weights4(q1.x,d1)
+                        let hi1 = self.weights4(q1.y,d1)
+                        s10 = self.dot4(hi1, b0, self.dot4(lo1, a0, s10))
+                    }
+                }
+                b += 8
+            }
+            subgroup_barrier()
+            first += count
+        }
+        return vec4f(self.warp_sum(s00), 0.0, self.warp_sum(s10), 0.0)
+    }
+    store: fn(row,take,v) {
+        self.out[row] = v.x
+        if take == 2 {
+            self.out[row+1] = v.z
+        }
+    }
+}
+let GemvR2M2 = Gemv{
+    rows: 2
+    dot_rows: fn(row,take,warp,lane) {
+        let blocks = self.k >> 5
+        let slot = warp*u32(self.rows*548)
+        let sel = 12816u + (((lane >> 2) & 1) ^ 1)*8738u
+        let xstride = u64(self.k >> 2)
+        var s00 = 0.0
+        var s01 = 0.0
+        var s10 = 0.0
+        var s11 = 0.0
+        var first = 0u
+        while first < blocks {
+            let count = min(64u, blocks-first)
+            let base = u64(row)*u64(blocks)+u64(first)
+            self.stage(slot,base,count,lane)
+            if take == 2 { self.stage(slot+548,base+u64(blocks),count,lane) }
+            subgroup_barrier()
+            var b = 0u
+            while b < count {
+                let blk = b+(lane >> 2)
+                if blk < count {
+                    let col = u64(first+blk)*u64(8)+u64((lane & 3)*2)
+                    let a0 = self.x4[col]
+                    let b0 = self.x4[col+u64(1)]
+                    let a1 = self.x4[col+xstride]
+                    let b1 = self.x4[col+xstride+u64(1)]
+                    let q0 = self.codes(slot+0, blk,lane,sel)
+                    let d0 = unpack_half2(q0.z).x
+                    let lo0 = self.weights4(q0.x,d0)
+                    let hi0 = self.weights4(q0.y,d0)
+                    s00 = self.dot4(hi0, b0, self.dot4(lo0, a0, s00))
+                    s01 = self.dot4(hi0, b1, self.dot4(lo0, a1, s01))
+                    if take == 2 {
+                        let q1 = self.codes(slot+548, blk,lane,sel)
+                        let d1 = unpack_half2(q1.z).x
+                        let lo1 = self.weights4(q1.x,d1)
+                        let hi1 = self.weights4(q1.y,d1)
+                        s10 = self.dot4(hi1, b0, self.dot4(lo1, a0, s10))
+                        s11 = self.dot4(hi1, b1, self.dot4(lo1, a1, s11))
+                    }
+                }
+                b += 8
+            }
+            subgroup_barrier()
+            first += count
+        }
+        return vec4f(self.warp_sum(s00), self.warp_sum(s01), self.warp_sum(s10), self.warp_sum(s11))
+    }
+    store: fn(row,take,v) {
+        self.out[row] = v.x
+        self.out[u64(self.out_stride)+u64(row)] = v.y
+        if take == 2 {
+            self.out[row+1] = v.z
+            self.out[u64(self.out_stride)+u64(row+1)] = v.w
+        }
+    }
+}
+let SwiGLU = Gemv{
+    stage_slow: fn(slot, block, count, lane) {
+        let halfwords = count * 17
+        var i = lane
+        while 2*i < halfwords {
+            let at = block*u64(17)+u64(2*i)
+            var w = u32(self.w16[at])
+            if 2*i+1 < halfwords { w |= u32(self.w16[at+u64(1)]) << 16 }
+            self.tile[slot+i] = w
+            i += 32
+        }
+    }
+    codes_at: fn(d_at, q_at, d_sh) {
+        let d = self.tile[d_at] >> d_sh
+        var q0 = self.tile[q_at]
+        var q1 = self.tile[q_at+1u]
+        if d_sh == 0u {
+            let w2 = self.tile[q_at+2u]
+            q0 = byte_perm(q0, q1, 21554u)
+            q1 = byte_perm(q1, w2, 21554u)
+        }
+        return vec3u(q0, q1, d)
+    }
+    bf16_4: fn(x) {
+        return vec4f(asfloat(asuint(x.x) & 4294901760u), asfloat(asuint(x.y) & 4294901760u),
+                     asfloat(asuint(x.z) & 4294901760u), asfloat(asuint(x.w) & 4294901760u))
+    }
+    dot8: fn(q, a, b, acc) {
+        let d = unpack_half2(q.z).x
+        var p0 = float(extract_bits(i32(q.x), 0, 8)) * a.x
+        var p1 = float(extract_bits(i32(q.x), 8, 8)) * a.y
+        p0 = fma(float(extract_bits(i32(q.x), 16, 8)), a.z, p0)
+        p1 = fma(float(extract_bits(i32(q.x), 24, 8)), a.w, p1)
+        p0 = fma(float(extract_bits(i32(q.y), 0, 8)), b.x, p0)
+        p1 = fma(float(extract_bits(i32(q.y), 8, 8)), b.y, p1)
+        p0 = fma(float(extract_bits(i32(q.y), 16, 8)), b.z, p0)
+        p1 = fma(float(extract_bits(i32(q.y), 24, 8)), b.w, p1)
+        return fma(d, p0 + p1, acc)
+    }
+    main: fn() {
+        let lane = local_id().x & 31
+        let warp = local_id().x >> 5
+        let row = group_id().x*u32(self.warps)+warp
+        if row >= self.n { return }
+        let blocks = self.k >> 5
+        let slot_v = warp*548u
+        let slot_g = slot_v+272u
+        let blk_lane = lane >> 2
+        let d_sh = (blk_lane & 1)*16
+        let d_base = slot_v + ((blk_lane*17) >> 1)
+        let q_base = slot_v + ((blk_lane*17+1+(lane & 3)*4) >> 1)
+        let lane_x = lane*2
+        let row_v = u64(row)*u64(blocks)
+        let row_g = (u64(self.n)+u64(row))*u64(blocks)
+        var sv = 0.0
+        var sg = 0.0
+        var first = 0u
+        while first < blocks {
+            let count = min(32u, blocks-first)
+            let base_v = row_v+u64(first)
+            let base_g = row_g+u64(first)
+            if self.aligned16 != 0 && (count & 7) == 0 {
+                let bv = (base_v >> u64(3))*u64(17)
+                let bg = (base_g >> u64(3))*u64(17)
+                if count == 32 {
+                    let tv = slot_v+4*lane
+                    let tg = slot_g+4*lane
+                    let av = bv+u64(lane)
+                    let ag = bg+u64(lane)
+                    async_copy_16(self.tile[tv], self.w4[av], 16u)
+                    async_copy_16(self.tile[tv+128], self.w4[av+u64(32)], 16u)
+                    async_copy_16(self.tile[tg], self.w4[ag], 16u)
+                    async_copy_16(self.tile[tg+128], self.w4[ag+u64(32)], 16u)
+                    if lane < 4 {
+                        async_copy_16(self.tile[tv+256], self.w4[av+u64(64)], 16u)
+                        async_copy_16(self.tile[tg+256], self.w4[ag+u64(64)], 16u)
+                    }
+                } else {
+                    let vecs = (count >> 3)*17
+                    var i = lane
+                    while i < vecs {
+                        let t = 4*i
+                        async_copy_16(self.tile[slot_v+t], self.w4[bv+u64(i)], 16u)
+                        async_copy_16(self.tile[slot_g+t], self.w4[bg+u64(i)], 16u)
+                        i += 32
+                    }
+                }
+                async_commit()
+                async_wait_all()
+            } else {
+                self.stage_slow(slot_v, base_v, count, lane)
+                self.stage_slow(slot_g, base_g, count, lane)
+            }
+            subgroup_barrier()
+            var dv = d_base
+            var qv_at = q_base
+            var col = first*8 + lane_x
+            if count == 32 {
+                var iter = 0u
+                while iter < 4u {
+                    let a0 = self.x4[col]
+                    let b0 = self.x4[col+1u]
+                    let qv = self.codes_at(dv, qv_at, d_sh)
+                    let qg = self.codes_at(dv+272u, qv_at+272u, d_sh)
+                    let xa = self.bf16_4(a0)
+                    let xb = self.bf16_4(b0)
+                    sv = self.dot8(qv, xa, xb, sv)
+                    sg = self.dot8(qg, xa, xb, sg)
+                    dv += 68u
+                    qv_at += 68u
+                    col += 64u
+                    iter += 1u
+                }
+            } else {
+                var b = 0u
+                while b < count {
+                    if b+blk_lane < count {
+                        let a0 = self.x4[col]
+                        let b0 = self.x4[col+1u]
+                        let qv = self.codes_at(dv, qv_at, d_sh)
+                        let qg = self.codes_at(dv+272u, qv_at+272u, d_sh)
+                        let xa = self.bf16_4(a0)
+                        let xb = self.bf16_4(b0)
+                        sv = self.dot8(qv, xa, xb, sv)
+                        sg = self.dot8(qg, xa, xb, sg)
+                    }
+                    dv += 68u
+                    qv_at += 68u
+                    col += 64u
+                    b += 8u
+                }
+            }
+            first += count
+            if first < blocks { subgroup_barrier() }
+        }
+        let v = self.warp_sum(sv)
+        let g = self.warp_sum(sg)
+        if lane == 0 {
+            self.out[row] = v * (g / (1.0 + exp(-g)))
+        }
+    }
+}
+let Dense = Helpers{
+    x: shader.buffer(f32)
+    w: shader.buffer(u8)
+    y: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    weight: fn(row, b, lane) {
+        let at = (u64(row)*u64((self.k >> 5)) + u64(b))*u64(34)
+        var d = 0.0
+        if lane == 0 { d = unpack_half2(u32(self.w[at]) | (u32(self.w[at+u64(1)]) << 8)).x }
+        d = subgroup_shuffle(d, 0)
+        return d * float(i32(i8(self.w[at + u64(2+lane)])))
+    }
+}
+{
+    quant_bf16_q8_0: {
+        workgroup_size: 128
+        precise_math: true
+        src: shader.buffer(u16)
+        dst: shader.buffer_rw(u8)
+        nonfinite: shader.buffer_rw(u32)
+        blocks: shader.uniform(u32)
+        round_away: fn(x) {
+            let a = abs(x)
+            let t = trunc(a)
+            var r = t
+            if a - t >= 0.5 { r += 1.0 }
+            if x < 0.0 { return -r }
+            return r
+        }
+        src32: shader.buffer(u32)
+        dst16: shader.buffer_rw(u16)
+        aligned: shader.uniform(u32)
+        quant: fn(x, inv) {
+            let scaled = x*inv
+            if isnan(scaled) { return 0u }
+            return u32(i32(clamp(self.round_away(scaled), -127.0, 127.0))) & 255u
+        }
+        main: fn() {
+            let lane = local_id().x & 15
+            let block = group_id().x*8+(local_id().x >> 4)
+            let at = u64(block)*u64(16)+u64(lane)
+            var xy = vec2f(0.0)
+            if block < self.blocks {
+                if self.aligned != 0 { xy = unpack_bf16x2(self.src32[at]) }
+                else {
+                    xy = vec2f(asfloat(u32(self.src[at*u64(2)]) << 16),
+                               asfloat(u32(self.src[at*u64(2)+u64(1)]) << 16))
+                }
+            }
+            // All 32 lanes reach the shuffles; xor offsets stay inside each block.
+            var bad = 0u
+            if isnan(xy.x) || isinf(xy.x) || isnan(xy.y) || isinf(xy.y) { bad = 1u }
+            var m = max(abs(xy.x), abs(xy.y))
+            m = max(m, subgroup_shuffle_xor(m, 8))
+            bad |= subgroup_shuffle_xor(bad, 8)
+            m = max(m, subgroup_shuffle_xor(m, 4))
+            bad |= subgroup_shuffle_xor(bad, 4)
+            m = max(m, subgroup_shuffle_xor(m, 2))
+            bad |= subgroup_shuffle_xor(bad, 2)
+            m = max(m, subgroup_shuffle_xor(m, 1))
+            bad |= subgroup_shuffle_xor(bad, 1)
+            if block >= self.blocks { return }
+            if bad != 0 {
+                if lane == 0 { atomic_exch(self.nonfinite[0], 1u) }
+                return
+            }
+            let d = m / 127.0
+            var inv = 0.0
+            if d != 0.0 { inv = 1.0/d }
+            let q0 = self.quant(xy.x, inv)
+            let q1 = self.quant(xy.y, inv)
+            let base = u64(block)*u64(17)
+            if self.aligned != 0 {
+                self.dst16[base+u64(1+lane)] = u16(q0 | (q1 << 8))
+                if lane == 0 { self.dst16[base] = u16(pack_half2(vec2f(d, 0.0))) }
+            } else {
+                let out = base*u64(2) + u64(2+2*lane)
+                self.dst[out] = u8(q0)
+                self.dst[out+u64(1)] = u8(q1)
+                if lane == 0 {
+                    let h = pack_half2(vec2f(d, 0.0))
+                    self.dst[base*u64(2)] = u8(h)
+                    self.dst[base*u64(2)+u64(1)] = u8(h >> 8)
+                }
+            }
+        }
+    }
+    q8_0_gemv_w1_m1: GemvR1M1{workgroup_size: 32 warps: 1 tile: shader.workgroup(u32, 548)}
+    q8_0_gemv_w1_m2: GemvR1M2{workgroup_size: 32 warps: 1 tile: shader.workgroup(u32, 548)}
+    q8_0_gemv_w1_swiglu: SwiGLU{workgroup_size: 32 warps: 1 tile: shader.workgroup(u32, 548)}
+    q8_0_gemv_w2_m1: GemvR1M1{workgroup_size: 64 warps: 2 tile: shader.workgroup(u32, 1096)}
+    q8_0_gemv_w2_m2: GemvR1M2{workgroup_size: 64 warps: 2 tile: shader.workgroup(u32, 1096)}
+    q8_0_gemv_w2_swiglu: SwiGLU{workgroup_size: 64 warps: 2 tile: shader.workgroup(u32, 1096)}
+    q8_0_gemv_w4_m1: GemvR1M1{workgroup_size: 128 warps: 4 tile: shader.workgroup(u32, 2192)}
+    q8_0_gemv_w4_m2: GemvR1M2{workgroup_size: 128 warps: 4 tile: shader.workgroup(u32, 2192)}
+    q8_0_gemv_w4_swiglu: SwiGLU{workgroup_size: 128 warps: 4 tile: shader.workgroup(u32, 2192)}
+    q8_0_gemv_w1r2_m1: GemvR2M1{workgroup_size: 32 warps: 1 tile: shader.workgroup(u32, 1096)}
+    q8_0_gemv_w1r2_m2: GemvR2M2{workgroup_size: 32 warps: 1 tile: shader.workgroup(u32, 1096)}
+    mkq8_gemv_nt: Dense{
+        workgroup_size: 128
+        main: fn() {
+            let lane = local_id().x & 31
+            let row = group_id().x*4 + (local_id().x >> 5)
+            if row >= self.n { return }
+            let blocks = self.k >> 5
+            let row_base = u64(row)*u64(blocks)*u64(34)
+            var b = 0u
+            var s = 0.0
+            while b+4 <= blocks {
+                let at = row_base+u64(b)*u64(34)
+                let x0 = self.x[(b+0)*32+lane]
+                let q0 = float(i32(i8(self.w[at+u64(2+lane)])))
+                var d0 = 0.0
+                let x1 = self.x[(b+1)*32+lane]
+                let q1 = float(i32(i8(self.w[at+u64(36+lane)])))
+                var d1 = 0.0
+                let x2 = self.x[(b+2)*32+lane]
+                let q2 = float(i32(i8(self.w[at+u64(70+lane)])))
+                var d2 = 0.0
+                let x3 = self.x[(b+3)*32+lane]
+                let q3 = float(i32(i8(self.w[at+u64(104+lane)])))
+                var d3 = 0.0
+                if lane == 0 {
+                    d0 = unpack_half2(u32(self.w[at+u64(0)]) | (u32(self.w[at+u64(1)]) << 8)).x
+                    d1 = unpack_half2(u32(self.w[at+u64(34)]) | (u32(self.w[at+u64(35)]) << 8)).x
+                    d2 = unpack_half2(u32(self.w[at+u64(68)]) | (u32(self.w[at+u64(69)]) << 8)).x
+                    d3 = unpack_half2(u32(self.w[at+u64(102)]) | (u32(self.w[at+u64(103)]) << 8)).x
+                }
+                d0 = subgroup_shuffle(d0,0)
+                d1 = subgroup_shuffle(d1,0)
+                d2 = subgroup_shuffle(d2,0)
+                d3 = subgroup_shuffle(d3,0)
+                s = fma(x0, d0*q0, s)
+                s = fma(x1, d1*q1, s)
+                s = fma(x2, d2*q2, s)
+                s = fma(x3, d3*q3, s)
+                b += 4
+            }
+            while b < blocks {
+                s = fma(self.x[b*32+lane], self.weight(row,b,lane), s)
+                b += 1
+            }
+            s = self.warp_sum(s)
+            if lane == 0 { self.y[row] = s }
+        }
+    }
+    mkq8_gemm_nt: Dense{
+        workgroup_size: 16
+        workgroup_size_y: 16
+        xs: shader.workgroup(f32, 2112)
+        ws: shader.workgroup(f32, 2112)
+        m: shader.uniform(u32)
+        store: fn(row, col, v) {
+            if row >= self.m { return }
+            let at = u64(row)*u64(self.n) + u64(col)
+            if col < self.n { self.y[at] = v.x }
+            if col+16 < self.n { self.y[at+u64(16)] = v.y }
+            if col+32 < self.n { self.y[at+u64(32)] = v.z }
+            if col+48 < self.n { self.y[at+u64(48)] = v.w }
+        }
+        main: fn() {
+            let tx = local_id().x
+            let ty = local_id().y
+            let tid = ty*16 + tx
+            let lane = tid & 31
+            let row0 = group_id().y*64
+            let col0 = group_id().x*64
+            var a0 = vec4f(0.0)
+            var a1 = vec4f(0.0)
+            var a2 = vec4f(0.0)
+            var a3 = vec4f(0.0)
+            for block in 0..(self.k >> 5) {
+                let b = u32(block)
+                var r = tid >> 5
+                while r < 64 {
+                    var x = 0.0
+                    if row0+r < self.m { x = self.x[u64(row0+r)*u64(self.k) + u64(b*32+lane)] }
+                    self.xs[r*33+lane] = x
+                    var w = 0.0
+                    if col0+r < self.n { w = self.weight(col0+r, b, lane) }
+                    self.ws[r*33+lane] = w
+                    r += 8
+                }
+                barrier()
+                for kk in 0..32 {
+                    let wi = tx*33+u32(kk)
+                    let xi = ty*33+u32(kk)
+                    let w = vec4f(self.ws[wi], self.ws[wi+528], self.ws[wi+1056], self.ws[wi+1584])
+                    a0 = fma(vec4f(self.xs[xi]), w, a0)
+                    a1 = fma(vec4f(self.xs[xi+528]), w, a1)
+                    a2 = fma(vec4f(self.xs[xi+1056]), w, a2)
+                    a3 = fma(vec4f(self.xs[xi+1584]), w, a3)
+                }
+                barrier()
+            }
+            self.store(row0+ty, col0+tx, a0)
+            self.store(row0+ty+16, col0+tx, a1)
+            self.store(row0+ty+32, col0+tx, a2)
+            self.store(row0+ty+48, col0+tx, a3)
+        }
+    }
+}

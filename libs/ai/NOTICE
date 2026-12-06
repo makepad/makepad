@@ -20,9 +20,12 @@ container details, and related device code). Some files are close
 transcriptions of a pinned llama.cpp revision; others are reimplementations
 that still retain ggml block layouts, kernel structure, or constants.
 
-  libs/ai/cuda/kernels/llm/fattn/          CUDA flash-attn, MMQ, MMVQ, vec-dot
-  libs/ai/cuda/kernels/llm/kernels.cu      K-quant decode / MMVQ launch path
-  libs/ai/cuda/kernels/kquants.cu          K-quant / Q4_0 / related dequant
+  libs/ai/cuda/kernels/splash/llm_fattn_mma.splash   flash-attn prefill tiles
+  libs/ai/cuda/kernels/splash/llm_fattn_vec.splash   flash-attn decode
+  libs/ai/cuda/kernels/splash/llm_mmq.splash         prefill MMQ, activation quantizers
+  libs/ai/cuda/kernels/splash/llm_mmvq.splash        decode MMVQ, vec-dot
+  libs/ai/cuda/kernels/splash/llm_core.splash        K-quant decode, casts, row gathers
+  libs/ai/cuda/kernels/splash/kquants.splash         K-quant / Q4_0 / related dequant
   libs/ai/metal/shaders/ggml/              vendored ggml-metal snapshot
   libs/ai/loader/src/formats/gguf.rs       GGUF reader (moved from llama)
   libs/ai/loader/src/quant.rs              GGUF dtype / block metadata
@@ -37,10 +40,14 @@ MIT permission notice in this section apply to these ports as well.
 Pinned Metal snapshot (see that directory's LICENSE):
   commit 364c77f4ca2737e3287652e0e8a8c6dce3231bba
 
-CUDA kernel comments name the llama.cpp revision they were ported from
-(for example b10430 / commit 4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c).
-That pin is documentation of provenance, not a claim that every later
-edit is still byte-identical to that commit.
+The CUDA kernels above are Splash sources, written and maintained by hand
+as ports of llama.cpp's CUDA sources (fattn-mma-f16.cuh, fattn-vec.cuh,
+mmq.cuh, mmvq.cu, vecdotq.cuh, quantize.cu and the files they include);
+each names its source in its header. No upstream CUDA source is kept in
+this repository. Kernel comments name the llama.cpp revision they were
+ported from (for example b10430 / commit
+4c1a0af40d88c7fbb3b15c85bf2e8016d1d5b64c). That pin is documentation of
+provenance, not a claim that every later edit still matches that commit.
 
 The MIT permission notice for ggml / llama.cpp:
 

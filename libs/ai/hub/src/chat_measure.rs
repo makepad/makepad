@@ -86,7 +86,7 @@ pub(super) mod resident {
         }
 
         pub(crate) fn fitted_grid(&self, config: &VisionConfig, w: usize, h: usize) -> (usize, usize) {
-            let (w, h) = crate::vision_backend::fitted_size(w, h, self.image_px);
+            let (w, h) = crate::control_image::fitted_size(w, h, self.image_px);
             config.token_grid(w, h)
         }
 
@@ -218,7 +218,7 @@ pub(super) mod resident {
                     return Err("a picture key must contain 16 hexadecimal digits".into());
                 }
                 let size = (p.w as usize, p.h as usize);
-                crate::vision_backend::check_image_dimensions(size.0, size.1).map_err(|e| e.to_string())?;
+                crate::control_image::check_image_dimensions(size.0, size.1).map_err(|e| e.to_string())?;
                 if sizes.insert(p.key.as_str(), size).is_some_and(|prior| prior != size) {
                     return Err(format!("picture {} has conflicting dimensions", p.key));
                 }

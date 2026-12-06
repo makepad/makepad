@@ -669,38 +669,7 @@ impl FleetMode {
     }
 }
 
-/// Durable worker identity: 32 lowercase hex chars persisted as `node-key`
-/// in the cache dir. Survives restarts and exe swaps; a coordinator keys a
-/// worker on this, while the per-start `node_id` reveals restarts.
-pub fn load_or_create_node_key(cache_dir: &Path) -> String {
-    let path = cache_dir.join("node-key");
-    if let Ok(text) = fs::read_to_string(&path) {
-        let text = text.trim();
-        if text.len() == 32
-            && text
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return text.to_string();
-        }
-    }
-    // Identity, not a secret: hash of boot entropy sources is plenty unique
-    // across a LAN fleet and avoids growing a rand dependency.
-    let seed = format!(
-        "{}-{}-{}",
-        crate::discovery::mint_node_id(),
-        std::process::id(),
-        cache_dir.display()
-    );
-    let key = crate::sha256::sha256_hex(seed.as_bytes())[..32].to_string();
-    if let Err(e) = fs::write(&path, format!("{key}\n")) {
-        eprintln!(
-            "node-key: cannot persist {} ({e}) — identity will rotate on restart",
-            path.display()
-        );
-    }
-    key
-}
+pub use crate::node_conf::load_or_create_node_key;
 
 // ---------------------------------------------------------------------------
 // Routing

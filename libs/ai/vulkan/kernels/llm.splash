@@ -1062,6 +1062,9 @@ let gdn = {
     workgroup_size: 128
     // A pipeline constant: ordinary decode keeps only the final store.
     checkpoints: 0
+    // A pipeline constant: 1 where a subgroup is exactly 32 lanes (Metal SIMD
+    // groups, CUDA warps), so a column's 32 lanes reduce with one subgroup_add.
+    simd32: 0
     q: shader.buffer(f32)
     k: shader.buffer(f32)
     v: shader.buffer(f32)
@@ -1163,6 +1166,7 @@ let gdn = {
     // The sum over the 32 lanes of this lane's group (any subgroup size
     // >= 32: the butterfly stays inside the 32-aligned group).
     lane_sum: fn(v) {
+        if self.simd32 == 1 { return subgroup_add(v) }
         var s = v
         s += subgroup_shuffle_xor(s, 16)
         s += subgroup_shuffle_xor(s, 8)
@@ -1178,6 +1182,9 @@ let gdn = {
 // one vec4 register and q/k/state move as 16-byte loads (a dynamically
 // indexed local array goes to memory on some GPUs).
 let gdn_v4 = gdn{
+    // A pipeline constant: 0 checks gate_g at run time, 1 is a scalar gate
+    // (gate_g == 1), 2 a per-row vector gate read from the scalar g buffer.
+    gate_mode: 0
     q4: shader.buffer(vec4f)
     k4: shader.buffer(vec4f)
     state4: shader.buffer_rw(vec4f)
@@ -1197,13 +1204,11 @@ let gdn_v4 = gdn{
         var vo = self.v_start(seq, head)
         var bo = seq * self.n_tokens * self.h + head
         var go = (seq * self.n_tokens * self.h + head) * self.gate_g
+        let q_step = self.q_t >> 2
+        let k_step = self.k_t >> 2
+        let g_step = self.h * self.gate_g
         for t in 0..self.n_tokens {
-            if self.gate_g == 1 {
-                ls = ls * exp(self.g[go])
-            } else {
-                let gi = go + lane * 4
-                ls = ls * vec4(exp(self.g[gi]), exp(self.g[gi + 1]), exp(self.g[gi + 2]), exp(self.g[gi + 3]))
-            }
+            ls = ls * self.decay4(go, lane)
             let kv = self.k4[ko]
             let s_k = self.lane_sum(dot(ls, kv))
             let d = (self.v[vo + col] - s_k) * self.beta[bo]
@@ -1213,16 +1218,16 @@ let gdn_v4 = gdn{
                 self.dst[((seq * self.n_tokens + t) * self.h + head) * self.sv + col] = y * scale
             }
             if self.checkpoints == 1 {
-                let out = (self.n_seqs * self.n_tokens * self.h * self.sv) / 4
+                let out = ((self.n_seqs * self.n_tokens * self.h * self.sv) >> 2)
                     + t * self.n_seqs * self.h * self.sv * 32
                     + ((seq * self.h + head) * self.sv + col) * 32 + lane
                 self.dst4[out] = ls
             }
-            qo += self.q_t / 4
-            ko += self.k_t / 4
+            qo += q_step
+            ko += k_step
             vo += self.v_t
             bo += self.h
-            go += self.h * self.gate_g
+            go += g_step
         }
         if self.checkpoints == 0 {
             self.write_state4(si, ls)
@@ -1231,6 +1236,32 @@ let gdn_v4 = gdn{
     write_state4: fn(base, v) {
         let out = (self.n_seqs * self.n_tokens * self.h * self.sv) / 4 + base
         self.dst4[out] = v
+    }
+    // This lane's four decays for the token at gate offset `go`.
+    decay4: fn(go, lane) {
+        if self.gate_mode == 1 {
+            return vec4f(exp(self.g[go]))
+        }
+        if self.gate_mode == 2 {
+            let gi = go + lane * 4
+            return exp(vec4f(self.g[gi], self.g[gi + 1], self.g[gi + 2], self.g[gi + 3]))
+        }
+        if self.gate_g == 1 {
+            return vec4f(exp(self.g[go]))
+        }
+        let gi = go + lane * 4
+        return exp(vec4f(self.g[gi], self.g[gi + 1], self.g[gi + 2], self.g[gi + 3]))
+    }
+}
+
+// The vector gate (gate_g == 128) read as 16-byte loads from a 16-byte
+// aligned g. The override never reads `g`, so the buffers stay at eight and
+// the push constants at Vulkan's 128 bytes.
+let gdn_v4_vecg = gdn_v4{
+    g4: shader.buffer(vec4f)
+    gate_mode: 2
+    decay4: fn(go, lane) {
+        return exp(self.g4[(go >> 2) + lane])
     }
 }
 
@@ -1258,6 +1289,178 @@ let gdn_v4_state = gdn_v4{
     write_state4: fn(base, v) { self.state4[base] = v }
 }
 
+
+let Activation = {
+    apply: fn(op, x) {
+        if op == 0 { return abs(x) }
+        if op == 1 { return sign(x) }
+        if op == 2 { return -x }
+        if op == 3 { return step(0.0, x) * min(1.0, abs(sign(x))) }
+        if op == 4 { return tanh(x) }
+        if op == 5 {
+            if x > 0.0 { return x }
+            return exp(x) - 1.0
+        }
+        if op == 6 { return max(x, 0.0) }
+        if op == 7 { return 1.0 / (1.0 + exp(-x)) }
+        if op == 8 { return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x))) }
+        if op == 9 { return x / (1.0 + exp(-1.702 * x)) }
+        if op == 10 { return x / (1.0 + exp(-x)) }
+        if op == 11 { return x * min(1.0, max(0.0, (x + 3.0) / 6.0)) }
+        if op == 12 { return min(1.0, max(0.0, (x + 3.0) / 6.0)) }
+        if op == 13 { return exp(x) }
+        if op == 14 { return exp(x) - 1.0 }
+        if op == 15 {
+            if x > 20.0 { return x }
+            return log(1.0 + exp(x))
+        }
+        if op == 16 { return 0.5 * x * (1.0 + erf(x * 0.7071067811865476)) }
+        if op == 64 { return sin(x) }
+        if op == 65 { return cos(x) }
+        if op == 66 { return x * x }
+        if op == 67 { return sqrt(x) }
+        if op == 68 { return log(x) }
+        return x
+    }
+}
+
+// The same activations on four lanes, with `op` a pipeline constant read
+// from `self` (never a parameter) so a specialization keeps only its arm.
+let ActivationV4 = {
+    op: 10
+    sp1: fn(v) {
+        if v > 20.0 { return v }
+        return log(1.0 + exp(v))
+    }
+    apply_v4: fn(x) {
+        if self.op == 0 { return abs(x) }
+        if self.op == 1 { return sign(x) }
+        if self.op == 2 { return -x }
+        if self.op == 3 { return step(vec4f(0.0), x) * min(vec4f(1.0), abs(sign(x))) }
+        if self.op == 4 { return tanh(x) }
+        if self.op == 5 { return max(x, vec4f(0.0)) + min(exp(min(x, vec4f(0.0))) - vec4f(1.0), vec4f(0.0)) }
+        if self.op == 6 { return max(x, vec4f(0.0)) }
+        if self.op == 7 { return vec4f(1.0) / (vec4f(1.0) + exp(-x)) }
+        if self.op == 8 { return 0.5 * x * (vec4f(1.0) + tanh(0.7978845608 * (x + 0.044715 * x * x * x))) }
+        if self.op == 9 { return x / (vec4f(1.0) + exp(-1.702 * x)) }
+        if self.op == 10 { return x / (vec4f(1.0) + exp(-x)) }
+        if self.op == 11 { return x * min(vec4f(1.0), max(vec4f(0.0), (x + vec4f(3.0)) / vec4f(6.0))) }
+        if self.op == 12 { return min(vec4f(1.0), max(vec4f(0.0), (x + vec4f(3.0)) / vec4f(6.0))) }
+        if self.op == 13 { return exp(x) }
+        if self.op == 14 { return exp(x) - vec4f(1.0) }
+        if self.op == 15 { return vec4f(self.sp1(x.x), self.sp1(x.y), self.sp1(x.z), self.sp1(x.w)) }
+        if self.op == 16 {
+            let s = 0.7071067811865476
+            return 0.5 * x * (vec4f(1.0) + vec4f(erf(x.x * s), erf(x.y * s), erf(x.z * s), erf(x.w * s)))
+        }
+        if self.op == 64 { return sin(x) }
+        if self.op == 65 { return cos(x) }
+        if self.op == 66 { return x * x }
+        if self.op == 67 { return sqrt(x) }
+        if self.op == 68 { return log(x) }
+        return x
+    }
+}
+
+// Two-level workgroup reductions: subgroup_add/max, one partial per
+// subgroup in shared memory, one workgroup_barrier (shared memory only).
+// - simd32 == 1 and workgroup_size <= 32: no barrier, no shared memory.
+// - simd32 == 1: the partials reduce with a second subgroup op.
+// - simd32 == 0 (portable default): any subgroup size, read at run time.
+// Each call writes `partial`; a second reduction needs its own array or a
+// workgroup_barrier between (RowReduction's reduce_* add that barrier).
+let SubgroupReduce = {
+    workgroup_size: 256
+    simd32: 0
+    partial: shader.workgroup(f32, 32)
+    reduce_sum_once: fn(v) {
+        let s = subgroup_add(v)
+        if self.simd32 == 1 && self.workgroup_size <= 32 { return s }
+        let lane = subgroup_lane()
+        if lane == 0 { self.partial[subgroup_id()] = s }
+        workgroup_barrier()
+        if self.simd32 == 1 {
+            let nsg = u32(self.workgroup_size / 32)
+            var pv = 0.0
+            if lane < nsg { pv = self.partial[lane] }
+            return subgroup_add(pv)
+        }
+        let nsg = (self.workgroup_size + subgroup_size() - 1) / subgroup_size()
+        var total = 0.0
+        for k in 0..nsg { total += self.partial[k] }
+        return total
+    }
+    reduce_max_once: fn(v) {
+        let s = subgroup_max(v)
+        if self.simd32 == 1 && self.workgroup_size <= 32 { return s }
+        let lane = subgroup_lane()
+        if lane == 0 { self.partial[subgroup_id()] = s }
+        workgroup_barrier()
+        if self.simd32 == 1 {
+            let nsg = u32(self.workgroup_size / 32)
+            var pv = -3.402823466e38
+            if lane < nsg { pv = self.partial[lane] }
+            return subgroup_max(pv)
+        }
+        let nsg = (self.workgroup_size + subgroup_size() - 1) / subgroup_size()
+        var total = -3.402823466e38
+        for k in 0..nsg { total = max(total, self.partial[k]) }
+        return total
+    }
+}
+
+// Reductions that may run back to back: the trailing barrier keeps a later
+// reduction's writes to `partial` from racing this one's readers.
+let RowReduction = SubgroupReduce{
+    reduce_sum: fn(v) {
+        let r = self.reduce_sum_once(v)
+        if self.simd32 == 0 || self.workgroup_size > 32 { workgroup_barrier() }
+        return r
+    }
+    reduce_max: fn(v) {
+        let r = self.reduce_max_once(v)
+        if self.simd32 == 0 || self.workgroup_size > 32 { workgroup_barrier() }
+        return r
+    }
+}
+
+// Layer norm's paired reduction of (corrections, squares) in its own two
+// arrays, after the mean's reduction in `partial`: 384 bytes, no barrier
+// between the two reductions.
+let LayerNormReduce = SubgroupReduce{
+    precise_math: true
+    partial_b: shader.workgroup(f32, 32)
+    partial_c: shader.workgroup(f32, 32)
+    reduce_pair: fn(c, q) {
+        let cs = subgroup_add(c)
+        let qs = subgroup_add(q)
+        if self.simd32 == 1 && self.workgroup_size <= 32 { return vec2f(cs, qs) }
+        let lane = subgroup_lane()
+        if lane == 0 {
+            self.partial_b[subgroup_id()] = cs
+            self.partial_c[subgroup_id()] = qs
+        }
+        workgroup_barrier()
+        if self.simd32 == 1 {
+            let nsg = u32(self.workgroup_size / 32)
+            var pc = 0.0
+            var pq = 0.0
+            if lane < nsg {
+                pc = self.partial_b[lane]
+                pq = self.partial_c[lane]
+            }
+            return vec2f(subgroup_add(pc), subgroup_add(pq))
+        }
+        let nsg = (self.workgroup_size + subgroup_size() - 1) / subgroup_size()
+        var tc = 0.0
+        var tq = 0.0
+        for k in 0..nsg {
+            tc += self.partial_b[k]
+            tq += self.partial_c[k]
+        }
+        return vec2f(tc, tq)
+    }
+}
 
 {
     // ---- copies --------------------------------------------------------
@@ -1424,15 +1627,649 @@ let gdn_v4_state = gdn_v4{
             if subgroup_lane() == 0 {
                 self.partial[subgroup_id()] = s
             }
-            barrier()
+            workgroup_barrier()
             var total = 0.0
             for k in 0..self.workgroup_size / subgroup_size() {
                 total += self.partial[k]
             }
-            barrier()
+            workgroup_barrier()
             return total
         }
     }
+
+    layer_norm: LayerNormReduce{
+        x: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        x_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        main: fn() {
+            if self.ne0 == 0 { return }
+            let g = group_id()
+            let xb = g.x * self.x_s1 + g.y * self.x_s2 + g.z * self.x_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            let lane = local_id().x
+            let n = float(self.ne0)
+            var sum = 0.0
+            var i = lane
+            while i < self.ne0 {
+                sum += self.x[xb + i]
+                i += self.workgroup_size
+            }
+            let mean = self.reduce_sum_once(sum) / n
+            var corr_sum = 0.0
+            var squares = 0.0
+            i = lane
+            while i < self.ne0 {
+                let centered = self.x[xb + i] - mean
+                corr_sum += centered
+                squares += centered * centered
+                i += self.workgroup_size
+            }
+            let pair = self.reduce_pair(corr_sum, squares)
+            let corr = pair.x / n
+            let var_val = max(pair.y / n - corr * corr, 0.0)
+            let scale = inverseSqrt(var_val + self.eps)
+            i = lane
+            while i < self.ne0 {
+                let centered = self.x[xb + i] - mean
+                self.dst[db + i] = (centered - corr) * scale
+                i += self.workgroup_size
+            }
+        }
+    }
+
+    rms_norm_mul_4d: RowReduction{
+        x: shader.buffer(f32)
+        mul: shader.buffer(f32)
+        add: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ncols: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        x_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        mul_s1: shader.uniform(u32)
+        mul_s2: shader.uniform(u32)
+        mul_s3: shader.uniform(u32)
+        mul_ne0: shader.uniform(u32)
+        mul_ne1: shader.uniform(u32)
+        mul_ne2: shader.uniform(u32)
+        mul_ne3: shader.uniform(u32)
+        has_add: shader.uniform(u32)
+        add_s1: shader.uniform(u32)
+        add_s2: shader.uniform(u32)
+        add_s3: shader.uniform(u32)
+        add_ne0: shader.uniform(u32)
+        add_ne1: shader.uniform(u32)
+        add_ne2: shader.uniform(u32)
+        add_ne3: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        main: fn() {
+            let g = group_id()
+            let xb = g.x * self.x_s1 + g.y * self.x_s2 + g.z * self.x_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            let mb = (g.x % self.mul_ne1) * self.mul_s1 + (g.y % self.mul_ne2) * self.mul_s2
+                + (g.z % self.mul_ne3) * self.mul_s3
+            var squares = 0.0
+            var i = local_id().x
+            while i < self.ncols {
+                let x = self.x[xb + i]
+                squares += x * x
+                i += self.workgroup_size
+            }
+            let scale = inverseSqrt(self.reduce_sum(squares) / float(self.ncols) + self.eps)
+            i = local_id().x
+            while i < self.ncols {
+                var value = self.x[xb + i] * scale * self.mul[mb + i % self.mul_ne0]
+                if self.has_add != 0 {
+                    let ab = (g.x % self.add_ne1) * self.add_s1 + (g.y % self.add_ne2) * self.add_s2
+                        + (g.z % self.add_ne3) * self.add_s3
+                    value += self.add[ab + i % self.add_ne0]
+                }
+                self.dst[db + i] = value
+                i += self.workgroup_size
+            }
+        }
+    }
+
+    softmax_mask: RowReduction{
+        x: shader.buffer(f32)
+        mask: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        ncols: shader.uniform(u32)
+        has_mask: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        mask_s1: shader.uniform(u32)
+        mask_ne1: shader.uniform(u32)
+        mask_ne2: shader.uniform(u32)
+        mask_s2: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        logit: fn(xb, mb, col) {
+            var v = self.x[xb + col] * self.scale
+            if self.has_mask != 0 { v += self.mask[mb + col] }
+            return v
+        }
+        weight: fn(v, peak) {
+            if v <= -1.0e30 || peak <= -1.0e30 { return 0.0 }
+            return exp(v - peak)
+        }
+        main: fn() {
+            let g = group_id()
+            let xb = g.x * self.x_s1 + g.y * self.x_s2
+            let db = g.x * self.d_s1 + g.y * self.d_s2
+            var mb = u32(0)
+            if self.has_mask != 0 {
+                mb = (g.x % self.mask_ne1) * self.mask_s1 + (g.y % self.mask_ne2) * self.mask_s2
+            }
+            var cache = vec4(0.0, 0.0, 0.0, 0.0)
+            var peak = -3.402823466e38
+            var col = local_id().x
+            while col < self.ncols {
+                let v = self.logit(xb, mb, col)
+                if self.ncols <= 1024 { cache[col / 256] = v }
+                peak = max(peak, v)
+                col += self.workgroup_size
+            }
+            peak = self.reduce_max(peak)
+            var sum = 0.0
+            col = local_id().x
+            while col < self.ncols {
+                var v = 0.0
+                if self.ncols <= 1024 { v = cache[col / 256] }
+                else { v = self.logit(xb, mb, col) }
+                let e = self.weight(v, peak)
+                if self.ncols <= 1024 { cache[col / 256] = e }
+                sum += e
+                col += self.workgroup_size
+            }
+            sum = self.reduce_sum(sum)
+            var inv = 0.0
+            if sum > 0.0 { inv = 1.0 / sum }
+            col = local_id().x
+            while col < self.ncols {
+                var e = 0.0
+                if self.ncols <= 1024 { e = cache[col / 256] }
+                else { e = self.weight(self.logit(xb, mb, col), peak) }
+                self.dst[db + col] = e * inv
+                col += self.workgroup_size
+            }
+        }
+    }
+
+    // ---- vectorized (vec4f) norms, softmax and elementwise ----------------
+    //
+    // Rows of 16-byte aligned vec4f data: every `*_s*` stride is in vec4f
+    // units (element stride / 4). The host routes rows whose ne0, strides or
+    // base offset are not multiples of 4 to the scalar kernels above. With
+    // n4 <= workgroup_size each invocation holds its vec4 in a register: one
+    // read and one write per element, safe for x == dst.
+
+    // RMS norm (l2_const 0) or L2 norm (l2_const 1); grid [ne1, ne2, ne3].
+    norm_v4: SubgroupReduce{
+        l2_const: 0
+        x: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        ne0: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        x_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        scale_of: fn(sum) {
+            if self.l2_const == 1 { return 1.0 / sqrt(max(sum, self.eps)) }
+            return inverseSqrt(sum / float(self.ne0) + self.eps)
+        }
+        main: fn() {
+            let g = group_id()
+            let n4 = self.ne0 / 4
+            let tid = local_id().x
+            let xb = g.x * self.x_s1 + g.y * self.x_s2 + g.z * self.x_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            if n4 <= self.workgroup_size {
+                var x0 = vec4f(0.0)
+                if tid < n4 { x0 = self.x[xb + tid] }
+                let scale = self.scale_of(self.reduce_sum_once(dot(x0, x0)))
+                if tid < n4 { self.dst[db + tid] = x0 * vec4f(scale) }
+            } else {
+                var sum = 0.0
+                var i = tid
+                while i < n4 {
+                    let v = self.x[xb + i]
+                    sum += dot(v, v)
+                    i += self.workgroup_size
+                }
+                let scale4 = vec4f(self.scale_of(self.reduce_sum_once(sum)))
+                i = tid
+                while i < n4 {
+                    self.dst[db + i] = self.x[xb + i] * scale4
+                    i += self.workgroup_size
+                }
+            }
+        }
+    }
+
+    // Layer norm with the Chan-Golub-LeVeque correction (see layer_norm);
+    // grid [ne1, ne2, ne3].
+    layer_norm_v4: LayerNormReduce{
+        x: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        ne0: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        x_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        main: fn() {
+            if self.ne0 == 0 { return }
+            let g = group_id()
+            let n4 = self.ne0 / 4
+            let n = float(self.ne0)
+            let tid = local_id().x
+            let xb = g.x * self.x_s1 + g.y * self.x_s2 + g.z * self.x_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            if n4 <= self.workgroup_size {
+                var x0 = vec4f(0.0)
+                var s0 = 0.0
+                if tid < n4 {
+                    x0 = self.x[xb + tid]
+                    s0 = (x0.x + x0.y) + (x0.z + x0.w)
+                }
+                let mean = self.reduce_sum_once(s0) / n
+                var d0 = vec4f(0.0)
+                var c0 = 0.0
+                var q0 = 0.0
+                if tid < n4 {
+                    d0 = x0 - vec4f(mean)
+                    c0 = (d0.x + d0.y) + (d0.z + d0.w)
+                    q0 = (d0.x * d0.x + d0.y * d0.y) + (d0.z * d0.z + d0.w * d0.w)
+                }
+                let pair = self.reduce_pair(c0, q0)
+                let corr = pair.x / n
+                let var_val = max(pair.y / n - corr * corr, 0.0)
+                let scale = inverseSqrt(var_val + self.eps)
+                if tid < n4 { self.dst[db + tid] = (d0 - vec4f(corr)) * vec4f(scale) }
+            } else {
+                var sum4 = vec4f(0.0)
+                var i = tid
+                while i < n4 {
+                    sum4 += self.x[xb + i]
+                    i += self.workgroup_size
+                }
+                let mean = self.reduce_sum_once((sum4.x + sum4.y) + (sum4.z + sum4.w)) / n
+                let mean4 = vec4f(mean)
+                var corr4 = vec4f(0.0)
+                var sq4 = vec4f(0.0)
+                i = tid
+                while i < n4 {
+                    let d = self.x[xb + i] - mean4
+                    corr4 += d
+                    sq4 += d * d
+                    i += self.workgroup_size
+                }
+                let pair = self.reduce_pair((corr4.x + corr4.y) + (corr4.z + corr4.w), (sq4.x + sq4.y) + (sq4.z + sq4.w))
+                let corr = pair.x / n
+                let var_val = max(pair.y / n - corr * corr, 0.0)
+                let corr4b = vec4f(corr)
+                let scale4 = vec4f(inverseSqrt(var_val + self.eps))
+                i = tid
+                while i < n4 {
+                    let d = self.x[xb + i] - mean4
+                    self.dst[db + i] = (d - corr4b) * scale4
+                    i += self.workgroup_size
+                }
+            }
+        }
+    }
+
+    // RMS norm * mul (+ add), ggml's modulo broadcast of mul/add over the
+    // rows; grid [nrows, nchannels, nsamples]. mul_row_bc / add_row_bc 1:
+    // the operand's row is shorter than the row (mul_ne0_4 < ncols / 4).
+    rms_norm_mul_4d_v4: SubgroupReduce{
+        has_add_const: 0
+        mul_row_bc: 0
+        add_row_bc: 0
+        x: shader.buffer(vec4f)
+        mul: shader.buffer(vec4f)
+        add: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        ncols: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        x_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        mul_s1: shader.uniform(u32)
+        mul_s2: shader.uniform(u32)
+        mul_s3: shader.uniform(u32)
+        mul_ne0_4: shader.uniform(u32)
+        mul_ne1: shader.uniform(u32)
+        mul_ne2: shader.uniform(u32)
+        mul_ne3: shader.uniform(u32)
+        add_s1: shader.uniform(u32)
+        add_s2: shader.uniform(u32)
+        add_s3: shader.uniform(u32)
+        add_ne0_4: shader.uniform(u32)
+        add_ne1: shader.uniform(u32)
+        add_ne2: shader.uniform(u32)
+        add_ne3: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        finish: fn(v, mb, ab, i) {
+            var mi = i
+            if self.mul_row_bc == 1 { mi = i % self.mul_ne0_4 }
+            var r = v * self.mul[mb + mi]
+            if self.has_add_const == 1 {
+                var ai = i
+                if self.add_row_bc == 1 { ai = i % self.add_ne0_4 }
+                r += self.add[ab + ai]
+            }
+            return r
+        }
+        main: fn() {
+            let g = group_id()
+            let n4 = self.ncols / 4
+            let tid = local_id().x
+            let xb = g.x * self.x_s1 + g.y * self.x_s2 + g.z * self.x_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            let mb = (g.x % self.mul_ne1) * self.mul_s1 + (g.y % self.mul_ne2) * self.mul_s2
+                + (g.z % self.mul_ne3) * self.mul_s3
+            var ab = u32(0)
+            if self.has_add_const == 1 {
+                ab = (g.x % self.add_ne1) * self.add_s1 + (g.y % self.add_ne2) * self.add_s2
+                    + (g.z % self.add_ne3) * self.add_s3
+            }
+            if n4 <= self.workgroup_size {
+                var x0 = vec4f(0.0)
+                if tid < n4 { x0 = self.x[xb + tid] }
+                let sum = self.reduce_sum_once(dot(x0, x0))
+                let scale4 = vec4f(inverseSqrt(sum / float(self.ncols) + self.eps))
+                if tid < n4 { self.dst[db + tid] = self.finish(x0 * scale4, mb, ab, tid) }
+            } else {
+                var sum = 0.0
+                var i = tid
+                while i < n4 {
+                    let v = self.x[xb + i]
+                    sum += dot(v, v)
+                    i += self.workgroup_size
+                }
+                let scale4 = vec4f(inverseSqrt(self.reduce_sum_once(sum) / float(self.ncols) + self.eps))
+                i = tid
+                while i < n4 {
+                    self.dst[db + i] = self.finish(self.x[xb + i] * scale4, mb, ab, i)
+                    i += self.workgroup_size
+                }
+            }
+        }
+    }
+
+    // softmax(x * scale + mask) per row; grid [ne1, ne2, 1]. The max reduces
+    // in `partial`, the sum in `partial_sum` (no barrier between). An all
+    // -inf row is exact zeros; masked lanes are exact +0.0 (exp(-128)).
+    softmax_mask_v4: SubgroupReduce{
+        has_mask_const: 1
+        partial_sum: shader.workgroup(f32, 32)
+        x: shader.buffer(vec4f)
+        mask: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        ncols: shader.uniform(u32)
+        x_s1: shader.uniform(u32)
+        x_s2: shader.uniform(u32)
+        mask_s1: shader.uniform(u32)
+        mask_s2: shader.uniform(u32)
+        mask_ne1: shader.uniform(u32)
+        mask_ne2: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        scale: shader.uniform(f32)
+        reduce_sum_second: fn(v) {
+            let s = subgroup_add(v)
+            if self.simd32 == 1 && self.workgroup_size <= 32 { return s }
+            let lane = subgroup_lane()
+            if lane == 0 { self.partial_sum[subgroup_id()] = s }
+            workgroup_barrier()
+            if self.simd32 == 1 {
+                let nsg = u32(self.workgroup_size / 32)
+                var pv = 0.0
+                if lane < nsg { pv = self.partial_sum[lane] }
+                return subgroup_add(pv)
+            }
+            let nsg = (self.workgroup_size + subgroup_size() - 1) / subgroup_size()
+            var total = 0.0
+            for k in 0..nsg { total += self.partial_sum[k] }
+            return total
+        }
+        main: fn() {
+            let g = group_id()
+            let n4 = self.ncols / 4
+            let tid = local_id().x
+            let scale4 = vec4f(self.scale)
+            let xb = g.x * self.x_s1 + g.y * self.x_s2
+            let db = g.x * self.d_s1 + g.y * self.d_s2
+            var mb = u32(0)
+            if self.has_mask_const == 1 {
+                mb = (g.x % self.mask_ne1) * self.mask_s1 + (g.y % self.mask_ne2) * self.mask_s2
+            }
+            var peak4 = vec4f(-3.402823466e38)
+            var i = tid
+            while i < n4 {
+                var v = self.x[xb + i] * scale4
+                if self.has_mask_const == 1 { v += self.mask[mb + i] }
+                peak4 = max(peak4, v)
+                i += self.workgroup_size
+            }
+            let peak = self.reduce_max_once(max(max(peak4.x, peak4.y), max(peak4.z, peak4.w)))
+            if peak <= -1.0e30 {
+                i = tid
+                while i < n4 {
+                    self.dst[db + i] = vec4f(0.0)
+                    i += self.workgroup_size
+                }
+                return
+            }
+            let peak_v = vec4f(peak)
+            var sum4 = vec4f(0.0)
+            i = tid
+            while i < n4 {
+                var v = self.x[xb + i] * scale4
+                if self.has_mask_const == 1 { v += self.mask[mb + i] }
+                // -128 keeps -inf out of exp and makes masked lanes exact +0.0
+                let e = exp(max(v - peak_v, vec4f(-128.0)))
+                sum4 += e
+                self.dst[db + i] = e
+                i += self.workgroup_size
+            }
+            let sum = self.reduce_sum_second((sum4.x + sum4.y) + (sum4.z + sum4.w))
+            var inv = 0.0
+            if sum > 0.0 { inv = 1.0 / sum }
+            let inv4 = vec4f(inv)
+            i = tid
+            while i < n4 {
+                self.dst[db + i] = self.dst[db + i] * inv4
+                i += self.workgroup_size
+            }
+        }
+    }
+
+    // dst = act(a) * b on vec4f, `op` a pipeline constant (0 ReGLU, 1 GeGLU,
+    // 2 SwiGLU, 4 GeGLU-erf, 5 GeGLU-quick); a grid-stride loop over n4.
+    glu_v4: {
+        workgroup_size: 256
+        op: 2
+        a: shader.buffer(vec4f)
+        b: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        n4: shader.uniform(u32)
+        main: fn() {
+            var idx = global_id().x
+            let step_size = group_count().x * self.workgroup_size
+            while idx < self.n4 {
+                let x = self.a[idx]
+                let g = self.b[idx]
+                var act = x
+                if self.op == 0 {
+                    act = max(x, vec4f(0.0))
+                } else if self.op == 1 {
+                    act = 0.5 * x * (vec4f(1.0) + tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+                } else if self.op == 2 {
+                    act = x / (vec4f(1.0) + exp(-x))
+                } else if self.op == 4 {
+                    let s = 0.7071067811865476
+                    act = 0.5 * x * (vec4f(1.0) + vec4f(erf(x.x * s), erf(x.y * s), erf(x.z * s), erf(x.w * s)))
+                } else if self.op == 5 {
+                    act = x / (vec4f(1.0) + exp(-1.702 * x))
+                }
+                self.dst[idx] = act * g
+                if self.n4 - idx <= step_size { break }
+                idx += step_size
+            }
+        }
+    }
+
+    // dst = act(x) on vec4f (ActivationV4's ops); a grid-stride loop.
+    unary_v4: ActivationV4{
+        workgroup_size: 256
+        x: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        n4: shader.uniform(u32)
+        main: fn() {
+            var idx = global_id().x
+            let step_size = group_count().x * self.workgroup_size
+            while idx < self.n4 {
+                self.dst[idx] = self.apply_v4(self.x[idx])
+                if self.n4 - idx <= step_size { break }
+                idx += step_size
+            }
+        }
+    }
+
+    // dst = a op b on vec4f rows (add 0, sub 1, mul 2, div 3) with ggml's
+    // modulo broadcast of b's rows; grid [ne1, ne2, ne3]. b_col_bc 1: b's
+    // row is shorter (b_ne0_4 < ne0_4) and repeats along the row.
+    binary_v4: {
+        workgroup_size: 256
+        op: 0
+        b_col_bc: 0
+        a: shader.buffer(vec4f)
+        b: shader.buffer(vec4f)
+        dst: shader.buffer_rw(vec4f)
+        ne0_4: shader.uniform(u32)
+        b_ne0_4: shader.uniform(u32)
+        b_ne1: shader.uniform(u32)
+        b_ne2: shader.uniform(u32)
+        b_ne3: shader.uniform(u32)
+        a_s1: shader.uniform(u32)
+        a_s2: shader.uniform(u32)
+        a_s3: shader.uniform(u32)
+        b_s1: shader.uniform(u32)
+        b_s2: shader.uniform(u32)
+        b_s3: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            let g = group_id()
+            let ab = g.x * self.a_s1 + g.y * self.a_s2 + g.z * self.a_s3
+            let bb = (g.x % self.b_ne1) * self.b_s1 + (g.y % self.b_ne2) * self.b_s2 + (g.z % self.b_ne3) * self.b_s3
+            let db = g.x * self.d_s1 + g.y * self.d_s2 + g.z * self.d_s3
+            var i = local_id().x
+            while i < self.ne0_4 {
+                let av = self.a[ab + i]
+                var bi = i
+                if self.b_col_bc == 1 { bi = i % self.b_ne0_4 }
+                let bv = self.b[bb + bi]
+                var r = av
+                if self.op == 0 { r = av + bv }
+                else if self.op == 1 { r = av - bv }
+                else if self.op == 2 { r = av * bv }
+                else if self.op == 3 { r = av / bv }
+                self.dst[db + i] = r
+                i += self.workgroup_size
+            }
+        }
+    }
+
+    // ssm_conv for prefill: a 32 channel x 32 token tile per workgroup.
+    // Phase 1: lanes walk 32 consecutive tokens of one channel (coalesced
+    // src reads, w broadcast) into a stride-33 tile; phase 2: lanes walk 32
+    // consecutive channels of one token (coalesced dst writes). conv4 1:
+    // d_conv == 4 with s_nb0 == 1 (unrolled). Grid
+    // [ceil(d_inner / 32), ceil(n_tokens / 32), n_seqs].
+    ssm_conv_batched: {
+        workgroup_size: 256
+        conv4: 1
+        silu: 0
+        src: shader.buffer(f32)
+        w: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        d_conv: shader.uniform(u32)
+        d_inner: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        s_nb0: shader.uniform(u32)
+        s_nb1: shader.uniform(u32)
+        s_nb2: shader.uniform(u32)
+        w_nb1: shader.uniform(u32)
+        d_nb0: shader.uniform(u32)
+        d_nb1: shader.uniform(u32)
+        d_nb2: shader.uniform(u32)
+        tile: shader.workgroup(f32, 1056)
+        main: fn() {
+            let tid = local_id().x
+            let lane = tid & 31
+            let warp = tid >> 5
+            let c0 = group_id().x * 32
+            let t0 = group_id().y * 32
+            let s = group_id().z
+            let t_in = t0 + lane
+            for rep in 0..4 {
+                let dc = warp + rep * 8
+                let c = c0 + dc
+                if c < self.d_inner && t_in < self.n_tokens {
+                    let sb = s * self.s_nb2 + c * self.s_nb1 + t_in * self.s_nb0
+                    let wb = c * self.w_nb1
+                    var sum = 0.0
+                    if self.conv4 == 1 {
+                        sum = self.src[sb] * self.w[wb]
+                            + self.src[sb + 1] * self.w[wb + 1]
+                            + self.src[sb + 2] * self.w[wb + 2]
+                            + self.src[sb + 3] * self.w[wb + 3]
+                    } else {
+                        for k in 0..self.d_conv {
+                            sum += self.src[sb + k * self.s_nb0] * self.w[wb + k]
+                        }
+                    }
+                    if self.silu == 1 {
+                        sum = sum / (1.0 + exp(-sum))
+                    }
+                    self.tile[lane * 33 + dc] = sum
+                }
+            }
+            workgroup_barrier()
+            let c_out = c0 + lane
+            for rep in 0..4 {
+                let dt = warp + rep * 8
+                let t_out = t0 + dt
+                if c_out < self.d_inner && t_out < self.n_tokens {
+                    self.dst[s * self.d_nb2 + t_out * self.d_nb1 + c_out * self.d_nb0] = self.tile[dt * 33 + lane]
+                }
+            }
+        }
+    }
+
 
     // ---- rope ----------------------------------------------------------
 
@@ -1557,30 +2394,29 @@ let gdn_v4_state = gdn_v4{
                 self.dst[i] = v
             }
         }
-        apply: fn(op, x) {
-            if op == 0 { return abs(x) }
-            if op == 1 { return sign(x) }
-            if op == 2 { return -x }
-            if op == 3 { return step(0.0, x) * min(1.0, abs(sign(x))) }
-            if op == 4 { return tanh(x) }
-            if op == 5 {
-                if x > 0.0 { return x }
-                return exp(x) - 1.0
+        apply: Activation.apply
+    }
+
+    unary_mul_strided: Activation{
+        workgroup_size: 256
+        x: shader.buffer(f32)
+        g: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        total: shader.uniform(u32)
+        ncols: shader.uniform(u32)
+        op: shader.uniform(u32)
+        o0: shader.uniform(u32)
+        o1: shader.uniform(u32)
+        main: fn() {
+            var idx = global_id().x
+            let step_size = group_count().x * self.workgroup_size
+            while idx < self.total {
+                let row = idx / self.ncols
+                let col = idx % self.ncols
+                self.dst[idx] = self.apply(self.op, self.x[row * self.o0 + col]) * self.g[row * self.o1 + col]
+                if self.total - idx <= step_size { break }
+                idx += step_size
             }
-            if op == 6 { return max(x, 0.0) }
-            if op == 7 { return 1.0 / (1.0 + exp(-x)) }
-            if op == 8 { return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x))) }
-            if op == 9 { return x / (1.0 + exp(-1.702 * x)) }
-            if op == 10 { return x / (1.0 + exp(-x)) }
-            if op == 11 { return x * min(1.0, max(0.0, (x + 3.0) / 6.0)) }
-            if op == 12 { return min(1.0, max(0.0, (x + 3.0) / 6.0)) }
-            if op == 13 { return exp(x) }
-            if op == 14 { return exp(x) - 1.0 }
-            if op == 15 {
-                if x > 20.0 { return x }
-                return log(1.0 + exp(x))
-            }
-            return x
         }
     }
 
@@ -1603,10 +2439,62 @@ let gdn_v4_state = gdn_v4{
                     act = max(x, 0.0)
                 } else if self.op == 1 {
                     act = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+                } else if self.op == 4 {
+                    act = 0.5 * x * (1.0 + erf(x * 0.7071067811865476))
                 } else if self.op == 5 {
                     act = x / (1.0 + exp(-1.702 * x))
                 }
                 self.dst[i] = act * self.b[i]
+            }
+        }
+    }
+
+    binary_4d: {
+        workgroup_size: 256
+        a: shader.buffer(f32)
+        b: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        op: shader.uniform(u32)
+        total: shader.uniform(u32)
+        ne0: shader.uniform(u32)
+        ne1: shader.uniform(u32)
+        ne2: shader.uniform(u32)
+        b_ne0: shader.uniform(u32)
+        b_ne1: shader.uniform(u32)
+        b_ne2: shader.uniform(u32)
+        b_ne3: shader.uniform(u32)
+        a_s0: shader.uniform(u32)
+        a_s1: shader.uniform(u32)
+        a_s2: shader.uniform(u32)
+        a_s3: shader.uniform(u32)
+        b_s0: shader.uniform(u32)
+        b_s1: shader.uniform(u32)
+        b_s2: shader.uniform(u32)
+        b_s3: shader.uniform(u32)
+        d_s0: shader.uniform(u32)
+        d_s1: shader.uniform(u32)
+        d_s2: shader.uniform(u32)
+        d_s3: shader.uniform(u32)
+        main: fn() {
+            var idx = global_id().x
+            let step_size = group_count().x * self.workgroup_size
+            while idx < self.total {
+                let i0 = idx % self.ne0
+                let row = idx / self.ne0
+                let i1 = row % self.ne1
+                let plane = row / self.ne1
+                let i2 = plane % self.ne2
+                let i3 = plane / self.ne2
+                let a = self.a[i0 * self.a_s0 + i1 * self.a_s1 + i2 * self.a_s2 + i3 * self.a_s3]
+                let b = self.b[(i0 % self.b_ne0) * self.b_s0 + (i1 % self.b_ne1) * self.b_s1
+                    + (i2 % self.b_ne2) * self.b_s2 + (i3 % self.b_ne3) * self.b_s3]
+                var v = a + b
+                if self.op == 1 { v = a - b }
+                else if self.op == 2 { v = a * b }
+                else if self.op == 3 { v = a / b }
+                self.dst[i0 * self.d_s0 + i1 * self.d_s1 + i2 * self.d_s2 + i3 * self.d_s3] = v
+                if self.total - idx <= step_size { break }
+                idx += step_size
             }
         }
     }
@@ -1741,12 +2629,92 @@ let gdn_v4_state = gdn_v4{
         }
     }
 
+    gdn_legacy: {
+        workgroup_size: 128
+        q: shader.buffer(f32)
+        k: shader.buffer(f32)
+        v: shader.buffer(f32)
+        g: shader.buffer(f32)
+        beta: shader.buffer(f32)
+        state: shader.buffer(f32)
+        dst: shader.buffer_rw(f32)
+        sv: shader.uniform(u32)
+        h: shader.uniform(u32)
+        n_tokens: shader.uniform(u32)
+        n_seqs: shader.uniform(u32)
+        sq1: shader.uniform(u32)
+        sq2: shader.uniform(u32)
+        sq3: shader.uniform(u32)
+        sv1: shader.uniform(u32)
+        sv2: shader.uniform(u32)
+        sv3: shader.uniform(u32)
+        sb1: shader.uniform(u32)
+        sb2: shader.uniform(u32)
+        sb3: shader.uniform(u32)
+        neqk1: shader.uniform(u32)
+        rq3: shader.uniform(u32)
+        kda: shader.uniform(u32)
+        // gdn's lane_sum reads this pipeline constant (the portable butterfly here).
+        simd32: 0
+        lane_sum: gdn.lane_sum
+        main: fn() {
+            let lane = local_id().x % 32
+            let col = group_id().x * 4 + local_id().x / 32
+            let head = group_id().y
+            let seq = group_id().z
+            if col < self.sv {
+                let qbase = (seq / self.rq3) * self.sq3 + (head / (self.h / self.neqk1)) * self.sq1
+                let vbase = seq * self.sv3 + head * self.sv1
+                let bbase = seq * self.sb3 + head * self.sb1
+                let sbase = ((seq * self.h + head) * self.sv + col) * self.sv
+                let out = self.sv * self.h * self.n_tokens * self.n_seqs + sbase
+                let scale = inverseSqrt(float(self.sv))
+                var row = lane
+                while row < self.sv {
+                    self.dst[out + row] = self.state[sbase + row]
+                    row += 32
+                }
+                for t in 0..self.n_tokens {
+                    let qo = qbase + t * self.sq2
+                    let bo = bbase + t * self.sb2
+                    var gate = 0.0
+                    if self.kda == 0 { gate = exp(self.g[bo]) }
+                    var dot_k = 0.0
+                    row = lane
+                    while row < self.sv {
+                        var state = self.dst[out + row]
+                        if self.kda != 0 { state *= exp(self.g[bo * self.sv + row]) }
+                        dot_k += state * self.k[qo + row]
+                        row += 32
+                    }
+                    dot_k = self.lane_sum(dot_k)
+                    if self.kda == 0 { dot_k *= gate }
+                    let delta = (self.v[vbase + t * self.sv2 + col] - dot_k) * self.beta[bo]
+                    var dot_q = 0.0
+                    row = lane
+                    while row < self.sv {
+                        var decay = gate
+                        if self.kda != 0 { decay = exp(self.g[bo * self.sv + row]) }
+                        let state = self.dst[out + row] * decay + self.k[qo + row] * delta
+                        self.dst[out + row] = state
+                        dot_q += state * self.q[qo + row]
+                        row += 32
+                    }
+                    dot_q = self.lane_sum(dot_q)
+                    if lane == 0 { self.dst[((seq * self.n_tokens + t) * self.h + head) * self.sv + col] = dot_q * scale }
+                }
+            }
+        }
+    }
+
     // Gated delta rule (see `gdn`).
     gated_delta_net: gdn{}
 
     gated_delta_net_checkpoints: gdn{checkpoints: 1}
     gated_delta_net_v4: gdn_v4{}
     gated_delta_net_v4_checkpoints: gdn_v4{checkpoints: 1}
+    gated_delta_net_v4_vecg: gdn_v4_vecg{}
+    gated_delta_net_v4_vecg_checkpoints: gdn_v4_vecg{checkpoints: 1}
     gated_delta_net_state: gdn_state{}
     gated_delta_net_v4_state: gdn_v4_state{}
 

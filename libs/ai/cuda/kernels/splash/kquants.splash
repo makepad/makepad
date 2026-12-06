@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2023-2026 The ggml authors. See libs/ai/NOTICE.
+// GGUF block formats and scaled FP8 inference weights.
+let Helpers = {
+    workgroup_size: 256
+    index: fn() {
+        return u64(group_id().x) * u64(256) + u64(local_id().x)
+    }
+    trunc_bf: fn(v) { return u16(asuint(v) >> 16) }
+    pack_bf: fn(v) { return (asuint(v.x) >> 16) | (asuint(v.y) & 4294901760u) }
+    canonical: fn(v) {
+        if isnan(v) { return asfloat(2143289344u) }
+        return v
+    }
+}
+let Block = Helpers{
+    src: shader.buffer(u8)
+    dst: shader.buffer_rw(u16)
+    blocks: shader.uniform(u32)
+    byte: fn(at) { return u32(self.src[at]) }
+    half_at: fn(at) {
+        let w = self.byte(at) | (self.byte(at + u64(1)) << 8)
+        return unpack_half2(w).x
+    }
+    scales: fn(at, j) {
+        let a = self.byte(at + u64(j))
+        let b = self.byte(at + u64(j + 4))
+        if j < 4 { return vec2f(float(a & 63), float(b & 63)) }
+        let c = self.byte(at + u64(j - 4))
+        return vec2f(float((b & 15) | ((c >> 6) << 4)), float((b >> 4) | ((a >> 6) << 4)))
+    }
+}
+// A warp expands one super-block. Eight lanes share the two scales for
+// their 64-value group; each lane expands four consecutive packed bytes.
+let K4K5 = Block{
+    src32: shader.buffer(u32)
+    dst32: shader.buffer_rw(u32)
+    aligned4: shader.uniform(u32)
+    word: fn(base) {
+        return self.byte(base) | (self.byte(base+u64(1)) << 8)
+            | (self.byte(base+u64(2)) << 16) | (self.byte(base+u64(3)) << 24)
+    }
+    packed_scales: fn(a, b, c, group) {
+        let shift = (group & 1)*16
+        let x = a >> shift
+        let y = b >> shift
+        if group < 2 { return vec4u(x & 63, y & 63, (x >> 8) & 63, (y >> 8) & 63) }
+        let z = c >> shift
+        return vec4u((z & 15) | ((x >> 2) & 48), ((z >> 4) & 15) | ((y >> 2) & 48),
+                     ((z >> 8) & 15) | ((x >> 10) & 48), ((z >> 12) & 15) | ((y >> 10) & 48))
+    }
+    expand: fn(q, d, m) {
+        return (asuint(d*float(q & 31) - m) >> 16)
+            | (asuint(d*float((q >> 8) & 31) - m) & 4294901760u)
+    }
+    main: fn() {
+        let sb = u64(group_id().x)*u64(8) + u64(local_id().x >> 5)
+        if sb >= u64(self.blocks) { return }
+        let group = (local_id().x >> 3) & 3
+        let l4 = local_id().x & 7
+        let base = sb*u64(self.block_bytes / 4)
+        var halves = u32(0)
+        var sc = vec4u(0)
+        var q = u32(0)
+        var hi = u32(0)
+        if self.aligned4 != 0 {
+            halves = self.src32[base]
+            sc = self.packed_scales(self.src32[base+u64(1)], self.src32[base+u64(2)], self.src32[base+u64(3)], group)
+            q = self.src32[base+u64(self.qword)+u64(8*group+l4)]
+            hi = self.high_word(base, l4)
+        } else {
+            let at = base*u64(4)
+            halves = self.word(at)
+            sc = self.packed_scales(self.word(at+u64(4)), self.word(at+u64(8)), self.word(at+u64(12)), group)
+            q = self.word(at+u64(self.qword*4)+u64(32*group+4*l4))
+            hi = self.high_bytes(at, l4)
+        }
+        let d = unpack_half2(halves)
+        let upper = hi >> (2*group)
+        let lo = (q & 252645135u) | ((upper & 16843009u) << 4)
+        let high = ((q >> 4) & 252645135u) | ((upper & 33686018u) << 3)
+        let dl = d.x*float(sc.x)
+        let ml = d.y*float(sc.y)
+        let dh = d.x*float(sc.z)
+        let mh = d.y*float(sc.w)
+        let v = vec4u(self.expand(lo,dl,ml), self.expand(lo >> 16,dl,ml),
+                      self.expand(high,dh,mh), self.expand(high >> 16,dh,mh))
+        let out = sb*u64(128) + u64(group*32+2*l4)
+        if self.aligned4 != 0 {
+            self.dst32[out] = v.x
+            self.dst32[out+u64(1)] = v.y
+            self.dst32[out+u64(16)] = v.z
+            self.dst32[out+u64(17)] = v.w
+        } else {
+            self.store_two(out, v.x)
+            self.store_two(out+u64(1), v.y)
+            self.store_two(out+u64(16), v.z)
+            self.store_two(out+u64(17), v.w)
+        }
+    }
+    store_two: fn(at, pair) {
+        self.dst[at*u64(2)] = u16(pair)
+        self.dst[at*u64(2)+u64(1)] = u16(pair >> 16)
+    }
+}
+let Fp8Input = Helpers{
+    bf16: 0
+    count: shader.uniform(u32)
+    src16: shader.buffer(u16)
+    src32: shader.buffer(u32)
+    read: fn(at) {
+        if self.bf16 == 1 { return asfloat(u32(self.src16[at]) << 16) }
+        return asfloat(self.src32[at] & 4294901760u)
+    }
+}
+
+{
+    dequant_q4_k_bf16: K4K5{
+        block_bytes: 144 qword: 4
+        high_word: fn(at, lane) { return 0u }
+        high_bytes: fn(at, lane) { return 0u }
+    }
+    dequant_q5_k_bf16: K4K5{
+        block_bytes: 176 qword: 12
+        high_word: fn(at, lane) { return self.src32[at+u64(4+lane)] }
+        high_bytes: fn(at, lane) { return self.word(at+u64(16+4*lane)) }
+    }
+    dequant_q6_k_bf16: Block{
+        main: fn() {
+            let idx = self.index()
+            let sb = idx >> u64(6)
+            if sb >= u64(self.blocks) { return }
+            let half_i = (u32(idx) >> 5) & 1
+            let l = u32(idx) & 31
+            let base = sb*u64(210)
+            let d = self.half_at(base + u64(208))
+            let lo = base + u64(half_i*64 + l)
+            let qa = self.byte(lo)
+            let qb = self.byte(lo + u64(32))
+            let qh = self.byte(base + u64(128 + half_i*32 + l))
+            let scales = base + u64(192 + half_i*8 + (l >> 4))
+            let at = sb*u64(256) + u64(half_i*128 + l)
+            for group in 0..4 {
+                let g = u32(group)
+                var q = qa
+                if (g & 1) != 0 { q = qb }
+                let n = ((q >> (4*(g >> 1))) & 15) | (((qh >> (2*g)) & 3) << 4)
+                let sc = i32(i8(self.src[scales + u64(2*g)]))
+                self.dst[at + u64(g*32)] = self.trunc_bf(d * float(sc) * float(i32(n) - 32))
+            }
+        }
+    }
+    dequant_q4_0_bf16: Block{
+        main: fn() {
+            let idx = self.index()
+            let b = idx >> u64(4)
+            if b >= u64(self.blocks) { return }
+            let j = idx & u64(15)
+            let at = b*u64(18)
+            let d = self.half_at(at)
+            let q = self.byte(at + u64(2) + j)
+            self.dst[b*u64(32) + j] = self.trunc_bf(d * float(i32(q & 15) - 8))
+            self.dst[b*u64(32) + j + u64(16)] = self.trunc_bf(d * float(i32(q >> 4) - 8))
+        }
+    }
+    dequant_nvfp4_pairs_bf16: Helpers{
+        blob: shader.buffer(u8)
+        blob32: shader.buffer(u32)
+        dst: shader.buffer_rw(u16)
+        dst4: shader.buffer_rw(vec4u)
+        rows: shader.uniform(u32)
+        cols: shader.uniform(u32)
+        fast4: shader.uniform(u32)
+        word: fn(at) {
+            return u32(self.blob[at]) | (u32(self.blob[at+u64(1)]) << 8)
+                | (u32(self.blob[at+u64(2)]) << 16) | (u32(self.blob[at+u64(3)]) << 24)
+        }
+        main: fn() {
+            let chunk = u64(group_id().z*65535 + group_id().y)*u64(256)+u64(local_id().x)
+            let col = chunk*u64(8)
+            if col+u64(1) >= u64(self.cols) { return }
+            let row = u64(group_id().x)
+            let scales = u64(self.cols >> 4)
+            let start = u64(32) + scales*u64(self.rows)
+            let pairs = u64(self.cols >> 1)
+            let pre = start + u64(self.rows)*pairs + col*u64(2)
+            let s = u32(self.blob[u64(32)+row*scales+(chunk >> u64(1))]) & 127u
+            var d = unpack_f8e4m3x2(s).x
+            if isnan(d) { d = 0.0 }
+            if self.fast4 != 0 {
+                let factor = asfloat(self.blob32[4])*d
+                let base = row*u64(self.cols >> 3)+chunk
+                let q = self.blob32[(start >> u64(2))+base]
+                var a = unpack_f4e2m1x2(q)*factor
+                var b = unpack_f4e2m1x2(q >> 8)*factor
+                var c = unpack_f4e2m1x2(q >> 16)*factor
+                var e = unpack_f4e2m1x2(q >> 24)*factor
+                if (self.blob32[3] & 1) != 0 {
+                    let at = pre >> u64(2)
+                    a *= unpack_bf16x2(self.blob32[at])
+                    b *= unpack_bf16x2(self.blob32[at+u64(1)])
+                    c *= unpack_bf16x2(self.blob32[at+u64(2)])
+                    e *= unpack_bf16x2(self.blob32[at+u64(3)])
+                }
+                self.dst4[base] = vec4u(self.pack_bf(a),self.pack_bf(b),self.pack_bf(c),self.pack_bf(e))
+            } else {
+                let factor = asfloat(self.word(u64(16)))*d
+                let has_pre = (self.blob[12] & u8(1)) != u8(0)
+                for k in 0..4 {
+                    let pair = chunk*u64(4)+u64(k)
+                    if pair < pairs {
+                        let q = self.blob[start+row*pairs+pair]
+                        var v = unpack_f4e2m1x2(u32(q))*factor
+                        if has_pre { v *= unpack_bf16x2(self.word(pre+u64(k)*u64(4))) }
+                        let at = row*u64(self.cols)+pair*u64(2)
+                        self.dst[at] = self.trunc_bf(v.x)
+                        self.dst[at+u64(1)] = self.trunc_bf(v.y)
+                    }
+                }
+            }
+        }
+    }
+    dequant_f8_e4m3_bf16: Helpers{
+        src: shader.buffer(u8)
+        src32: shader.buffer(u32)
+        dst: shader.buffer_rw(u16)
+        dst32: shader.buffer_rw(u32)
+        count: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        pair: fn(w) {
+            let v = unpack_f8e4m3x2(w)
+            return self.pack_bf(vec2f(self.canonical(v.x), self.canonical(v.y)))
+        }
+        main: fn() {
+            let i = self.index()
+            let base = i*u64(4)
+            if self.aligned4 != 0 && base + u64(4) <= u64(self.count) {
+                let w = self.src32[i]
+                self.dst32[i*u64(2)] = self.pair(w)
+                self.dst32[i*u64(2)+u64(1)] = self.pair(w >> 16)
+            } else {
+                for j in 0..4 {
+                    let at = base + u64(j)
+                    if at < u64(self.count) {
+                        self.dst[at] = self.trunc_bf(self.canonical(unpack_f8e4m3x2(u32(self.src[at])).x))
+                    }
+                }
+            }
+        }
+    }
+    quant_bf16_f8_e4m3: Helpers{
+        src: shader.buffer(u16)
+        src32: shader.buffer(u32)
+        dst: shader.buffer_rw(u8)
+        dst32: shader.buffer_rw(u32)
+        inv_scale: shader.uniform(f32)
+        count: shader.uniform(u32)
+        aligned4: shader.uniform(u32)
+        product: fn(x, inv) { return float(f32_to_bf16_rn(x*inv)) }
+        pair: fn(w, inv) {
+            let v = unpack_bf16x2(w)
+            return pack_f8e4m3x2(vec2f(self.product(v.x, inv), self.product(v.y, inv)))
+        }
+        main: fn() {
+            let i = self.index()
+            let base = i*u64(4)
+            let inv = float(f32_to_bf16_rn(self.inv_scale))
+            if self.aligned4 != 0 && base + u64(4) <= u64(self.count) {
+                let lo = self.pair(self.src32[i*u64(2)], inv)
+                let hi = self.pair(self.src32[i*u64(2)+u64(1)], inv)
+                self.dst32[i] = lo | (hi << 16)
+            } else {
+                for j in 0..4 {
+                    let at = base + u64(j)
+                    if at < u64(self.count) {
+                        let x = asfloat(u32(self.src[at]) << 16)
+                        self.dst[at] = u8(pack_f8e4m3x2(vec2f(self.product(x, inv), 0.0)))
+                    }
+                }
+            }
+        }
+    }
+    scaled_f8_absmax: Fp8Input{
+        maxima: shader.workgroup(f32, 8)
+        scale: shader.buffer_rw(u32)
+        warp_max: fn(x) {
+            var v = max(x, subgroup_shuffle_down(x, 16))
+            v = max(v, subgroup_shuffle_down(v, 8))
+            v = max(v, subgroup_shuffle_down(v, 4))
+            v = max(v, subgroup_shuffle_down(v, 2))
+            return max(v, subgroup_shuffle_down(v, 1))
+        }
+        main: fn() {
+            let base = self.index()*u64(4)
+            var m = 0.0
+            for j in 0..4 {
+                let at = base + u64(j)
+                if at < u64(self.count) {
+                    var v = abs(self.read(at))
+                    if isnan(v) || isinf(v) { v = asfloat(2139095040u) }
+                    m = max(m, v)
+                }
+            }
+            m = self.warp_max(m)
+            let tid = local_id().x
+            if (tid & 31) == 0 { self.maxima[tid >> 5] = m }
+            barrier()
+            if tid < 32 {
+                m = 0.0
+                if tid < 8 { m = self.maxima[tid] }
+                m = self.warp_max(m)
+                if tid == 0 { atomic_max(self.scale[0], asuint(m)) }
+            }
+        }
+    }
+    scaled_f8_scale: {
+        workgroup_size: 1
+        precise_math: true
+        scale: shader.buffer_rw(f32)
+        main: fn() {
+            let m = self.scale[0]
+            var s = 1.0
+            if m > 0.0 { s = max(m / 448.0, asfloat(8388608u)) }
+            self.scale[0] = s
+        }
+    }
+    scaled_f8_quant: Fp8Input{
+        precise_math: true
+        dst: shader.buffer_rw(u8)
+        dst32: shader.buffer_rw(u32)
+        scale: shader.buffer(f32)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let i = self.index()
+            let base = i*u64(4)
+            let s = self.scale[0]
+            let bad = isnan(s) || isinf(s)
+            if self.aligned4 != 0 && base + u64(4) <= u64(self.count) {
+                var w = 2139062143u
+                if !bad {
+                    let lo = vec2f(self.read(base), self.read(base+u64(1))) / s
+                    let hi = vec2f(self.read(base+u64(2)), self.read(base+u64(3))) / s
+                    w = pack_f8e4m3x2(lo) | (pack_f8e4m3x2(hi) << 16)
+                }
+                self.dst32[i] = w
+            } else {
+                for j in 0..4 {
+                    let at = base + u64(j)
+                    if at < u64(self.count) {
+                        var w = 127u
+                        if !bad { w = pack_f8e4m3x2(vec2f(self.read(at) / s, 0.0)) }
+                        self.dst[at] = u8(w)
+                    }
+                }
+            }
+        }
+    }
+    get_rows_f8_e4m3_f32: Helpers{
+        src: shader.buffer(u8)
+        row_indices: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        n_cols: shader.uniform(u32)
+        src32: shader.buffer(u32)
+        dst4: shader.buffer_rw(vec4f)
+        aligned4: shader.uniform(u32)
+        main: fn() {
+            let take = group_id().x
+            let col4 = u64(group_id().z*65535 + group_id().y)*u64(256)+u64(local_id().x)
+            let col = col4*u64(4)
+            if col >= u64(self.n_cols) { return }
+            let row = u32(self.row_indices[take])
+            if self.aligned4 != 0 {
+                let stride = u64(self.n_cols >> 2)
+                let w = self.src32[u64(row)*stride+col4]
+                let a = unpack_f8e4m3x2(w)
+                let b = unpack_f8e4m3x2(w >> 16)
+                self.dst4[u64(take)*stride+col4] = vec4f(self.canonical(a.x),self.canonical(a.y),
+                                                          self.canonical(b.x),self.canonical(b.y))
+            } else {
+                for j in 0..4 {
+                    let c = col+u64(j)
+                    if c < u64(self.n_cols) {
+                        let b = self.src[u64(row)*u64(self.n_cols)+c]
+                        self.dst[u64(take)*u64(self.n_cols)+c] = self.canonical(unpack_f8e4m3x2(u32(b)).x)
+                    }
+                }
+            }
+        }
+    }
+}

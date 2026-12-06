@@ -10,6 +10,10 @@ use crate::tensor::{
 
 use crate::metal_selector::FC_SSM_CONV;
 use crate::metal_selector::{build_graph_plan, MetalGraphPlan, MetalGraphNodePlan, MetalStageKind};
+use makepad_ai_metal::splash_library::{
+    dispatch_splash_metal, splash_mode, SplashMetalArgs, SplashMetalLibrary, SplashOpMode,
+};
+use std::cell::RefCell;
 use makepad_ai_metal::{
     BufferStorageMode, FunctionConstantValue, MetalBuffer, MetalBufferBindingRef, MetalDeviceFeatures,
     MetalPipeline, MetalRuntime, MetalSize,
@@ -2300,6 +2304,844 @@ fn main_buffer_used_bytes(ctx: &Context, len: usize) -> Result<usize, String> {
     Ok(used)
 }
 
+thread_local! {
+    static SPLASH_LIBRARY: RefCell<Option<SplashMetalLibrary>> = const { RefCell::new(None) };
+}
+
+fn dispatch_splash_node(
+    runtime: &MetalRuntime,
+    compiled: &MetalCompiledGraph,
+    name: &str,
+    grid: [u32; 3],
+    buffers: &[(&str, TensorId)],
+    integers: &[(&str, u32)],
+    floats: &[(&str, f32)],
+) -> Result<(), String> {
+    dispatch_splash_node_constants(runtime, compiled, name, &[], grid, buffers, integers, floats)
+}
+
+/// [`dispatch_splash_node`] for a specialization of the kernel by its pipeline constants. A
+/// `workgroup_size` of 1024 the pipeline cannot run (registers) drops to 256; the kernels
+/// that take 1024 loop over their row at any size.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_splash_node_constants(
+    runtime: &MetalRuntime,
+    compiled: &MetalCompiledGraph,
+    name: &str,
+    constants: &[(&str, u32)],
+    grid: [u32; 3],
+    buffers: &[(&str, TensorId)],
+    integers: &[(&str, u32)],
+    floats: &[(&str, f32)],
+) -> Result<(), String> {
+    if grid.contains(&0) {
+        return Ok(());
+    }
+    SPLASH_LIBRARY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(SplashMetalLibrary::new_llm()?);
+        }
+        let library = slot.as_mut().unwrap();
+        let mut kernel = library.get_constants(runtime, name, constants)?;
+        let threads: u64 = kernel.layout.workgroup.iter().map(|&n| u64::from(n)).product();
+        if kernel.pipeline.max_threads_per_threadgroup < threads {
+            let mut smaller = [("", 0); makepad_ai_metal::splash_library::MAX_SPLASH_CONSTANTS];
+            let mut changed = false;
+            for (slot, &(field, value)) in smaller.iter_mut().zip(constants) {
+                *slot = (field, value);
+                if field == "workgroup_size" && value > 256 {
+                    slot.1 = 256;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Err(format!(
+                    "{name}: {threads} threads exceed the pipeline's {}",
+                    kernel.pipeline.max_threads_per_threadgroup
+                ));
+            }
+            kernel = library.get_constants(runtime, name, &smaller[..constants.len()])?;
+        }
+        let mut args = SplashMetalArgs::new(&kernel);
+        for &(name, value) in integers {
+            args = args.u32(name, value);
+        }
+        for &(name, value) in floats {
+            args = args.f32(name, value);
+        }
+        let buffers: Vec<_> = buffers
+            .iter()
+            .map(|&(name, id)| {
+                let buffer = buffer_ref(compiled, 0, id);
+                (name, buffer.buffer, buffer.offset_bytes)
+            })
+            .collect();
+        let [width, height, depth] = grid.map(u64::from);
+        dispatch_splash_metal(runtime, &kernel, &args, &buffers, MetalSize { width, height, depth }, false)
+    })
+}
+
+/// Workgroup size of a vec4 row kernel (norms): one vec4 per invocation up to 1024.
+fn splash_row_wg(n4: u32) -> u32 {
+    if n4 <= 32 {
+        32
+    } else if n4 <= 256 {
+        256
+    } else {
+        1024
+    }
+}
+
+/// A tensor's strides in vec4 units when the vec4 kernels can read it: f32 elements,
+/// unit inner stride, a row of whole vec4s, 16-byte aligned base and higher strides (a
+/// dimension of 1 never steps, so its stride is 0).
+fn splash_v4_strides(compiled: &MetalCompiledGraph, id: TensorId, ne: [u32; 4], s: [u32; 4]) -> Option<[u32; 4]> {
+    let binding = compiled.bindings.get(&id)?;
+    if s[0] != 1 || ne[0] % 4 != 0 || resolve_buffer_offset(compiled, binding.offset_bytes).1 % 16 != 0 {
+        return None;
+    }
+    let mut out = [1, 0, 0, 0];
+    for axis in 1..4 {
+        if ne[axis] > 1 {
+            if s[axis] % 4 != 0 {
+                return None;
+            }
+            out[axis] = s[axis] / 4;
+        }
+    }
+    Some(out)
+}
+
+/// The kernels address tensors in 32-bit element units.
+fn splash_f32_layout(t: &Tensor) -> Option<([u32; 4], [u32; 4])> {
+    if t.desc.ty != TensorType::F32 {
+        return None;
+    }
+    let mut dims = [0; 4];
+    let mut strides = [0; 4];
+    for axis in 0..4 {
+        if t.nb[axis] % 4 != 0 {
+            return None;
+        }
+        dims[axis] = u32::try_from(t.ne[axis]).ok()?;
+        strides[axis] = u32::try_from(t.nb[axis] / 4).ok()?;
+    }
+    let elements = dims.iter().try_fold(1u32, |count, &dim| count.checked_mul(dim))?;
+    if elements > 0 {
+        dims.iter()
+            .zip(strides)
+            .try_fold(0u32, |max, (&dim, stride)| max.checked_add((dim - 1).checked_mul(stride)?))?;
+    }
+    Some((dims, strides))
+}
+
+fn try_splash_node(
+    runtime: &MetalRuntime,
+    ctx: &Context,
+    compiled: &MetalCompiledGraph,
+    tensor: &Tensor,
+    node: &MetalCompiledNode,
+) -> Result<bool, String> {
+    let mode = splash_mode();
+    if mode == SplashOpMode::Legacy || (!node.fuse_src_ids.is_empty() && tensor.op != Op::RmsNorm) {
+        return Ok(false);
+    }
+    if !matches!(
+        tensor.op,
+        Op::Norm
+            | Op::RmsNorm
+            | Op::L2Norm
+            | Op::SoftMax
+            | Op::Rope
+            | Op::Unary
+            | Op::Sqr
+            | Op::Sqrt
+            | Op::Sin
+            | Op::Cos
+            | Op::Log
+            | Op::Glu
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::SsmConv
+            | Op::GatedDeltaNet
+    ) {
+        return Ok(false);
+    }
+    let Some(x_id) = tensor_src_opt(tensor, 0) else { return Ok(false) };
+    let Some(x) = ctx.tensor(x_id) else { return Ok(false) };
+    let Some(dst) = ctx.tensor(node.output_id) else { return Ok(false) };
+    let Some((ne, xs)) = splash_f32_layout(x) else { return Ok(false) };
+    let Some((_, ds)) = splash_f32_layout(dst) else { return Ok(false) };
+    let out = node.output_id;
+    let input = |slot| {
+        let id = tensor_src_opt(tensor, slot)?;
+        Some((id, ctx.tensor(id)?))
+    };
+    let flat_grid = |n: u32| {
+        let count = n.div_ceil(256);
+        let x = count.min(65535);
+        [x, count.div_ceil(x.max(1)), 1]
+    };
+    // vec4 grid-stride kernels: about four vec4 per invocation.
+    let stride_grid = |n4: u32| [n4.div_ceil(256 * 4).clamp(1, 4096), 1, 1];
+    let x4 = splash_v4_strides(compiled, x_id, ne, xs);
+    let d4 = splash_f32_layout(dst).and_then(|(dn, _)| splash_v4_strides(compiled, out, dn, ds));
+    let flat4 = |ids: &[TensorId], n: u32| {
+        n % 4 == 0
+            && ids.iter().all(|id| {
+                compiled
+                    .bindings
+                    .get(id)
+                    .is_some_and(|b| resolve_buffer_offset(compiled, b.offset_bytes).1 % 16 == 0)
+            })
+    };
+    match tensor.op {
+        Op::Norm if ne[0] > 0 && x4.is_some() && d4.is_some() => {
+            let (x4, d4) = (x4.unwrap(), d4.unwrap());
+            let wg = splash_row_wg(ne[0] / 4);
+            dispatch_splash_node_constants(
+                runtime,
+                compiled,
+                "layer_norm_v4",
+                &[("workgroup_size", wg), ("simd32", 1)],
+                [ne[1], ne[2], ne[3]],
+                &[("x", x_id), ("dst", out)],
+                &[
+                    ("ne0", ne[0]),
+                    ("x_s1", x4[1]),
+                    ("x_s2", x4[2]),
+                    ("x_s3", x4[3]),
+                    ("d_s1", d4[1]),
+                    ("d_s2", d4[2]),
+                    ("d_s3", d4[3]),
+                ],
+                &[("eps", tensor.op_param_f32(0))],
+            )?;
+        }
+        Op::Norm if xs[0] == 1 && ds[0] == 1 => {
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "layer_norm",
+                [ne[1], ne[2], ne[3]],
+                &[("x", x_id), ("dst", out)],
+                &[
+                    ("ne0", ne[0]),
+                    ("x_s1", xs[1]),
+                    ("x_s2", xs[2]),
+                    ("x_s3", xs[3]),
+                    ("d_s1", ds[1]),
+                    ("d_s2", ds[2]),
+                    ("d_s3", ds[3]),
+                ],
+                &[("eps", tensor.op_param_f32(0))],
+            )?;
+        }
+        Op::RmsNorm if !node.fuse_src_ids.is_empty() => {
+            if xs[0] != 1 || ds[0] != 1 || node.fuse_src_ids.len() > 2 {
+                return Ok(false);
+            }
+            let mul_id = node.fuse_src_ids[0];
+            let add_id = node.fuse_src_ids.get(1).copied();
+            let Some((mn, ms)) = ctx.tensor(mul_id).and_then(splash_f32_layout) else { return Ok(false) };
+            let Some((an, as_elt)) = ctx.tensor(add_id.unwrap_or(x_id)).and_then(splash_f32_layout) else {
+                return Ok(false);
+            };
+            if ms[0] != 1 || as_elt[0] != 1 || mn.contains(&0) || (add_id.is_some() && an.contains(&0)) {
+                return Ok(false);
+            }
+            let m4 = splash_v4_strides(compiled, mul_id, mn, ms).filter(|_| mn[0] <= ne[0]);
+            let a4 = match add_id {
+                Some(id) => splash_v4_strides(compiled, id, an, as_elt).filter(|_| an[0] <= ne[0]),
+                None => Some([1, 0, 0, 0]),
+            };
+            if let (Some(x4), Some(d4), Some(m4), Some(a4)) = (x4, d4, m4, a4) {
+                let has_add = add_id.is_some();
+                let (an, a4) = if has_add { (an, a4) } else { (mn, m4) };
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "rms_norm_mul_4d_v4",
+                    &[
+                        ("workgroup_size", splash_row_wg(ne[0] / 4)),
+                        ("simd32", 1),
+                        ("has_add_const", u32::from(has_add)),
+                        ("mul_row_bc", u32::from(mn[0] != ne[0])),
+                        ("add_row_bc", u32::from(has_add && an[0] != ne[0])),
+                    ],
+                    [ne[1], ne[2], ne[3]],
+                    &[("x", x_id), ("dst", out), ("mul", mul_id), ("add", add_id.unwrap_or(mul_id))],
+                    &[
+                        ("ncols", ne[0]),
+                        ("x_s1", x4[1]),
+                        ("x_s2", x4[2]),
+                        ("x_s3", x4[3]),
+                        ("d_s1", d4[1]),
+                        ("d_s2", d4[2]),
+                        ("d_s3", d4[3]),
+                        ("mul_s1", m4[1]),
+                        ("mul_s2", m4[2]),
+                        ("mul_s3", m4[3]),
+                        ("mul_ne0_4", mn[0] / 4),
+                        ("mul_ne1", mn[1]),
+                        ("mul_ne2", mn[2]),
+                        ("mul_ne3", mn[3]),
+                        ("add_s1", a4[1]),
+                        ("add_s2", a4[2]),
+                        ("add_s3", a4[3]),
+                        ("add_ne0_4", an[0] / 4),
+                        ("add_ne1", an[1]),
+                        ("add_ne2", an[2]),
+                        ("add_ne3", an[3]),
+                    ],
+                    &[("eps", tensor.op_param_f32(0))],
+                )?;
+                return Ok(true);
+            }
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "rms_norm_mul_4d",
+                [ne[1], ne[2], ne[3]],
+                &[("x", x_id), ("dst", out), ("mul", mul_id), ("add", add_id.unwrap_or(x_id))],
+                &[
+                    ("ncols", ne[0]),
+                    ("x_s1", xs[1]),
+                    ("x_s2", xs[2]),
+                    ("x_s3", xs[3]),
+                    ("d_s1", ds[1]),
+                    ("d_s2", ds[2]),
+                    ("d_s3", ds[3]),
+                    ("has_add", u32::from(add_id.is_some())),
+                    ("mul_s1", ms[1]),
+                    ("mul_s2", ms[2]),
+                    ("mul_s3", ms[3]),
+                    ("mul_ne0", mn[0]),
+                    ("mul_ne1", mn[1]),
+                    ("mul_ne2", mn[2]),
+                    ("mul_ne3", mn[3]),
+                    ("add_s1", as_elt[1]),
+                    ("add_s2", as_elt[2]),
+                    ("add_s3", as_elt[3]),
+                    ("add_ne0", an[0]),
+                    ("add_ne1", an[1]),
+                    ("add_ne2", an[2]),
+                    ("add_ne3", an[3]),
+                ],
+                &[("eps", tensor.op_param_f32(0))],
+            )?;
+        }
+        Op::RmsNorm | Op::L2Norm if xs[0] == 1 && ds[0] == 1 => {
+            let Some(rows) = ne[1].checked_mul(ne[2]).and_then(|n| n.checked_mul(ne[3])) else {
+                return Ok(false);
+            };
+            // Metal clamps the length. The shared kernel clamps its square.
+            let mut eps = tensor.op_param_f32(0);
+            if tensor.op == Op::L2Norm {
+                let squared = eps.max(0.0).powi(2);
+                if (eps > 0.0 && !squared.is_normal()) || !eps.is_finite() {
+                    return Ok(false);
+                }
+                eps = squared;
+            }
+            if let (Some(x4), Some(d4)) = (x4, d4) {
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "norm_v4",
+                    &[
+                        ("workgroup_size", splash_row_wg(ne[0] / 4)),
+                        ("simd32", 1),
+                        ("l2_const", u32::from(tensor.op == Op::L2Norm)),
+                    ],
+                    [ne[1], ne[2], ne[3]],
+                    &[("x", x_id), ("dst", out)],
+                    &[
+                        ("ne0", ne[0]),
+                        ("x_s1", x4[1]),
+                        ("x_s2", x4[2]),
+                        ("x_s3", x4[3]),
+                        ("d_s1", d4[1]),
+                        ("d_s2", d4[2]),
+                        ("d_s3", d4[3]),
+                    ],
+                    &[("eps", eps)],
+                )?;
+                return Ok(true);
+            }
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "norm",
+                [rows, 1, 1],
+                &[("x", x_id), ("dst", out), ("w", x_id)],
+                &[
+                    ("ne0", ne[0]),
+                    ("ne1", ne[1]),
+                    ("ne2", ne[2]),
+                    ("w_mode", 0),
+                    ("l2", u32::from(tensor.op == Op::L2Norm)),
+                    ("x_nb1", xs[1]),
+                    ("x_nb2", xs[2]),
+                    ("x_nb3", xs[3]),
+                    ("d_nb1", ds[1]),
+                    ("d_nb2", ds[2]),
+                    ("d_nb3", ds[3]),
+                ],
+                &[("eps", eps)],
+            )?;
+        }
+        Op::SoftMax
+            if xs[0] == 1
+                && ds[0] == 1
+                && ne[3] == 1
+                && tensor.op_param_f32(1) == 0.0
+                && tensor_src_opt(tensor, 2).is_none() =>
+        {
+            let (mask_id, mask) = input(1).unwrap_or((x_id, x));
+            let Some((mn, ms)) = splash_f32_layout(mask) else { return Ok(false) };
+            if ms[0] != 1 || mn[0] < ne[0] || mn[1] == 0 || mn[2] == 0 {
+                return Ok(false);
+            }
+            let has_mask = input(1).is_some();
+            let m4 = if has_mask { splash_v4_strides(compiled, mask_id, mn, ms) } else { Some([1, 0, 0, 0]) };
+            if let (Some(x4), Some(d4), Some(m4)) = (x4, d4, m4) {
+                let n4 = ne[0] / 4;
+                let wg = if ne[1].saturating_mul(ne[2]) >= 256 || n4 <= 32 { 32 } else { 256 };
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "softmax_mask_v4",
+                    &[("workgroup_size", wg), ("simd32", 1), ("has_mask_const", u32::from(has_mask))],
+                    [ne[1], ne[2], 1],
+                    &[("x", x_id), ("mask", mask_id), ("dst", out)],
+                    &[
+                        ("ncols", ne[0]),
+                        ("x_s1", x4[1]),
+                        ("x_s2", x4[2]),
+                        ("mask_s1", m4[1]),
+                        ("mask_s2", m4[2]),
+                        ("mask_ne1", mn[1]),
+                        ("mask_ne2", mn[2]),
+                        ("d_s1", d4[1]),
+                        ("d_s2", d4[2]),
+                    ],
+                    &[("scale", tensor.op_param_f32(0))],
+                )?;
+                return Ok(true);
+            }
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "softmax_mask",
+                [ne[1], ne[2], 1],
+                &[("x", x_id), ("mask", mask_id), ("dst", out)],
+                &[
+                    ("ncols", ne[0]),
+                    ("has_mask", u32::from(input(1).is_some())),
+                    ("x_s1", xs[1]),
+                    ("x_s2", xs[2]),
+                    ("mask_s1", ms[1]),
+                    ("mask_s2", ms[2]),
+                    ("mask_ne1", mn[1]),
+                    ("mask_ne2", mn[2]),
+                    ("d_s1", ds[1]),
+                    ("d_s2", ds[2]),
+                ],
+                &[("scale", tensor.op_param_f32(0))],
+            )?;
+        }
+        Op::Unary | Op::Sqr | Op::Sqrt | Op::Sin | Op::Cos | Op::Log
+            if x.is_contiguous() && dst.is_contiguous() =>
+        {
+            let op = match tensor.op {
+                Op::Unary => match tensor.op_param_i32(0) {
+                    n @ 0..=16 => n as u32,
+                    _ => return Ok(false),
+                },
+                Op::Sqr => 66,
+                Op::Sqrt => 67,
+                Op::Sin => 64,
+                Op::Cos => 65,
+                Op::Log => 68,
+                _ => unreachable!(),
+            };
+            let n: u32 = ne.into_iter().product();
+            if flat4(&[x_id, out], n) {
+                let n4 = n / 4;
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "unary_v4",
+                    &[("op", op)],
+                    stride_grid(n4),
+                    &[("x", x_id), ("dst", out)],
+                    &[("n4", n4)],
+                    &[],
+                )?;
+                return Ok(true);
+            }
+            let grid = flat_grid(n);
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "unary",
+                grid,
+                &[("x", x_id), ("dst", out), ("g", x_id), ("bias", x_id)],
+                &[
+                    ("n", n),
+                    ("groups_x", grid[0]),
+                    ("op", op),
+                    ("gated", 0),
+                    ("g_width", 0),
+                    ("add_width", 0),
+                ],
+                &[],
+            )?;
+        }
+        Op::Glu
+            if x.is_contiguous()
+                && dst.is_contiguous()
+                && tensor.op_param_f32(2) == 0.0
+                && tensor.op_param_f32(3) == 0.0 =>
+        {
+            let Some((b_id, b)) = input(1) else { return Ok(false) };
+            let op = tensor.op_param_i32(0);
+            if !matches!(op, 0..=2 | 4..=5)
+                || tensor.op_param_i32(1) != 0
+                || b.desc.ty != TensorType::F32
+                || !b.is_contiguous()
+                || b.ne != x.ne
+                || dst.ne != x.ne
+            {
+                return Ok(false);
+            }
+            let n: u32 = ne.into_iter().product();
+            if flat4(&[x_id, b_id, out], n) {
+                let n4 = n / 4;
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "glu_v4",
+                    &[("op", op as u32)],
+                    stride_grid(n4),
+                    &[("a", x_id), ("b", b_id), ("dst", out)],
+                    &[("n4", n4)],
+                    &[],
+                )?;
+                return Ok(true);
+            }
+            let grid = flat_grid(n);
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "glu",
+                grid,
+                &[("a", x_id), ("b", b_id), ("dst", out)],
+                &[("n", n), ("groups_x", grid[0]), ("op", op as u32)],
+                &[],
+            )?;
+        }
+        Op::Add | Op::Sub | Op::Mul | Op::Div => {
+            let Some((b_id, b)) = input(1) else { return Ok(false) };
+            let Some((bn, bs)) = splash_f32_layout(b) else { return Ok(false) };
+            if bn.contains(&0) || dst.ne != x.ne {
+                return Ok(false);
+            }
+            let op = match tensor.op {
+                Op::Add => 0,
+                Op::Sub => 1,
+                Op::Mul => 2,
+                Op::Div => 3,
+                _ => unreachable!(),
+            };
+            let total: u32 = ne.into_iter().product();
+            let b4 = splash_v4_strides(compiled, b_id, bn, bs).filter(|_| bn[0] <= ne[0]);
+            let ne0_4 = ne[0] / 4;
+            let rows = ne[1].saturating_mul(ne[2]).saturating_mul(ne[3]);
+            if let (Some(x4), Some(d4), Some(b4)) = (x4, d4, b4) {
+                if ne[2] <= 65535 && ne[3] <= 65535 && (rows >= 16 || ne0_4 <= 4096) {
+                    dispatch_splash_node_constants(
+                        runtime,
+                        compiled,
+                        "binary_v4",
+                        &[
+                            ("op", op),
+                            ("workgroup_size", if ne0_4 <= 32 { 32 } else { 256 }),
+                            ("b_col_bc", u32::from(bn[0] != ne[0])),
+                        ],
+                        [ne[1], ne[2], ne[3]],
+                        &[("a", x_id), ("b", b_id), ("dst", out)],
+                        &[
+                            ("ne0_4", ne0_4),
+                            ("b_ne0_4", bn[0] / 4),
+                            ("b_ne1", bn[1]),
+                            ("b_ne2", bn[2]),
+                            ("b_ne3", bn[3]),
+                            ("a_s1", x4[1]),
+                            ("a_s2", x4[2]),
+                            ("a_s3", x4[3]),
+                            ("b_s1", b4[1]),
+                            ("b_s2", b4[2]),
+                            ("b_s3", b4[3]),
+                            ("d_s1", d4[1]),
+                            ("d_s2", d4[2]),
+                            ("d_s3", d4[3]),
+                        ],
+                        &[],
+                    )?;
+                    return Ok(true);
+                }
+            }
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "binary_4d",
+                [total.div_ceil(256).min(65535), 1, 1],
+                &[("a", x_id), ("b", b_id), ("dst", out)],
+                &[
+                    ("op", op),
+                    ("total", total),
+                    ("ne0", ne[0]),
+                    ("ne1", ne[1]),
+                    ("ne2", ne[2]),
+                    ("b_ne0", bn[0]),
+                    ("b_ne1", bn[1]),
+                    ("b_ne2", bn[2]),
+                    ("b_ne3", bn[3]),
+                    ("a_s0", xs[0]),
+                    ("a_s1", xs[1]),
+                    ("a_s2", xs[2]),
+                    ("a_s3", xs[3]),
+                    ("b_s0", bs[0]),
+                    ("b_s1", bs[1]),
+                    ("b_s2", bs[2]),
+                    ("b_s3", bs[3]),
+                    ("d_s0", ds[0]),
+                    ("d_s1", ds[1]),
+                    ("d_s2", ds[2]),
+                    ("d_s3", ds[3]),
+                ],
+                &[],
+            )?;
+        }
+        Op::Rope if tensor_src_opt(tensor, 2).is_none() => {
+            use crate::{GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NEOX};
+            let mode = tensor.op_param_i32(2);
+            let Some((pos_id, pos)) = input(1) else { return Ok(false) };
+            let Ok(d) = u32::try_from(tensor.op_param_i32(1)) else { return Ok(false) };
+            if !matches!(mode, GGML_ROPE_TYPE_NEOX | GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_IMROPE)
+                || pos.desc.ty != TensorType::I32
+                || !pos.is_contiguous()
+                || d == 0
+                || d > ne[0]
+                || (d | ne[0]) % 2 != 0
+                || pos.ne[0] < i64::from(ne[2]) * if mode == GGML_ROPE_TYPE_NEOX { 1 } else { 4 }
+            {
+                return Ok(false);
+            }
+            let sections = if mode == GGML_ROPE_TYPE_NEOX {
+                [d / 2, 0, 0, 0]
+            } else {
+                let mut sections = [0; 4];
+                for (i, section) in sections.iter_mut().enumerate() {
+                    let Ok(n) = u32::try_from(tensor.op_param_i32(11 + i)) else { return Ok(false) };
+                    *section = n;
+                }
+                if sections.iter().try_fold(0u32, |s, n| s.checked_add(*n)).unwrap_or(0) == 0 {
+                    return Ok(false);
+                }
+                sections
+            };
+            let freq = tensor.op_param_f32(5);
+            let corr = |beta: f32| {
+                d as f32 * ((tensor.op_param_i32(4) as f32 / (beta * 2.0 * std::f32::consts::PI)).ln())
+                    / (2.0 * freq.ln())
+            };
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "rope_multi",
+                [ne[1], ne[2], ne[3]],
+                &[("src", x_id), ("pos", pos_id), ("dst", out)],
+                &[
+                    ("ne0", ne[0]),
+                    ("ne2", ne[2]),
+                    ("n_dims", d),
+                    ("imrope", u32::from(mode == GGML_ROPE_TYPE_IMROPE)),
+                    ("sect_0", sections[0]),
+                    ("sect_1", sections[1]),
+                    ("sect_2", sections[2]),
+                    ("sect_3", sections[3]),
+                    ("s_nb0", xs[0]),
+                    ("s_nb1", xs[1]),
+                    ("s_nb2", xs[2]),
+                    ("s_nb3", xs[3]),
+                    ("d_nb0", ds[0]),
+                    ("d_nb1", ds[1]),
+                    ("d_nb2", ds[2]),
+                    ("d_nb3", ds[3]),
+                ],
+                &[
+                    ("freq_base", freq),
+                    ("freq_scale", tensor.op_param_f32(6)),
+                    ("ext_factor", tensor.op_param_f32(7)),
+                    ("attn_factor", tensor.op_param_f32(8)),
+                    ("corr0", corr(tensor.op_param_f32(9)).floor().max(0.0)),
+                    ("corr1", corr(tensor.op_param_f32(10)).ceil().min(d as f32 - 1.0)),
+                ],
+            )?;
+        }
+        Op::SsmConv => {
+            let Some((w_id, w)) = input(1) else { return Ok(false) };
+            let Some((wn, ws)) = splash_f32_layout(w) else { return Ok(false) };
+            let Some((dn, _)) = splash_f32_layout(dst) else { return Ok(false) };
+            if ws[0] != 1 {
+                return Ok(false);
+            }
+            if dn[1] >= 4 && xs[0] == 1 && ds[0] == 1 {
+                dispatch_splash_node_constants(
+                    runtime,
+                    compiled,
+                    "ssm_conv_batched",
+                    &[("conv4", u32::from(wn[0] == 4)), ("silu", 0)],
+                    [dn[0].div_ceil(32), dn[1].div_ceil(32), dn[2]],
+                    &[("src", x_id), ("w", w_id), ("dst", out)],
+                    &[
+                        ("d_conv", wn[0]),
+                        ("d_inner", dn[0]),
+                        ("n_tokens", dn[1]),
+                        ("s_nb0", xs[0]),
+                        ("s_nb1", xs[1]),
+                        ("s_nb2", xs[2]),
+                        ("w_nb1", ws[1]),
+                        ("d_nb0", ds[0]),
+                        ("d_nb1", ds[1]),
+                        ("d_nb2", ds[2]),
+                    ],
+                    &[],
+                )?;
+                return Ok(true);
+            }
+            dispatch_splash_node(
+                runtime,
+                compiled,
+                "ssm_conv",
+                [dn[0].div_ceil(128), dn[1], dn[2]],
+                &[("src", x_id), ("w", w_id), ("dst", out)],
+                &[
+                    ("d_conv", wn[0]),
+                    ("d_inner", dn[0]),
+                    ("silu", 0),
+                    ("s_nb0", xs[0]),
+                    ("s_nb1", xs[1]),
+                    ("s_nb2", xs[2]),
+                    ("w_nb1", ws[1]),
+                    ("d_nb0", ds[0]),
+                    ("d_nb1", ds[1]),
+                    ("d_nb2", ds[2]),
+                ],
+                &[],
+            )?;
+        }
+        Op::GatedDeltaNet => {
+            let (Some((k_id, k)), Some((v_id, v)), Some((g_id, g)), Some((b_id, b)), Some((s_id, state))) =
+                (input(1), input(2), input(3), input(4), input(5))
+            else {
+                return Ok(false);
+            };
+            let Some((kn, ks)) = splash_f32_layout(k) else { return Ok(false) };
+            let Some(([sv, heads, tokens, seqs], vs)) = splash_f32_layout(v) else { return Ok(false) };
+            if ![g, b, state, dst].iter().all(|t| t.desc.ty == TensorType::F32 && t.is_contiguous())
+                || !matches!(sv, 32 | 64 | 96 | 128 | 160 | 192 | 224 | 256)
+                || ne[0] != sv
+                || kn[0] != sv
+                || ne[1] == 0
+                || kn[1] == 0
+                || xs[0] != 1
+                || ks[0] != 1
+                || vs[0] != 1
+                || ne[3] != seqs
+                || kn[3] != seqs
+                || !(g.ne[0] == 1 || g.ne[0] == i64::from(sv))
+            {
+                return Ok(false);
+            }
+            let vector = sv == 128
+                && xs[1..].iter().chain(&ks[1..]).all(|s| s % 4 == 0)
+                && [x_id, k_id, s_id, out]
+                    .iter()
+                    .all(|&id| buffer_ref(compiled, 0, id).offset_bytes % 16 == 0);
+            let checkpoints = tensor.op_param_i32(0) != 0;
+            let scalar_gate = g.ne[0] == 1;
+            let g_aligned = buffer_ref(compiled, 0, g_id).offset_bytes % 16 == 0;
+            let (name, constants): (&str, &[(&str, u32)]) = match (vector, scalar_gate, g_aligned) {
+                (true, true, _) => (
+                    if checkpoints { "gated_delta_net_v4_checkpoints" } else { "gated_delta_net_v4" },
+                    &[("simd32", 1), ("gate_mode", 1)],
+                ),
+                (true, false, true) => (
+                    if checkpoints { "gated_delta_net_v4_vecg_checkpoints" } else { "gated_delta_net_v4_vecg" },
+                    &[("simd32", 1)],
+                ),
+                (true, false, false) => (
+                    if checkpoints { "gated_delta_net_v4_checkpoints" } else { "gated_delta_net_v4" },
+                    &[("simd32", 1), ("gate_mode", 2)],
+                ),
+                (false, _, _) => (
+                    if checkpoints { "gated_delta_net_checkpoints" } else { "gated_delta_net" },
+                    &[("simd32", 1)],
+                ),
+            };
+            dispatch_splash_node_constants(
+                runtime,
+                compiled,
+                name,
+                constants,
+                [sv / 4, heads, seqs],
+                &[
+                    ("q", x_id),
+                    ("k", k_id),
+                    ("v", v_id),
+                    ("g", g_id),
+                    ("g4", g_id),
+                    ("beta", b_id),
+                    ("state", s_id),
+                    ("dst", out),
+                    ("q4", x_id),
+                    ("k4", k_id),
+                    ("state4", s_id),
+                    ("dst4", out),
+                ],
+                &[
+                    ("sv", sv),
+                    ("h", heads),
+                    ("n_tokens", tokens),
+                    ("n_seqs", seqs),
+                    ("gate_g", g.ne[0] as u32),
+                    ("q_heads", ne[1]),
+                    ("k_heads", kn[1]),
+                    ("q_h", xs[1]),
+                    ("q_t", xs[2]),
+                    ("q_s", xs[3]),
+                    ("k_h", ks[1]),
+                    ("k_t", ks[2]),
+                    ("k_s", ks[3]),
+                    ("v_h", vs[1]),
+                    ("v_t", vs[2]),
+                    ("v_s", vs[3]),
+                ],
+                &[],
+            )?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn execute_node(
     runtime: &MetalRuntime,
     ctx: &Context,
@@ -2307,6 +3149,7 @@ fn execute_node(
     tensor: &Tensor,
     node: &MetalCompiledNode,
 ) -> Result<(), String> {
+    if try_splash_node(runtime, ctx, compiled, tensor, node)? { return Ok(()) }
     match tensor.op {
         Op::Concat => dispatch_concat(runtime, ctx, compiled, tensor, node),
         Op::AddId => dispatch_add_id(runtime, ctx, compiled, tensor, node),

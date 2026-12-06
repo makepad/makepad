@@ -1488,7 +1488,7 @@ mod imp {
     }
 }
 
-// CUDA kernels absent (no nvcc at build time): every bounce reports
+// CUDA kernels absent (no cuBLAS at build time): every bounce reports
 // "not handled" so callers fall back to their CPU paths, matching the
 // old makepad-ggml stub semantics. See makepad-ai-cuda/build.rs for the
 // links-metadata handshake that drives the cfg.

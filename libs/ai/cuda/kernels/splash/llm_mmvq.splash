@@ -1,0 +1,1703 @@
+// LLM decode mat-vecs against quantized GGUF weights, CUDA-only (PTX): the
+// activation quantizer to q8_1, the q8_1 x quant dp4a mat-vecs (MMVQ) for
+// seven GGUF kinds, and the float-activation mat-vec for the legacy kinds.
+// The algorithms follow llama.cpp's quantize.cu, mmvq.cu and vecdotq.cuh
+// (MIT, the ggml authors; see libs/ai/NOTICE).
+//
+// Layouts: a q8_1 block is 9 u32 words (word 0 the half2 (d, sum), words 1..8
+// the 32 signed bytes). Weights are read in their GGUF block encoding as u32
+// words where every block is 4-byte aligned (q4_K 144 B, q5_K 176 B, iq4_xs
+// 136 B) and as u16 halfwords otherwise (q6_K 210 B, q3_K 110 B, q8_0 34 B,
+// iq4_nl 18 B). Masks and table words are decimal: Splash has no hex literals.
+
+let Q8Helpers = {
+    // The 4 bytes at halfword `at` of the u16 view as one little-endian word.
+    ld_b2: fn(at) {
+        return u32(self.w16[at]) | (u32(self.w16[at + u64(1)]) << 16)
+    }
+    // A float32 half from the low 16 bits.
+    half_lo: fn(h) {
+        return unpack_half2(h).x
+    }
+    // CUDA roundf: halfway cases away from zero.
+    round_away: fn(x) {
+        let a = abs(x)
+        let t = trunc(a)
+        let r = t + step(0.5, a - t)
+        return asfloat(asuint(r) | (asuint(x) & 2147483648u))
+    }
+    // kvalues_iq4nl: the 16 signed codebook bytes of iq4_nl / iq4_xs at the
+    // eight 4-bit indices of `q4`; .x the even nibbles, .y the odd ones.
+    decode_iq4nl: fn(q4) {
+        let t0 = 3215825025u
+        let t1 = 4142587343u
+        let t2 = 639175937u
+        let t3 = 1901675829u
+        // prmt reads bit 3 of a selector nibble as sign replication: keep the
+        // three index bits, pick the table half with bit 3 below.
+        let q7 = q4 & 2004318071u
+        let pick = 839922192u | ((q4 & 2290649224u) >> 1)
+        let lo0 = byte_perm(t0, t1, q7)
+        let hi0 = byte_perm(t2, t3, q7)
+        let m0 = byte_perm(lo0, hi0, pick)
+        let q7h = q7 >> 16
+        let lo1 = byte_perm(t0, t1, q7h)
+        let hi1 = byte_perm(t2, t3, q7h)
+        let m1 = byte_perm(lo1, hi1, pick >> 16)
+        return vec2u(byte_perm(m0, m1, 25632u), byte_perm(m0, m1, 30001u))
+    }
+}
+
+// One warp per 32 consecutive values (one q8_1 block): warp max and sum, then
+// four lanes pack their bytes into one u32 store.
+let Quantize = Q8Helpers{
+    precise_math: true
+    min_blocks_per_sm: 1
+    // The q8_1 bytes of this lane's value, packed by its four-lane group:
+    // lanes with (lane & 3) == 0 hold the word.
+    pack4: fn(q) {
+        let p01 = q | (subgroup_shuffle_xor(q, 1u) << 8)
+        let p23 = subgroup_shuffle_xor(p01, 2u)
+        return p01 | (p23 << 16)
+    }
+    quantize: fn(xi) {
+        let amax = subgroup_max(abs(xi))
+        let d = amax / 127.0
+        var q = 0u
+        if amax != 0.0 {
+            q = u32(i32(self.round_away(xi / d))) & 255u
+        }
+        return vec2u(asuint(d), q)
+    }
+}
+
+let Mmvq = Q8Helpers{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    // Pipeline constants: destination columns (1..8) and the fused SwiGLU gate.
+    ncols_dst: 1
+    fuse_swiglu: 0
+    // Format constants (set per exported kernel): the GGUF kind, the block
+    // size in buffer units, the q8_1 blocks per weight block, log2 of the
+    // block's values, the values a thread's vec_dot covers (vdr ints) and
+    // the threads per block (qv = qi / vdr).
+    format: 0
+    blk_units: 36
+    ypb: 8
+    qk_shift: 8
+    vdr: 2
+    qv: 16
+    qv_shift: 4
+    w32: shader.buffer(u32)
+    w16: shader.buffer(u16)
+    y32: shader.buffer(u32)
+    dst: shader.buffer_rw(f32)
+    // Warps 1..3 hand warp 0 one total per (column, row): 16 floats each.
+    tmp_shared: shader.workgroup(f32, 48)
+    tmp_gate: shader.workgroup(f32, 48)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    // A weight row's stride and the gate's offset from the weights, both in
+    // buffer units (the offset wraps: the gate may sit below the weights).
+    row_units: shader.uniform(u64)
+    gate_delta: shader.uniform(u64)
+
+    // The q8_1 block scale at word index b (a block is 9 words: half2 ds, 32 i8).
+    d8: fn(b) {
+        return unpack_half2(self.y32[b]).x
+    }
+    // A thread's slice of a weight block is decoded once into w0 / w1 (packed
+    // signed bytes) and ws (float scales with the block scale folded in), then
+    // dotted against every destination column's q8_1 slice.
+
+    // The six 6-bit (scale, min) pairs of q4_K / q5_K sub-blocks 2j, 2j+1
+    // (llama.cpp vec_dot_q4_K_q8_1's aux pair): x = sc0 | sc1 << 8,
+    // y = m0 | m1 << 8.
+    scales_k4: fn(rb, j) {
+        let h = (j & 1u) * 16u
+        // Every mask below reads bits 0..15 only: no & 65535 needed.
+        let a = self.w32[rb + u64(1)] >> h
+        let b = self.w32[rb + u64(2)] >> h
+        let c = self.w32[rb + u64(3)] >> h
+        let sc0 = a & 16191u
+        let mn0 = b & 16191u
+        let sc1 = (c & 3855u) | ((a & 49344u) >> 2)
+        let mn1 = ((c >> 4) & 3855u) | ((b & 49344u) >> 2)
+        // Lanes of one warp take both forms: a mask select (all ones for j >= 2).
+        let hi = 0u - (j >> 1)
+        return vec2u((sc0 & (!hi)) | (sc1 & hi), (mn0 & (!hi)) | (mn1 & hi))
+    }
+    load_q4k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let v0 = self.w32[rb + u64(4u + bq8 * 4u + qo)]
+        let v1 = self.w32[rb + u64(8u + bq8 * 4u + qo)]
+        return vec4u(v0 & 252645135u, v1 & 252645135u, (v0 >> 4) & 252645135u, (v1 >> 4) & 252645135u)
+    }
+    load_q5k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let vl0 = self.w32[rb + u64(12u + bq8 * 4u + qo)]
+        let vl1 = self.w32[rb + u64(16u + bq8 * 4u + qo)]
+        let vh0 = self.w32[rb + u64(4u + qo)] >> bq8
+        let vh1 = self.w32[rb + u64(8u + qo)] >> bq8
+        // (vh >> 1) << 4 and vh << 3 keep the same bit under the mask.
+        return vec4u(
+            (vl0 & 252645135u) | ((vh0 << 4) & 269488144u),
+            (vl1 & 252645135u) | ((vh1 << 4) & 269488144u),
+            ((vl0 >> 4) & 252645135u) | ((vh0 << 3) & 269488144u),
+            ((vl1 >> 4) & 252645135u) | ((vh1 << 3) & 269488144u)
+        )
+    }
+    // (d sc0, d sc1, dmin m0, dmin m1) of the thread's two sub-blocks.
+    load_k4_ws: fn(rb, iqs) {
+        let s = self.scales_k4(rb, iqs >> 3)
+        let dm = unpack_half2(self.w32[rb])
+        return vec4f(dm.x * float(s.x & 255u), dm.x * float(s.x >> 8), dm.y * float(s.y & 255u), dm.y * float(s.y >> 8))
+    }
+    dot_k4: fn(w0, ws, yb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let b0 = (yb + bq8) * 9u
+        let b1 = b0 + 9u
+        let u0 = self.y32[b0 + 1u + qo]
+        let u1 = self.y32[b0 + 5u + qo]
+        let u2 = self.y32[b1 + 1u + qo]
+        let u3 = self.y32[b1 + 5u + qo]
+        var dot10 = dot4_i8(w0.x, u0)
+        dot10 += dot4_i8(w0.y, u1)
+        var dot20 = dot4_i8(16843009u, u0)
+        dot20 += dot4_i8(16843009u, u1)
+        var dot11 = dot4_i8(w0.z, u2)
+        dot11 += dot4_i8(w0.w, u3)
+        var dot21 = dot4_i8(16843009u, u2)
+        dot21 += dot4_i8(16843009u, u3)
+        let d80 = self.d8(b0)
+        let d81 = self.d8(b1)
+        return d80 * fma(float(dot10), ws.x, -(float(dot20) * ws.z)) + d81 * fma(float(dot11), ws.y, -(float(dot21) * ws.w))
+    }
+    // q4_K / q5_K at one column (vdr 4, qv 8): qo0 and qo0 + 1 share dm,
+    // scales_k4, b0/b1 and d80/d81; every weight and activation load is issued
+    // before the dp4a. |dot10 * sc0| <= 3,999,744 < 2^24 (exact).
+    dot_k4_m1: fn(rb, yb, iqs) {
+        let j = iqs >> 3
+        let bq8 = j * 2u
+        let qo0 = (iqs >> 1) & 3u
+        let qo1 = qo0 + 1u
+        let b0 = (yb + bq8) * 9u
+        let b1 = b0 + 9u
+        let dm_raw = self.w32[rb]
+        let sa_raw = self.w32[rb + u64(1)]
+        let sb_raw = self.w32[rb + u64(2)]
+        let sc_raw = self.w32[rb + u64(3)]
+        var v00 = 0u
+        var v10 = 0u
+        var v01 = 0u
+        var v11 = 0u
+        var vh00_raw = 0u
+        var vh10_raw = 0u
+        var vh01_raw = 0u
+        var vh11_raw = 0u
+        if self.format == 0 {
+            v00 = self.w32[rb + u64(4u + bq8 * 4u + qo0)]
+            v10 = self.w32[rb + u64(8u + bq8 * 4u + qo0)]
+            v01 = self.w32[rb + u64(4u + bq8 * 4u + qo1)]
+            v11 = self.w32[rb + u64(8u + bq8 * 4u + qo1)]
+        } else {
+            v00 = self.w32[rb + u64(12u + bq8 * 4u + qo0)]
+            v10 = self.w32[rb + u64(16u + bq8 * 4u + qo0)]
+            v01 = self.w32[rb + u64(12u + bq8 * 4u + qo1)]
+            v11 = self.w32[rb + u64(16u + bq8 * 4u + qo1)]
+            vh00_raw = self.w32[rb + u64(4u + qo0)]
+            vh10_raw = self.w32[rb + u64(8u + qo0)]
+            vh01_raw = self.w32[rb + u64(4u + qo1)]
+            vh11_raw = self.w32[rb + u64(8u + qo1)]
+        }
+        let ds0 = self.y32[b0]
+        let ds1 = self.y32[b1]
+        let u00 = self.y32[b0 + 1u + qo0]
+        let u10 = self.y32[b0 + 5u + qo0]
+        let u20 = self.y32[b1 + 1u + qo0]
+        let u30 = self.y32[b1 + 5u + qo0]
+        let u01 = self.y32[b0 + 1u + qo1]
+        let u11 = self.y32[b0 + 5u + qo1]
+        let u21 = self.y32[b1 + 1u + qo1]
+        let u31 = self.y32[b1 + 5u + qo1]
+        // The activation sums run while the weight loads complete.
+        var dot20 = dot4_i8(16843009u, u00)
+        dot20 += dot4_i8(16843009u, u10)
+        dot20 += dot4_i8(16843009u, u01)
+        dot20 += dot4_i8(16843009u, u11)
+        var dot21 = dot4_i8(16843009u, u20)
+        dot21 += dot4_i8(16843009u, u30)
+        dot21 += dot4_i8(16843009u, u21)
+        dot21 += dot4_i8(16843009u, u31)
+        let d80 = unpack_half2(ds0).x
+        let d81 = unpack_half2(ds1).x
+        var dot10 = 0
+        var dot11 = 0
+        if self.format == 0 {
+            dot10 = dot4_i8(v00 & 252645135u, u00)
+            dot10 += dot4_i8(v10 & 252645135u, u10)
+            dot10 += dot4_i8(v01 & 252645135u, u01)
+            dot10 += dot4_i8(v11 & 252645135u, u11)
+            dot11 = dot4_i8((v00 >> 4) & 252645135u, u20)
+            dot11 += dot4_i8((v10 >> 4) & 252645135u, u30)
+            dot11 += dot4_i8((v01 >> 4) & 252645135u, u21)
+            dot11 += dot4_i8((v11 >> 4) & 252645135u, u31)
+        } else {
+            let vh00 = vh00_raw >> bq8
+            let vh10 = vh10_raw >> bq8
+            let vh01 = vh01_raw >> bq8
+            let vh11 = vh11_raw >> bq8
+            dot10 = dot4_i8((v00 & 252645135u) | ((vh00 << 4) & 269488144u), u00)
+            dot10 += dot4_i8((v10 & 252645135u) | ((vh10 << 4) & 269488144u), u10)
+            dot10 += dot4_i8((v01 & 252645135u) | ((vh01 << 4) & 269488144u), u01)
+            dot10 += dot4_i8((v11 & 252645135u) | ((vh11 << 4) & 269488144u), u11)
+            dot11 = dot4_i8(((v00 >> 4) & 252645135u) | ((vh00 << 3) & 269488144u), u20)
+            dot11 += dot4_i8(((v10 >> 4) & 252645135u) | ((vh10 << 3) & 269488144u), u30)
+            dot11 += dot4_i8(((v01 >> 4) & 252645135u) | ((vh01 << 3) & 269488144u), u21)
+            dot11 += dot4_i8(((v11 >> 4) & 252645135u) | ((vh11 << 3) & 269488144u), u31)
+        }
+        let h = (j & 1u) * 16u
+        let a = sa_raw >> h
+        let b = sb_raw >> h
+        let c = sc_raw >> h
+        let sc0 = a & 16191u
+        let mn0 = b & 16191u
+        let sc1 = (c & 3855u) | ((a & 49344u) >> 2)
+        let mn1 = ((c >> 4) & 3855u) | ((b & 49344u) >> 2)
+        let hi = 0u - (j >> 1)
+        let sx = (sc0 & (!hi)) | (sc1 & hi)
+        let sy = (mn0 & (!hi)) | (mn1 & hi)
+        let dm = unpack_half2(dm_raw)
+        let sum_d = fma(d80, float(dot10 * i32(sx & 255u)), d81 * float(dot11 * i32(sx >> 8)))
+        let sum_m = fma(d80, float(dot20 * i32(sy & 255u)), d81 * float(dot21 * i32(sy >> 8)))
+        return fma(-dm.y, sum_m, dm.x * sum_d)
+    }
+    // One q4_K / q5_K weight block of the SwiGLU pair against the shared
+    // activation slice: sc and m stay integer until the block scales.
+    dot_k4_one: fn(rb, iqs, u0, u1, u2, u3, dot20, dot21, d80, d81) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let dm_raw = self.w32[rb]
+        let s = self.scales_k4(rb, iqs >> 3)
+        var dot10 = 0
+        var dot11 = 0
+        if self.format == 0 {
+            let v0 = self.w32[rb + u64(4u + bq8 * 4u + qo)]
+            let v1 = self.w32[rb + u64(8u + bq8 * 4u + qo)]
+            dot10 = dot4_i8(v0 & 252645135u, u0)
+            dot10 += dot4_i8(v1 & 252645135u, u1)
+            dot11 = dot4_i8((v0 >> 4) & 252645135u, u2)
+            dot11 += dot4_i8((v1 >> 4) & 252645135u, u3)
+        } else {
+            let vl0 = self.w32[rb + u64(12u + bq8 * 4u + qo)]
+            let vl1 = self.w32[rb + u64(16u + bq8 * 4u + qo)]
+            let vh0 = self.w32[rb + u64(4u + qo)] >> bq8
+            let vh1 = self.w32[rb + u64(8u + qo)] >> bq8
+            dot10 = dot4_i8((vl0 & 252645135u) | ((vh0 << 4) & 269488144u), u0)
+            dot10 += dot4_i8((vl1 & 252645135u) | ((vh1 << 4) & 269488144u), u1)
+            dot11 = dot4_i8(((vl0 >> 4) & 252645135u) | ((vh0 << 3) & 269488144u), u2)
+            dot11 += dot4_i8(((vl1 >> 4) & 252645135u) | ((vh1 << 3) & 269488144u), u3)
+        }
+        let dm = unpack_half2(dm_raw)
+        let sum_d = fma(d80, float(dot10 * i32(s.x & 255u)), d81 * float(dot11 * i32(s.x >> 8)))
+        let sum_m = fma(d80, float(dot20 * i32(s.y & 255u)), d81 * float(dot21 * i32(s.y >> 8)))
+        return fma(-dm.y, sum_m, dm.x * sum_d)
+    }
+    // The SwiGLU pair at one column: up then gate, sharing the activation
+    // loads, the min sums and the q8_1 scales.
+    dot_k4_pair: fn(rb_up, rb_gate, yb, iqs) {
+        let bq8 = (iqs >> 3) * 2u
+        let qo = (iqs >> 1) & 3u
+        let b0 = (yb + bq8) * 9u
+        let b1 = b0 + 9u
+        let u0 = self.y32[b0 + 1u + qo]
+        let u1 = self.y32[b0 + 5u + qo]
+        let u2 = self.y32[b1 + 1u + qo]
+        let u3 = self.y32[b1 + 5u + qo]
+        var dot20 = dot4_i8(16843009u, u0)
+        dot20 += dot4_i8(16843009u, u1)
+        var dot21 = dot4_i8(16843009u, u2)
+        dot21 += dot4_i8(16843009u, u3)
+        let d80 = self.d8(b0)
+        let d81 = self.d8(b1)
+        let up = self.dot_k4_one(rb_up, iqs, u0, u1, u2, u3, dot20, dot21, d80, d81)
+        let gate = self.dot_k4_one(rb_gate, iqs, u0, u1, u2, u3, dot20, dot21, d80, d81)
+        return vec2f(up, gate)
+    }
+    // (q & 63) - 32 per byte for codes 0..63: q + 96 stays in 96..159 (no
+    // carry between bytes) and flipping bit 7 maps it to q - 32.
+    sub32: fn(v) {
+        return (v + 1616928864u) ^ 2155905152u
+    }
+    // q6_K covers two adjacent ints per thread (vdr 2): iqs and iqs + 1
+    // share the high-bit word's shift, both scales and both q8_1 blocks.
+    load_q6k_w0: fn(rb, iqs) {
+        let hb = iqs >> 4
+        let r = iqs & 15u
+        let vh_shift = (r >> 3) * 2u
+        let vl_at = rb + u64(2u * iqs)
+        let vh_at = rb + u64(64u + 2u * (hb * 8u + (iqs & 7u)))
+        let vl0 = self.ld_b2(vl_at)
+        let vl1 = self.ld_b2(vl_at + u64(2))
+        let vh0 = self.ld_b2(vh_at) >> vh_shift
+        let vh1 = self.ld_b2(vh_at + u64(2)) >> vh_shift
+        let vi00 = self.sub32((vl0 & 252645135u) | ((vh0 << 4) & 808464432u))
+        let vi01 = self.sub32(((vl0 >> 4) & 252645135u) | (vh0 & 808464432u))
+        let vi10 = self.sub32((vl1 & 252645135u) | ((vh1 << 4) & 808464432u))
+        let vi11 = self.sub32(((vl1 >> 4) & 252645135u) | (vh1 & 808464432u))
+        return vec4u(vi00, vi01, vi10, vi11)
+    }
+    load_q6k_ws: fn(rb, iqs) {
+        let so = (iqs >> 4) * 8u + ((iqs & 15u) >> 2)
+        let sw0 = u32(self.w16[rb + u64(96u + (so >> 1))])
+        let sw1 = u32(self.w16[rb + u64(98u + (so >> 1))])
+        let sh = (so & 1u) * 8u
+        let d6 = self.half_lo(u32(self.w16[rb + u64(104)]))
+        return vec4f(d6 * float(extract_bits(i32(sw0), sh, 8u)), d6 * float(extract_bits(i32(sw1), sh, 8u)), 0.0, 0.0)
+    }
+    dot_q6k: fn(w0, ws, yb, iqs) {
+        let bq8 = (iqs >> 4) * 4u + ((iqs & 15u) >> 3)
+        let b0 = (yb + bq8) * 9u
+        let b1 = b0 + 18u
+        let q = iqs & 7u
+        var sumi0 = dot4_i8(w0.x, self.y32[b0 + 1u + q])
+        sumi0 += dot4_i8(w0.z, self.y32[b0 + 2u + q])
+        var sumi1 = dot4_i8(w0.y, self.y32[b1 + 1u + q])
+        sumi1 += dot4_i8(w0.w, self.y32[b1 + 2u + q])
+        let p1 = self.d8(b1) * ws.y * float(sumi1)
+        return fma(self.d8(b0) * ws.x, float(sumi0), p1)
+    }
+    // q6_K at one column: every load issued up front, the 8-bit scales kept
+    // integer until d6 (|sumi * sc| < 2^24, exact).
+    dot_q6k_m1: fn(rb, yb, iqs) {
+        let hb = iqs >> 4
+        let r = iqs & 15u
+        let vh_shift = (r >> 3) * 2u
+        let q = iqs & 7u
+        let vl_at = rb + u64(2u * iqs)
+        let vh_at = rb + u64(64u + 2u * (hb * 8u + q))
+        let vl0 = self.ld_b2(vl_at)
+        let vl1 = self.ld_b2(vl_at + u64(2))
+        let vh0 = self.ld_b2(vh_at) >> vh_shift
+        let vh1 = self.ld_b2(vh_at + u64(2)) >> vh_shift
+        let bq8 = hb * 4u + (r >> 3)
+        let b0 = (yb + bq8) * 9u
+        let b1 = b0 + 18u
+        let u00 = self.y32[b0 + 1u + q]
+        let u10 = self.y32[b0 + 2u + q]
+        let u01 = self.y32[b1 + 1u + q]
+        let u11 = self.y32[b1 + 2u + q]
+        let so = hb * 8u + (r >> 2)
+        let sh = (so & 1u) * 8u
+        let sc0 = extract_bits(i32(u32(self.w16[rb + u64(96u + (so >> 1))])), sh, 8u)
+        let sc1 = extract_bits(i32(u32(self.w16[rb + u64(98u + (so >> 1))])), sh, 8u)
+        let d6 = self.half_lo(u32(self.w16[rb + u64(104)]))
+        let d80 = self.d8(b0)
+        let d81 = self.d8(b1)
+        let vi00 = self.sub32((vl0 & 252645135u) | ((vh0 << 4) & 808464432u))
+        let vi10 = self.sub32((vl1 & 252645135u) | ((vh1 << 4) & 808464432u))
+        var sumi0 = dot4_i8(vi00, u00)
+        sumi0 += dot4_i8(vi10, u10)
+        let vi01 = self.sub32(((vl0 >> 4) & 252645135u) | (vh0 & 808464432u))
+        let vi11 = self.sub32(((vl1 >> 4) & 252645135u) | (vh1 & 808464432u))
+        var sumi1 = dot4_i8(vi01, u01)
+        sumi1 += dot4_i8(vi11, u11)
+        return d6 * fma(d80, float(sumi0 * sc0), d81 * float(sumi1 * sc1))
+    }
+    // q3_K: the four 3-bit planes as signed bytes, branch-free. With vil in
+    // 0..3 per byte, ((vil | 128) - vih) ^ 128 is vil - vih with no borrow.
+    load_q3k_w0: fn(rb, iqs) {
+        let bq8 = (iqs >> 3) * 4u
+        let vl = self.ld_b2(rb + u64(16u + 2u * iqs))
+        let vh = (!self.ld_b2(rb + u64(2u * (iqs & 7u)))) >> bq8
+        let m2 = 50529027u
+        let m4 = 67372036u
+        let m8 = 2155905152u
+        let vi0 = (((vl & m2) | m8) - ((vh << 2) & m4)) ^ m8
+        let vi1 = ((((vl >> 2) & m2) | m8) - ((vh << 1) & m4)) ^ m8
+        let vi2 = ((((vl >> 4) & m2) | m8) - (vh & m4)) ^ m8
+        let vi3 = ((((vl >> 6) & m2) | m8) - ((vh >> 1) & m4)) ^ m8
+        return vec4u(vi0, vi1, vi2, vi3)
+    }
+    // The four 6-bit scales (minus 32) times d: low nibbles in s0 / s1 at
+    // bytes p, p + 2, high pairs in s2, for the thread's scale offset.
+    load_q3k_ws: fn(rb, iqs) {
+        let s0 = self.ld_b2(rb + u64(48))
+        let s1 = self.ld_b2(rb + u64(50))
+        let s2 = self.ld_b2(rb + u64(52))
+        let d3 = self.half_lo(u32(self.w16[rb + u64(54)]))
+        let sh0 = ((iqs & 7u) >> 2) * 8u + (iqs >> 3) * 4u
+        let sh1 = sh0 + 16u
+        let sc0 = i32(((s0 >> sh0) & 15u) | (((s2 >> sh0) & 3u) << 4)) - 32
+        let sc1 = i32(((s0 >> sh1) & 15u) | (((s2 >> sh1) & 3u) << 4)) - 32
+        let sc2 = i32(((s1 >> sh0) & 15u) | (((s2 >> (sh0 + 2u)) & 3u) << 4)) - 32
+        let sc3 = i32(((s1 >> sh1) & 15u) | (((s2 >> (sh1 + 2u)) & 3u) << 4)) - 32
+        return vec4f(d3 * float(sc0), d3 * float(sc1), d3 * float(sc2), d3 * float(sc3))
+    }
+    // q3_K with vdr 2: ints iqs and iqs + 1 (w0, w1) share the four scales and
+    // the four q8_1 blocks; every activation load is issued up front.
+    dot_q3k: fn(w0, w1, ws, yb, iqs) {
+        let q = iqs & 7u
+        let b0 = (yb + (iqs >> 3) * 4u) * 9u
+        let d0 = self.y32[b0]
+        let d1 = self.y32[b0 + 9u]
+        let d2 = self.y32[b0 + 18u]
+        let d3 = self.y32[b0 + 27u]
+        let u00 = self.y32[b0 + 1u + q]
+        let u01 = self.y32[b0 + 2u + q]
+        let u10 = self.y32[b0 + 10u + q]
+        let u11 = self.y32[b0 + 11u + q]
+        let u20 = self.y32[b0 + 19u + q]
+        let u21 = self.y32[b0 + 20u + q]
+        let u30 = self.y32[b0 + 28u + q]
+        let u31 = self.y32[b0 + 29u + q]
+        var s0 = dot4_i8(w0.x, u00)
+        s0 += dot4_i8(w1.x, u01)
+        var s1 = dot4_i8(w0.y, u10)
+        s1 += dot4_i8(w1.y, u11)
+        var s2 = dot4_i8(w0.z, u20)
+        s2 += dot4_i8(w1.z, u21)
+        var s3 = dot4_i8(w0.w, u30)
+        s3 += dot4_i8(w1.w, u31)
+        var sumf = unpack_half2(d0).x * ws.x * float(s0)
+        sumf = fma(unpack_half2(d1).x * ws.y, float(s1), sumf)
+        sumf = fma(unpack_half2(d2).x * ws.z, float(s2), sumf)
+        sumf = fma(unpack_half2(d3).x * ws.w, float(s3), sumf)
+        return sumf
+    }
+    load_iq4xs_w0: fn(rb, iqs) {
+        let v0 = self.decode_iq4nl(self.w32[rb + u64(2u + iqs)])
+        let v1 = self.decode_iq4nl(self.w32[rb + u64(3u + iqs)])
+        return vec4u(v0.x, v0.y, v1.x, v1.y)
+    }
+    load_iq4xs_w1: fn(rb, iqs) {
+        let v2 = self.decode_iq4nl(self.w32[rb + u64(4u + iqs)])
+        let v3 = self.decode_iq4nl(self.w32[rb + u64(5u + iqs)])
+        return vec4u(v2.x, v2.y, v3.x, v3.y)
+    }
+    load_iq4xs_ws: fn(rb, iqs) {
+        let w0 = self.w32[rb]
+        let w1 = self.w32[rb + u64(1)]
+        let ls = ((w1 >> ((iqs >> 3) * 8u + (iqs & 4u))) & 15u) | (((w0 >> (16u + (iqs >> 1))) & 3u) << 4)
+        return vec4f(unpack_half2(w0).x * float(i32(ls) - 32), 0.0, 0.0, 0.0)
+    }
+    dot_iq4xs: fn(w0, w1, ws, yb, iqs) {
+        let b = (yb + (iqs >> 2)) * 9u
+        var sumi = dot4_i8(w0.x, self.y32[b + 1u])
+        sumi += dot4_i8(w0.y, self.y32[b + 5u])
+        sumi += dot4_i8(w0.z, self.y32[b + 2u])
+        sumi += dot4_i8(w0.w, self.y32[b + 6u])
+        sumi += dot4_i8(w1.x, self.y32[b + 3u])
+        sumi += dot4_i8(w1.y, self.y32[b + 7u])
+        sumi += dot4_i8(w1.z, self.y32[b + 4u])
+        sumi += dot4_i8(w1.w, self.y32[b + 8u])
+        return ws.x * self.d8(b) * float(sumi)
+    }
+    load_iq4nl_w0: fn(rb, iqs) {
+        let v0 = self.decode_iq4nl(self.ld_b2(rb + u64(1u + 2u * iqs)))
+        let v1 = self.decode_iq4nl(self.ld_b2(rb + u64(3u + 2u * iqs)))
+        return vec4u(v0.x, v0.y, v1.x, v1.y)
+    }
+    dot_iq4nl: fn(w0, ws, yb, iqs) {
+        let b = yb * 9u + iqs
+        var sumi = dot4_i8(w0.x, self.y32[b + 1u])
+        sumi += dot4_i8(w0.y, self.y32[b + 5u])
+        sumi += dot4_i8(w0.z, self.y32[b + 2u])
+        sumi += dot4_i8(w0.w, self.y32[b + 6u])
+        return ws.x * self.d8(yb * 9u) * float(sumi)
+    }
+    // iq4_nl at one column (vdr 4, qv 1): one thread owns a whole 32-value
+    // block, issuing its 9 halfword weight loads and 9 q8_1 loads up front.
+    dot_iq4nl_m1: fn(rb, yb) {
+        let d_raw = u32(self.w16[rb])
+        let h1 = u32(self.w16[rb + u64(1)])
+        let h2 = u32(self.w16[rb + u64(2)])
+        let h3 = u32(self.w16[rb + u64(3)])
+        let h4 = u32(self.w16[rb + u64(4)])
+        let h5 = u32(self.w16[rb + u64(5)])
+        let h6 = u32(self.w16[rb + u64(6)])
+        let h7 = u32(self.w16[rb + u64(7)])
+        let h8 = u32(self.w16[rb + u64(8)])
+        let b = yb * 9u
+        let d8_raw = self.y32[b]
+        let u0 = self.y32[b + 1u]
+        let u1 = self.y32[b + 2u]
+        let u2 = self.y32[b + 3u]
+        let u3 = self.y32[b + 4u]
+        let u4 = self.y32[b + 5u]
+        let u5 = self.y32[b + 6u]
+        let u6 = self.y32[b + 7u]
+        let u7 = self.y32[b + 8u]
+        let v0 = self.decode_iq4nl(h1 | (h2 << 16))
+        var sumi = dot4_i8(v0.x, u0)
+        sumi += dot4_i8(v0.y, u4)
+        let v1 = self.decode_iq4nl(h3 | (h4 << 16))
+        sumi += dot4_i8(v1.x, u1)
+        sumi += dot4_i8(v1.y, u5)
+        let v2 = self.decode_iq4nl(h5 | (h6 << 16))
+        sumi += dot4_i8(v2.x, u2)
+        sumi += dot4_i8(v2.y, u6)
+        let v3 = self.decode_iq4nl(h7 | (h8 << 16))
+        sumi += dot4_i8(v3.x, u3)
+        sumi += dot4_i8(v3.y, u7)
+        return self.half_lo(d_raw) * unpack_half2(d8_raw).x * float(sumi)
+    }
+    load_q80_w0: fn(rb, iqs) {
+        return vec4u(self.ld_b2(rb + u64(1u + 2u * iqs)), self.ld_b2(rb + u64(3u + 2u * iqs)), 0u, 0u)
+    }
+    dot_q80: fn(w0, ws, yb, iqs) {
+        let b = yb * 9u + iqs
+        var sumi = dot4_i8(w0.x, self.y32[b + 1u])
+        sumi += dot4_i8(w0.y, self.y32[b + 2u])
+        return ws.x * self.d8(yb * 9u) * float(sumi)
+    }
+    // The block scale of the halfword kinds (q8_0, iq4_nl) as ws.x.
+    load_d16_ws: fn(rb) {
+        return vec4f(self.half_lo(u32(self.w16[rb])), 0.0, 0.0, 0.0)
+    }
+    load_w0: fn(rb, iqs) {
+        if self.format == 0 { return self.load_q4k_w0(rb, iqs) }
+        if self.format == 1 { return self.load_q5k_w0(rb, iqs) }
+        if self.format == 2 { return self.load_q6k_w0(rb, iqs) }
+        if self.format == 3 { return self.load_q80_w0(rb, iqs) }
+        if self.format == 4 { return self.load_q3k_w0(rb, iqs) }
+        if self.format == 5 { return self.load_iq4xs_w0(rb, iqs) }
+        return self.load_iq4nl_w0(rb, iqs)
+    }
+    load_w1: fn(rb, iqs) {
+        if self.format == 4 { return self.load_q3k_w0(rb, iqs + 1u) }
+        if self.format == 5 { return self.load_iq4xs_w1(rb, iqs) }
+        return vec4u(0u, 0u, 0u, 0u)
+    }
+    load_ws: fn(rb, iqs) {
+        if self.format < 2 { return self.load_k4_ws(rb, iqs) }
+        if self.format == 2 { return self.load_q6k_ws(rb, iqs) }
+        if self.format == 4 { return self.load_q3k_ws(rb, iqs) }
+        if self.format == 5 { return self.load_iq4xs_ws(rb, iqs) }
+        return self.load_d16_ws(rb)
+    }
+    dot_w: fn(w0, w1, ws, yb, iqs) {
+        if self.format < 2 { return self.dot_k4(w0, ws, yb, iqs) }
+        if self.format == 2 { return self.dot_q6k(w0, ws, yb, iqs) }
+        if self.format == 3 { return self.dot_q80(w0, ws, yb, iqs) }
+        if self.format == 4 { return self.dot_q3k(w0, w1, ws, yb, iqs) }
+        if self.format == 5 { return self.dot_iq4xs(w0, w1, ws, yb, iqs) }
+        return self.dot_iq4nl(w0, ws, yb, iqs)
+    }
+    store: fn(r, q, j, row0, lx) {
+        let row = row0 + lx
+        var lanes = 1u
+        if self.ncols_dst > 1 {
+            lanes = 2u
+        }
+        if lx < lanes && row < self.n {
+            var v = r
+            if self.fuse_swiglu == 1 {
+                v = v * (q / (1.0 + exp(-q)))
+            }
+            self.dst[u64(j) * u64(self.n) + u64(row)] = v
+        }
+    }
+    main: fn() {
+        let lx = local_id().x
+        let ly = local_id().y
+        let tid = ly * 32u + lx
+        var rpb = 1u
+        if self.ncols_dst > 1 {
+            rpb = 2u
+        }
+        let row0 = group_id().x * rpb
+        // A ragged last block re-reads the last row for its second row.
+        let base0 = u64(row0) * self.row_units
+        let base1 = u64(min(row0 + 1u, self.n - 1u)) * self.row_units
+        let gd = self.gate_delta
+        let yc = self.k >> 5
+        let blocks = self.k >> self.qk_shift
+        // One column without the gate: q4_K / q5_K take vdr 4 (dot_k4_m1) and
+        // iq4_nl a whole block per thread (dot_iq4nl_m1). Constants fold.
+        var eff_vdr = u32(self.vdr)
+        var eff_qv = u32(self.qv)
+        var eff_qv_shift = u32(self.qv_shift)
+        if self.ncols_dst == 1 && self.fuse_swiglu == 0 {
+            if self.format < 2 {
+                eff_vdr = 4u
+                eff_qv = 8u
+                eff_qv_shift = 3u
+            } else if self.format == 6 {
+                eff_vdr = 4u
+                eff_qv = 1u
+                eff_qv_shift = 0u
+            }
+        }
+        let step = u32(self.workgroup_size_y * 32) >> eff_qv_shift
+        let kqs = (tid & (eff_qv - 1u)) * eff_vdr
+        var t00 = 0.0
+        var t01 = 0.0
+        var t10 = 0.0
+        var t11 = 0.0
+        var t20 = 0.0
+        var t21 = 0.0
+        var t30 = 0.0
+        var t31 = 0.0
+        var t40 = 0.0
+        var t41 = 0.0
+        var t50 = 0.0
+        var t51 = 0.0
+        var t60 = 0.0
+        var t61 = 0.0
+        var t70 = 0.0
+        var t71 = 0.0
+        var g00 = 0.0
+        var g01 = 0.0
+        var g10 = 0.0
+        var g11 = 0.0
+        var g20 = 0.0
+        var g21 = 0.0
+        var g30 = 0.0
+        var g31 = 0.0
+        var g40 = 0.0
+        var g41 = 0.0
+        var g50 = 0.0
+        var g51 = 0.0
+        var g60 = 0.0
+        var g61 = 0.0
+        var g70 = 0.0
+        var g71 = 0.0
+        var kbx = tid >> eff_qv_shift
+        while kbx < blocks {
+            let kby = kbx * u32(self.ypb)
+            let off = u64(kbx * u32(self.blk_units))
+            let rb0 = base0 + off
+            let rb1 = base1 + off
+            if self.fuse_swiglu == 1 && self.ncols_dst == 1 && self.format < 2 {
+                let pr = self.dot_k4_pair(rb0, rb0 + gd, kby, kqs)
+                t00 += pr.x
+                g00 += pr.y
+            } else if self.format < 2 && self.ncols_dst == 1 && self.fuse_swiglu == 0 {
+                t00 += self.dot_k4_m1(rb0, kby, kqs)
+            } else if self.format == 2 && self.ncols_dst == 1 && self.fuse_swiglu == 0 {
+                t00 += self.dot_q6k_m1(rb0, kby, kqs)
+            } else if self.format == 6 && self.ncols_dst == 1 && self.fuse_swiglu == 0 {
+                t00 += self.dot_iq4nl_m1(rb0, kby)
+            } else {
+                let wa0 = self.load_w0(rb0, kqs)
+                let wa1 = self.load_w1(rb0, kqs)
+                let wsa = self.load_ws(rb0, kqs)
+                if self.ncols_dst > 0 { t00 += self.dot_w(wa0, wa1, wsa, 0u * yc + kby, kqs) }
+                if self.ncols_dst > 1 { t10 += self.dot_w(wa0, wa1, wsa, 1u * yc + kby, kqs) }
+                if self.ncols_dst > 2 { t20 += self.dot_w(wa0, wa1, wsa, 2u * yc + kby, kqs) }
+                if self.ncols_dst > 3 { t30 += self.dot_w(wa0, wa1, wsa, 3u * yc + kby, kqs) }
+                if self.ncols_dst > 4 { t40 += self.dot_w(wa0, wa1, wsa, 4u * yc + kby, kqs) }
+                if self.ncols_dst > 5 { t50 += self.dot_w(wa0, wa1, wsa, 5u * yc + kby, kqs) }
+                if self.ncols_dst > 6 { t60 += self.dot_w(wa0, wa1, wsa, 6u * yc + kby, kqs) }
+                if self.ncols_dst > 7 { t70 += self.dot_w(wa0, wa1, wsa, 7u * yc + kby, kqs) }
+                if self.ncols_dst > 1 {
+                    let wb0 = self.load_w0(rb1, kqs)
+                    let wb1 = self.load_w1(rb1, kqs)
+                    let wsb = self.load_ws(rb1, kqs)
+                    if self.ncols_dst > 0 { t01 += self.dot_w(wb0, wb1, wsb, 0u * yc + kby, kqs) }
+                    if self.ncols_dst > 1 { t11 += self.dot_w(wb0, wb1, wsb, 1u * yc + kby, kqs) }
+                    if self.ncols_dst > 2 { t21 += self.dot_w(wb0, wb1, wsb, 2u * yc + kby, kqs) }
+                    if self.ncols_dst > 3 { t31 += self.dot_w(wb0, wb1, wsb, 3u * yc + kby, kqs) }
+                    if self.ncols_dst > 4 { t41 += self.dot_w(wb0, wb1, wsb, 4u * yc + kby, kqs) }
+                    if self.ncols_dst > 5 { t51 += self.dot_w(wb0, wb1, wsb, 5u * yc + kby, kqs) }
+                    if self.ncols_dst > 6 { t61 += self.dot_w(wb0, wb1, wsb, 6u * yc + kby, kqs) }
+                    if self.ncols_dst > 7 { t71 += self.dot_w(wb0, wb1, wsb, 7u * yc + kby, kqs) }
+                }
+                if self.fuse_swiglu == 1 {
+                    let wc0 = self.load_w0(rb0 + gd, kqs)
+                    let wc1 = self.load_w1(rb0 + gd, kqs)
+                    let wsc = self.load_ws(rb0 + gd, kqs)
+                    if self.ncols_dst > 0 { g00 += self.dot_w(wc0, wc1, wsc, 0u * yc + kby, kqs) }
+                    if self.ncols_dst > 1 { g10 += self.dot_w(wc0, wc1, wsc, 1u * yc + kby, kqs) }
+                    if self.ncols_dst > 2 { g20 += self.dot_w(wc0, wc1, wsc, 2u * yc + kby, kqs) }
+                    if self.ncols_dst > 3 { g30 += self.dot_w(wc0, wc1, wsc, 3u * yc + kby, kqs) }
+                    if self.ncols_dst > 4 { g40 += self.dot_w(wc0, wc1, wsc, 4u * yc + kby, kqs) }
+                    if self.ncols_dst > 5 { g50 += self.dot_w(wc0, wc1, wsc, 5u * yc + kby, kqs) }
+                    if self.ncols_dst > 6 { g60 += self.dot_w(wc0, wc1, wsc, 6u * yc + kby, kqs) }
+                    if self.ncols_dst > 7 { g70 += self.dot_w(wc0, wc1, wsc, 7u * yc + kby, kqs) }
+                    if self.ncols_dst > 1 {
+                        let wd0 = self.load_w0(rb1 + gd, kqs)
+                        let wd1 = self.load_w1(rb1 + gd, kqs)
+                        let wsd = self.load_ws(rb1 + gd, kqs)
+                        if self.ncols_dst > 0 { g01 += self.dot_w(wd0, wd1, wsd, 0u * yc + kby, kqs) }
+                        if self.ncols_dst > 1 { g11 += self.dot_w(wd0, wd1, wsd, 1u * yc + kby, kqs) }
+                        if self.ncols_dst > 2 { g21 += self.dot_w(wd0, wd1, wsd, 2u * yc + kby, kqs) }
+                        if self.ncols_dst > 3 { g31 += self.dot_w(wd0, wd1, wsd, 3u * yc + kby, kqs) }
+                        if self.ncols_dst > 4 { g41 += self.dot_w(wd0, wd1, wsd, 4u * yc + kby, kqs) }
+                        if self.ncols_dst > 5 { g51 += self.dot_w(wd0, wd1, wsd, 5u * yc + kby, kqs) }
+                        if self.ncols_dst > 6 { g61 += self.dot_w(wd0, wd1, wsd, 6u * yc + kby, kqs) }
+                        if self.ncols_dst > 7 { g71 += self.dot_w(wd0, wd1, wsd, 7u * yc + kby, kqs) }
+                    }
+                }
+            }
+            kbx += step
+        }
+        // Each warp reduces its own partials; warps 1.. pass one total per
+        // (column, row) through shared memory to warp 0.
+        if self.ncols_dst > 0 {
+            t00 = subgroup_add(t00)
+            if self.ncols_dst > 1 { t01 = subgroup_add(t01) }
+            if self.fuse_swiglu == 1 {
+                g00 = subgroup_add(g00)
+                if self.ncols_dst > 1 { g01 = subgroup_add(g01) }
+            }
+        }
+        if self.ncols_dst > 1 {
+            t10 = subgroup_add(t10)
+            if self.ncols_dst > 1 { t11 = subgroup_add(t11) }
+            if self.fuse_swiglu == 1 {
+                g10 = subgroup_add(g10)
+                if self.ncols_dst > 1 { g11 = subgroup_add(g11) }
+            }
+        }
+        if self.ncols_dst > 2 {
+            t20 = subgroup_add(t20)
+            if self.ncols_dst > 1 { t21 = subgroup_add(t21) }
+            if self.fuse_swiglu == 1 {
+                g20 = subgroup_add(g20)
+                if self.ncols_dst > 1 { g21 = subgroup_add(g21) }
+            }
+        }
+        if self.ncols_dst > 3 {
+            t30 = subgroup_add(t30)
+            if self.ncols_dst > 1 { t31 = subgroup_add(t31) }
+            if self.fuse_swiglu == 1 {
+                g30 = subgroup_add(g30)
+                if self.ncols_dst > 1 { g31 = subgroup_add(g31) }
+            }
+        }
+        if self.ncols_dst > 4 {
+            t40 = subgroup_add(t40)
+            if self.ncols_dst > 1 { t41 = subgroup_add(t41) }
+            if self.fuse_swiglu == 1 {
+                g40 = subgroup_add(g40)
+                if self.ncols_dst > 1 { g41 = subgroup_add(g41) }
+            }
+        }
+        if self.ncols_dst > 5 {
+            t50 = subgroup_add(t50)
+            if self.ncols_dst > 1 { t51 = subgroup_add(t51) }
+            if self.fuse_swiglu == 1 {
+                g50 = subgroup_add(g50)
+                if self.ncols_dst > 1 { g51 = subgroup_add(g51) }
+            }
+        }
+        if self.ncols_dst > 6 {
+            t60 = subgroup_add(t60)
+            if self.ncols_dst > 1 { t61 = subgroup_add(t61) }
+            if self.fuse_swiglu == 1 {
+                g60 = subgroup_add(g60)
+                if self.ncols_dst > 1 { g61 = subgroup_add(g61) }
+            }
+        }
+        if self.ncols_dst > 7 {
+            t70 = subgroup_add(t70)
+            if self.ncols_dst > 1 { t71 = subgroup_add(t71) }
+            if self.fuse_swiglu == 1 {
+                g70 = subgroup_add(g70)
+                if self.ncols_dst > 1 { g71 = subgroup_add(g71) }
+            }
+        }
+        if ly > 0u && lx == 0u {
+            let at = (ly - 1u) * 16u
+            if self.ncols_dst > 0 {
+                self.tmp_shared[at + 0u] = t00
+                if self.ncols_dst > 1 { self.tmp_shared[at + 1u] = t01 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 0u] = g00
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 1u] = g01 }
+                }
+            }
+            if self.ncols_dst > 1 {
+                self.tmp_shared[at + 2u] = t10
+                if self.ncols_dst > 1 { self.tmp_shared[at + 3u] = t11 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 2u] = g10
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 3u] = g11 }
+                }
+            }
+            if self.ncols_dst > 2 {
+                self.tmp_shared[at + 4u] = t20
+                if self.ncols_dst > 1 { self.tmp_shared[at + 5u] = t21 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 4u] = g20
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 5u] = g21 }
+                }
+            }
+            if self.ncols_dst > 3 {
+                self.tmp_shared[at + 6u] = t30
+                if self.ncols_dst > 1 { self.tmp_shared[at + 7u] = t31 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 6u] = g30
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 7u] = g31 }
+                }
+            }
+            if self.ncols_dst > 4 {
+                self.tmp_shared[at + 8u] = t40
+                if self.ncols_dst > 1 { self.tmp_shared[at + 9u] = t41 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 8u] = g40
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 9u] = g41 }
+                }
+            }
+            if self.ncols_dst > 5 {
+                self.tmp_shared[at + 10u] = t50
+                if self.ncols_dst > 1 { self.tmp_shared[at + 11u] = t51 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 10u] = g50
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 11u] = g51 }
+                }
+            }
+            if self.ncols_dst > 6 {
+                self.tmp_shared[at + 12u] = t60
+                if self.ncols_dst > 1 { self.tmp_shared[at + 13u] = t61 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 12u] = g60
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 13u] = g61 }
+                }
+            }
+            if self.ncols_dst > 7 {
+                self.tmp_shared[at + 14u] = t70
+                if self.ncols_dst > 1 { self.tmp_shared[at + 15u] = t71 }
+                if self.fuse_swiglu == 1 {
+                    self.tmp_gate[at + 14u] = g70
+                    if self.ncols_dst > 1 { self.tmp_gate[at + 15u] = g71 }
+                }
+            }
+        }
+        if self.workgroup_size_y > 1 {
+            workgroup_barrier()
+        }
+        if ly > 0u {
+            return
+        }
+        if self.ncols_dst > 0 {
+            if lx == 0u {
+                var s = t00
+                var q = g00
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[0u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[0u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[16u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[16u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[32u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[32u] }
+                }
+                self.store(s, q, 0u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t01
+                var q = g01
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[1u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[1u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[17u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[17u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[33u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[33u] }
+                }
+                self.store(s, q, 0u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 1 {
+            if lx == 0u {
+                var s = t10
+                var q = g10
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[2u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[2u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[18u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[18u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[34u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[34u] }
+                }
+                self.store(s, q, 1u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t11
+                var q = g11
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[3u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[3u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[19u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[19u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[35u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[35u] }
+                }
+                self.store(s, q, 1u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 2 {
+            if lx == 0u {
+                var s = t20
+                var q = g20
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[4u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[4u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[20u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[20u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[36u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[36u] }
+                }
+                self.store(s, q, 2u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t21
+                var q = g21
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[5u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[5u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[21u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[21u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[37u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[37u] }
+                }
+                self.store(s, q, 2u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 3 {
+            if lx == 0u {
+                var s = t30
+                var q = g30
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[6u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[6u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[22u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[22u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[38u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[38u] }
+                }
+                self.store(s, q, 3u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t31
+                var q = g31
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[7u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[7u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[23u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[23u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[39u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[39u] }
+                }
+                self.store(s, q, 3u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 4 {
+            if lx == 0u {
+                var s = t40
+                var q = g40
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[8u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[8u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[24u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[24u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[40u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[40u] }
+                }
+                self.store(s, q, 4u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t41
+                var q = g41
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[9u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[9u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[25u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[25u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[41u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[41u] }
+                }
+                self.store(s, q, 4u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 5 {
+            if lx == 0u {
+                var s = t50
+                var q = g50
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[10u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[10u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[26u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[26u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[42u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[42u] }
+                }
+                self.store(s, q, 5u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t51
+                var q = g51
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[11u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[11u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[27u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[27u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[43u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[43u] }
+                }
+                self.store(s, q, 5u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 6 {
+            if lx == 0u {
+                var s = t60
+                var q = g60
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[12u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[12u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[28u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[28u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[44u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[44u] }
+                }
+                self.store(s, q, 6u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t61
+                var q = g61
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[13u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[13u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[29u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[29u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[45u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[45u] }
+                }
+                self.store(s, q, 6u, row0, 1u)
+            }
+        }
+        if self.ncols_dst > 7 {
+            if lx == 0u {
+                var s = t70
+                var q = g70
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[14u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[14u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[30u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[30u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[46u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[46u] }
+                }
+                self.store(s, q, 7u, row0, 0u)
+            }
+            if self.ncols_dst > 1 && lx == 1u {
+                var s = t71
+                var q = g71
+                if self.workgroup_size_y > 1 {
+                    s += self.tmp_shared[15u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[15u] }
+                }
+                if self.workgroup_size_y > 2 {
+                    s += self.tmp_shared[31u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[31u] }
+                }
+                if self.workgroup_size_y > 3 {
+                    s += self.tmp_shared[47u]
+                    if self.fuse_swiglu == 1 { q += self.tmp_gate[47u] }
+                }
+                self.store(s, q, 7u, row0, 1u)
+            }
+        }
+    }
+}
+
+// The float-activation mat-vec over the legacy kinds (q4_K, q5_K, q6_K and
+// q8_0 in 272-byte units of eight blocks): one warp per row, 4 rows per
+// workgroup, up to m_max activation columns from one weight decode.
+let MmvQuant = {
+    workgroup_size: 32
+    workgroup_size_y: 4
+    format: 0
+    m_max: 1
+    w32: shader.buffer(u32)
+    w16: shader.buffer(u16)
+    x: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    m: shader.uniform(u32)
+    // Weight row stride in buffer units (u32 words for q4_K/q5_K, u16
+    // halfwords for q6_K/q8_0); activation and destination column strides
+    // in floats.
+    row_units: shader.uniform(u64)
+    x_col: shader.uniform(u64)
+    d_col: shader.uniform(u64)
+    // Sub-block 6-bit (scale, min) of q4_K / q5_K (ggml's get_scale_min_k4).
+    scale_min: fn(s0, s1, s2, si) {
+        if si < 4u {
+            let a = (s0 >> (si * 8u)) & 255u
+            let b = (s1 >> (si * 8u)) & 255u
+            return vec2u(a & 63u, b & 63u)
+        }
+        let e = (s2 >> ((si - 4u) * 8u)) & 255u
+        let a = (s0 >> ((si - 4u) * 8u)) & 255u
+        let b = (s1 >> ((si - 4u) * 8u)) & 255u
+        return vec2u((e & 15u) | ((a >> 6) << 4), (e >> 4) | ((b >> 6) << 4))
+    }
+    main: fn() {
+        let lane = local_id().x
+        let row = group_id().x * 4u + local_id().y
+        if row >= self.n {
+            return
+        }
+        let blocks = self.k >> 8
+        let rowb = u64(row) * self.row_units
+        var acc0 = 0.0
+        var acc1 = 0.0
+        var acc2 = 0.0
+        var acc3 = 0.0
+        var acc4 = 0.0
+        var acc5 = 0.0
+        var acc6 = 0.0
+        var acc7 = 0.0
+        for bi in 0..blocks {
+            let b = u32(bi)
+            let xbase = b * 256u
+            if self.format < 2 {
+                var unit = 36u
+                var qs = 4u
+                if self.format == 1 {
+                    unit = 44u
+                    qs = 12u
+                }
+                let blk = rowb + u64(b * unit)
+                let dm = unpack_half2(self.w32[blk])
+                let s0 = self.w32[blk + u64(1)]
+                let s1 = self.w32[blk + u64(2)]
+                let s2 = self.w32[blk + u64(3)]
+                let group = lane >> 3
+                let byte4 = (lane & 7u) * 4u
+                let q = self.w32[blk + u64(qs + group * 8u + (lane & 7u))]
+                let sb = 2u * group
+                let lo = self.scale_min(s0, s1, s2, sb)
+                let hi = self.scale_min(s0, s1, s2, sb + 1u)
+                var qh = 0u
+                if self.format == 1 {
+                    qh = self.w32[blk + u64(4u + (lane & 7u))]
+                }
+                let dl = dm.x * float(lo.x)
+                let ml = dm.y * float(lo.y)
+                let dh = dm.x * float(hi.x)
+                let mh = dm.y * float(hi.y)
+                var n0 = float(q & 15u)
+                var n1 = float((q >> 8) & 15u)
+                var n2 = float((q >> 16) & 15u)
+                var n3 = float((q >> 24) & 15u)
+                var n4 = float((q >> 4) & 15u)
+                var n5 = float((q >> 12) & 15u)
+                var n6 = float((q >> 20) & 15u)
+                var n7 = float(q >> 28)
+                if self.format == 1 {
+                    let lb = sb
+                    let hb = sb + 1u
+                    n0 += float(((qh >> lb) & 1u) * 16u)
+                    n1 += float(((qh >> (8u + lb)) & 1u) * 16u)
+                    n2 += float(((qh >> (16u + lb)) & 1u) * 16u)
+                    n3 += float(((qh >> (24u + lb)) & 1u) * 16u)
+                    n4 += float(((qh >> hb) & 1u) * 16u)
+                    n5 += float(((qh >> (8u + hb)) & 1u) * 16u)
+                    n6 += float(((qh >> (16u + hb)) & 1u) * 16u)
+                    n7 += float(((qh >> (24u + hb)) & 1u) * 16u)
+                }
+                let w0 = dl * n0 - ml
+                let w1 = dl * n1 - ml
+                let w2 = dl * n2 - ml
+                let w3 = dl * n3 - ml
+                let w4 = dh * n4 - mh
+                let w5 = dh * n5 - mh
+                let w6 = dh * n6 - mh
+                let w7 = dh * n7 - mh
+                let lo_at = xbase + group * 64u + byte4
+            if self.m_max > 0 { if 0u < self.m {
+                let xc = u64(0u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc0 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc0 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc0 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc0 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 1 { if 1u < self.m {
+                let xc = u64(1u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc1 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc1 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc1 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc1 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 2 { if 2u < self.m {
+                let xc = u64(2u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc2 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc2 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc2 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc2 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 3 { if 3u < self.m {
+                let xc = u64(3u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc3 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc3 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc3 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc3 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 4 { if 4u < self.m {
+                let xc = u64(4u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc4 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc4 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc4 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc4 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 5 { if 5u < self.m {
+                let xc = u64(5u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc5 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc5 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc5 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc5 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 6 { if 6u < self.m {
+                let xc = u64(6u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc6 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc6 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc6 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc6 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            if self.m_max > 7 { if 7u < self.m {
+                let xc = u64(7u) * self.x_col
+                let xa = xc + u64(lo_at)
+                acc7 += w0 * self.x[xa] + w4 * self.x[xa + u64(32)]
+                acc7 += w1 * self.x[xa + u64(1)] + w5 * self.x[xa + u64(33)]
+                acc7 += w2 * self.x[xa + u64(2)] + w6 * self.x[xa + u64(34)]
+                acc7 += w3 * self.x[xa + u64(3)] + w7 * self.x[xa + u64(35)]
+            } }
+            } else if self.format == 2 {
+                let blk = rowb + u64(b * 105u)
+                let d = self.half16(blk + u64(104))
+                let l0 = lane * 8u
+                let n = l0 >> 7
+                let r = l0 & 127u
+                let group = r >> 5
+                let lo0 = r & 31u
+                let sbi = lo0 >> 4
+                let nib = ((group >> 1) & 1u) * 4u
+                let qhs = group * 2u
+                let ql = blk + u64((n * 64u + (group & 1u) * 32u + lo0) >> 1)
+                let qhp = blk + u64((128u + n * 32u + lo0) >> 1)
+                let scb = 192u + n * 8u + sbi + 2u * group
+                let scw = u32(self.w16[blk + u64(scb >> 1)])
+                let dsc = d * float(extract_bits(i32(scw), (scb & 1u) * 8u, 8u))
+                let a0 = u32(self.w16[ql])
+                let a1 = u32(self.w16[ql + u64(1)])
+                let a2 = u32(self.w16[ql + u64(2)])
+                let a3 = u32(self.w16[ql + u64(3)])
+                let h0 = u32(self.w16[qhp])
+                let h1 = u32(self.w16[qhp + u64(1)])
+                let h2 = u32(self.w16[qhp + u64(2)])
+                let h3 = u32(self.w16[qhp + u64(3)])
+                let w0 = dsc * float(i32(((a0 >> nib) & 15u) | (((h0 >> qhs) & 3u) << 4)) - 32)
+                let w1 = dsc * float(i32(((a0 >> (8u + nib)) & 15u) | (((h0 >> (8u + qhs)) & 3u) << 4)) - 32)
+                let w2 = dsc * float(i32(((a1 >> nib) & 15u) | (((h1 >> qhs) & 3u) << 4)) - 32)
+                let w3 = dsc * float(i32(((a1 >> (8u + nib)) & 15u) | (((h1 >> (8u + qhs)) & 3u) << 4)) - 32)
+                let w4 = dsc * float(i32(((a2 >> nib) & 15u) | (((h2 >> qhs) & 3u) << 4)) - 32)
+                let w5 = dsc * float(i32(((a2 >> (8u + nib)) & 15u) | (((h2 >> (8u + qhs)) & 3u) << 4)) - 32)
+                let w6 = dsc * float(i32(((a3 >> nib) & 15u) | (((h3 >> qhs) & 3u) << 4)) - 32)
+                let w7 = dsc * float(i32(((a3 >> (8u + nib)) & 15u) | (((h3 >> (8u + qhs)) & 3u) << 4)) - 32)
+            if self.m_max > 0 { if 0u < self.m {
+                let xc = u64(0u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc0 += w0 * self.x[xa + u64(0)]
+                acc0 += w1 * self.x[xa + u64(1)]
+                acc0 += w2 * self.x[xa + u64(2)]
+                acc0 += w3 * self.x[xa + u64(3)]
+                acc0 += w4 * self.x[xa + u64(4)]
+                acc0 += w5 * self.x[xa + u64(5)]
+                acc0 += w6 * self.x[xa + u64(6)]
+                acc0 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 1 { if 1u < self.m {
+                let xc = u64(1u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc1 += w0 * self.x[xa + u64(0)]
+                acc1 += w1 * self.x[xa + u64(1)]
+                acc1 += w2 * self.x[xa + u64(2)]
+                acc1 += w3 * self.x[xa + u64(3)]
+                acc1 += w4 * self.x[xa + u64(4)]
+                acc1 += w5 * self.x[xa + u64(5)]
+                acc1 += w6 * self.x[xa + u64(6)]
+                acc1 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 2 { if 2u < self.m {
+                let xc = u64(2u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc2 += w0 * self.x[xa + u64(0)]
+                acc2 += w1 * self.x[xa + u64(1)]
+                acc2 += w2 * self.x[xa + u64(2)]
+                acc2 += w3 * self.x[xa + u64(3)]
+                acc2 += w4 * self.x[xa + u64(4)]
+                acc2 += w5 * self.x[xa + u64(5)]
+                acc2 += w6 * self.x[xa + u64(6)]
+                acc2 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 3 { if 3u < self.m {
+                let xc = u64(3u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc3 += w0 * self.x[xa + u64(0)]
+                acc3 += w1 * self.x[xa + u64(1)]
+                acc3 += w2 * self.x[xa + u64(2)]
+                acc3 += w3 * self.x[xa + u64(3)]
+                acc3 += w4 * self.x[xa + u64(4)]
+                acc3 += w5 * self.x[xa + u64(5)]
+                acc3 += w6 * self.x[xa + u64(6)]
+                acc3 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 4 { if 4u < self.m {
+                let xc = u64(4u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc4 += w0 * self.x[xa + u64(0)]
+                acc4 += w1 * self.x[xa + u64(1)]
+                acc4 += w2 * self.x[xa + u64(2)]
+                acc4 += w3 * self.x[xa + u64(3)]
+                acc4 += w4 * self.x[xa + u64(4)]
+                acc4 += w5 * self.x[xa + u64(5)]
+                acc4 += w6 * self.x[xa + u64(6)]
+                acc4 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 5 { if 5u < self.m {
+                let xc = u64(5u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc5 += w0 * self.x[xa + u64(0)]
+                acc5 += w1 * self.x[xa + u64(1)]
+                acc5 += w2 * self.x[xa + u64(2)]
+                acc5 += w3 * self.x[xa + u64(3)]
+                acc5 += w4 * self.x[xa + u64(4)]
+                acc5 += w5 * self.x[xa + u64(5)]
+                acc5 += w6 * self.x[xa + u64(6)]
+                acc5 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 6 { if 6u < self.m {
+                let xc = u64(6u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc6 += w0 * self.x[xa + u64(0)]
+                acc6 += w1 * self.x[xa + u64(1)]
+                acc6 += w2 * self.x[xa + u64(2)]
+                acc6 += w3 * self.x[xa + u64(3)]
+                acc6 += w4 * self.x[xa + u64(4)]
+                acc6 += w5 * self.x[xa + u64(5)]
+                acc6 += w6 * self.x[xa + u64(6)]
+                acc6 += w7 * self.x[xa + u64(7)]
+            } }
+            if self.m_max > 7 { if 7u < self.m {
+                let xc = u64(7u) * self.x_col
+                let xa = xc + u64(xbase + l0)
+                acc7 += w0 * self.x[xa + u64(0)]
+                acc7 += w1 * self.x[xa + u64(1)]
+                acc7 += w2 * self.x[xa + u64(2)]
+                acc7 += w3 * self.x[xa + u64(3)]
+                acc7 += w4 * self.x[xa + u64(4)]
+                acc7 += w5 * self.x[xa + u64(5)]
+                acc7 += w6 * self.x[xa + u64(6)]
+                acc7 += w7 * self.x[xa + u64(7)]
+            } }
+            } else {
+                let sub = lane >> 2
+                let blk = rowb + u64(b * 136u + sub * 17u)
+                let d = self.half16(blk)
+                let qa = blk + u64(1u + (lane & 3u) * 4u)
+                let a0 = i32(u32(self.w16[qa]))
+                let a1 = i32(u32(self.w16[qa + u64(1)]))
+                let a2 = i32(u32(self.w16[qa + u64(2)]))
+                let a3 = i32(u32(self.w16[qa + u64(3)]))
+                let w0 = float(extract_bits(a0, 0u, 8u))
+                let w1 = float(extract_bits(a0, 8u, 8u))
+                let w2 = float(extract_bits(a1, 0u, 8u))
+                let w3 = float(extract_bits(a1, 8u, 8u))
+                let w4 = float(extract_bits(a2, 0u, 8u))
+                let w5 = float(extract_bits(a2, 8u, 8u))
+                let w6 = float(extract_bits(a3, 0u, 8u))
+                let w7 = float(extract_bits(a3, 8u, 8u))
+                let at = xbase + sub * 32u + (lane & 3u) * 8u
+            if self.m_max > 0 { if 0u < self.m {
+                let xc = u64(0u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc0 += d * sub
+            } }
+            if self.m_max > 1 { if 1u < self.m {
+                let xc = u64(1u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc1 += d * sub
+            } }
+            if self.m_max > 2 { if 2u < self.m {
+                let xc = u64(2u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc2 += d * sub
+            } }
+            if self.m_max > 3 { if 3u < self.m {
+                let xc = u64(3u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc3 += d * sub
+            } }
+            if self.m_max > 4 { if 4u < self.m {
+                let xc = u64(4u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc4 += d * sub
+            } }
+            if self.m_max > 5 { if 5u < self.m {
+                let xc = u64(5u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc5 += d * sub
+            } }
+            if self.m_max > 6 { if 6u < self.m {
+                let xc = u64(6u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc6 += d * sub
+            } }
+            if self.m_max > 7 { if 7u < self.m {
+                let xc = u64(7u) * self.x_col
+                let xa = xc + u64(at)
+                var sub = 0.0
+                sub += w0 * self.x[xa + u64(0)]
+                sub += w1 * self.x[xa + u64(1)]
+                sub += w2 * self.x[xa + u64(2)]
+                sub += w3 * self.x[xa + u64(3)]
+                sub += w4 * self.x[xa + u64(4)]
+                sub += w5 * self.x[xa + u64(5)]
+                sub += w6 * self.x[xa + u64(6)]
+                sub += w7 * self.x[xa + u64(7)]
+                acc7 += d * sub
+            } }
+            }
+        }
+        if self.m_max > 0 { if 0u < self.m {
+            let total0 = subgroup_add(acc0)
+            if lane == 0u { self.dst[u64(0u) * self.d_col + u64(row)] = total0 }
+        } }
+        if self.m_max > 1 { if 1u < self.m {
+            let total1 = subgroup_add(acc1)
+            if lane == 0u { self.dst[u64(1u) * self.d_col + u64(row)] = total1 }
+        } }
+        if self.m_max > 2 { if 2u < self.m {
+            let total2 = subgroup_add(acc2)
+            if lane == 0u { self.dst[u64(2u) * self.d_col + u64(row)] = total2 }
+        } }
+        if self.m_max > 3 { if 3u < self.m {
+            let total3 = subgroup_add(acc3)
+            if lane == 0u { self.dst[u64(3u) * self.d_col + u64(row)] = total3 }
+        } }
+        if self.m_max > 4 { if 4u < self.m {
+            let total4 = subgroup_add(acc4)
+            if lane == 0u { self.dst[u64(4u) * self.d_col + u64(row)] = total4 }
+        } }
+        if self.m_max > 5 { if 5u < self.m {
+            let total5 = subgroup_add(acc5)
+            if lane == 0u { self.dst[u64(5u) * self.d_col + u64(row)] = total5 }
+        } }
+        if self.m_max > 6 { if 6u < self.m {
+            let total6 = subgroup_add(acc6)
+            if lane == 0u { self.dst[u64(6u) * self.d_col + u64(row)] = total6 }
+        } }
+        if self.m_max > 7 { if 7u < self.m {
+            let total7 = subgroup_add(acc7)
+            if lane == 0u { self.dst[u64(7u) * self.d_col + u64(row)] = total7 }
+        } }
+    }
+    half16: fn(at) {
+        return unpack_half2(u32(self.w16[at])).x
+    }
+}
+
+{
+    // y[block of 32] = q8_1(x): one warp per block (k % 32 == 0), so every
+    // reduction runs on a full warp.
+    quantize_q81: Quantize{
+        workgroup_size: 32
+        x: shader.buffer(f32)
+        y32: shader.buffer_rw(u32)
+        main: fn() {
+            let ib = group_id().x
+            let lane = local_id().x
+            let xi = self.x[ib * 32u + lane]
+            let amax = subgroup_max(abs(xi))
+            let sum = subgroup_add(xi)
+            let d = amax / 127.0
+            var q = 0u
+            if amax != 0.0 {
+                q = u32(i32(self.round_away(xi / d))) & 255u
+            }
+            let word = self.pack4(q)
+            if (lane & 3u) == 0u {
+                self.y32[ib * 9u + 1u + (lane >> 2)] = word
+            }
+            if lane == 0u {
+                self.y32[ib * 9u] = pack_half2(vec2f(d, sum))
+            }
+        }
+    }
+    // q[col, k] (i8) and d[col, k / 32] (f32) of m columns at x + col * col_stride.
+    quantize_q81_batched: Quantize{
+        workgroup_size: 32
+        x: shader.buffer(f32)
+        q32: shader.buffer_rw(u32)
+        d: shader.buffer_rw(f32)
+        nblk: shader.uniform(u32)
+        col_stride: shader.uniform(u64)
+        main: fn() {
+            let blk = group_id().x
+            let col = group_id().y
+            let lane = local_id().x
+            let xi = self.x[u64(col) * self.col_stride + u64(blk * 32u + lane)]
+            let r = self.quantize(xi)
+            let word = self.pack4(r.y)
+            let at = u64(col) * u64(self.nblk) + u64(blk)
+            if (lane & 3u) == 0u {
+                self.q32[at * u64(8) + u64(lane >> 2)] = word
+            }
+            if lane == 0u {
+                self.d[at] = asfloat(r.x)
+            }
+        }
+    }
+
+    mmvq_q81_q4k: Mmvq{format: 0 blk_units: 36 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mmvq_q81_q5k: Mmvq{format: 1 blk_units: 44 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mmvq_q81_q6k: Mmvq{format: 2 blk_units: 105 ypb: 8 qk_shift: 8 vdr: 2 qv: 16 qv_shift: 4}
+    mmvq_q81_q80: Mmvq{format: 3 blk_units: 17 ypb: 1 qk_shift: 5 vdr: 2 qv: 4 qv_shift: 2}
+    mmvq_q81_q3k: Mmvq{format: 4 blk_units: 55 ypb: 8 qk_shift: 8 vdr: 2 qv: 8 qv_shift: 3}
+    mmvq_q81_iq4xs: Mmvq{format: 5 blk_units: 34 ypb: 8 qk_shift: 8 vdr: 4 qv: 8 qv_shift: 3}
+    mmvq_q81_iq4nl: Mmvq{format: 6 blk_units: 9 ypb: 1 qk_shift: 5 vdr: 2 qv: 2 qv_shift: 1}
+
+    mmv_quant_q4k: MmvQuant{format: 0}
+    mmv_quant_q5k: MmvQuant{format: 1}
+    mmv_quant_q6k: MmvQuant{format: 2}
+    mmv_quant_q80: MmvQuant{format: 3}
+}

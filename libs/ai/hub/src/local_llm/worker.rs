@@ -21,6 +21,9 @@ use std::{
 pub(crate) enum WorkerMsg {
     UserTurn(String, Arc<AtomicBool>),
     Reset(u64),
+    /// The hub chat stopped the turn: later events carry this generation.
+    /// The turn itself ends on its stop flag, as before.
+    Stop(u64),
     /// One (text, is_error) per tool the last turn asked for, in call order.
     ToolResults(Vec<(String, bool)>),
 }
@@ -287,6 +290,10 @@ pub(crate) fn worker_main(
                 if rewind.is_some() || session.token_ids() != prefix_tokens.as_slice() {
                     rewind = Some((prefix_tokens.clone(), "the reset"));
                 }
+                continue;
+            }
+            WorkerMsg::Stop(generation_id) => {
+                generation.set(generation_id);
                 continue;
             }
             WorkerMsg::UserTurn(text, stop) => {

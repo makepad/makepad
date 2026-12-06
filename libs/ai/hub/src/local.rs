@@ -596,7 +596,7 @@ mod tests {
         std::env::temp_dir().join(format!(
             "makepad-ai-local-{tag}-{}-{}",
             std::process::id(),
-            crate::jobs::now_ms()
+            crate::protocol::now_ms()
         ))
     }
 

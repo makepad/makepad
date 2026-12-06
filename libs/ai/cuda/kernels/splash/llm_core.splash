@@ -1,0 +1,1913 @@
+// LLM decode-path kernels, CUDA-only (PTX): row dequantization and gathers
+// for the GGUF kinds, row scatters (f32, f16, q8_0), activation casts, the
+// float mat-vecs, batched attention products, vision RoPE, bilinear upscale,
+// 1-D im2col, strided copies, single-query flash attention, the sampler's
+// weighing pass and the gated delta net recurrence over a state cache.
+//
+// The algorithms follow the CUDA kernels they replace (libs/ai/cuda/kernels/
+// llm/kernels.cu) and, where those came from llama.cpp (convert.cu,
+// gated_delta_net.cu; MIT, the ggml authors, see libs/ai/NOTICE), the
+// upstream kernels. Numerics that callers compare bit for bit (casts,
+// copies, dequantization, q8_0 rows, the sampler) use the same IEEE
+// operations in the same order: precise_math kernels round every mul and add
+// on its own, and an explicit fma stands where nvcc contracts one.
+//
+// Masks and table words are decimal: Splash has no hex literals.
+
+let CoreHelpers = {
+    // A float32 from the f16 in the low 16 bits.
+    half_lo: fn(h) {
+        return unpack_half2(h).x
+    }
+    // The f16 (round to nearest even) of x in the low 16 bits.
+    f16_bits: fn(x) {
+        return pack_half2(vec2f(x, 0.0)) & 65535u
+    }
+    // The bf16 (round to nearest even) of x in the low 16 bits.
+    bf16_bits: fn(x) {
+        return pack_bf16x2(vec2f(x, 0.0)) & 65535u
+    }
+    // CUDA roundf: halfway cases away from zero.
+    round_away: fn(x) {
+        let a = abs(x)
+        let t = trunc(a)
+        var r = t
+        if a - t >= 0.5 {
+            r = t + 1.0
+        }
+        if x < 0.0 {
+            return -r
+        }
+        return r
+    }
+}
+
+// ---- dequantization and quantized gathers ------------------------------------
+//
+// One workgroup per 256-value unit of a row; each thread decodes the two
+// consecutive values 2t, 2t + 1. Units: q4_K 144 B, q5_K 176 B and iq4_xs
+// 136 B read as u32 words; q6_K 210 B, q8_0 272 B (eight 34-byte blocks),
+// q3_K 110 B, iq4_nl 144 B (eight 18-byte blocks) and iq3_s 110 B as u16
+// halfwords. dequant_rows_bf16 writes dense bf16 rows (pairs as one word);
+// get_rows_quant gathers rows[r] into byte-strided f32 rows.
+let DequantRows = CoreHelpers{
+    workgroup_size: 128
+    precise_math: true
+    // The GGUF kind: 0 q4_K, 1 q5_K, 2 q6_K, 3 q8_0, 4 q3_K, 5 iq4_xs,
+    // 6 iq4_nl, 7 iq3_s; `unit` its 256-value unit in buffer units.
+    format: 0
+    unit: 36
+    // 1: dense bf16 rows; 0: gathered f32 rows.
+    to_bf16: 1
+    w32: shader.buffer(u32)
+    w16: shader.buffer(u16)
+    grid: shader.buffer(u32)
+    rows: shader.buffer(i32)
+    out32: shader.buffer_rw(u32)
+    outf: shader.buffer_rw(f32)
+    ne0: shader.uniform(u32)
+    // Source row stride in buffer units; destination row stride in u32
+    // words (bf16 pairs) or floats.
+    src_row: shader.uniform(u64)
+    dst_row: shader.uniform(u64)
+    b32: fn(base, b) {
+        return (self.w32[base + u64(b >> 2)] >> ((b & 3u) * 8u)) & 255u
+    }
+    b16: fn(base, b) {
+        return (u32(self.w16[base + u64(b >> 1)]) >> ((b & 1u) * 8u)) & 255u
+    }
+    // Bytes b, b + 1 (b even) as the low 16 bits.
+    pair32: fn(base, b) {
+        return (self.w32[base + u64(b >> 2)] >> ((b & 2u) * 8u)) & 65535u
+    }
+    pair16: fn(base, b) {
+        return u32(self.w16[base + u64(b >> 1)])
+    }
+    // kvalues_iq4nl[i] as a float.
+    kv: fn(i) {
+        var w = byte_perm(3215825025u, 4142587343u, i & 7u)
+        if i >= 8u {
+            w = byte_perm(639175937u, 1901675829u, i & 7u)
+        }
+        return float(extract_bits(i32(w), 0u, 8u))
+    }
+    // q4_K / q5_K sub-block si's 6-bit (scale, min) (ggml's get_scale_min_k4).
+    scale_min: fn(base, si) {
+        if si < 4u {
+            return vec2u(self.b32(base, 4u + si) & 63u, self.b32(base, 8u + si) & 63u)
+        }
+        let e = self.b32(base, 8u + si)
+        let a = self.b32(base, si)
+        let b = self.b32(base, 4u + si)
+        return vec2u((e & 15u) | ((a >> 6) << 4), (e >> 4) | ((b >> 6) << 4))
+    }
+    q4k: fn(base, l) {
+        let j64 = l >> 6
+        let rem = l & 63u
+        let s = self.scale_min(base, 2u * j64 + (rem >> 5))
+        let dm = unpack_half2(self.w32[base])
+        let qq = self.pair32(base, 16u + 32u * j64 + (rem & 31u))
+        let sh = (rem >> 5) * 4u
+        let n0 = (qq >> sh) & 15u
+        let n1 = (qq >> (8u + sh)) & 15u
+        let ds = dm.x * float(s.x)
+        let mn = dm.y * float(s.y)
+        return vec2f(fma(ds, float(n0), -mn), fma(ds, float(n1), -mn))
+    }
+    q5k: fn(base, l) {
+        let j64 = l >> 6
+        let rem = l & 63u
+        let si = 2u * j64 + (rem >> 5)
+        let s = self.scale_min(base, si)
+        let dm = unpack_half2(self.w32[base])
+        let lo = rem & 31u
+        let qq = self.pair32(base, 48u + 32u * j64 + lo)
+        let hh = self.pair32(base, 16u + lo)
+        let sh = (rem >> 5) * 4u
+        let n0 = ((qq >> sh) & 15u) + ((hh >> si) & 1u) * 16u
+        let n1 = ((qq >> (8u + sh)) & 15u) + ((hh >> (8u + si)) & 1u) * 16u
+        let ds = dm.x * float(s.x)
+        let mn = dm.y * float(s.y)
+        return vec2f(fma(ds, float(n0), -mn), fma(ds, float(n1), -mn))
+    }
+    q6k: fn(base, l) {
+        let hn = l >> 7
+        let r = l & 127u
+        let g = r >> 5
+        let lo = r & 31u
+        let ql = self.pair16(base, hn * 64u + lo + (g & 1u) * 32u)
+        let qh = self.pair16(base, 128u + hn * 32u + lo)
+        let shl = (g >> 1) * 4u
+        let shh = g * 2u
+        let q0 = i32(((ql >> shl) & 15u) | (((qh >> shh) & 3u) << 4)) - 32
+        let q1 = i32(((ql >> (8u + shl)) & 15u) | (((qh >> (8u + shh)) & 3u) << 4)) - 32
+        let sc = extract_bits(i32(self.b16(base, 192u + hn * 8u + (lo >> 4) + 2u * g)), 0u, 8u)
+        let dsc = self.half_lo(u32(self.w16[base + u64(104)])) * float(sc)
+        return vec2f(dsc * float(q0), dsc * float(q1))
+    }
+    q80: fn(base, l) {
+        let bb = base + u64((l >> 5) * 17u)
+        let d = self.half_lo(u32(self.w16[bb]))
+        let qq = i32(u32(self.w16[bb + u64(1u + ((l & 31u) >> 1))]))
+        return vec2f(d * float(extract_bits(qq, 0u, 8u)), d * float(extract_bits(qq, 8u, 8u)))
+    }
+    q3k: fn(base, l) {
+        let hn = l >> 7
+        let j = (l >> 5) & 3u
+        let ll = l & 31u
+        let si = 8u * hn + 2u * j + (ll >> 4)
+        let lo = (self.b16(base, 96u + (si & 7u)) >> ((si >> 3) * 4u)) & 15u
+        let hi = (self.b16(base, 104u + (si & 3u)) >> ((si >> 2) * 2u)) & 3u
+        let dl = self.half_lo(u32(self.w16[base + u64(54)])) * float(i32(lo | (hi << 4)) - 32)
+        let qq = self.pair16(base, 32u + 32u * hn + ll)
+        let hm = self.pair16(base, ll)
+        let bit = 4u * hn + j
+        let s = 2u * j
+        let v0 = i32((qq >> s) & 3u) - i32(4u - 4u * ((hm >> bit) & 1u))
+        let v1 = i32((qq >> (8u + s)) & 3u) - i32(4u - 4u * ((hm >> (8u + bit)) & 1u))
+        return vec2f(dl * float(v0), dl * float(v1))
+    }
+    iq4xs: fn(base, l) {
+        let ib = l >> 5
+        let w = l & 31u
+        let w0 = self.w32[base]
+        let sl = self.b32(base, 4u + (ib >> 1))
+        let ls = ((sl >> (4u * (ib & 1u))) & 15u) | ((((w0 >> 16) >> (2u * ib)) & 3u) << 4)
+        let d = self.half_lo(w0) * float(i32(ls) - 32)
+        let qq = self.pair32(base, 8u + 16u * ib + (w & 15u))
+        let s = (w >> 4) * 4u
+        return vec2f(d * self.kv((qq >> s) & 15u), d * self.kv((qq >> (8u + s)) & 15u))
+    }
+    iq4nl: fn(base, l) {
+        let w = l & 31u
+        let bb = base + u64((l >> 5) * 9u)
+        let d = self.half_lo(u32(self.w16[bb]))
+        let qq = u32(self.w16[bb + u64(1u + ((w & 15u) >> 1))])
+        let s = (w >> 4) * 4u
+        return vec2f(d * self.kv((qq >> s) & 15u), d * self.kv((qq >> (8u + s)) & 15u))
+    }
+    iq3s: fn(base, l) {
+        let ib = l >> 5
+        let w = l & 31u
+        let il = w >> 3
+        let jj = w & 7u
+        let sc = self.b16(base, 106u + (ib >> 1))
+        let d = self.half_lo(u32(self.w16[base])) * float(1u + 2u * ((sc >> (4u * (ib & 1u))) & 15u))
+        let qh = self.b16(base, 66u + ib)
+        var gi = self.b16(base, 2u + 8u * ib + 2u * il) | ((qh << (8u - 2u * il)) & 256u)
+        if jj >= 4u {
+            gi = self.b16(base, 3u + 8u * ib + 2u * il) | ((qh << (7u - 2u * il)) & 256u)
+        }
+        let g = self.grid[gi]
+        let gb = (jj & 3u) * 8u
+        let signs = self.b16(base, 74u + 4u * ib + il)
+        var s0 = 1.0
+        var s1 = 1.0
+        if ((signs >> jj) & 1u) != 0u {
+            s0 = -1.0
+        }
+        if ((signs >> (jj + 1u)) & 1u) != 0u {
+            s1 = -1.0
+        }
+        return vec2f(d * float((g >> gb) & 255u) * s0, d * float((g >> (gb + 8u)) & 255u) * s1)
+    }
+    decode2: fn(base, l) {
+        if self.format == 0 { return self.q4k(base, l) }
+        if self.format == 1 { return self.q5k(base, l) }
+        if self.format == 2 { return self.q6k(base, l) }
+        if self.format == 3 { return self.q80(base, l) }
+        if self.format == 4 { return self.q3k(base, l) }
+        if self.format == 5 { return self.iq4xs(base, l) }
+        if self.format == 6 { return self.iq4nl(base, l) }
+        return self.iq3s(base, l)
+    }
+    main: fn() {
+        let l = 2u * local_id().x
+        let sb = group_id().x
+        let r = group_id().y
+        let at = sb * 256u + l
+        if at >= self.ne0 {
+            return
+        }
+        var src = r
+        if self.to_bf16 == 0 {
+            src = u32(self.rows[r])
+        }
+        let base = u64(src) * self.src_row + u64(sb) * u64(self.unit)
+        let v = self.decode2(base, l)
+        if self.to_bf16 == 1 {
+            self.out32[u64(r) * self.dst_row + u64(at >> 1)] = pack_bf16x2(v)
+        } else {
+            let o = u64(r) * self.dst_row + u64(at)
+            self.outf[o] = v.x
+            self.outf[o + u64(1)] = v.y
+        }
+    }
+}
+
+// q6_K -> bf16 rows on their own: 64 threads per 256-value unit, four values
+// each. A thread's two pairs (values l, l + 1 and l + 64, l + 65 of its half)
+// share the ql and qh halfwords, the scale shift and d: five halfword loads up
+// front, two bf16-pair stores.
+let DequantBf16Q6k = CoreHelpers{
+    workgroup_size: 64
+    precise_math: true
+    w16: shader.buffer(u16)
+    out32: shader.buffer_rw(u32)
+    src_row: shader.uniform(u64)
+    dst_row: shader.uniform(u64)
+    main: fn() {
+        let t = local_id().x
+        let sb = group_id().x
+        let row = group_id().y
+        let hn = t >> 5
+        let r = t & 31u
+        let g0 = r >> 4
+        let lo_pair = r & 15u
+        let base = u64(row) * self.src_row + u64(sb) * u64(105)
+        let ql = u32(self.w16[base + u64(t)])
+        let qh = u32(self.w16[base + u64(64u + hn * 16u + lo_pair)])
+        let sc0_w = u32(self.w16[base + u64(96u + hn * 4u + g0)])
+        let sc1_w = u32(self.w16[base + u64(98u + hn * 4u + g0)])
+        let d_raw = u32(self.w16[base + u64(104)])
+        let sh_sc = (lo_pair >> 3) * 8u
+        let shh0 = g0 * 2u
+        let shh1 = shh0 + 4u
+        let d = self.half_lo(d_raw)
+        let sc0 = extract_bits(i32(sc0_w), sh_sc, 8u)
+        let sc1 = extract_bits(i32(sc1_w), sh_sc, 8u)
+        let dsc0 = d * float(sc0)
+        let dsc1 = d * float(sc1)
+        let q0 = i32((ql & 15u) | (((qh >> shh0) & 3u) << 4)) - 32
+        let q1 = i32(((ql >> 8) & 15u) | (((qh >> (8u + shh0)) & 3u) << 4)) - 32
+        let q2 = i32(((ql >> 4) & 15u) | (((qh >> shh1) & 3u) << 4)) - 32
+        let q3 = i32(((ql >> 12) & 15u) | (((qh >> (8u + shh1)) & 3u) << 4)) - 32
+        let o = u64(row) * self.dst_row + u64(sb * 128u + hn * 64u + r)
+        self.out32[o] = pack_bf16x2(vec2f(dsc0 * float(q0), dsc0 * float(q1)))
+        self.out32[o + u64(32)] = pack_bf16x2(vec2f(dsc1 * float(q2), dsc1 * float(q3)))
+    }
+}
+
+// ---- row gathers and scatters --------------------------------------------------
+
+// op 0: get_rows_f32; op 1: get_rows_16 (mode 0 f16, 1 bf16) into f32 rows;
+// op 2: set_rows from f32 rows (mode 0 f32, 1 f16). Strides in elements.
+let Rows = CoreHelpers{
+    workgroup_size: 256
+    precise_math: true
+    op: 0
+    mode: 0
+    src32: shader.buffer(u32)
+    src16: shader.buffer(u16)
+    rows: shader.buffer(i32)
+    dst32: shader.buffer_rw(u32)
+    dst16: shader.buffer_rw(u16)
+    ne0: shader.uniform(u32)
+    src_row: shader.uniform(u64)
+    dst_row: shader.uniform(u64)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        let r = group_id().y
+        if i >= self.ne0 {
+            return
+        }
+        if self.op == 0 {
+            let s = u64(u32(self.rows[r])) * self.src_row + u64(i)
+            self.dst32[u64(r) * self.dst_row + u64(i)] = self.src32[s]
+        }
+        if self.op == 1 {
+            let h = u32(self.src16[u64(u32(self.rows[r])) * self.src_row + u64(i)])
+            var x = self.half_lo(h)
+            if self.mode == 1 {
+                x = asfloat(h << 16)
+            }
+            self.dst32[u64(r) * self.dst_row + u64(i)] = asuint(x)
+        }
+        if self.op == 2 {
+            let v = self.src32[u64(r) * self.src_row + u64(i)]
+            let o = u64(u32(self.rows[r])) * self.dst_row + u64(i)
+            if self.mode == 0 {
+                self.dst32[o] = v
+            } else {
+                self.dst16[o] = u16(self.f16_bits(asfloat(v)))
+            }
+        }
+    }
+}
+
+// set_rows into q8_0 rows: one warp per 32-value block (ggml's
+// quantize_row_q8_0: d = amax / 127, q = roundf(x / d)), eight per workgroup.
+let SetRowsQ8 = CoreHelpers{
+    workgroup_size: 256
+    precise_math: true
+    src: shader.buffer(f32)
+    rows: shader.buffer(i32)
+    dst16: shader.buffer_rw(u16)
+    ne0: shader.uniform(u32)
+    // Source row stride in floats, destination row stride in halfwords.
+    src_row: shader.uniform(u64)
+    dst_row: shader.uniform(u64)
+    main: fn() {
+        let lane = local_id().x & 31u
+        let b = group_id().x * 8u + (local_id().x >> 5)
+        let r = group_id().y
+        if b >= (self.ne0 >> 5) {
+            return
+        }
+        let x = self.src[u64(r) * self.src_row + u64(b * 32u + lane)]
+        let amax = subgroup_max(abs(x))
+        let d = amax / 127.0
+        var id = 0.0
+        if d > 0.0 {
+            id = 1.0 / d
+        }
+        let q = u32(i32(self.round_away(x * id))) & 255u
+        let pair = q | (subgroup_shuffle_xor(q, 1u) << 8)
+        let o = u64(u32(self.rows[r])) * self.dst_row + u64(b * 17u)
+        if lane == 0u {
+            self.dst16[o] = u16(self.f16_bits(d))
+        }
+        if (lane & 1u) == 0u {
+            self.dst16[o + u64(1u + (lane >> 1))] = u16(pair)
+        }
+    }
+}
+
+// A q8_0 view [ne0, ne1, ne2] (strides in halfwords) into contiguous f16:
+// one warp per block; workgroup x walks (row, block) pairs.
+let DequantQ80F16 = CoreHelpers{
+    workgroup_size: 32
+    precise_math: true
+    src16: shader.buffer(u16)
+    dst16: shader.buffer_rw(u16)
+    ne0: shader.uniform(u32)
+    ne1: shader.uniform(u32)
+    nblk: shader.uniform(u32)
+    nb1: shader.uniform(u64)
+    nb2: shader.uniform(u64)
+    main: fn() {
+        let lane = local_id().x
+        let bx = group_id().x
+        let i1 = bx / self.nblk
+        let ib = bx - i1 * self.nblk
+        let i2 = group_id().y
+        let i0 = ib * 32u + lane
+        if i0 >= self.ne0 {
+            return
+        }
+        let blk = u64(i2) * self.nb2 + u64(i1) * self.nb1 + u64(ib * 17u)
+        let d = self.half_lo(u32(self.src16[blk]))
+        let q = extract_bits(i32(u32(self.src16[blk + u64(1u + (lane >> 1))])), (lane & 1u) * 8u, 8u)
+        let o = (u64(i2) * u64(self.ne1) + u64(i1)) * u64(self.ne0) + u64(i0)
+        self.dst16[o] = u16(self.f16_bits(d * float(q)))
+    }
+}
+
+// ---- casts -----------------------------------------------------------------------
+
+// A strided f32 [k, m] into contiguous bf16 (split 0) or into the f16 pair
+// hi = f16(clamp(v)), lo = f16(clamp(v - hi)) (split 1). Strides in floats;
+// the y grid strides over columns past 65535.
+let CastF32 = CoreHelpers{
+    workgroup_size: 256
+    precise_math: true
+    split: 0
+    src: shader.buffer(f32)
+    dst16: shader.buffer_rw(u16)
+    lo16: shader.buffer_rw(u16)
+    k: shader.uniform(u32)
+    m: shader.uniform(u32)
+    s0: shader.uniform(u64)
+    s1: shader.uniform(u64)
+    main: fn() {
+        let kk = group_id().x * 256u + local_id().x
+        if kk >= self.k {
+            return
+        }
+        let gy = group_count().y
+        var mm = group_id().y
+        while mm < self.m {
+            let v = self.src[u64(mm) * self.s1 + u64(kk) * self.s0]
+            let o = u64(mm) * u64(self.k) + u64(kk)
+            if self.split == 0 {
+                self.dst16[o] = u16(self.bf16_bits(v))
+            } else {
+                let hb = self.f16_bits(min(max(v, -65504.0), 65504.0))
+                let r = min(max(v - self.half_lo(hb), -65504.0), 65504.0)
+                self.dst16[o] = u16(hb)
+                self.lo16[o] = u16(self.f16_bits(r))
+            }
+            mm += gy
+        }
+    }
+}
+
+// Numeric contiguous copies between f32 (0), f16 (1) and bf16 (2), RN.
+let CastContiguous = CoreHelpers{
+    workgroup_size: 256
+    precise_math: true
+    src_type: 0
+    dst_type: 0
+    s32: shader.buffer(u32)
+    s16: shader.buffer(u16)
+    d32: shader.buffer_rw(u32)
+    d16: shader.buffer_rw(u16)
+    n: shader.uniform(u64)
+    main: fn() {
+        let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if i >= self.n {
+            return
+        }
+        var x = 0.0
+        if self.src_type == 0 {
+            x = asfloat(self.s32[i])
+        }
+        if self.src_type == 1 {
+            x = self.half_lo(u32(self.s16[i]))
+        }
+        if self.src_type == 2 {
+            x = asfloat(u32(self.s16[i]) << 16)
+        }
+        if self.dst_type == 0 {
+            self.d32[i] = asuint(x)
+        }
+        if self.dst_type == 1 {
+            self.d16[i] = u16(self.f16_bits(x))
+        }
+        if self.dst_type == 2 {
+            self.d16[i] = u16(self.bf16_bits(x))
+        }
+    }
+}
+
+// ---- float mat-vecs -----------------------------------------------------------------
+
+// llama.cpp mmvf (F32, one column): one workgroup per row, float2 loads, the
+// workgroup size (32..256) picked by the host to minimize iterations.
+let MmvF32M1 = {
+    workgroup_size: 256
+    x2: shader.buffer(vec2f)
+    y2: shader.buffer(vec2f)
+    dst: shader.buffer_rw(f32)
+    buf: shader.workgroup(f32, 32)
+    ncols2: shader.uniform(u32)
+    row2: shader.uniform(u64)
+    main: fn() {
+        let row = group_id().x
+        let tid = local_id().x
+        let xb = u64(row) * self.row2
+        var sumf = 0.0
+        var c = tid
+        while c < self.ncols2 {
+            let a = self.x2[xb + u64(c)]
+            let b = self.y2[c]
+            sumf = fma(a.x, b.x, sumf)
+            sumf = fma(a.y, b.y, sumf)
+            c += u32(self.workgroup_size)
+        }
+        sumf = subgroup_add(sumf)
+        if self.workgroup_size > 32 {
+            if (tid & 31u) == 0u {
+                self.buf[tid >> 5] = sumf
+            }
+            workgroup_barrier()
+            if tid < 32u {
+                var v = 0.0
+                if tid < (u32(self.workgroup_size) >> 5) {
+                    v = self.buf[tid]
+                }
+                sumf = subgroup_add(v)
+            }
+        }
+        if tid == 0u {
+            self.dst[row] = sumf
+        }
+    }
+}
+
+// One column of 16-byte aligned rows: float4 loads, two independent sums per
+// thread, the workgroup size (32..512) picked by the host.
+let MmvF32M1V4 = {
+    workgroup_size: 256
+    x4: shader.buffer(vec4f)
+    y4: shader.buffer(vec4f)
+    dst: shader.buffer_rw(f32)
+    buf: shader.workgroup(f32, 16)
+    ncols4: shader.uniform(u32)
+    row4: shader.uniform(u64)
+    main: fn() {
+        let row = group_id().x
+        let tid = local_id().x
+        let wg = u32(self.workgroup_size)
+        let xb = u64(row) * self.row4
+        var sum0 = 0.0
+        var sum1 = 0.0
+        var c = tid
+        while c + wg < self.ncols4 {
+            let a0 = self.x4[xb + u64(c)]
+            let b0 = self.y4[c]
+            let a1 = self.x4[xb + u64(c + wg)]
+            let b1 = self.y4[c + wg]
+            sum0 = fma(a0.x, b0.x, sum0)
+            sum1 = fma(a1.x, b1.x, sum1)
+            sum0 = fma(a0.y, b0.y, sum0)
+            sum1 = fma(a1.y, b1.y, sum1)
+            sum0 = fma(a0.z, b0.z, sum0)
+            sum1 = fma(a1.z, b1.z, sum1)
+            sum0 = fma(a0.w, b0.w, sum0)
+            sum1 = fma(a1.w, b1.w, sum1)
+            c += wg * 2u
+        }
+        if c < self.ncols4 {
+            let a0 = self.x4[xb + u64(c)]
+            let b0 = self.y4[c]
+            sum0 = fma(a0.x, b0.x, sum0)
+            sum0 = fma(a0.y, b0.y, sum0)
+            sum0 = fma(a0.z, b0.z, sum0)
+            sum0 = fma(a0.w, b0.w, sum0)
+        }
+        var sumf = subgroup_add(sum0 + sum1)
+        if self.workgroup_size > 32 {
+            if (tid & 31u) == 0u {
+                self.buf[tid >> 5] = sumf
+            }
+            workgroup_barrier()
+            if tid < 32u {
+                var v = 0.0
+                if tid < (wg >> 5) {
+                    v = self.buf[tid]
+                }
+                sumf = subgroup_add(v)
+            }
+        }
+        if tid == 0u {
+            self.dst[row] = sumf
+        }
+    }
+}
+
+// Several columns (or an unaligned row): one warp per row, four rows per
+// workgroup, the columns in turn.
+let MmvF32Multi = {
+    workgroup_size: 32
+    workgroup_size_y: 4
+    w: shader.buffer(f32)
+    x: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    m: shader.uniform(u32)
+    row: shader.uniform(u64)
+    x_col: shader.uniform(u64)
+    d_col: shader.uniform(u64)
+    main: fn() {
+        let row = group_id().x * 4u + local_id().y
+        if row >= self.n {
+            return
+        }
+        let lane = local_id().x
+        let wb = u64(row) * self.row
+        var col = 0u
+        while col < self.m {
+            let xb = u64(col) * self.x_col
+            var acc = 0.0
+            var l = lane
+            while l < self.k {
+                acc = fma(self.w[wb + u64(l)], self.x[xb + u64(l)], acc)
+                l += 32u
+            }
+            acc = subgroup_add(acc)
+            if lane == 0u {
+                self.dst[u64(col) * self.d_col + u64(row)] = acc
+            }
+            col += 1u
+        }
+    }
+}
+
+// dst[n, m, b2, b3] = sum_k A[k, n, b2 / g2, b3 / g3] * B[k, m, b2, b3], f16
+// or f32 A (ggml's consecutive-group broadcast). Strides in elements.
+let MulMatBatched = CoreHelpers{
+    workgroup_size: 32
+    workgroup_size_y: 4
+    a_f16: 0
+    a32: shader.buffer(f32)
+    a16: shader.buffer(u16)
+    b: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    k: shader.uniform(u32)
+    n: shader.uniform(u32)
+    ne2: shader.uniform(u32)
+    g2: shader.uniform(u32)
+    g3: shader.uniform(u32)
+    a0: shader.uniform(u64)
+    a1: shader.uniform(u64)
+    a2: shader.uniform(u64)
+    a3: shader.uniform(u64)
+    b0: shader.uniform(u64)
+    b1: shader.uniform(u64)
+    b2: shader.uniform(u64)
+    b3: shader.uniform(u64)
+    d0: shader.uniform(u64)
+    d1: shader.uniform(u64)
+    d2: shader.uniform(u64)
+    d3: shader.uniform(u64)
+    main: fn() {
+        let nn = group_id().x * 4u + local_id().y
+        if nn >= self.n {
+            return
+        }
+        let m = group_id().y
+        let batch = group_id().z
+        let i3 = batch / self.ne2
+        let i2 = batch - i3 * self.ne2
+        let ab = u64(i2 / self.g2) * self.a2 + u64(i3 / self.g3) * self.a3 + u64(nn) * self.a1
+        let bb = u64(i2) * self.b2 + u64(i3) * self.b3 + u64(m) * self.b1
+        let lane = local_id().x
+        var acc = 0.0
+        var kk = lane
+        while kk < self.k {
+            var av = 0.0
+            if self.a_f16 == 1 {
+                av = self.half_lo(u32(self.a16[ab + u64(kk) * self.a0]))
+            } else {
+                av = self.a32[ab + u64(kk) * self.a0]
+            }
+            acc = fma(av, self.b[bb + u64(kk) * self.b0], acc)
+            kk += 32u
+        }
+        acc = subgroup_add(acc)
+        if lane == 0u {
+            self.dst[u64(i3) * self.d3 + u64(i2) * self.d2 + u64(m) * self.d1 + u64(nn) * self.d0] = acc
+        }
+    }
+}
+
+// ---- vision RoPE, upscale, im2col, strided copy ----------------------------------------
+
+// ggml's vision RoPE (kernel_rope_vision): the rotated pair sits n_dims apart.
+// The host folds -2 log2(freq_base) / n_dims into theta_k and the YaRN
+// magnitude into mscale; sin/cos run on the angle reduced by 2 pi.
+let RopeVision = {
+    workgroup_size: 64
+    src: shader.buffer(f32)
+    pos: shader.buffer(i32)
+    dst: shader.buffer_rw(f32)
+    ne0: shader.uniform(u32)
+    ne2: shader.uniform(u32)
+    n_dims: shader.uniform(u32)
+    sect_0: shader.uniform(u32)
+    sect_1: shader.uniform(u32)
+    theta_k: shader.uniform(f32)
+    freq_scale: shader.uniform(f32)
+    ext_factor: shader.uniform(f32)
+    mscale: shader.uniform(f32)
+    corr_dim0: shader.uniform(f32)
+    corr_dim1: shader.uniform(f32)
+    s0: shader.uniform(u64)
+    s1: shader.uniform(u64)
+    s2: shader.uniform(u64)
+    s3: shader.uniform(u64)
+    d0: shader.uniform(u64)
+    d1: shader.uniform(u64)
+    d2: shader.uniform(u64)
+    d3: shader.uniform(u64)
+    sincos: fn(x) {
+        let n = round(x * 0.15915494)
+        var r = fma(-n, 6.2831855, x)
+        r = fma(-n, -0.00000017484555, r)
+        return vec2f(sin(r), cos(r))
+    }
+    main: fn() {
+        let i1 = group_id().x
+        let i2 = group_id().y
+        let i3 = group_id().z
+        let sb = u64(i3) * self.s3 + u64(i2) * self.s2 + u64(i1) * self.s1
+        let db = u64(i3) * self.d3 + u64(i2) * self.d2 + u64(i1) * self.d1
+        var i0 = 2u * local_id().x
+        while i0 < self.ne0 {
+            if i0 < 2u * self.n_dims {
+                let ic = i0 >> 1
+                let sector = ic % (self.sect_0 + self.sect_1)
+                var p = float(sector)
+                var tb = 0.0
+                if sector < self.sect_1 {
+                    tb = float(self.pos[i2])
+                } else {
+                    p = float(i32(sector) - i32(self.sect_0))
+                    tb = float(self.pos[i2 + self.ne2])
+                }
+                let theta_extrap = tb * exp2(self.theta_k * p)
+                var theta = self.freq_scale * theta_extrap
+                if self.ext_factor != 0.0 {
+                    let y = (float(ic) - self.corr_dim0) / max(0.001, self.corr_dim1 - self.corr_dim0)
+                    let ramp = (1.0 - min(1.0, max(0.0, y))) * self.ext_factor
+                    theta = theta * (1.0 - ramp) + theta_extrap * ramp
+                }
+                let cs = self.sincos(theta)
+                let ct = cs.y * self.mscale
+                let st = cs.x * self.mscale
+                let sp = sb + u64(ic) * self.s0
+                let dp = db + u64(ic) * self.d0
+                let x0 = self.src[sp]
+                let x1 = self.src[sp + u64(self.n_dims)]
+                self.dst[dp] = x0 * ct - x1 * st
+                self.dst[dp + u64(self.n_dims)] = x0 * st + x1 * ct
+            } else {
+                let sp = sb + u64(i0) * self.s0
+                let dp = db + u64(i0) * self.d0
+                self.dst[dp] = self.src[sp]
+                self.dst[dp + u64(1)] = self.src[sp + u64(1)]
+            }
+            i0 += 128u
+        }
+    }
+}
+
+// ggml's bilinear upscale (kernel_upscale_bilinear_f32), aa the antialiasing
+// triangle filter. Strides in floats.
+let UpscaleBilinear = {
+    workgroup_size: 64
+    aa: 0
+    src: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    ne00: shader.uniform(i32)
+    ne01: shader.uniform(i32)
+    ne0: shader.uniform(u32)
+    sf2: shader.uniform(f32)
+    sf3: shader.uniform(f32)
+    sfx: shader.uniform(f32)
+    sfy: shader.uniform(f32)
+    poffs: shader.uniform(f32)
+    s00: shader.uniform(u64)
+    s01: shader.uniform(u64)
+    s02: shader.uniform(u64)
+    s03: shader.uniform(u64)
+    d1: shader.uniform(u64)
+    d2: shader.uniform(u64)
+    d3: shader.uniform(u64)
+    main: fn() {
+        let i1 = group_id().x
+        let i2 = group_id().y
+        let i3 = group_id().z
+        let i03 = i32(float(i3) / self.sf3)
+        let i02 = i32(float(i2) / self.sf2)
+        let f01 = (float(i1) + self.poffs) / self.sfy - self.poffs
+        let i01 = max(0, min(self.ne01 - 1, i32(floor(f01))))
+        let i01p = max(0, min(self.ne01 - 1, i01 + 1))
+        let fd1 = max(0.0, min(1.0, f01 - float(i01)))
+        let s0 = u64(u32(i03)) * self.s03 + u64(u32(i02)) * self.s02
+        let dp = u64(i3) * self.d3 + u64(i2) * self.d2 + u64(i1) * self.d1
+        var i0 = local_id().x
+        if self.aa == 1 {
+            let support0 = max(1.0, 1.0 / self.sfx)
+            let invscale0 = 1.0 / support0
+            let support1 = max(1.0, 1.0 / self.sfy)
+            let invscale1 = 1.0 / support1
+            while i0 < self.ne0 {
+                let f00 = (float(i0) + self.poffs) / self.sfx - self.poffs
+                let x_min = max(0, i32(floor(f00 - support0 + self.poffs)))
+                let x_max = min(self.ne00, i32(ceil(f00 + support0 + self.poffs)))
+                let y_min = max(0, i32(floor(f01 - support1 + self.poffs)))
+                let y_max = min(self.ne01, i32(ceil(f01 + support1 + self.poffs)))
+                var sum = 0.0
+                var wsum = 0.0
+                var sy = y_min
+                while sy < y_max {
+                    let wy = max(0.0, 1.0 - abs(float(sy) - f01) * invscale1)
+                    var sx = x_min
+                    while sx < x_max {
+                        let wx = max(0.0, 1.0 - abs(float(sx) - f00) * invscale0)
+                        let w = wx * wy
+                        sum += self.src[s0 + u64(u32(sy)) * self.s01 + u64(u32(sx)) * self.s00] * w
+                        wsum += w
+                        sx += 1
+                    }
+                    sy += 1
+                }
+                var o = 0.0
+                if wsum > 0.0 {
+                    o = sum / wsum
+                }
+                self.dst[dp + u64(i0)] = o
+                i0 += 64u
+            }
+        } else {
+            let r0 = s0 + u64(u32(i01)) * self.s01
+            let r1 = s0 + u64(u32(i01p)) * self.s01
+            while i0 < self.ne0 {
+                let f00 = (float(i0) + self.poffs) / self.sfx - self.poffs
+                let i00 = max(0, min(self.ne00 - 1, i32(floor(f00))))
+                let i00p = max(0, min(self.ne00 - 1, i00 + 1))
+                let fd0 = max(0.0, min(1.0, f00 - float(i00)))
+                let x0 = u64(u32(i00)) * self.s00
+                let x1 = u64(u32(i00p)) * self.s00
+                let v00 = self.src[r0 + x0]
+                let v10 = self.src[r0 + x1]
+                let v01 = self.src[r1 + x0]
+                let v11 = self.src[r1 + x1]
+                self.dst[dp + u64(i0)] = v00 * (1.0 - fd0) * (1.0 - fd1) + v10 * fd0 * (1.0 - fd1)
+                    + v01 * (1.0 - fd0) * fd1 + v11 * fd0 * fd1
+                i0 += 64u
+            }
+        }
+    }
+}
+
+// dst[n][ow][ic * kw + kw'] = src[n][ic][ow * s0 + kw' * d0 - p0], zero
+// outside. Workgroup x walks (output position, 256-column chunk) pairs.
+let Im2col1d = {
+    workgroup_size: 256
+    src: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    iw: shader.uniform(u32)
+    ic: shader.uniform(u32)
+    kw: shader.uniform(u32)
+    ow: shader.uniform(u32)
+    s0: shader.uniform(u32)
+    p0: shader.uniform(u32)
+    d0: shader.uniform(u32)
+    cols: shader.uniform(u32)
+    cb: shader.uniform(u32)
+    main: fn() {
+        let bx = group_id().x
+        let o = bx / self.cb
+        let col = (bx - o * self.cb) * 256u + local_id().x
+        let nn = group_id().y
+        if col >= self.cols {
+            return
+        }
+        let c = col / self.kw
+        let kk = col - c * self.kw
+        let x = i32(o * self.s0 + kk * self.d0) - i32(self.p0)
+        var v = 0.0
+        if x >= 0 && x < i32(self.iw) {
+            v = self.src[(u64(nn) * u64(self.ic) + u64(c)) * u64(self.iw) + u64(u32(x))]
+        }
+        self.dst[(u64(nn) * u64(self.ow) + u64(o)) * u64(self.cols) + u64(col)] = v
+    }
+}
+
+// A bit-preserving copy of 2- or 4-byte elements between views of the same
+// element count with independent extents. Strides in elements. Narrow
+// (wide 0, fewer than 2^31 elements) splits the flat index with ggml's
+// fastdiv magic numbers (m, l) the host computes per extent.
+let CopyStrided = {
+    workgroup_size: 256
+    elem: 4
+    wide: 0
+    s32: shader.buffer(u32)
+    s16: shader.buffer(u16)
+    d32: shader.buffer_rw(u32)
+    d16: shader.buffer_rw(u16)
+    total: shader.uniform(u64)
+    sn0: shader.uniform(u32)
+    sn1: shader.uniform(u32)
+    sn2: shader.uniform(u32)
+    dn0: shader.uniform(u32)
+    dn1: shader.uniform(u32)
+    dn2: shader.uniform(u32)
+    sm0: shader.uniform(u32)
+    sm1: shader.uniform(u32)
+    sm2: shader.uniform(u32)
+    dm0: shader.uniform(u32)
+    dm1: shader.uniform(u32)
+    dm2: shader.uniform(u32)
+    sl0: shader.uniform(u32)
+    sl1: shader.uniform(u32)
+    sl2: shader.uniform(u32)
+    dl0: shader.uniform(u32)
+    dl1: shader.uniform(u32)
+    dl2: shader.uniform(u32)
+    sb0: shader.uniform(u64)
+    sb1: shader.uniform(u64)
+    sb2: shader.uniform(u64)
+    sb3: shader.uniform(u64)
+    db0: shader.uniform(u64)
+    db1: shader.uniform(u64)
+    db2: shader.uniform(u64)
+    db3: shader.uniform(u64)
+    fdiv: fn(x, m, l) {
+        return (mul_hi(x, m) + x) >> l
+    }
+    main: fn() {
+        let flat = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if flat >= self.total {
+            return
+        }
+        var so = u64(0)
+        var dof = u64(0)
+        if self.wide == 0 {
+            let f = u32(flat)
+            let q0 = self.fdiv(f, self.sm0, self.sl0)
+            let q1 = self.fdiv(q0, self.sm1, self.sl1)
+            let q2 = self.fdiv(q1, self.sm2, self.sl2)
+            so = u64(f - q0 * self.sn0) * self.sb0 + u64(q0 - q1 * self.sn1) * self.sb1
+                + u64(q1 - q2 * self.sn2) * self.sb2 + u64(q2) * self.sb3
+            let e0 = self.fdiv(f, self.dm0, self.dl0)
+            let e1 = self.fdiv(e0, self.dm1, self.dl1)
+            let e2 = self.fdiv(e1, self.dm2, self.dl2)
+            dof = u64(f - e0 * self.dn0) * self.db0 + u64(e0 - e1 * self.dn1) * self.db1
+                + u64(e1 - e2 * self.dn2) * self.db2 + u64(e2) * self.db3
+        } else {
+            let q0 = flat / u64(self.sn0)
+            let q1 = q0 / u64(self.sn1)
+            let q2 = q1 / u64(self.sn2)
+            so = (flat - q0 * u64(self.sn0)) * self.sb0 + (q0 - q1 * u64(self.sn1)) * self.sb1
+                + (q1 - q2 * u64(self.sn2)) * self.sb2 + q2 * self.sb3
+            let e0 = flat / u64(self.dn0)
+            let e1 = e0 / u64(self.dn1)
+            let e2 = e1 / u64(self.dn2)
+            dof = (flat - e0 * u64(self.dn0)) * self.db0 + (e0 - e1 * u64(self.dn1)) * self.db1
+                + (e1 - e2 * u64(self.dn2)) * self.db2 + e2 * self.db3
+        }
+        if self.elem == 2 {
+            self.d16[dof] = self.s16[so]
+        } else {
+            self.d32[dof] = self.s32[so]
+        }
+    }
+}
+
+// ---- single-query attention ------------------------------------------------------------
+
+// One workgroup (4 warps) per (head, query): q and the output row live in
+// registers (lane + 128 c for c < chunks), one barrier per unmasked key. K/V
+// rows are f16 or q8_0 (dequantized through f16, as the cache's f16 copy
+// would read). Strides: q/dst in floats, k/v/mask in halfwords.
+let FlashDecode = CoreHelpers{
+    workgroup_size: 128
+    kv_q8: 0
+    chunks: 2
+    q: shader.buffer(f32)
+    k16: shader.buffer(u16)
+    v16: shader.buffer(u16)
+    mask: shader.buffer(u16)
+    dst: shader.buffer_rw(f32)
+    part: shader.workgroup(f32, 8)
+    d: shader.uniform(u32)
+    dv: shader.uniform(u32)
+    kc: shader.uniform(u32)
+    gqa: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    q1: shader.uniform(u64)
+    q2: shader.uniform(u64)
+    k1: shader.uniform(u64)
+    k2: shader.uniform(u64)
+    v1: shader.uniform(u64)
+    v2: shader.uniform(u64)
+    m1: shader.uniform(u64)
+    d1: shader.uniform(u64)
+    d2: shader.uniform(u64)
+    kel: fn(row, i) {
+        if self.kv_q8 == 1 {
+            let blk = row + u64((i >> 5) * 17u)
+            let qq = i32(u32(self.k16[blk + u64(1u + ((i & 31u) >> 1))]))
+            let x = self.half_lo(u32(self.k16[blk])) * float(extract_bits(qq, (i & 1u) * 8u, 8u))
+            return self.half_lo(self.f16_bits(x))
+        }
+        return self.half_lo(u32(self.k16[row + u64(i)]))
+    }
+    vel: fn(row, i) {
+        if self.kv_q8 == 1 {
+            let blk = row + u64((i >> 5) * 17u)
+            let qq = i32(u32(self.v16[blk + u64(1u + ((i & 31u) >> 1))]))
+            let x = self.half_lo(u32(self.v16[blk])) * float(extract_bits(qq, (i & 1u) * 8u, 8u))
+            return self.half_lo(self.f16_bits(x))
+        }
+        return self.half_lo(u32(self.v16[row + u64(i)]))
+    }
+    main: fn() {
+        let head = group_id().x
+        let iq = group_id().y
+        let lane = local_id().x
+        let kvh = head / self.gqa
+        let qb = u64(head) * self.q2 + u64(iq) * self.q1
+        let kb = u64(kvh) * self.k2
+        let vb = u64(kvh) * self.v2
+        let mb = u64(iq) * self.m1
+        let i0 = lane
+        let i1 = lane + 128u
+        let i2 = lane + 256u
+        let i3 = lane + 384u
+        let i4 = lane + 512u
+        let i5 = lane + 640u
+        let i6 = lane + 768u
+        let i7 = lane + 896u
+        var x0 = 0.0
+        var x1 = 0.0
+        var x2 = 0.0
+        var x3 = 0.0
+        var x4 = 0.0
+        var x5 = 0.0
+        var x6 = 0.0
+        var x7 = 0.0
+        if i0 < self.d { x0 = self.q[qb + u64(i0)] }
+        if self.chunks > 1 { if i1 < self.d { x1 = self.q[qb + u64(i1)] } }
+        if self.chunks > 2 { if i2 < self.d { x2 = self.q[qb + u64(i2)] } }
+        if self.chunks > 3 { if i3 < self.d { x3 = self.q[qb + u64(i3)] } }
+        if self.chunks > 4 { if i4 < self.d { x4 = self.q[qb + u64(i4)] } }
+        if self.chunks > 5 { if i5 < self.d { x5 = self.q[qb + u64(i5)] } }
+        if self.chunks > 6 { if i6 < self.d { x6 = self.q[qb + u64(i6)] } }
+        if self.chunks > 7 { if i7 < self.d { x7 = self.q[qb + u64(i7)] } }
+        var a0 = 0.0
+        var a1 = 0.0
+        var a2 = 0.0
+        var a3 = 0.0
+        var a4 = 0.0
+        var a5 = 0.0
+        var a6 = 0.0
+        var a7 = 0.0
+        var mr = asfloat(4286578688u)
+        var lr = 0.0
+        var nb = 0u
+        var key = 0u
+        while key < self.kc {
+            let mval = self.half_lo(u32(self.mask[mb + u64(key)]))
+            if !(mval < -65500.0) {
+                let kr = kb + u64(key) * self.k1
+                var partial = 0.0
+                if i0 < self.d { partial += x0 * self.kel(kr, i0) }
+                if self.chunks > 1 { if i1 < self.d { partial += x1 * self.kel(kr, i1) } }
+                if self.chunks > 2 { if i2 < self.d { partial += x2 * self.kel(kr, i2) } }
+                if self.chunks > 3 { if i3 < self.d { partial += x3 * self.kel(kr, i3) } }
+                if self.chunks > 4 { if i4 < self.d { partial += x4 * self.kel(kr, i4) } }
+                if self.chunks > 5 { if i5 < self.d { partial += x5 * self.kel(kr, i5) } }
+                if self.chunks > 6 { if i6 < self.d { partial += x6 * self.kel(kr, i6) } }
+                if self.chunks > 7 { if i7 < self.d { partial += x7 * self.kel(kr, i7) } }
+                partial = subgroup_add(partial)
+                let slot = (nb & 1u) * 4u
+                if (lane & 31u) == 0u {
+                    self.part[slot + (lane >> 5)] = partial
+                }
+                workgroup_barrier()
+                let dotv = (self.part[slot] + self.part[slot + 1u]) + (self.part[slot + 2u] + self.part[slot + 3u])
+                let s = dotv * self.scale + mval
+                nb += 1u
+                let mn = max(mr, s)
+                let corr = exp(mr - mn)
+                let p = exp(s - mn)
+                let vr = vb + u64(key) * self.v1
+                if i0 < self.dv { a0 = a0 * corr + p * self.vel(vr, i0) }
+                if self.chunks > 1 { if i1 < self.dv { a1 = a1 * corr + p * self.vel(vr, i1) } }
+                if self.chunks > 2 { if i2 < self.dv { a2 = a2 * corr + p * self.vel(vr, i2) } }
+                if self.chunks > 3 { if i3 < self.dv { a3 = a3 * corr + p * self.vel(vr, i3) } }
+                if self.chunks > 4 { if i4 < self.dv { a4 = a4 * corr + p * self.vel(vr, i4) } }
+                if self.chunks > 5 { if i5 < self.dv { a5 = a5 * corr + p * self.vel(vr, i5) } }
+                if self.chunks > 6 { if i6 < self.dv { a6 = a6 * corr + p * self.vel(vr, i6) } }
+                if self.chunks > 7 { if i7 < self.dv { a7 = a7 * corr + p * self.vel(vr, i7) } }
+                lr = lr * corr + p
+                mr = mn
+            }
+            key += 1u
+        }
+        var inv = 0.0
+        if lr > 0.0 {
+            inv = 1.0 / lr
+        }
+        let ob = u64(iq) * self.d2 + u64(head) * self.d1
+        if i0 < self.dv { self.dst[ob + u64(i0)] = a0 * inv }
+        if self.chunks > 1 { if i1 < self.dv { self.dst[ob + u64(i1)] = a1 * inv } }
+        if self.chunks > 2 { if i2 < self.dv { self.dst[ob + u64(i2)] = a2 * inv } }
+        if self.chunks > 3 { if i3 < self.dv { self.dst[ob + u64(i3)] = a3 * inv } }
+        if self.chunks > 4 { if i4 < self.dv { self.dst[ob + u64(i4)] = a4 * inv } }
+        if self.chunks > 5 { if i5 < self.dv { self.dst[ob + u64(i5)] = a5 * inv } }
+        if self.chunks > 6 { if i6 < self.dv { self.dst[ob + u64(i6)] = a6 * inv } }
+        if self.chunks > 7 { if i7 < self.dv { self.dst[ob + u64(i7)] = a7 * inv } }
+    }
+}
+
+// ---- sampler weighing --------------------------------------------------------------------
+//
+// Bit for bit the reference sampler's arithmetic: penalised logits, chunk
+// maxima, exp((l - max) / temp) by an explicit polynomial, 1024-token chunk
+// sums by halving strides, and the heaviest `cap` tokens as rank keys
+// (weight bits << 32 | ~token), heaviest first.
+
+// grid (nchunks, rows): penalised logits into w and the chunk maxima.
+let MksPrep = {
+    workgroup_size: 256
+    precise_math: true
+    logits: shader.buffer(f32)
+    row_idx: shader.buffer(i32)
+    pen_off: shader.buffer(i32)
+    pen_tok: shader.buffer(u32)
+    pen_val: shader.buffer(f32)
+    w: shader.buffer_rw(f32)
+    cmax: shader.buffer_rw(f32)
+    s: shader.workgroup(f32, 1024)
+    red: shader.workgroup(f32, 8)
+    vocab: shader.uniform(u32)
+    nchunks: shader.uniform(u32)
+    lstride: shader.uniform(u64)
+    wstride: shader.uniform(u64)
+    main: fn() {
+        let c = group_id().x
+        let row = group_id().y
+        let t = local_id().x
+        let base = c * 1024u
+        let lb = u64(u32(self.row_idx[row])) * self.lstride
+        let ninf = asfloat(4286578688u)
+        let wb = u64(row) * self.wstride
+        let e_start = self.pen_off[row]
+        let e_end = self.pen_off[row + 1u]
+        var best = ninf
+        if e_start >= e_end {
+            // No penalties: logits straight to w, the same max order.
+            if base + t + 768u < self.vocab {
+                let a = lb + u64(base + t)
+                let x0 = self.logits[a]
+                let x1 = self.logits[a + u64(256)]
+                let x2 = self.logits[a + u64(512)]
+                let x3 = self.logits[a + u64(768)]
+                let o = wb + u64(base + t)
+                self.w[o] = x0
+                self.w[o + u64(256)] = x1
+                self.w[o + u64(512)] = x2
+                self.w[o + u64(768)] = x3
+                best = max(max(max(max(best, x0), x1), x2), x3)
+            } else {
+                for qi in 0..4 {
+                    let j = t + u32(qi) * 256u
+                    if base + j < self.vocab {
+                        let x = self.logits[lb + u64(base + j)]
+                        self.w[wb + u64(base + j)] = x
+                        best = max(best, x)
+                    }
+                }
+            }
+        } else {
+            for qi in 0..4 {
+                let j = t + u32(qi) * 256u
+                var x = ninf
+                if base + j < self.vocab {
+                    x = self.logits[lb + u64(base + j)]
+                }
+                self.s[j] = x
+            }
+            workgroup_barrier()
+            var e = e_start + i32(t)
+            while e < e_end {
+                let tok = self.pen_tok[u32(e)]
+                if tok >= base && tok < base + 1024u && tok < self.vocab {
+                    self.s[tok - base] = self.s[tok - base] - self.pen_val[u32(e)]
+                }
+                e += 256
+            }
+            workgroup_barrier()
+            for qi in 0..4 {
+                let j = t + u32(qi) * 256u
+                if base + j < self.vocab {
+                    let x = self.s[j]
+                    self.w[wb + u64(base + j)] = x
+                    best = max(best, x)
+                }
+            }
+        }
+        best = subgroup_max(best)
+        if (t & 31u) == 0u {
+            self.red[t >> 5] = best
+        }
+        workgroup_barrier()
+        if t == 0u {
+            var mx = self.red[0]
+            mx = max(mx, self.red[1])
+            mx = max(mx, self.red[2])
+            mx = max(mx, self.red[3])
+            mx = max(mx, self.red[4])
+            mx = max(mx, self.red[5])
+            mx = max(mx, self.red[6])
+            mx = max(mx, self.red[7])
+            self.cmax[u64(row) * u64(self.nchunks) + u64(c)] = mx
+        }
+    }
+}
+
+// grid (nchunks, rows): the weights in place in w and the chunk sums.
+let MksExp = {
+    workgroup_size: 256
+    precise_math: true
+    w: shader.buffer_rw(f32)
+    cmax: shader.buffer(f32)
+    temps: shader.buffer(f32)
+    csum: shader.buffer_rw(f32)
+    red: shader.workgroup(f32, 256)
+    mx: shader.workgroup(f32, 8)
+    vocab: shader.uniform(u32)
+    nchunks: shader.uniform(u32)
+    wstride: shader.uniform(u64)
+    // expf by Cody-Waite reduction and a degree-7 polynomial, every step
+    // rounded on its own; zero below -87.
+    mks_exp: fn(x) {
+        if !(x >= -87.0) {
+            return 0.0
+        }
+        let k = round(x * asfloat(1069066811u))
+        var r = fma(-k, asfloat(1060205056u), x)
+        r = fma(-k, asfloat(901758606u), r)
+        var p = asfloat(985008993u)
+        p = fma(p, r, asfloat(1007192201u))
+        p = fma(p, r, asfloat(1026206379u))
+        p = fma(p, r, asfloat(1042983595u))
+        p = fma(p, r, 0.5)
+        p = fma(p, r, 1.0)
+        p = fma(p, r, 1.0)
+        let sc = asfloat(u32((i32(k) + 127) << 23))
+        return p * sc
+    }
+    weigh: fn(wb, i, m, temp) {
+        var x = 0.0
+        if i < self.vocab {
+            x = self.mks_exp((self.w[wb + u64(i)] - m) / temp)
+            self.w[wb + u64(i)] = x
+        }
+        return x
+    }
+    main: fn() {
+        let c = group_id().x
+        let row = group_id().y
+        let t = local_id().x
+        let cb = u64(row) * u64(self.nchunks)
+        var m = asfloat(4286578688u)
+        var j = t
+        while j < self.nchunks {
+            m = max(m, self.cmax[cb + u64(j)])
+            j += 256u
+        }
+        m = subgroup_max(m)
+        if (t & 31u) == 0u {
+            self.mx[t >> 5] = m
+        }
+        workgroup_barrier()
+        m = self.mx[0]
+        m = max(m, self.mx[1])
+        m = max(m, self.mx[2])
+        m = max(m, self.mx[3])
+        m = max(m, self.mx[4])
+        m = max(m, self.mx[5])
+        m = max(m, self.mx[6])
+        m = max(m, self.mx[7])
+        let temp = self.temps[row]
+        let wb = u64(row) * self.wstride
+        let base = c * 1024u + t
+        var v0 = 0.0
+        var v1 = 0.0
+        var v2 = 0.0
+        var v3 = 0.0
+        if base + 768u < self.vocab {
+            // All four loads before any store: w is read-write.
+            let a = wb + u64(base)
+            let x0 = self.w[a]
+            let x1 = self.w[a + u64(256)]
+            let x2 = self.w[a + u64(512)]
+            let x3 = self.w[a + u64(768)]
+            v0 = self.mks_exp((x0 - m) / temp)
+            v1 = self.mks_exp((x1 - m) / temp)
+            v2 = self.mks_exp((x2 - m) / temp)
+            v3 = self.mks_exp((x3 - m) / temp)
+            self.w[a] = v0
+            self.w[a + u64(256)] = v1
+            self.w[a + u64(512)] = v2
+            self.w[a + u64(768)] = v3
+        } else {
+            v0 = self.weigh(wb, base, m, temp)
+            v1 = self.weigh(wb, base + 256u, m, temp)
+            v2 = self.weigh(wb, base + 512u, m, temp)
+            v3 = self.weigh(wb, base + 768u, m, temp)
+        }
+        // Positions t, t+256, t+512, t+768: stride 512 then 256.
+        self.red[t] = (v0 + v2) + (v1 + v3)
+        workgroup_barrier()
+        if t < 32u {
+            // Strides 128, 64 and 32 in one step, then the warp's down-tree.
+            let lo = (self.red[t] + self.red[t + 128u]) + (self.red[t + 64u] + self.red[t + 192u])
+            let hi = (self.red[t + 32u] + self.red[t + 160u]) + (self.red[t + 96u] + self.red[t + 224u])
+            let x = subgroup_add(lo + hi)
+            if t == 0u {
+                self.csum[cb + u64(c)] = x
+            }
+        }
+    }
+}
+
+// grid (rows): the row's sum and maximum and its heaviest `cap` tokens by a
+// radix select on the weight bits (ties at the threshold in token order),
+// then a bitonic sort. out (u32 words, `ostride` per row): sum, max, count,
+// 0, then count u64 keys as (low, high) word pairs.
+let MksSelect = {
+    workgroup_size: 1024
+    precise_math: true
+    wb: shader.buffer(u32)
+    cmax: shader.buffer(f32)
+    csum: shader.buffer(f32)
+    out: shader.buffer_rw(u32)
+    // Pass 0 counts into 8 copies (one per warp & 7) against bucket contention.
+    hist: shader.workgroup(u32, 2048)
+    keys: shader.workgroup(u64, 1024)
+    wc: shader.workgroup(u32, 32)
+    // sc: 0 prefix, 1 need, 2 gathered keys, 4 chunk ties, 5 ties at the digit.
+    sc: shader.workgroup(u32, 8)
+    vocab: shader.uniform(u32)
+    nchunks: shader.uniform(u32)
+    cap: shader.uniform(u32)
+    wstride: shader.uniform(u64)
+    ostride: shader.uniform(u64)
+    key: fn(bits, token) {
+        return (u64(bits) << 32) | u64(4294967295u - token)
+    }
+    // The digit at `shift` holding the need-th heaviest of hist[0..256]: an
+    // inclusive scan of the counts from digit 255 down. Exactly one thread
+    // sees S(t - 1) < need <= S(t) and writes the digit, the need left within
+    // it and its count. All threads read the result after the barrier.
+    digit: fn(t, prefix, need, shift) {
+        let lane = t & 31u
+        let warp = t >> 5
+        var h_val = 0u
+        var ps = 0u
+        if t < 256u {
+            h_val = self.hist[255u - t]
+            ps = h_val
+            let p1 = subgroup_shuffle_up(ps, 1u)
+            if lane >= 1u { ps += p1 }
+            let p2 = subgroup_shuffle_up(ps, 2u)
+            if lane >= 2u { ps += p2 }
+            let p4 = subgroup_shuffle_up(ps, 4u)
+            if lane >= 4u { ps += p4 }
+            let p8 = subgroup_shuffle_up(ps, 8u)
+            if lane >= 8u { ps += p8 }
+            let p16 = subgroup_shuffle_up(ps, 16u)
+            if lane >= 16u { ps += p16 }
+            if lane == 31u {
+                self.wc[warp] = ps
+            }
+        }
+        workgroup_barrier()
+        if t < 32u {
+            var wv = 0u
+            if t < 8u {
+                wv = self.wc[t]
+            }
+            let w1 = subgroup_shuffle_up(wv, 1u)
+            if lane >= 1u { wv += w1 }
+            let w2 = subgroup_shuffle_up(wv, 2u)
+            if lane >= 2u { wv += w2 }
+            let w4 = subgroup_shuffle_up(wv, 4u)
+            if lane >= 4u { wv += w4 }
+            if t < 8u {
+                self.wc[t] = wv
+            }
+        }
+        workgroup_barrier()
+        if t < 256u {
+            if warp > 0u {
+                ps += self.wc[warp - 1u]
+            }
+            let above = ps - h_val
+            if above < need && ps >= need {
+                self.sc[0] = prefix | ((255u - t) << shift)
+                self.sc[1] = need - above
+                self.sc[5] = h_val
+            }
+        }
+        workgroup_barrier()
+    }
+    // Pass 1..3: the digit at `shift` of the weights under `prefix` (whose
+    // bits below shift + 8 are zero).
+    count: fn(t, wbase, prefix, shift) {
+        let hi_mask = 4294967295u << (shift + 8u)
+        if t < 256u {
+            self.hist[t] = 0u
+        }
+        workgroup_barrier()
+        var i = t
+        while i + 3072u < self.vocab {
+            let b0 = self.wb[wbase + u64(i)]
+            let b1 = self.wb[wbase + u64(i + 1024u)]
+            let b2 = self.wb[wbase + u64(i + 2048u)]
+            let b3 = self.wb[wbase + u64(i + 3072u)]
+            if (b0 & hi_mask) == prefix { atomic_add(self.hist[(b0 >> shift) & 255u], 1u) }
+            if (b1 & hi_mask) == prefix { atomic_add(self.hist[(b1 >> shift) & 255u], 1u) }
+            if (b2 & hi_mask) == prefix { atomic_add(self.hist[(b2 >> shift) & 255u], 1u) }
+            if (b3 & hi_mask) == prefix { atomic_add(self.hist[(b3 >> shift) & 255u], 1u) }
+            i += 4096u
+        }
+        while i < self.vocab {
+            let b = self.wb[wbase + u64(i)]
+            if (b & hi_mask) == prefix { atomic_add(self.hist[(b >> shift) & 255u], 1u) }
+            i += 1024u
+        }
+        workgroup_barrier()
+    }
+    // Keys of the weights above tau (or at least tau with `ge`) into keys[].
+    gather: fn(t, wbase, tau, ge) {
+        var i = t
+        while i + 3072u < self.vocab {
+            let b0 = self.wb[wbase + u64(i)]
+            let b1 = self.wb[wbase + u64(i + 1024u)]
+            let b2 = self.wb[wbase + u64(i + 2048u)]
+            let b3 = self.wb[wbase + u64(i + 3072u)]
+            if b0 > tau || (ge && b0 == tau) {
+                let s0 = atomic_add(self.sc[2], 1u)
+                self.keys[s0] = self.key(b0, i)
+            }
+            if b1 > tau || (ge && b1 == tau) {
+                let s1 = atomic_add(self.sc[2], 1u)
+                self.keys[s1] = self.key(b1, i + 1024u)
+            }
+            if b2 > tau || (ge && b2 == tau) {
+                let s2 = atomic_add(self.sc[2], 1u)
+                self.keys[s2] = self.key(b2, i + 2048u)
+            }
+            if b3 > tau || (ge && b3 == tau) {
+                let s3 = atomic_add(self.sc[2], 1u)
+                self.keys[s3] = self.key(b3, i + 3072u)
+            }
+            i += 4096u
+        }
+        while i < self.vocab {
+            let b = self.wb[wbase + u64(i)]
+            if b > tau || (ge && b == tau) {
+                let slot = atomic_add(self.sc[2], 1u)
+                self.keys[slot] = self.key(b, i)
+            }
+            i += 1024u
+        }
+    }
+    main: fn() {
+        let row = group_id().x
+        let t = local_id().x
+        let lane = t & 31u
+        let warp = t >> 5
+        let wbase = u64(row) * self.wstride
+        let ob = u64(row) * self.ostride
+        var take = self.cap
+        if self.vocab < take {
+            take = self.vocab
+        }
+        // Pass 0 (the top byte) into 8 histogram copies, then folded.
+        let hbase = (warp & 7u) * 256u
+        self.hist[t] = 0u
+        self.hist[t + 1024u] = 0u
+        workgroup_barrier()
+        var i = t
+        while i + 3072u < self.vocab {
+            let b0 = self.wb[wbase + u64(i)]
+            let b1 = self.wb[wbase + u64(i + 1024u)]
+            let b2 = self.wb[wbase + u64(i + 2048u)]
+            let b3 = self.wb[wbase + u64(i + 3072u)]
+            atomic_add(self.hist[hbase + (b0 >> 24)], 1u)
+            atomic_add(self.hist[hbase + (b1 >> 24)], 1u)
+            atomic_add(self.hist[hbase + (b2 >> 24)], 1u)
+            atomic_add(self.hist[hbase + (b3 >> 24)], 1u)
+            i += 4096u
+        }
+        while i < self.vocab {
+            atomic_add(self.hist[hbase + (self.wb[wbase + u64(i)] >> 24)], 1u)
+            i += 1024u
+        }
+        workgroup_barrier()
+        if t < 256u {
+            let h01 = self.hist[t] + self.hist[t + 256u]
+            let h23 = self.hist[t + 512u] + self.hist[t + 768u]
+            let h45 = self.hist[t + 1024u] + self.hist[t + 1280u]
+            let h67 = self.hist[t + 1536u] + self.hist[t + 1792u]
+            self.hist[t] = (h01 + h23) + (h45 + h67)
+        }
+        workgroup_barrier()
+        self.digit(t, 0u, take, 24u)
+        var prefix = self.sc[0]
+        var need = self.sc[1]
+        self.count(t, wbase, prefix, 16u)
+        self.digit(t, prefix, need, 16u)
+        prefix = self.sc[0]
+        need = self.sc[1]
+        self.count(t, wbase, prefix, 8u)
+        self.digit(t, prefix, need, 8u)
+        prefix = self.sc[0]
+        need = self.sc[1]
+        self.count(t, wbase, prefix, 0u)
+        self.digit(t, prefix, need, 0u)
+        let tau = self.sc[0]
+        need = self.sc[1]
+        // The weights equal to tau: all of them are taken when they number
+        // exactly `need`, else the `need` lowest token ids among them.
+        let eq_count = self.sc[5]
+        var sort_n = 2u
+        while sort_n < take {
+            sort_n = sort_n << 1
+        }
+        if t < sort_n {
+            self.keys[t] = u64(0)
+        }
+        if t == 0u {
+            self.sc[2] = 0u
+        }
+        workgroup_barrier()
+        if eq_count == need {
+            self.gather(t, wbase, tau, true)
+        } else {
+            self.gather(t, wbase, tau, false)
+            workgroup_barrier()
+            let gt = self.sc[2]
+            var taken = 0u
+            var base = 0u
+            while base < self.vocab && taken < need {
+                let ii = base + t
+                var flag = false
+                if ii < self.vocab {
+                    flag = self.wb[wbase + u64(ii)] == tau
+                }
+                let mask = subgroup_ballot(flag)
+                if lane == 0u {
+                    self.wc[warp] = popcount(mask)
+                }
+                workgroup_barrier()
+                if t < 32u {
+                    let cnt = self.wc[t]
+                    var ps = cnt
+                    let p1 = subgroup_shuffle_up(ps, 1u)
+                    if lane >= 1u { ps += p1 }
+                    let p2 = subgroup_shuffle_up(ps, 2u)
+                    if lane >= 2u { ps += p2 }
+                    let p4 = subgroup_shuffle_up(ps, 4u)
+                    if lane >= 4u { ps += p4 }
+                    let p8 = subgroup_shuffle_up(ps, 8u)
+                    if lane >= 8u { ps += p8 }
+                    let p16 = subgroup_shuffle_up(ps, 16u)
+                    if lane >= 16u { ps += p16 }
+                    self.wc[t] = ps - cnt
+                    if t == 31u {
+                        self.sc[4] = ps
+                    }
+                }
+                workgroup_barrier()
+                let w_off = self.wc[warp]
+                let chunk_total = self.sc[4]
+                if flag {
+                    let pos = taken + w_off + popcount(mask & ((1u << lane) - 1u))
+                    if pos < need {
+                        self.keys[gt + pos] = self.key(tau, ii)
+                    }
+                }
+                taken += chunk_total
+                base += 1024u
+                // Every lane has read wc[warp] before lane 0 rewrites it.
+                subgroup_barrier()
+            }
+        }
+        workgroup_barrier()
+        // Bitonic sort of the first sort_n keys, descending (zeros last).
+        var kk = 2u
+        while kk <= sort_n {
+            var j = kk >> 1
+            while j > 0u {
+                let ixj = t ^ j
+                if t < sort_n && ixj > t {
+                    let a = self.keys[t]
+                    let b = self.keys[ixj]
+                    var swap = a > b
+                    if (t & kk) == 0u {
+                        swap = a < b
+                    }
+                    if swap {
+                        self.keys[t] = b
+                        self.keys[ixj] = a
+                    }
+                }
+                workgroup_barrier()
+                j = j >> 1
+            }
+            kk = kk << 1
+        }
+        if t < take {
+            let k = self.keys[t]
+            self.out[ob + u64(4u + 2u * t)] = u32(k & u64(4294967295u))
+            self.out[ob + u64(5u + 2u * t)] = u32(k >> 32)
+        }
+        if t == 0u {
+            let cb = u64(row) * u64(self.nchunks)
+            var sum = 0.0
+            var m = asfloat(4286578688u)
+            var jc = 0u
+            while jc < self.nchunks {
+                sum = sum + self.csum[cb + u64(jc)]
+                m = max(m, self.cmax[cb + u64(jc)])
+                jc += 1u
+            }
+            self.out[ob] = asuint(sum)
+            self.out[ob + u64(1)] = asuint(m)
+            self.out[ob + u64(2)] = take
+            self.out[ob + u64(3)] = 0u
+        }
+    }
+}
+
+// ---- gated delta net over a state cache ---------------------------------------------------
+//
+// llama.cpp's gated_delta_net_cuda in state-cache mode: one warp per state
+// column, lane-strided rows r * 32 + lane (per = sv / 32 per lane); sequence
+// `seq` resumes from cache row read_rows[seq] and writes its final state to
+// write_rows[seq], or with checkpoints the state after token t to
+// write_rows[t * n_seqs + seq]. Each thread reads its own elements before it
+// writes any, so a resume row that is also a write row is safe. gate_mode 1:
+// one decay per token (scalar gate); 2: one per state row (KDA).
+let GdnStateCache = {
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 2
+    per: 4
+    gate_mode: 1
+    checkpoints: 0
+    q: shader.buffer(f32)
+    k: shader.buffer(f32)
+    v: shader.buffer(f32)
+    g: shader.buffer(f32)
+    beta: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    cache: shader.buffer_rw(f32)
+    read_rows: shader.buffer(i32)
+    write_rows: shader.buffer(i32)
+    sv: shader.uniform(u32)
+    h: shader.uniform(u32)
+    n_tokens: shader.uniform(u32)
+    n_seqs: shader.uniform(u32)
+    q_heads: shader.uniform(u32)
+    q_h: shader.uniform(u32)
+    q_t: shader.uniform(u32)
+    q_s: shader.uniform(u32)
+    v_h: shader.uniform(u32)
+    v_t: shader.uniform(u32)
+    v_s: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    row_stride: shader.uniform(u64)
+    store: fn(plane, lane, s0, s1, s2, s3) {
+        self.cache[plane + u64(lane)] = s0
+        if self.per > 1 { self.cache[plane + u64(lane + 32u)] = s1 }
+        if self.per > 2 { self.cache[plane + u64(lane + 64u)] = s2 }
+        if self.per > 3 { self.cache[plane + u64(lane + 96u)] = s3 }
+    }
+    main: fn() {
+        let lane = local_id().x
+        let col = group_id().x * 4u + local_id().y
+        let head = group_id().y
+        let seq = group_id().z
+        if col >= self.sv {
+            return
+        }
+        let ho = u64(head) * u64(self.sv) * u64(self.sv) + u64(col * self.sv)
+        let rb = u64(u32(self.read_rows[seq])) * self.row_stride + ho
+        var s0 = self.cache[rb + u64(lane)]
+        var s1 = 0.0
+        var s2 = 0.0
+        var s3 = 0.0
+        if self.per > 1 { s1 = self.cache[rb + u64(lane + 32u)] }
+        if self.per > 2 { s2 = self.cache[rb + u64(lane + 64u)] }
+        if self.per > 3 { s3 = self.cache[rb + u64(lane + 96u)] }
+        var qo = seq * self.q_s + (head % self.q_heads) * self.q_h + lane
+        var vo = seq * self.v_s + head * self.v_h + col
+        var gb = seq * self.n_tokens * self.h + head
+        var go = gb * self.sv + lane
+        let g_step = self.h * self.sv
+        var ao = gb * self.sv + col
+        var t = 0u
+        while t < self.n_tokens {
+            let k0 = self.k[qo]
+            let q0 = self.q[qo]
+            var k1 = 0.0
+            var k2 = 0.0
+            var k3 = 0.0
+            var q1 = 0.0
+            var q2 = 0.0
+            var q3 = 0.0
+            if self.per > 1 {
+                k1 = self.k[qo + 32u]
+                q1 = self.q[qo + 32u]
+            }
+            if self.per > 2 {
+                k2 = self.k[qo + 64u]
+                q2 = self.q[qo + 64u]
+            }
+            if self.per > 3 {
+                k3 = self.k[qo + 96u]
+                q3 = self.q[qo + 96u]
+            }
+            let beta_val = self.beta[gb]
+            // Decay first (llama.cpp: S *= g), then the delta rule on the decayed state.
+            if self.gate_mode == 1 {
+                let gv = exp(self.g[gb])
+                s0 = s0 * gv
+                s1 = s1 * gv
+                s2 = s2 * gv
+                s3 = s3 * gv
+            } else {
+                s0 = s0 * exp(self.g[go])
+                if self.per > 1 { s1 = s1 * exp(self.g[go + 32u]) }
+                if self.per > 2 { s2 = s2 * exp(self.g[go + 64u]) }
+                if self.per > 3 { s3 = s3 * exp(self.g[go + 96u]) }
+            }
+            var kv = s0 * k0
+            if self.per > 1 { kv = fma(s1, k1, kv) }
+            if self.per > 2 { kv = fma(s2, k2, kv) }
+            if self.per > 3 { kv = fma(s3, k3, kv) }
+            let delta = (self.v[vo] - subgroup_add(kv)) * beta_val
+            s0 = fma(k0, delta, s0)
+            var attn = s0 * q0
+            if self.per > 1 {
+                s1 = fma(k1, delta, s1)
+                attn = fma(s1, q1, attn)
+            }
+            if self.per > 2 {
+                s2 = fma(k2, delta, s2)
+                attn = fma(s2, q2, attn)
+            }
+            if self.per > 3 {
+                s3 = fma(k3, delta, s3)
+                attn = fma(s3, q3, attn)
+            }
+            attn = subgroup_add(attn)
+            if lane == 0u {
+                self.dst[ao] = attn * self.scale
+            }
+            if self.checkpoints == 1 {
+                let wr = u64(u32(self.write_rows[t * self.n_seqs + seq])) * self.row_stride + ho
+                self.store(wr, lane, s0, s1, s2, s3)
+            }
+            qo += self.q_t
+            vo += self.v_t
+            gb += self.h
+            go += g_step
+            ao += g_step
+            t += 1u
+        }
+        if self.checkpoints == 0 {
+            let wr = u64(u32(self.write_rows[seq])) * self.row_stride + ho
+            self.store(wr, lane, s0, s1, s2, s3)
+        }
+    }
+}
+
+// S_v 128 with 16-byte aligned q, k, gate and cache (and strides in whole
+// vec4s): lane l holds rows 4l..4l+3 of its column as one vec4, the same cache
+// layout as the scalar kernel.
+let GdnStateCacheV4 = {
+    workgroup_size: 32
+    workgroup_size_y: 4
+    min_blocks_per_sm: 1
+    gate_mode: 1
+    checkpoints: 0
+    q4: shader.buffer(vec4f)
+    k4: shader.buffer(vec4f)
+    v: shader.buffer(f32)
+    g: shader.buffer(f32)
+    g4: shader.buffer(vec4f)
+    beta: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    cache4: shader.buffer_rw(vec4f)
+    read_rows: shader.buffer(i32)
+    write_rows: shader.buffer(i32)
+    sv: shader.uniform(u32)
+    h: shader.uniform(u32)
+    n_tokens: shader.uniform(u32)
+    n_seqs: shader.uniform(u32)
+    q_heads: shader.uniform(u32)
+    q_h: shader.uniform(u32)
+    q_t: shader.uniform(u32)
+    q_s: shader.uniform(u32)
+    v_h: shader.uniform(u32)
+    v_t: shader.uniform(u32)
+    v_s: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    row_stride: shader.uniform(u64)
+    main: fn() {
+        let lane = local_id().x
+        let col = group_id().x * 4u + local_id().y
+        let head = group_id().y
+        let seq = group_id().z
+        if col >= 128u {
+            return
+        }
+        let ho4 = u64(head) * u64(4096) + u64(col * 32u + lane)
+        let row_stride4 = self.row_stride >> 2
+        var ls = self.cache4[u64(u32(self.read_rows[seq])) * row_stride4 + ho4]
+        var qo4 = seq * (self.q_s >> 2) + (head % self.q_heads) * (self.q_h >> 2) + lane
+        let q_step4 = self.q_t >> 2
+        var vo = seq * self.v_s + head * self.v_h + col
+        var gb = seq * self.n_tokens * self.h + head
+        var go4 = gb * 32u + lane
+        let g_step4 = self.h * 32u
+        var ao = gb * 128u + col
+        let a_step = self.h * 128u
+        var t = 0u
+        while t < self.n_tokens {
+            let kv = self.k4[qo4]
+            let qv = self.q4[qo4]
+            let beta_val = self.beta[gb]
+            let v_val = self.v[vo]
+            if self.gate_mode == 1 {
+                ls = ls * exp(self.g[gb])
+            } else {
+                ls = ls * exp(self.g4[go4])
+            }
+            let delta = (v_val - subgroup_add(dot(ls, kv))) * beta_val
+            ls = ls + kv * delta
+            let attn = subgroup_add(dot(ls, qv))
+            if lane == 0u {
+                self.dst[ao] = attn * self.scale
+            }
+            if self.checkpoints == 1 {
+                self.cache4[u64(u32(self.write_rows[t * self.n_seqs + seq])) * row_stride4 + ho4] = ls
+            }
+            qo4 += q_step4
+            vo += self.v_t
+            gb += self.h
+            go4 += g_step4
+            ao += a_step
+            t += 1u
+        }
+        if self.checkpoints == 0 {
+            self.cache4[u64(u32(self.write_rows[seq])) * row_stride4 + ho4] = ls
+        }
+    }
+}
+
+{
+    dequant_bf16_q4k: DequantRows{format: 0 unit: 36}
+    dequant_bf16_q5k: DequantRows{format: 1 unit: 44}
+    dequant_bf16_q6k: DequantBf16Q6k{}
+    dequant_bf16_q80: DequantRows{format: 3 unit: 136}
+    dequant_bf16_q3k: DequantRows{format: 4 unit: 55}
+    dequant_bf16_iq4xs: DequantRows{format: 5 unit: 34}
+    dequant_bf16_iq4nl: DequantRows{format: 6 unit: 72}
+    dequant_bf16_iq3s: DequantRows{format: 7 unit: 55}
+    get_rows_q4k: DequantRows{format: 0 unit: 36 to_bf16: 0}
+    get_rows_q5k: DequantRows{format: 1 unit: 44 to_bf16: 0}
+    get_rows_q6k: DequantRows{format: 2 unit: 105 to_bf16: 0}
+    get_rows_q80: DequantRows{format: 3 unit: 136 to_bf16: 0}
+    get_rows_q3k: DequantRows{format: 4 unit: 55 to_bf16: 0}
+    get_rows_iq4xs: DequantRows{format: 5 unit: 34 to_bf16: 0}
+    get_rows_iq4nl: DequantRows{format: 6 unit: 72 to_bf16: 0}
+    get_rows_iq3s: DequantRows{format: 7 unit: 55 to_bf16: 0}
+    get_rows_f32: Rows{op: 0}
+    get_rows_16: Rows{op: 1}
+    set_rows: Rows{op: 2}
+    set_rows_q8_0: SetRowsQ8{}
+    dequant_q8_0_f16: DequantQ80F16{}
+    cast_f32_bf16: CastF32{split: 0}
+    cast_f32_f16_split: CastF32{split: 1}
+    cast_contiguous: CastContiguous{}
+    mmv_f32_m1: MmvF32M1{}
+    mmv_f32_m1_v4: MmvF32M1V4{}
+    mmv_f32_multi: MmvF32Multi{}
+    mul_mat_batched: MulMatBatched{}
+    rope_vision: RopeVision{}
+    upscale_bilinear: UpscaleBilinear{}
+    im2col_1d_f32: Im2col1d{}
+    copy_strided: CopyStrided{}
+    flash_decode: FlashDecode{}
+    mks_prep: MksPrep{}
+    mks_exp: MksExp{}
+    mks_select: MksSelect{}
+    gdn_state_cache: GdnStateCache{}
+    gdn_v4_state_cache: GdnStateCacheV4{gate_mode: 1}
+    gdn_v4_vecg_state_cache: GdnStateCacheV4{gate_mode: 2}
+}

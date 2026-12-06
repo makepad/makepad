@@ -5,6 +5,156 @@
 //! browser — can consume them without a schema.
 
 use makepad_micro_serde::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn requested_tokens(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(512).max(16)
+}
+
+pub const BLOB_PATH_PREFIX: &str = "/v1/model_blob/";
+
+/// Default admission safety reserve on top of a model's estimated peak.
+pub const DEFAULT_RESERVE_MB: u64 = 2048;
+
+/// Default canvas for a fleet video request.
+pub const DEFAULT_WIDTH: u32 = 640;
+pub const DEFAULT_HEIGHT: u32 = 352;
+pub const DEFAULT_FRAMES: u32 = 124;
+
+/// The tier's measured canvas ceiling, shared by the fleet and the backend.
+pub fn video_max_pixel_frames(spec: &crate::registry::ModelSpec) -> Option<u64> {
+    video_tier::tier_plan_for_spec(spec).ok()?.max_pixel_frames
+}
+
+pub(crate) mod video_tier {
+    use crate::error::AssetAiError;
+    use crate::registry::ModelSpec;
+
+    /// Semantic file roles a quantized H3 tier manifest must carry. Their
+    /// presence — not the model id — selects the weight pipeline, so new tiers
+    /// are registry data, not code.
+    pub const ROLE_DIT_GGUF: &str = "dit-gguf";
+    pub const ROLE_TE_GGUF: &str = "te-gguf";
+    pub const ROLE_DIT_NVFP4: &str = "dit-nvfp4";
+    pub const ROLE_TE_NVFP4: &str = "te-nvfp4";
+    pub const ROLE_VIDEO_VAE: &str = "video-vae";
+    pub const ROLE_AUDIO_VAE: &str = "audio-vae";
+    pub const ROLE_AUDIO_VAE_CONFIG: &str = "audio-vae-config";
+    pub const ROLE_TOKENIZER_JSON: &str = "tokenizer-json";
+    /// A bf16 diffusers DiT swapped under the canonical bf16 tree: the role
+    /// names the shard set's `diffusion_pytorch_model.safetensors.index.json`,
+    /// and its directory becomes the DiT source while the text encoder, VAEs,
+    /// tokenizer and processor stay the tree's own. This is how the `fast`
+    /// backend (FastVideo FastH3, a DMD2-distilled MiniMax H3 transformer with
+    /// identical architecture) shares ~77 GB of unchanged components with the
+    /// H3 tiers instead of duplicating them. Exclusive with the quantized DiT
+    /// roles.
+    pub const ROLE_DIT_BF16: &str = "dit-bf16";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum H3TierKind {
+        /// The canonical bf16 diffusers tree (96GB class) — legacy manifests
+        /// anchored on `model_index.json`.
+        Bf16Tree,
+        /// GGUF Q4_K family (24GB class): pruned DiT + Q4_K_M TE, staged.
+        GgufQ4,
+        /// ComfyUI/ModelOpt NVFP4 (Blackwell 32GB class), staged.
+        Nvfp4,
+        /// The canonical bf16 tree with its DiT replaced by another bf16 shard
+        /// set ([`ROLE_DIT_BF16`]) — unstaged like the tree, same VRAM class.
+        Bf16Dit,
+    }
+
+    /// Everything `ensure_loaded` derives from a registry entry before any file
+    /// or GPU work: which weight pipeline runs and its hard canvas ceiling.
+    #[derive(Clone, Copy, Debug)]
+    pub struct H3TierPlan {
+        #[allow(dead_code)] // Clients only read the canvas ceiling.
+        pub kind: H3TierKind,
+        /// Sequential component residency (load/unload per phase).
+        #[allow(dead_code)] // Read by the video backend.
+        pub staged: bool,
+        /// Hard `width*height*frames` ceiling measured for the tier's VRAM
+        /// class; requests above it are refused (fail closed, no WDDM thrash).
+        pub max_pixel_frames: Option<u64>,
+    }
+
+    /// Measured tier ceilings (h3-tiers ladder, 2026-08-12): pruned-Q4 tops out
+    /// at 960x544x124 on 24GB; the full ladder passes up to 1344x768x124 within
+    /// 32GB.
+    const GGUF_Q4_MAX_PIXEL_FRAMES: u64 = 960 * 544 * 124;
+    const NVFP4_MAX_PIXEL_FRAMES: u64 = 1344 * 768 * 124;
+
+    /// Derives the tier plan from a registry entry's file roles. Fails closed on
+    /// contradictory or incomplete quantized manifests.
+    pub fn tier_plan_for_spec(spec: &ModelSpec) -> Result<H3TierPlan, AssetAiError> {
+        let has = |role: &str| spec.file_by_role(role).is_some();
+        let dit_roles = [ROLE_DIT_GGUF, ROLE_DIT_NVFP4, ROLE_DIT_BF16]
+            .into_iter()
+            .filter(|role| has(role))
+            .collect::<Vec<_>>();
+        if dit_roles.len() > 1 {
+            return Err(AssetAiError::Registry(format!(
+                "model {}: {} present — a tier manifest carries exactly one DiT",
+                spec.id,
+                dit_roles.join(" and ")
+            )));
+        }
+        let quant_kind = match dit_roles.first().copied() {
+            None => {
+                return Ok(H3TierPlan {
+                    kind: H3TierKind::Bf16Tree,
+                    staged: false,
+                    max_pixel_frames: None,
+                })
+            }
+            Some(ROLE_DIT_BF16) => {
+                // The swapped DiT streams like the tree's own; everything else
+                // IS the tree, so the tree's residency and (absent) ceiling apply.
+                return Ok(H3TierPlan {
+                    kind: H3TierKind::Bf16Dit,
+                    staged: false,
+                    max_pixel_frames: None,
+                });
+            }
+            Some(ROLE_DIT_GGUF) => H3TierKind::GgufQ4,
+            Some(_) => H3TierKind::Nvfp4,
+        };
+        let te_role = match quant_kind {
+            H3TierKind::GgufQ4 => ROLE_TE_GGUF,
+            _ => ROLE_TE_NVFP4,
+        };
+        for role in [
+            te_role,
+            ROLE_VIDEO_VAE,
+            ROLE_AUDIO_VAE,
+            ROLE_AUDIO_VAE_CONFIG,
+            ROLE_TOKENIZER_JSON,
+        ] {
+            if !has(role) {
+                return Err(AssetAiError::Registry(format!(
+                    "model {}: quantized tier manifest is missing the {role:?} file role",
+                    spec.id
+                )));
+            }
+        }
+        Ok(H3TierPlan {
+            kind: quant_kind,
+            staged: true,
+            max_pixel_frames: Some(match quant_kind {
+                H3TierKind::GgufQ4 => GGUF_Q4_MAX_PIXEL_FRAMES,
+                _ => NVFP4_MAX_PIXEL_FRAMES,
+            }),
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GET /health

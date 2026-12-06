@@ -9,15 +9,15 @@
 //! permutes and strided reads behave identically to the Metal oracle.
 //!
 //! Fail-closed contract: `CudaExecRuntime::new()` verifies a usable device,
-//! kernel-build/SASS compatibility and memory headroom; graph compilation
+//! that the kernels load on it and memory headroom; graph compilation
 //! verifies every node's op/layout/tensor-type. Any gap is an error with
 //! the precise reason — no CPU fallback, no silent dequant residency, no
 //! shared-GPU-memory spill.
 //!
 //! The real implementation compiles behind `makepad_llama_cuda_kernels`
-//! (set by llama build.rs when the CUDA toolkit is present). Kernel
-//! objects live in `makepad-ggml` (`backend/cuda/llm/`) and link from
-//! ggml's static lib. Elsewhere this module type-checks and fails
+//! (set by this crate's build.rs when makepad-ai-cuda enabled its kernels).
+//! The kernels live in `makepad-ai-cuda` (`kernels/splash/`) and are compiled
+//! for the device when they load. Elsewhere this module type-checks and fails
 //! closed at runtime.
 
 use crate::Context;
@@ -166,7 +166,7 @@ pub struct CudaDeviceFeatures {
     pub total_vram_bytes: u64,
     pub free_vram_bytes: u64,
     pub sm_count: u32,
-    /// The SASS architecture this binary's kernels were compiled for.
+    /// The PTX target the kernels are compiled for on this device, as "120".
     pub compiled_arch: &'static str,
 }
 

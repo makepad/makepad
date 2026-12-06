@@ -1,8 +1,10 @@
-//! THE CUDA store: driver/cuDNN FFI, every .cu kernel + nvcc build, the
-//! dense `gpu_*` launch surface, and the llm `mkllm_*` ops.
+//! THE CUDA store: the CUDA runtime entry points over the Driver API, cuBLAS
+//! and cuDNN loaded at run time, every Splash kernel with its host, the
+//! dense `gpu_*` launch surface, and the llm ops (`llm_ops`). No build of it
+//! links a CUDA library.
 //! Plan of record: /aiarch.md §1 + §4.
 
-// Declared first, and with `#[macro_use]`, so `cuda_ffi!` is in scope for
+// Declared first, and with `#[macro_use]`, so `cuda_rt!` is in scope for
 // every module below: `macro_rules!` visibility is textual.
 #[macro_use]
 mod link_gate;
@@ -14,15 +16,27 @@ mod link_gate;
 #[allow(unused_imports)] // launch.rs is an empty stub off linux/windows-with-kernels
 use makepad_ai_loader::{accel, prof, quant};
 
-// build.rs's toolkit decision, compiled here only so its tests run: a build
-// script has no tests of its own.
-#[cfg(test)]
-#[path = "../build_toolkit.rs"]
-mod build_toolkit;
-
+mod cublas_rt;
 pub mod cudnn;
 pub mod cudnn_v8_bench;
 pub mod driver;
+mod driver_rt;
+mod dynlib;
+pub mod launch_profile;
+pub mod ptx_driver;
+pub mod ptx_library;
+pub mod splash_affine;
+pub mod splash_aux;
+pub mod splash_llm;
+pub mod splash_llm_fattn;
+pub mod splash_llm_mmq;
+pub mod splash_quant;
+pub mod splash_diff_core;
+pub mod splash_diff_vision;
+pub mod splash_diff_mma;
+pub mod splash_train;
+pub mod splash_geom_paint;
+pub mod splash_ops;
 pub mod launch;
 pub mod geometry_ops;
 pub mod llm_ops;

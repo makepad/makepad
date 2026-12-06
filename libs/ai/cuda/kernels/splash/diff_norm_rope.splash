@@ -1,0 +1,643 @@
+// Diffusion row norms, RoPE and 1-D audio kernels for the CUDA backend:
+// LayerNorm (+ modulation) with f32, f16 and bf16 stores, the PyTorch 2.7
+// Welford LayerNorm, the weighted / per-head / indexed-modulation RMS norms,
+// interleaved and half-split RoPE, the transposed-conv stitch, depthwise
+// conv1d and the anti-aliased SnakeBeta.
+//
+// Each kernel keeps the CUDA C++ kernel's arithmetic (diffusion_ops.cu):
+// the same per-thread accumulation order, the same warp-then-block
+// reduction tree and the workgroup size it was launched with, precise_math
+// with an explicit fma wherever nvcc contracted one. The norms with a
+// `_cached` twin keep the row in shared memory, so the input is read once.
+
+let Math = {
+    warp_sum: fn(v: f32) -> f32 {
+        var s = v + subgroup_shuffle_down(v, 16)
+        s = s + subgroup_shuffle_down(s, 8)
+        s = s + subgroup_shuffle_down(s, 4)
+        s = s + subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+    // sinf with a three-part Cody-Waite reduction by pi/2.
+    sinf: fn(x: f32) -> f32 {
+        let j = round(x * 0.636619747)
+        var r = fma(j, -1.57079601, x)
+        r = fma(j, -3.13916473e-7, r)
+        r = fma(j, -5.39030253e-15, r)
+        let s = r * r
+        var p = fma(2.86567956e-6, s, -1.98559923e-4)
+        p = fma(p, s, 8.33338592e-3)
+        p = fma(p, s, -1.66666672e-1)
+        var sn = fma(p, r * s, r)
+        var q = fma(2.44677067e-5, s, -1.38877297e-3)
+        q = fma(q, s, 4.16666567e-2)
+        q = fma(q, s, -0.5)
+        let cs = fma(q, s, 1.0)
+        let k = u32(i32(j)) & 3u
+        if (k & 1u) != 0u { sn = cs }
+        if (k & 2u) != 0u { sn = -sn }
+        return sn
+    }
+    bf16r: fn(x: f32) -> f32 {
+        return asfloat(pack_bf16x2(vec2f(x, 0.0)) << 16)
+    }
+    bf16_bits: fn(x: f32) -> u32 {
+        return pack_bf16x2(vec2f(x, 0.0)) & 65535u
+    }
+    f16_bits: fn(x: f32) -> u32 {
+        return pack_half2(vec2f(x, 0.0)) & 65535u
+    }
+    half: fn(h) -> f32 {
+        return unpack_half2(u32(h)).x
+    }
+}
+
+// One row per workgroup. block_sum is the CUDA block reduction: warp sums,
+// one partial per warp, then warp 0 sums the partials (thread 0 holds it).
+let Norm = Math{
+    workgroup_size: 256
+    precise_math: true
+    red: shader.workgroup(f32, 32)
+    bc: shader.workgroup(f32, 2)
+    eps: shader.uniform(f32)
+    block_sum: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let warp = local_id().x >> 5u
+        let s = self.warp_sum(v)
+        if lane == 0u { self.red[warp] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if local_id().x < ((u32(self.workgroup_size) + 31u) >> 5u) { t = self.red[lane] }
+        if warp == 0u { t = self.warp_sum(t) }
+        return t
+    }
+    // Uncached rows read the input again; the cached twins override both.
+    stash: fn(i, v) {
+    }
+    fetch: fn(at: u64, i) -> f32 {
+        return self.x[at + u64(i)]
+    }
+}
+
+// (x - mean) * rsqrt(var + eps) * (gamma + gamma_add) + beta per row, the
+// variance over the centered row. out_kind 0 f32, 1 f16, 2 bf16 words.
+let LayerNorm = Norm{
+    out_kind: 0
+    x: shader.buffer(f32)
+    gamma: shader.buffer(f32)
+    beta: shader.buffer(f32)
+    y: shader.buffer_rw(f32)
+    y16: shader.buffer_rw(u16)
+    cols: shader.uniform(u32)
+    gamma_add: shader.uniform(f32)
+    main: fn() {
+        let tid = local_id().x
+        let base = u64(group_id().x) * u64(self.cols)
+        var sum = 0.0
+        var i = tid
+        while i < self.cols {
+            let v = self.x[base + u64(i)]
+            self.stash(i, v)
+            sum = sum + v
+            i += 256u
+        }
+        sum = self.block_sum(sum)
+        if tid == 0u { self.bc[0] = sum / f32(self.cols) }
+        workgroup_barrier()
+        let mean = self.bc[0]
+        var sq = 0.0
+        i = tid
+        while i < self.cols {
+            let c = self.fetch(base, i) - mean
+            sq = fma(c, c, sq)
+            i += 256u
+        }
+        sq = self.block_sum(sq)
+        if tid == 0u { self.bc[1] = inverseSqrt(sq / f32(self.cols) + self.eps) }
+        workgroup_barrier()
+        let inv = self.bc[1]
+        i = tid
+        while i < self.cols {
+            let v = fma((self.fetch(base, i) - mean) * inv, self.gamma[i] + self.gamma_add, self.beta[i])
+            let at = base + u64(i)
+            if self.out_kind == 0 {
+                self.y[at] = v
+            } else if self.out_kind == 1 {
+                self.y16[at] = u16(self.f16_bits(v))
+            } else {
+                self.y16[at] = u16(self.bf16_bits(v))
+            }
+            i += 256u
+        }
+    }
+}
+let LayerNormCached = LayerNorm{
+    xs: shader.workgroup(f32, 3072)
+    stash: fn(i, v) {
+        self.xs[i] = v
+    }
+    fetch: fn(at: u64, i) -> f32 {
+        return self.xs[i]
+    }
+}
+
+// RMS norms: inv = rsqrt(sum(x^2) / n + eps) over n columns of a row.
+//  0 f16 in and out, f32 weights      1 f32, store bf16-rounded f32
+//  2 per-head weights (row % heads)   3 indexed AdaLN modulation, f32 out
+//  4 indexed AdaLN modulation, f16 out
+let RmsNorm = Norm{
+    kind: 0
+    x: shader.buffer(f32)
+    x16: shader.buffer(u16)
+    w: shader.buffer(f32)
+    table: shader.buffer(f32)
+    idx: shader.buffer(u32)
+    y: shader.buffer_rw(f32)
+    y16: shader.buffer_rw(u16)
+    n: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    table_stride: shader.uniform(u32)
+    scale_off: shader.uniform(u32)
+    shift_off: shader.uniform(u32)
+    load: fn(at: u64, i) -> f32 {
+        if self.kind == 0 { return self.half(self.x16[at + u64(i)]) }
+        return self.x[at + u64(i)]
+    }
+    fetch: fn(at: u64, i) -> f32 {
+        return self.load(at, i)
+    }
+    main: fn() {
+        let tid = local_id().x
+        let wg = u32(self.workgroup_size)
+        let row = group_id().x
+        let base = u64(row) * u64(self.row_stride)
+        var sum = 0.0
+        var i = tid
+        while i < self.n {
+            let v = self.load(base, i)
+            self.stash(i, v)
+            sum = fma(v, v, sum)
+            i += wg
+        }
+        sum = self.block_sum(sum)
+        if tid == 0u { self.bc[0] = inverseSqrt(sum / f32(self.n) + self.eps) }
+        workgroup_barrier()
+        let inv = self.bc[0]
+        var wb = u64(0)
+        if self.kind == 2 { wb = u64(row % self.heads) * u64(self.n) }
+        var tb = u64(0)
+        if self.kind >= 3 { tb = u64(self.idx[row]) * u64(self.table_stride) }
+        i = tid
+        while i < self.n {
+            let normed = (self.fetch(base, i) * inv) * self.w[wb + u64(i)]
+            let at = base + u64(i)
+            if self.kind == 0 {
+                self.y16[at] = u16(self.f16_bits(normed))
+            } else if self.kind == 1 {
+                self.y[at] = self.bf16r(normed)
+            } else if self.kind == 2 {
+                self.y[at] = normed
+            } else {
+                let scale = self.table[tb + u64(self.scale_off) + u64(i)]
+                let shift = self.table[tb + u64(self.shift_off) + u64(i)]
+                let v = fma(normed, 1.0 + scale, shift)
+                if self.kind == 3 { self.y[at] = v } else { self.y16[at] = u16(self.f16_bits(v)) }
+            }
+            i += wg
+        }
+    }
+}
+let RmsNormCached = RmsNorm{
+    xs: shader.workgroup(f32, 3072)
+    stash: fn(i, v) {
+        self.xs[i] = v
+    }
+    fetch: fn(at: u64, i) -> f32 {
+        return self.xs[i]
+    }
+}
+
+// Rows with columns on x (rows looped on y), or flat over rows * cols.
+let Rows = Math{
+    workgroup_size: 256
+    precise_math: true
+    rows: shader.uniform(u32)
+    cols: shader.uniform(u32)
+    flat: shader.uniform(u32)
+    vec4: shader.uniform(u32)
+    main: fn() {
+        if self.flat != 0u {
+            let i = group_id().x * 256u + local_id().x
+            let r = i / self.cols
+            if r < self.rows { self.unit(r, i - r * self.cols) }
+        } else {
+            let c = group_id().x * 256u + local_id().x
+            if c < self.cols {
+                var r = group_id().y
+                while r < self.rows {
+                    self.unit(r, c)
+                    r += group_count().y
+                }
+            }
+        }
+    }
+    unit: fn(r, c) {
+        if self.vec4 != 0u { self.quad(r, c) } else { self.one(r, c) }
+    }
+}
+
+{
+    diff_layer_norm: LayerNorm{}
+    diff_layer_norm_cached: LayerNormCached{}
+
+    // PyTorch 2.7's vectorized LayerNorm, launched as 32 x 4 threads per
+    // row: per-lane online Welford over four floats at a time, a shuffle-down
+    // Welford combine in each warp, a fixed pairwise tree over the four warps
+    // and scale * (rstd * (x - mean)) + shift. `vec4` 0 reads the same
+    // elements as scalars, for rows not 16-byte aligned.
+    // Not precise_math: its inverseSqrt is then rsqrt.approx.f32, as nvcc's
+    // rsqrtf, and division stays div.rn. Every mul that nvcc contracts is an
+    // explicit fma here and no plain mul feeds a plain add, so ptxas has
+    // nothing left to fuse.
+    diff_layer_norm_pytorch: Math{
+        workgroup_size: 128
+        x: shader.buffer(f32)
+        x4: shader.buffer(vec4f)
+        gamma: shader.buffer(f32)
+        gamma4: shader.buffer(vec4f)
+        beta: shader.buffer(f32)
+        beta4: shader.buffer(vec4f)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        stats: shader.workgroup(f32, 6)
+        cols: shader.uniform(u32)
+        eps: shader.uniform(f32)
+        vec4: shader.uniform(u32)
+        online: fn(w: vec3f, v: f32) -> vec3f {
+            let delta = v - w.x
+            let count = w.z + 1.0
+            let mean = fma(delta, 1.0 / count, w.x)
+            return vec3f(mean, fma(delta, v - mean, w.y), count)
+        }
+        // combine(b, a): PyTorch's (data_b, data_a) argument order.
+        combine: fn(b: vec3f, a: vec3f) -> vec3f {
+            let delta = b.x - a.x
+            let count = a.z + b.z
+            if count <= 0.0 { return vec3f(0.0, 0.0, 0.0) }
+            let coef = 1.0 / count
+            let na = a.z * coef
+            let nb = b.z * coef
+            let mean = fma(na, a.x, nb * b.x)
+            let s2 = fma((delta * delta) * a.z, nb, a.y + b.y)
+            return vec3f(mean, s2, count)
+        }
+        quad: fn(at: u64) -> vec4f {
+            if self.vec4 != 0u { return self.x4[at] }
+            let e = at << u64(2)
+            return vec4f(self.x[e], self.x[e + u64(1)], self.x[e + u64(2)], self.x[e + u64(3)])
+        }
+        main: fn() {
+            let tid = local_id().x
+            let tx = tid & 31u
+            let ty = tid >> 5u
+            let vectors = self.cols >> 2u
+            let base = u64(group_id().x) * u64(vectors)
+            var wd = vec3f(0.0, 0.0, 0.0)
+            var i = tid
+            while i < vectors {
+                let d = self.quad(base + u64(i))
+                wd = self.online(wd, d.x)
+                wd = self.online(wd, d.y)
+                wd = self.online(wd, d.z)
+                wd = self.online(wd, d.w)
+                i += 128u
+            }
+            var other = vec3f(subgroup_shuffle_down(wd.x, 16), subgroup_shuffle_down(wd.y, 16), subgroup_shuffle_down(wd.z, 16))
+            wd = self.combine(wd, other)
+            other = vec3f(subgroup_shuffle_down(wd.x, 8), subgroup_shuffle_down(wd.y, 8), subgroup_shuffle_down(wd.z, 8))
+            wd = self.combine(wd, other)
+            other = vec3f(subgroup_shuffle_down(wd.x, 4), subgroup_shuffle_down(wd.y, 4), subgroup_shuffle_down(wd.z, 4))
+            wd = self.combine(wd, other)
+            other = vec3f(subgroup_shuffle_down(wd.x, 2), subgroup_shuffle_down(wd.y, 2), subgroup_shuffle_down(wd.z, 2))
+            wd = self.combine(wd, other)
+            other = vec3f(subgroup_shuffle_down(wd.x, 1), subgroup_shuffle_down(wd.y, 1), subgroup_shuffle_down(wd.z, 1))
+            wd = self.combine(wd, other)
+            // Warps 2 and 3 hand their moments to warps 0 and 1, then warp 1 to warp 0.
+            if tx == 0u && ty >= 2u {
+                let wy = ty - 2u
+                self.stats[2u * wy] = wd.x
+                self.stats[2u * wy + 1u] = wd.y
+                self.stats[4u + wy] = wd.z
+            }
+            workgroup_barrier()
+            if tx == 0u && ty < 2u {
+                wd = self.combine(wd, vec3f(self.stats[2u * ty], self.stats[2u * ty + 1u], self.stats[4u + ty]))
+            }
+            workgroup_barrier()
+            if tx == 0u && ty == 1u {
+                self.stats[0] = wd.x
+                self.stats[1] = wd.y
+                self.stats[4] = wd.z
+            }
+            workgroup_barrier()
+            if tid == 0u {
+                wd = self.combine(wd, vec3f(self.stats[0], self.stats[1], self.stats[4]))
+            }
+            workgroup_barrier()
+            if tid == 0u {
+                self.stats[0] = wd.x
+                self.stats[1] = wd.y / f32(self.cols)
+            }
+            workgroup_barrier()
+            let mean = self.stats[0]
+            let rstd = inverseSqrt(self.stats[1] + self.eps)
+            i = tid
+            while i < vectors {
+                let at = base + u64(i)
+                let d = self.quad(at)
+                if self.vec4 != 0u {
+                    let s = self.gamma4[i]
+                    let b = self.beta4[i]
+                    self.y4[at] = vec4f(fma(s.x, rstd * (d.x - mean), b.x), fma(s.y, rstd * (d.y - mean), b.y),
+                                        fma(s.z, rstd * (d.z - mean), b.z), fma(s.w, rstd * (d.w - mean), b.w))
+                } else {
+                    let e = at << u64(2)
+                    let g = u64(i) << u64(2)
+                    self.y[e] = fma(self.gamma[g], rstd * (d.x - mean), self.beta[g])
+                    self.y[e + u64(1)] = fma(self.gamma[g + u64(1)], rstd * (d.y - mean), self.beta[g + u64(1)])
+                    self.y[e + u64(2)] = fma(self.gamma[g + u64(2)], rstd * (d.z - mean), self.beta[g + u64(2)])
+                    self.y[e + u64(3)] = fma(self.gamma[g + u64(3)], rstd * (d.w - mean), self.beta[g + u64(3)])
+                }
+                i += 128u
+            }
+        }
+    }
+
+    diff_rms_norm: RmsNorm{}
+    diff_rms_norm_cached: RmsNormCached{}
+
+    // RoPE, one workgroup per (token, head). Interleaved pairs (2p, 2p + 1)
+    // over half_dim = rot pairs (mode 0 f32, 1 f16), or the half split
+    // (i, rot + i) of head_dim with pass-through tail (2 f32, 3 Qwen bf16
+    // per product, 4 f16, 5 f32 stored bf16-rounded). `pairs` reads a pair as
+    // one vec2f / one f16x2 word.
+    diff_rope: Math{
+        workgroup_size: 128
+        precise_math: true
+        mode: 0
+        x: shader.buffer(f32)
+        x2: shader.buffer(vec2f)
+        xh: shader.buffer(u16)
+        xw: shader.buffer(u32)
+        cos: shader.buffer(f32)
+        sin: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        y2: shader.buffer_rw(vec2f)
+        yh: shader.buffer_rw(u16)
+        yw: shader.buffer_rw(u32)
+        heads: shader.uniform(u32)
+        rot: shader.uniform(u32)
+        head_dim: shader.uniform(u32)
+        pairs: shader.uniform(u32)
+        main: fn() {
+            let token = group_id().x
+            let wg = u32(self.workgroup_size)
+            let tb = u64(token) * u64(self.rot)
+            let head = u64(token) * u64(self.heads) + u64(group_id().y)
+            if self.mode <= 1 {
+                let base = head * u64(self.rot)
+                var p = local_id().x
+                while p < self.rot {
+                    let c = self.cos[tb + u64(p)]
+                    let s = self.sin[tb + u64(p)]
+                    let at = base + u64(p)
+                    var x0 = 0.0
+                    var x1 = 0.0
+                    if self.mode == 0 {
+                        if self.pairs != 0u {
+                            let v = self.x2[at]
+                            x0 = v.x
+                            x1 = v.y
+                        } else {
+                            x0 = self.x[at << u64(1)]
+                            x1 = self.x[(at << u64(1)) + u64(1)]
+                        }
+                    } else {
+                        if self.pairs != 0u {
+                            let v = unpack_half2(self.xw[at])
+                            x0 = v.x
+                            x1 = v.y
+                        } else {
+                            x0 = self.half(self.xh[at << u64(1)])
+                            x1 = self.half(self.xh[(at << u64(1)) + u64(1)])
+                        }
+                    }
+                    let e = fma(x0, c, -(x1 * s))
+                    let o = fma(x0, s, x1 * c)
+                    if self.mode == 0 {
+                        if self.pairs != 0u {
+                            self.y2[at] = vec2f(e, o)
+                        } else {
+                            self.y[at << u64(1)] = e
+                            self.y[(at << u64(1)) + u64(1)] = o
+                        }
+                    } else {
+                        if self.pairs != 0u {
+                            self.yw[at] = pack_half2(vec2f(e, o))
+                        } else {
+                            self.yh[at << u64(1)] = u16(self.f16_bits(e))
+                            self.yh[(at << u64(1)) + u64(1)] = u16(self.f16_bits(o))
+                        }
+                    }
+                    p += wg
+                }
+            } else {
+                let base = head * u64(self.head_dim)
+                let rot = u64(self.rot)
+                var i = local_id().x
+                while i < self.rot {
+                    let c = self.cos[tb + u64(i)]
+                    let s = self.sin[tb + u64(i)]
+                    let a = base + u64(i)
+                    if self.mode == 4 {
+                        let x1 = self.half(self.xh[a])
+                        let x2 = self.half(self.xh[a + rot])
+                        self.yh[a] = u16(self.f16_bits(fma(x1, c, -(x2 * s))))
+                        self.yh[a + rot] = u16(self.f16_bits(fma(x2, c, x1 * s)))
+                    } else {
+                        let x1 = self.x[a]
+                        let x2 = self.x[a + rot]
+                        if self.mode == 3 {
+                            let x1c = self.bf16r(x1 * c)
+                            let x2s = self.bf16r(x2 * s)
+                            let x2c = self.bf16r(x2 * c)
+                            let x1s = self.bf16r(x1 * s)
+                            self.y[a] = self.bf16r(x1c - x2s)
+                            self.y[a + rot] = self.bf16r(x2c + x1s)
+                        } else {
+                            let e = fma(x1, c, -(x2 * s))
+                            let o = fma(x2, c, x1 * s)
+                            if self.mode == 5 {
+                                self.y[a] = self.bf16r(e)
+                                self.y[a + rot] = self.bf16r(o)
+                            } else {
+                                self.y[a] = e
+                                self.y[a + rot] = o
+                            }
+                        }
+                    }
+                    i += wg
+                }
+                i = 2u * self.rot + local_id().x
+                while i < self.head_dim {
+                    let a = base + u64(i)
+                    if self.mode == 4 {
+                        self.yh[a] = self.xh[a]
+                    } else if self.mode == 5 {
+                        self.y[a] = self.bf16r(self.x[a])
+                    } else {
+                        self.y[a] = self.x[a]
+                    }
+                    i += wg
+                }
+            }
+        }
+    }
+
+    // Transposed-conv stitch over (out_len, out_ch): row t reads the high
+    // half at src = (t + padding) / stride and the low half at src - 1.
+    diff_tconv_stitch: Rows{
+        hi: shader.buffer(f32)
+        hi4: shader.buffer(vec4f)
+        lo: shader.buffer(f32)
+        lo4: shader.buffer(vec4f)
+        y: shader.buffer_rw(f32)
+        y4: shader.buffer_rw(vec4f)
+        in_len: shader.uniform(u32)
+        stride: shader.uniform(u32)
+        padding: shader.uniform(u32)
+        one: fn(t, o) {
+            let tp = t + self.padding
+            let src = tp / self.stride
+            let r = u64(tp - src * self.stride)
+            let w = u64(self.cols)
+            var acc = 0.0
+            if src < self.in_len {
+                acc = acc + self.hi[(u64(src) * u64(self.stride) + r) * w + u64(o)]
+            }
+            if src > 0u && src - 1u < self.in_len {
+                acc = acc + self.lo[(u64(src - 1u) * u64(self.stride) + r) * w + u64(o)]
+            }
+            self.y[u64(t) * w + u64(o)] = acc
+        }
+        quad: fn(t, o) {
+            let tp = t + self.padding
+            let src = tp / self.stride
+            let r = u64(tp - src * self.stride)
+            let w = u64(self.cols)
+            var acc = vec4f(0.0)
+            if src < self.in_len {
+                acc = acc + self.hi4[(u64(src) * u64(self.stride) + r) * w + u64(o)]
+            }
+            if src > 0u && src - 1u < self.in_len {
+                acc = acc + self.lo4[(u64(src - 1u) * u64(self.stride) + r) * w + u64(o)]
+            }
+            self.y4[u64(t) * w + u64(o)] = acc
+        }
+    }
+
+    // Depthwise conv1d over (rows, ch), zero padded by (k - 1) / 2:
+    // out[t, c] = bias[c] + sum_j w[c, j] x[t + j - pad, c], fma in j order.
+    diff_dwconv1d: Rows{
+        // A tap count of 3, 5 or 7 baked in (0: the uniform k). Interior rows
+        // then run straight-line taps with no bounds checks, so the loads
+        // issue together; the sum keeps the j order either way.
+        taps: 0
+        x: shader.buffer(f32)
+        w: shader.buffer(f32)
+        bias: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        k: shader.uniform(u32)
+        has_bias: shader.uniform(u32)
+        tap: fn(acc: f32, wb: u64, j, at: u64) -> f32 {
+            return fma(self.w[wb + u64(j)], self.x[at], acc)
+        }
+        one: fn(t, c) {
+            var k = self.k
+            if self.taps != 0 { k = u32(self.taps) }
+            let pad = (k - 1u) / 2u
+            var acc = 0.0
+            if self.has_bias != 0u { acc = self.bias[c] }
+            let wb = u64(c) * u64(k)
+            let cols = u64(self.cols)
+            if self.taps != 0 && t >= pad && t + pad < self.rows {
+                let at = u64(t - pad) * cols + u64(c)
+                acc = self.tap(acc, wb, 0u, at)
+                acc = self.tap(acc, wb, 1u, at + cols)
+                acc = self.tap(acc, wb, 2u, at + u64(2) * cols)
+                if self.taps > 3 {
+                    acc = self.tap(acc, wb, 3u, at + u64(3) * cols)
+                    acc = self.tap(acc, wb, 4u, at + u64(4) * cols)
+                }
+                if self.taps > 5 {
+                    acc = self.tap(acc, wb, 5u, at + u64(5) * cols)
+                    acc = self.tap(acc, wb, 6u, at + u64(6) * cols)
+                }
+            } else {
+                var j = 0u
+                while j < k {
+                    let src = i32(t) + i32(j) - i32(pad)
+                    if src >= i32(0) && src < i32(self.rows) {
+                        acc = self.tap(acc, wb, j, u64(u32(src)) * cols + u64(c))
+                    }
+                    j += 1u
+                }
+            }
+            self.y[u64(t) * cols + u64(c)] = acc
+        }
+        quad: fn(t, c) {
+        }
+    }
+
+    // BigVGAN anti-aliased SnakeBeta (ratio 2, 12-tap filters) on time-major
+    // (t, ch) rows, the gather form of the CPU AliasFreeSnake. params is
+    // [alpha(ch) | inv_beta(ch) | up(12) | down(12)].
+    diff_alias_snake: Rows{
+        x: shader.buffer(f32)
+        params: shader.buffer(f32)
+        y: shader.buffer_rw(f32)
+        input_scale: shader.uniform(f32)
+        one: fn(t, c) {
+            let ch = self.cols
+            let alpha = self.params[c]
+            let inv_beta = self.params[ch + c]
+            let up = 2u * ch
+            let down = up + 12u
+            let t_last = i32(self.rows) - i32(1)
+            let u_last = i32(2) * i32(self.rows) - i32(1)
+            var sum = 0.0
+            var kk = 0u
+            while kk < 12u {
+                let u = min(max(i32(2) * i32(t) + i32(kk) - i32(5), i32(0)), u_last)
+                let p = i32(1) - (u & i32(1))
+                let m = (u + i32(15) - p) >> 1
+                var v = 0.0
+                var i = i32(5)
+                while i >= i32(0) {
+                    let xi = min(max(m - i - i32(5), i32(0)), t_last)
+                    let xv = self.input_scale * self.x[u64(u32(xi)) * u64(ch) + u64(c)]
+                    v = fma(self.params[up + u32(p + i32(2) * i)], xv, v)
+                    i -= i32(1)
+                }
+                let s = self.sinf(alpha * v)
+                v = fma(inv_beta * s, s, v)
+                sum = fma(self.params[down + kk], v, sum)
+                kk += 1u
+            }
+            self.y[u64(t) * u64(ch) + u64(c)] = sum
+        }
+        quad: fn(t, c) {
+        }
+    }
+}

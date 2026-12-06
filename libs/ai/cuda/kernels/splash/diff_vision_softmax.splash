@@ -1,0 +1,1071 @@
+// BiRefNet, SAM3 and attention-score kernels, CUDA-only (PTX): the
+// BiRefNet decoder's layout ops, deformable im2col and fused Swin window
+// attention; SAM3's DETR helpers and box relative-position bias; the T5Gemma
+// softcap; and the precise, motion-text and sliding row softmaxes.
+//
+// They replace the kernels of libs/ai/cuda/kernels/diffusion_ops.cu and keep
+// their arithmetic: an explicit fma stands wherever nvcc contracts a multiply
+// into an add, and expf / tanhf / logf / sinf / cosf are the instruction
+// sequences nvcc emits for them (no fast math), so results agree bit for bit
+// with two exceptions: the global average pool sums four values per thread in
+// a different order, and tanhf divides where nvcc takes an approximate
+// reciprocal (at most one ulp apart).
+//
+// Masks are decimal: Splash has no hex literals.
+
+let VisionHelpers = {
+    row_id: fn() {
+        return group_id().y + group_id().z * 65535u
+    }
+    f16_bits: fn(x) {
+        return pack_half2(vec2f(x, 0.0)) & 65535u
+    }
+    // expf as nvcc lowers it: 2^j from a saturated, round-down estimate, then
+    // ex2 of x * log2(e) - j with log2(e) split hi + lo. Returns (ex2, 2^j):
+    // expf(x) is their product, which nvcc leaves as a separate multiply.
+    exp_parts: fn(x) {
+        let t = min(max(fma(x, asfloat(1002150045u), 0.5), 0.0), 1.0)
+        // fma.rm(t, 252, 12582913): the exact product rounded down.
+        var j = floor(t * 252.0)
+        if fma(t, 252.0, -j) < 0.0 {
+            j = j - 1.0
+        }
+        let biased = j + 12582913.0
+        let e = biased - 12583039.0
+        let r = fma(x, asfloat(849703008u), fma(x, asfloat(1069066811u), -e))
+        return vec2f(exp2(r), asfloat(asuint(biased) << 23u))
+    }
+    expf: fn(x) {
+        let p = self.exp_parts(x)
+        return p.x * p.y
+    }
+    // tanhf: 1 - 2 / (2^(2|x| log2 e) + 1) with x's sign above 0.6 (1 from
+    // 9.01 on), an odd polynomial below. nvcc takes rcp.approx where this
+    // divides, so the large branch may differ in the last bit.
+    tanhf: fn(x) {
+        let a = abs(x)
+        var big = fma(1.0 / (exp2(a * asfloat(1077455419u)) + 1.0), -2.0, 1.0)
+        if a >= asfloat(1091579060u) {
+            big = 1.0
+        }
+        big = asfloat((asuint(big) & 2147483647u) | (asuint(x) & 2147483648u))
+        let s = x * x
+        var p = fma(s, asfloat(1015083138u), asfloat(3176545454u))
+        p = fma(p, s, asfloat(1040734529u))
+        p = fma(p, s, asfloat(3198855661u))
+        p = fma(p, s, 0.0)
+        let small = fma(p, x, x)
+        if a >= asfloat(1058642330u) {
+            return big
+        }
+        return small
+    }
+    // logf / log2f share the frame: split x (scaled up when denormal) into
+    // 2^e * m with m near 1, a polynomial in f = m - 1, and the special cases
+    // (inf / nan through, 0 to -inf).
+    log_frame: fn(x, offset) {
+        var xs = x
+        var eb = 0.0
+        if x < asfloat(8388608u) {
+            xs = x * 8388608.0
+            eb = -23.0
+        }
+        let ebits = (asuint(xs) - offset) & 4286578688u
+        let f = asfloat(asuint(xs) - ebits) - 1.0
+        let fe = fma(float(i32(ebits)), asfloat(872415232u), eb)
+        return vec3f(xs, f, fe)
+    }
+    log_special: fn(xs, r) {
+        var out = r
+        if asuint(xs) > 2139095039u {
+            out = fma(xs, asfloat(2139095040u), asfloat(2139095040u))
+        }
+        if xs == 0.0 {
+            out = asfloat(4286578688u)
+        }
+        return out
+    }
+    logf: fn(x) {
+        let v = self.log_frame(x, 1059760811u)
+        let f = v.y
+        var p = fma(f, asfloat(3188019239u), asfloat(1041250806u))
+        p = fma(p, f, asfloat(3187199436u))
+        p = fma(p, f, asfloat(1041181013u))
+        p = fma(p, f, asfloat(3190479033u))
+        p = fma(p, f, asfloat(1045228811u))
+        p = fma(p, f, asfloat(3196059426u))
+        p = fma(p, f, asfloat(1051372152u))
+        p = fma(p, f, asfloat(3204448256u))
+        let q = f * p
+        let r = fma(v.z, asfloat(1060205080u), fma(q, f, f))
+        return self.log_special(v.x, r)
+    }
+    log2f: fn(x) {
+        let v = self.log_frame(x, 1060439283u)
+        let f = v.y
+        var p = fma(f, asfloat(1036431999u), asfloat(3190587184u))
+        p = fma(p, f, asfloat(1043320618u))
+        p = fma(p, f, asfloat(3191295555u))
+        p = fma(p, f, asfloat(1045564404u))
+        p = fma(p, f, asfloat(3195419787u))
+        p = fma(p, f, asfloat(1049870233u))
+        p = fma(p, f, asfloat(3199773257u))
+        p = fma(p, f, asfloat(1056323658u))
+        p = fma(p, f, asfloat(3208161851u))
+        let q = f * p
+        let q2 = f * q
+        let r = v.z + fma(f, asfloat(1069066811u), q2)
+        return self.log_special(v.x, r)
+    }
+    // sinf / cosf for |x| < 105615 (callers stay within 2 pi): quadrant
+    // q = rint(x * 2 / pi), x - q pi / 2 in three fma steps, then one of
+    // nvcc's two minimax polynomials picked by q's parity. Returns (r, q).
+    trig_reduce: fn(x) {
+        let q = round(x * asfloat(1059256707u))
+        var r = fma(q, asfloat(3217625050u), x)
+        r = fma(q, asfloat(3013747048u), r)
+        r = fma(q, asfloat(2814522565u), r)
+        return vec2f(r, q)
+    }
+    trig_poly: fn(r, odd) {
+        let r2 = r * r
+        var s = r
+        var c1 = asfloat(3108847955u)
+        var c2 = asfloat(1007191524u)
+        var c3 = asfloat(3190467240u)
+        if odd {
+            s = 1.0
+            c1 = fma(r2, asfloat(936094720u), asfloat(3132491757u))
+            c2 = asfloat(1026206395u)
+            c3 = asfloat(3204448255u)
+        }
+        let t = fma(r2, s, 0.0)
+        var p = fma(c1, r2, c2)
+        p = fma(p, r2, c3)
+        return fma(p, t, s)
+    }
+    sinf: fn(x) {
+        let v = self.trig_reduce(x)
+        let q = u32(i32(v.y))
+        let res = self.trig_poly(v.x, (q & 1u) != 0u)
+        if (q & 2u) != 0u {
+            return 0.0 - res
+        }
+        return res
+    }
+    cosf: fn(x) {
+        let v = self.trig_reduce(x)
+        let q = u32(i32(v.y))
+        let res = self.trig_poly(v.x, (q & 1u) == 0u)
+        if ((q + 1u) & 2u) != 0u {
+            return 0.0 - res
+        }
+        return res
+    }
+    // powf(10000, t) for 0 <= t < 1: y = t log2(10000) as a hi + lo pair,
+    // 2^(y - rint(y)) by polynomial, scaled by 2^rint(y) in two steps.
+    pow10000: fn(t) {
+        if t == 0.0 {
+            return 1.0
+        }
+        let y = asfloat(1096063608u) * t
+        let n = round(y)
+        let f = (y - n) + fma(t, asfloat(882350080u), fma(t, asfloat(1096063608u), -y))
+        var bias = 0u
+        if !(n > 0.0) {
+            bias = 2197815296u
+        }
+        var p = fma(f, asfloat(958385038u), asfloat(984581613u))
+        p = fma(p, f, asfloat(1008572502u))
+        p = fma(p, f, asfloat(1029920699u))
+        p = fma(p, f, asfloat(1047920108u))
+        p = fma(p, f, asfloat(1060205080u))
+        p = fma(p, f, 1.0)
+        let hi = asfloat(bias + 2130706432u)
+        let lo = asfloat((u32(i32(n)) << 23u) - bias)
+        return p * hi * lo
+    }
+    // Workgroup max then sum, CUDA's order: a warp tree, then warp 0 over the
+    // per-warp results (absent warps as -inf / 0). Every thread gets the result.
+    block_max: fn(v) {
+        let tid = local_id().x
+        let m = subgroup_max(v)
+        if self.workgroup_size == 32 {
+            return m
+        }
+        if (tid & 31u) == 0u {
+            self.red[tid >> 5u] = m
+        }
+        workgroup_barrier()
+        var r = asfloat(4286578688u)
+        if (tid & 31u) < (u32(self.workgroup_size) >> 5u) {
+            r = self.red[tid & 31u]
+        }
+        let out = subgroup_max(r)
+        workgroup_barrier()
+        return out
+    }
+    block_sum: fn(v) {
+        let tid = local_id().x
+        let s = subgroup_add(v)
+        if self.workgroup_size == 32 {
+            return s
+        }
+        if (tid & 31u) == 0u {
+            self.red[tid >> 5u] = s
+        }
+        workgroup_barrier()
+        var r = 0.0
+        if (tid & 31u) < (u32(self.workgroup_size) >> 5u) {
+            r = self.red[tid & 31u]
+        }
+        let out = subgroup_add(r)
+        workgroup_barrier()
+        return out
+    }
+}
+
+// ---- BiRefNet -----------------------------------------------------------------
+
+// max(x, 0) over a 64-bit count; `vec4`: four per thread.
+let diff_birefnet_relu = VisionHelpers{
+    workgroup_size: 256
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    n: shader.uniform(u64)
+    main: fn() {
+        let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if self.vec4 != 0 {
+            if i < (self.n >> u64(2)) {
+                let v = self.input4[i]
+                self.output4[i] = vec4f(max(v.x, 0.0), max(v.y, 0.0), max(v.z, 0.0), max(v.w, 0.0))
+            }
+        } else {
+            if i < self.n {
+                self.output[i] = max(self.input[i], 0.0)
+            }
+        }
+    }
+}
+
+// Bilinear resize of planar maps, half-pixel or align-corners sampling. One
+// grid row per (channel, output row): the row's source rows and weight are
+// per-workgroup values.
+let diff_birefnet_resize = VisionHelpers{
+    workgroup_size: 256
+    align_corners: 0
+    vec4: 0
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    in_width: shader.uniform(u32)
+    in_height: shader.uniform(u32)
+    out_width: shader.uniform(u32)
+    out_height: shader.uniform(u32)
+    source: fn(o, in_n, out_n) {
+        if self.align_corners != 0 {
+            if out_n > 1u {
+                return float(o) * float(in_n - 1u) / float(out_n - 1u)
+            }
+            return 0.0
+        }
+        return max((float(o) + 0.5) * float(in_n) / float(out_n) - 0.5, 0.0)
+    }
+    // Output column ox of the row between source rows r0 and r1 at weight ly.
+    sample: fn(r0, r1, ly, ox) {
+        let fx = self.source(ox, self.in_width, self.out_width)
+        let x0 = min(u32(floor(fx)), self.in_width - 1u)
+        let x1 = min(x0 + 1u, self.in_width - 1u)
+        let lx = fx - float(x0)
+        let top = fma(self.input[r0 + u64(x1)], lx, self.input[r0 + u64(x0)] * (1.0 - lx))
+        let bottom = fma(self.input[r1 + u64(x1)], lx, self.input[r1 + u64(x0)] * (1.0 - lx))
+        return fma(1.0 - ly, top, ly * bottom)
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let c = row / self.out_height
+        let oy = row - c * self.out_height
+        let fy = self.source(oy, self.in_height, self.out_height)
+        let y0 = min(u32(floor(fy)), self.in_height - 1u)
+        let y1 = min(y0 + 1u, self.in_height - 1u)
+        let ly = fy - float(y0)
+        let src = u64(c) * u64(self.in_width) * u64(self.in_height)
+        let r0 = src + u64(y0) * u64(self.in_width)
+        let r1 = src + u64(y1) * u64(self.in_width)
+        let t = group_id().x * 256u + local_id().x
+        if self.vec4 != 0 {
+            let ox = t * 4u
+            if ox >= self.out_width {
+                return
+            }
+            self.output4[u64(row) * u64(self.out_width >> 2u) + u64(t)] = vec4f(self.sample(r0, r1, ly, ox),
+                self.sample(r0, r1, ly, ox + 1u), self.sample(r0, r1, ly, ox + 2u), self.sample(r0, r1, ly, ox + 3u))
+        } else {
+            if t >= self.out_width {
+                return
+            }
+            self.output[u64(row) * u64(self.out_width) + u64(t)] = self.sample(r0, r1, ly, t)
+        }
+    }
+}
+
+// [tokens][channels] -> [channels][tokens] through a 32x33 shared tile:
+// coalesced reads and writes, no bank conflicts.
+let diff_birefnet_tokens_to_planar = VisionHelpers{
+    workgroup_size: 32
+    workgroup_size_y: 8
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    tile: shader.workgroup(f32, 1056)
+    tokens: shader.uniform(u32)
+    channels: shader.uniform(u32)
+    main: fn() {
+        let c0 = group_id().x * 32u
+        let t0 = self.row_id() * 32u
+        let lx = local_id().x
+        let ly = local_id().y
+        var k = 0u
+        while k < 32u {
+            let t = t0 + ly + k
+            let c = c0 + lx
+            if t < self.tokens && c < self.channels {
+                self.tile[(ly + k) * 33u + lx] = self.input[u64(t) * u64(self.channels) + u64(c)]
+            }
+            k += 8u
+        }
+        workgroup_barrier()
+        k = 0u
+        while k < 32u {
+            let c = c0 + ly + k
+            let t = t0 + lx
+            if t < self.tokens && c < self.channels {
+                self.output[u64(c) * u64(self.tokens) + u64(t)] = self.tile[lx * 33u + ly + k]
+            }
+            k += 8u
+        }
+    }
+}
+
+// Space-to-depth: out[c * hg * wg + ih * wg + iw][y][x] = in[c][ih * oh + y][iw * ow + x].
+// One grid row per (output channel, output row).
+let diff_birefnet_image_to_patches = VisionHelpers{
+    workgroup_size: 256
+    input: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    image_width: shader.uniform(u32)
+    image_height: shader.uniform(u32)
+    out_width: shader.uniform(u32)
+    out_height: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let oc = row / self.out_height
+        let y = row - oc * self.out_height
+        let x = group_id().x * 256u + local_id().x
+        if x >= self.out_width {
+            return
+        }
+        let hg = self.image_height / self.out_height
+        let wg = self.image_width / self.out_width
+        let c = oc / (hg * wg)
+        let patch = oc - c * hg * wg
+        let ih = patch / wg
+        let iw = patch - ih * wg
+        let src = u64(c) * u64(self.image_width) * u64(self.image_height)
+            + u64(ih * self.out_height + y) * u64(self.image_width) + u64(iw * self.out_width + x)
+        self.output[u64(row) * u64(self.out_width) + u64(x)] = self.input[src]
+    }
+}
+
+// Per-channel mean of a plane: one workgroup per channel.
+let diff_birefnet_global_avg_pool = VisionHelpers{
+    workgroup_size: 256
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    output: shader.buffer_rw(f32)
+    red: shader.workgroup(f32, 32)
+    plane: shader.uniform(u32)
+    main: fn() {
+        let c = group_id().x
+        var sum = 0.0
+        if self.vec4 != 0 {
+            let n4 = self.plane >> 2u
+            var p = local_id().x
+            while p < n4 {
+                let v = self.input4[u64(c) * u64(n4) + u64(p)]
+                sum = sum + v.x
+                sum = sum + v.y
+                sum = sum + v.z
+                sum = sum + v.w
+                p += 256u
+            }
+        } else {
+            var p = local_id().x
+            while p < self.plane {
+                sum = sum + self.input[u64(c) * u64(self.plane) + u64(p)]
+                p += 256u
+            }
+        }
+        sum = self.block_sum(sum)
+        if local_id().x == 0u {
+            self.output[c] = sum / float(self.plane)
+        }
+    }
+}
+
+// op 0: out[c][p] = input[c] (broadcast); op 1: out[c][p] = input[c][p] /
+// (1 + expf(-logits[p])) (a sigmoid mask). One grid row per channel.
+let diff_birefnet_plane_op = VisionHelpers{
+    workgroup_size: 256
+    op: 0
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    logits: shader.buffer(f32)
+    logits4: shader.buffer(vec4f)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    plane: shader.uniform(u32)
+    masked: fn(x, z) {
+        let p = self.exp_parts(-z)
+        return x / fma(p.x, p.y, 1.0)
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let c = self.row_id()
+        if c >= self.rows {
+            return
+        }
+        let p = group_id().x * 256u + local_id().x
+        if self.vec4 != 0 {
+            let n4 = self.plane >> 2u
+            if p < n4 {
+                let at = u64(c) * u64(n4) + u64(p)
+                if self.op == 0 {
+                    let v = self.input[c]
+                    self.output4[at] = vec4f(v, v, v, v)
+                } else {
+                    let x = self.input4[at]
+                    let z = self.logits4[p]
+                    self.output4[at] = vec4f(self.masked(x.x, z.x), self.masked(x.y, z.y), self.masked(x.z, z.z), self.masked(x.w, z.w))
+                }
+            }
+        } else {
+            if p < self.plane {
+                let at = u64(c) * u64(self.plane) + u64(p)
+                if self.op == 0 {
+                    self.output[at] = self.input[c]
+                } else {
+                    self.output[at] = self.masked(self.input[at], self.logits[p])
+                }
+            }
+        }
+    }
+}
+
+// Modulated deformable im2col: column-major [m_chunk][channels * k * k] f16,
+// each tap sampled bilinearly at its learned offset and scaled by
+// 2 * sigmoid(modulator). The column's (channel, tap) is per workgroup.
+let diff_birefnet_deform_im2col = VisionHelpers{
+    workgroup_size: 256
+    pair: 0
+    input: shader.buffer(f32)
+    offset: shader.buffer(f32)
+    modulator: shader.buffer(f32)
+    output: shader.buffer_rw(u16)
+    out32: shader.buffer_rw(u32)
+    width: shader.uniform(u32)
+    height: shader.uniform(u32)
+    kernel: shader.uniform(u32)
+    padding: shader.uniform(u32)
+    p0: shader.uniform(u32)
+    m_chunk: shader.uniform(u32)
+    tap_value: fn(src, inside, y, x) {
+        if inside {
+            return self.input[src + u64(u32(y)) * u64(self.width) + u64(u32(x))]
+        }
+        return 0.0
+    }
+    bilinear: fn(src, y, x) {
+        if y <= -1.0 || y >= float(self.height) || x <= -1.0 || x >= float(self.width) {
+            return 0.0
+        }
+        let y0 = i32(floor(y))
+        let x0 = i32(floor(x))
+        let y1 = y0 + 1
+        let x1 = x0 + 1
+        let ly = y - float(y0)
+        let lx = x - float(x0)
+        let hy = 1.0 - ly
+        let hx = 1.0 - lx
+        let h = i32(self.height)
+        let w = i32(self.width)
+        let v00 = self.tap_value(src, y0 >= 0 && x0 >= 0, y0, x0)
+        let v01 = self.tap_value(src, y0 >= 0 && x1 < w, y0, x1)
+        let v10 = self.tap_value(src, y1 < h && x0 >= 0, y1, x0)
+        let v11 = self.tap_value(src, y1 < h && x1 < w, y1, x1)
+        return fma(ly * lx, v11, fma(ly * hx, v10, fma(hy * hx, v00, lx * hy * v01)))
+    }
+    // Slab row `row` of column (channel, tap) as f16 bits.
+    value: fn(channel, tap, ky, kx, row) {
+        let p = self.p0 + row
+        let oy = p / self.width
+        let ox = p - oy * self.width
+        let plane = u64(self.width) * u64(self.height)
+        let dy = self.offset[u64(2u * tap) * plane + u64(p)]
+        let dx = self.offset[u64(2u * tap + 1u) * plane + u64(p)]
+        let mask_logit = self.modulator[u64(tap) * plane + u64(p)]
+        let mp = self.exp_parts(-mask_logit)
+        let mask = 2.0 / fma(mp.x, mp.y, 1.0)
+        let sy = float(i32(oy) - i32(self.padding) + i32(ky)) + dy
+        let sx = float(i32(ox) - i32(self.padding) + i32(kx)) + dx
+        let sampled = self.bilinear(u64(channel) * plane, sy, sx)
+        return self.f16_bits(sampled * mask)
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let col = self.row_id()
+        if col >= self.rows {
+            return
+        }
+        let kernel2 = self.kernel * self.kernel
+        let channel = col / kernel2
+        let tap = col - channel * kernel2
+        let ky = tap / self.kernel
+        let kx = tap - ky * self.kernel
+        let t = group_id().x * 256u + local_id().x
+        if self.pair != 0 {
+            // Two rows per thread, one 32-bit store (m_chunk even).
+            let row = t * 2u
+            if row >= self.m_chunk {
+                return
+            }
+            let lo = self.value(channel, tap, ky, kx, row)
+            let hi = self.value(channel, tap, ky, kx, row + 1u)
+            self.out32[(u64(col) * u64(self.m_chunk) + u64(row)) >> u64(1)] = lo | (hi << 16u)
+        } else {
+            if t >= self.m_chunk {
+                return
+            }
+            self.output[u64(col) * u64(self.m_chunk) + u64(t)] = u16(self.value(channel, tap, ky, kx, t))
+        }
+    }
+}
+
+// Swin window attention, head_dim 32, at most 144 window tokens. One warp per
+// (window, head, query), four per workgroup. Lane l computes the scores of
+// keys l, l + 32, ...: the 32-term dot in the order of CUDA's shuffle-down
+// warp sum (pairs 16 apart, then 8, 4, 2, 1), so each score is the CUDA
+// score. The softmax denominator is summed in key order by lane 0, as CUDA
+// did; the weights then stay in shared memory for the lanes' value sums.
+let diff_birefnet_swin = VisionHelpers{
+    workgroup_size: 128
+    precise_math: true
+    has_regions: 0
+    vec4: 1
+    q: shader.buffer(f32)
+    k: shader.buffer(f32)
+    k4: shader.buffer(vec4f)
+    v: shader.buffer(f32)
+    relative_bias: shader.buffer(f32)
+    regions: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    scores: shader.workgroup(f32, 576)
+    queries: shader.workgroup(vec4f, 32)
+    work_count: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    window_tokens: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    // Four key values from 16-byte aligned rows, else one by one.
+    key4: fn(at) {
+        if self.vec4 != 0 {
+            return self.k4[at >> u64(2)]
+        }
+        return vec4f(self.k[at], self.k[at + u64(1)], self.k[at + u64(2)], self.k[at + u64(3)])
+    }
+    main: fn() {
+        let warp = local_id().x >> 5u
+        let lane = local_id().x & 31u
+        let work = group_id().x * 4u + warp
+        let live = work < self.work_count
+        let wt = self.window_tokens
+        let w = min(work, self.work_count - 1u)
+        let query_pos = w % wt
+        let wh = w / wt
+        let head = wh % self.heads
+        let window = wh / self.heads
+        let hidden = self.heads * 32u
+        let query_row = window * wt + query_pos
+        let q_index = u64(query_row) * u64(hidden) + u64(head * 32u)
+        // The query row, broadcast to every lane through shared memory.
+        if lane < 8u {
+            self.queries[warp * 8u + lane] = vec4f(self.q[q_index + u64(lane * 4u)], self.q[q_index + u64(lane * 4u + 1u)],
+                self.q[q_index + u64(lane * 4u + 2u)], self.q[q_index + u64(lane * 4u + 3u)])
+        }
+        workgroup_barrier()
+        let qa = self.queries[warp * 8u]
+        let qb = self.queries[warp * 8u + 1u]
+        let qc = self.queries[warp * 8u + 2u]
+        let qd = self.queries[warp * 8u + 3u]
+        let qe = self.queries[warp * 8u + 4u]
+        let qf = self.queries[warp * 8u + 5u]
+        let qg = self.queries[warp * 8u + 6u]
+        let qh = self.queries[warp * 8u + 7u]
+        let bias_row = (u64(head) * u64(wt) + u64(query_pos)) * u64(wt)
+        var q_region = 0u
+        if self.has_regions != 0 {
+            q_region = self.regions[query_row]
+        }
+        let sbase = warp * 144u
+        var maximum = asfloat(4286578688u)
+        var key = lane
+        while key < wt {
+            let key_row = window * wt + key
+            let kb = u64(key_row) * u64(hidden) + u64(head * 32u)
+            // The 32 products, rounded on their own (precise_math) as CUDA
+            // rounded them before its shuffles.
+            let ka = self.key4(kb) * qa
+            let kbv = self.key4(kb + u64(4)) * qb
+            let kc = self.key4(kb + u64(8)) * qc
+            let kd = self.key4(kb + u64(12)) * qd
+            let ke = self.key4(kb + u64(16)) * qe
+            let kf = self.key4(kb + u64(20)) * qf
+            let kg = self.key4(kb + u64(24)) * qg
+            let kh = self.key4(kb + u64(28)) * qh
+            // s[i] = x[i] + x[i + 16] for i in 0..16, four at a time.
+            let s0 = ka + ke
+            let s1 = kbv + kf
+            let s2 = kc + kg
+            let s3 = kd + kh
+            // then + 8 apart, + 4, + 2, + 1.
+            let t0 = s0 + s2
+            let t1 = s1 + s3
+            let u0 = t0 + t1
+            let dot = (u0.x + u0.z) + (u0.y + u0.w)
+            var score = fma(dot, self.scale, self.relative_bias[bias_row + u64(key)])
+            if self.has_regions != 0 {
+                if q_region != self.regions[key_row] {
+                    score = score - 100.0
+                }
+            }
+            self.scores[sbase + key] = score
+            maximum = max(maximum, score)
+            key += 32u
+        }
+        maximum = subgroup_max(maximum)
+        key = lane
+        while key < wt {
+            self.scores[sbase + key] = self.expf(self.scores[sbase + key] - maximum)
+            key += 32u
+        }
+        subgroup_barrier()
+        var sum = 0.0
+        if lane == 0u {
+            var i = 0u
+            while i < wt {
+                sum = sum + self.scores[sbase + i]
+                i += 1u
+            }
+        }
+        sum = subgroup_shuffle(sum, 0u)
+        key = lane
+        while key < wt {
+            self.scores[sbase + key] = self.scores[sbase + key] / sum
+            key += 32u
+        }
+        subgroup_barrier()
+        var acc = 0.0
+        key = 0u
+        while key < wt {
+            let key_row = window * wt + key
+            acc = fma(self.scores[sbase + key], self.v[u64(key_row) * u64(hidden) + u64(head * 32u + lane)], acc)
+            key += 1u
+        }
+        if live {
+            self.output[q_index + u64(lane)] = acc
+        }
+    }
+}
+
+// ---- SAM3 -----------------------------------------------------------------------
+
+// out[q][coord][2 * pair .. 2 * pair + 1] = sin, cos of ref[q][coord] * 2pi /
+// 10000^(2 * pair / half). One thread per (query, coordinate, pair).
+let diff_sam3_sine_embed = VisionHelpers{
+    workgroup_size: 256
+    precise_math: true
+    ref_box: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    half: shader.uniform(u32)
+    total: shader.uniform(u32)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        if i >= self.total {
+            return
+        }
+        let pairs = self.half >> 1u
+        let qc = i / pairs
+        let pair = i - qc * pairs
+        let value = self.ref_box[qc]
+        let freq = self.pow10000(float(2u * pair) / float(self.half))
+        let raw = value * 6.283185307179586 / freq
+        let at = u64(qc) * u64(self.half) + u64(2u * pair)
+        self.output[at] = self.sinf(raw)
+        self.output[at + u64(1)] = self.cosf(raw)
+    }
+}
+
+// Axial box-RPB inputs: dx[q][x] and dy[q][y] as log-scaled signed distances
+// to the box edges: sign(d) * log2(|d| * 8 + 1) / 3. Grid: (w + h, queries).
+let diff_sam3_rpb_axial = VisionHelpers{
+    workgroup_size: 256
+    ref_box: shader.buffer(f32)
+    dx: shader.buffer_rw(f32)
+    dy: shader.buffer_rw(f32)
+    width: shader.uniform(u32)
+    height: shader.uniform(u32)
+    log_scale: fn(d) {
+        // copysignf(1, d * 8): the sign bit of d on 1.0.
+        let sign = asfloat((asuint(d) & 2147483648u) | 1065353216u)
+        return sign * self.log2f(fma(abs(d), 8.0, 1.0)) * 0.3333333432674408
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let q = self.row_id()
+        if q >= self.rows {
+            return
+        }
+        let r = group_id().x * 256u + local_id().x
+        if r >= self.width + self.height {
+            return
+        }
+        let cx = self.ref_box[q * 4u]
+        let cy = self.ref_box[q * 4u + 1u]
+        let bw = self.ref_box[q * 4u + 2u]
+        let bh = self.ref_box[q * 4u + 3u]
+        if r < self.width {
+            let xw = float(r) / float(self.width)
+            let at = (u64(q) * u64(self.width) + u64(r)) * u64(2)
+            self.dx[at] = self.log_scale(xw - fma(-0.5, bw, cx))
+            self.dx[at + u64(1)] = self.log_scale(xw - fma(0.5, bw, cx))
+        } else {
+            let y = r - self.width
+            let yh = float(y) / float(self.height)
+            let at = (u64(q) * u64(self.height) + u64(y)) * u64(2)
+            self.dy[at] = self.log_scale(yh - fma(-0.5, bh, cy))
+            self.dy[at + u64(1)] = self.log_scale(yh - fma(0.5, bh, cy))
+        }
+    }
+}
+
+// sigmoid(logit(clamp(ref)) + delta) per box coordinate.
+let diff_sam3_refine_boxes = VisionHelpers{
+    workgroup_size: 256
+    ref_box: shader.buffer(f32)
+    delta: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    n: shader.uniform(u32)
+    main: fn() {
+        let i = group_id().x * 256u + local_id().x
+        if i >= self.n {
+            return
+        }
+        let x = min(max(self.ref_box[i], 0.000001), 1.0 - 0.000001)
+        let inv = self.logf(x / ((1.0 - x) + 0.000001) + 0.000001)
+        let z = inv + self.delta[i]
+        let p = self.exp_parts(-z)
+        self.output[i] = 1.0 / fma(p.x, p.y, 1.0)
+    }
+}
+
+// bias[h][q_out][pix]: zero for q_out 0, ry[q][y][h] + rx[q][x][h] for
+// q_out = q + 1. One pass (no memset). Grid: (pixels, queries + 1, heads).
+let diff_rpb_expand = VisionHelpers{
+    workgroup_size: 256
+    ry: shader.buffer(f32)
+    rx: shader.buffer(f32)
+    bias: shader.buffer_rw(f32)
+    queries: shader.uniform(u32)
+    height: shader.uniform(u32)
+    width: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    main: fn() {
+        let pix = group_id().x * 256u + local_id().x
+        let q_out = group_id().y
+        let h = group_id().z
+        let hw = self.height * self.width
+        if pix >= hw {
+            return
+        }
+        var v = 0.0
+        if q_out > 0u {
+            let q = q_out - 1u
+            let y = pix / self.width
+            let x = pix - y * self.width
+            v = self.ry[(q * self.height + y) * self.heads + h] + self.rx[(q * self.width + x) * self.heads + h]
+        }
+        self.bias[(u64(h) * u64(self.queries + 1u) + u64(q_out)) * u64(hw) + u64(pix)] = v
+    }
+}
+
+// ---- attention scores ------------------------------------------------------------
+
+// In place: scores = softcap * tanhf(scores / softcap) (+ key_mask[col]).
+// One workgroup per row.
+let diff_softcap_addmask = VisionHelpers{
+    workgroup_size: 128
+    has_mask: 0
+    vec4: 0
+    scores: shader.buffer_rw(f32)
+    scores4: shader.buffer_rw(vec4f)
+    key_mask: shader.buffer(f32)
+    key_mask4: shader.buffer(vec4f)
+    cols: shader.uniform(u32)
+    softcap: shader.uniform(f32)
+    one: fn(x, m) {
+        let t = self.tanhf(x / self.softcap)
+        if self.has_mask != 0 {
+            return fma(self.softcap, t, m)
+        }
+        return self.softcap * t
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let wg = u32(self.workgroup_size)
+        if self.vec4 != 0 {
+            let n4 = self.cols >> 2u
+            var i = local_id().x
+            while i < n4 {
+                let at = u64(row) * u64(n4) + u64(i)
+                let x = self.scores4[at]
+                var m = vec4f(0.0, 0.0, 0.0, 0.0)
+                if self.has_mask != 0 {
+                    m = self.key_mask4[i]
+                }
+                self.scores4[at] = vec4f(self.one(x.x, m.x), self.one(x.y, m.y), self.one(x.z, m.z), self.one(x.w, m.w))
+                i += wg
+            }
+        } else {
+            var i = local_id().x
+            while i < self.cols {
+                let at = u64(row) * u64(self.cols) + u64(i)
+                var m = 0.0
+                if self.has_mask != 0 {
+                    m = self.key_mask[i]
+                }
+                self.scores[at] = self.one(self.scores[at], m)
+                i += wg
+            }
+        }
+    }
+}
+
+// Row softmax, f32 throughout. mode 0: every key; mode 1: HY-Motion's
+// motion/text mask; mode 2: |query - key| <= window. query = row % seq_len.
+//
+// CUDA's arithmetic: thread t takes keys t, t + wg, ... (wg 256 below 1024
+// keys, else 1024) and sums its expf terms in that order before the
+// workgroup sum; each output is expf(x - max) / sum. With `cached` = c
+// (seq_len <= c * wg, c up to 4) a thread's c keys stay in registers, so the
+// row is read once and each expf computed once; otherwise three passes over
+// memory.
+let diff_softmax_rows = VisionHelpers{
+    workgroup_size: 256
+    mode: 0
+    cached: 0
+    logits: shader.buffer(f32)
+    probs: shader.buffer_rw(f32)
+    red: shader.workgroup(f32, 32)
+    row_stride: shader.uniform(u32)
+    seq_len: shader.uniform(u32)
+    motion_tokens: shader.uniform(u32)
+    band: shader.uniform(u32)
+    allowed: fn(query, key) {
+        if self.mode == 1 {
+            if query < self.motion_tokens {
+                return key >= self.motion_tokens || (key + self.band >= query && key <= query + self.band)
+            }
+            return key >= self.motion_tokens
+        }
+        if self.mode == 2 {
+            var lo = 0u
+            if query > self.band {
+                lo = query - self.band
+            }
+            let hi = min(query + self.band, self.seq_len - 1u)
+            return key >= lo && key <= hi
+        }
+        return key < self.seq_len
+    }
+    // The workgroup's denominator, clamped for the sliding window as CUDA did.
+    denominator: fn(sum) {
+        let s = self.block_sum(sum)
+        if self.mode == 2 {
+            return max(s, 0.000000000000000000000000000001)
+        }
+        return s
+    }
+    main: fn() {
+        let row = group_id().x
+        let tid = local_id().x
+        let wg = u32(self.workgroup_size)
+        let query = row % self.seq_len
+        let base = u64(row) * u64(self.row_stride)
+        let n = self.seq_len
+        let neg = asfloat(4286578688u)
+        if self.cached != 0 {
+            // `cached` keys per thread (1 to 4): only those slots are read,
+            // exponentiated and written.
+            let k0 = tid
+            let k1 = tid + wg
+            let k2 = tid + 2u * wg
+            let k3 = tid + 3u * wg
+            let a0 = k0 < n && self.allowed(query, k0)
+            var a1 = false
+            var a2 = false
+            var a3 = false
+            var x0 = neg
+            var x1 = neg
+            var x2 = neg
+            var x3 = neg
+            if a0 {
+                x0 = self.logits[base + u64(k0)]
+            }
+            if self.cached >= 2 {
+                a1 = k1 < n && self.allowed(query, k1)
+                if a1 {
+                    x1 = self.logits[base + u64(k1)]
+                }
+            }
+            if self.cached >= 3 {
+                a2 = k2 < n && self.allowed(query, k2)
+                if a2 {
+                    x2 = self.logits[base + u64(k2)]
+                }
+            }
+            if self.cached >= 4 {
+                a3 = k3 < n && self.allowed(query, k3)
+                if a3 {
+                    x3 = self.logits[base + u64(k3)]
+                }
+            }
+            let m = self.block_max(max(max(max(x0, neg), x1), max(x2, x3)))
+            var sum = 0.0
+            let e0 = self.exp_parts(x0 - m)
+            if a0 {
+                sum = fma(e0.x, e0.y, sum)
+            }
+            var e1 = vec2f(0.0, 0.0)
+            var e2 = vec2f(0.0, 0.0)
+            var e3 = vec2f(0.0, 0.0)
+            if self.cached >= 2 {
+                e1 = self.exp_parts(x1 - m)
+                if a1 {
+                    sum = fma(e1.x, e1.y, sum)
+                }
+            }
+            if self.cached >= 3 {
+                e2 = self.exp_parts(x2 - m)
+                if a2 {
+                    sum = fma(e2.x, e2.y, sum)
+                }
+            }
+            if self.cached >= 4 {
+                e3 = self.exp_parts(x3 - m)
+                if a3 {
+                    sum = fma(e3.x, e3.y, sum)
+                }
+            }
+            let s = self.denominator(sum)
+            if k0 < n {
+                var p = 0.0
+                if a0 {
+                    p = e0.x * e0.y / s
+                }
+                self.probs[base + u64(k0)] = p
+            }
+            if self.cached >= 2 && k1 < n {
+                var p = 0.0
+                if a1 {
+                    p = e1.x * e1.y / s
+                }
+                self.probs[base + u64(k1)] = p
+            }
+            if self.cached >= 3 && k2 < n {
+                var p = 0.0
+                if a2 {
+                    p = e2.x * e2.y / s
+                }
+                self.probs[base + u64(k2)] = p
+            }
+            if self.cached >= 4 && k3 < n {
+                var p = 0.0
+                if a3 {
+                    p = e3.x * e3.y / s
+                }
+                self.probs[base + u64(k3)] = p
+            }
+        } else {
+            var m = neg
+            var k = tid
+            while k < n {
+                if self.allowed(query, k) {
+                    m = max(self.logits[base + u64(k)], m)
+                }
+                k += wg
+            }
+            m = self.block_max(m)
+            var sum = 0.0
+            k = tid
+            while k < n {
+                if self.allowed(query, k) {
+                    let e = self.exp_parts(self.logits[base + u64(k)] - m)
+                    sum = fma(e.x, e.y, sum)
+                }
+                k += wg
+            }
+            let s = self.denominator(sum)
+            k = tid
+            while k < n {
+                var p = 0.0
+                if self.allowed(query, k) {
+                    p = self.expf(self.logits[base + u64(k)] - m) / s
+                }
+                self.probs[base + u64(k)] = p
+                k += wg
+            }
+        }
+    }
+}
+
+{
+    diff_birefnet_relu: diff_birefnet_relu{}
+    diff_birefnet_resize: diff_birefnet_resize{}
+    diff_birefnet_tokens_to_planar: diff_birefnet_tokens_to_planar{}
+    diff_birefnet_image_to_patches: diff_birefnet_image_to_patches{}
+    diff_birefnet_global_avg_pool: diff_birefnet_global_avg_pool{}
+    diff_birefnet_plane_op: diff_birefnet_plane_op{}
+    diff_birefnet_deform_im2col: diff_birefnet_deform_im2col{}
+    diff_birefnet_swin: diff_birefnet_swin{}
+    diff_sam3_sine_embed: diff_sam3_sine_embed{}
+    diff_sam3_rpb_axial: diff_sam3_rpb_axial{}
+    diff_sam3_refine_boxes: diff_sam3_refine_boxes{}
+    diff_rpb_expand: diff_rpb_expand{}
+    diff_softcap_addmask: diff_softcap_addmask{}
+    diff_softmax_rows: diff_softmax_rows{}
+}

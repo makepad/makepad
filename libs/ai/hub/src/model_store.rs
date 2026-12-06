@@ -397,7 +397,7 @@ pub fn phone_translator_catalogue(lan_hub: Option<&str>, mirror: &str) -> Vec<Mo
     let urls = |sha: &str, name: &str| {
         let mut urls = Vec::new();
         if let Some(hub) = lan_hub {
-            urls.push(format!("{}{}{sha}", hub.trim_end_matches('/'), crate::peer_serve::BLOB_PATH_PREFIX));
+            urls.push(format!("{}{}{sha}", hub.trim_end_matches('/'), crate::protocol::BLOB_PATH_PREFIX));
         }
         urls.push(format!("{}/{name}", mirror.trim_end_matches('/')));
         urls

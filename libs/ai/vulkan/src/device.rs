@@ -27,6 +27,37 @@ pub struct CooperativeMatrixShape {
     pub saturating: bool,
 }
 
+// These two extension feature structures are absent from our Vulkan bindings.
+// Keep even the unused VkBool32 members: the driver writes the complete structure.
+#[repr(C)]
+#[derive(Default)]
+struct ShaderAtomicFloatFeatures {
+    s_type: i32,
+    next: *mut core::ffi::c_void,
+    buffer_f32_atomics: u32,
+    buffer_f32_add: u32,
+    buffer_f64_atomics: u32,
+    buffer_f64_add: u32,
+    shared_f32_atomics: u32,
+    shared_f32_add: u32,
+    shared_f64_atomics: u32,
+    shared_f64_add: u32,
+    image_f32_atomics: u32,
+    image_f32_add: u32,
+    sparse_image_f32_atomics: u32,
+    sparse_image_f32_add: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ShaderBfloat16Features {
+    s_type: i32,
+    next: *mut core::ffi::c_void,
+    shader_bfloat16: u32,
+    dot_product: u32,
+    cooperative_matrix: u32,
+}
+
 /// What the bound device can do, reported truthfully from the driver.
 #[derive(Clone, Debug)]
 pub struct DeviceFeatures {
@@ -43,6 +74,12 @@ pub struct DeviceFeatures {
     pub max_subgroup_size: u32,
     pub subgroup_size_control: bool,
     pub shader_f16: bool,
+    /// Float atomic addition in both device buffers and workgroup memory.
+    pub atomic_float_add: bool,
+    pub buffer_atomic_float_add: bool,
+    pub shared_atomic_float_add: bool,
+    pub shader_bfloat16: bool,
+    pub shader_bfloat16_coopmat: bool,
     pub shader_int8: bool,
     pub storage_16bit: bool,
     pub storage_8bit: bool,
@@ -203,6 +240,19 @@ impl Device {
         if has_coopmat {
             has2 = has2.next_physical_device_cooperative_matrix_features_khr(&mut has_coop);
         }
+        let has_extension = |name: &CStr| extensions.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name);
+        let atomic_ext = c"VK_EXT_shader_atomic_float";
+        let bf16_ext = c"VK_KHR_shader_bfloat16";
+        let mut atomic = ShaderAtomicFloatFeatures { s_type: 1000260000, ..Default::default() };
+        let mut bf16 = ShaderBfloat16Features { s_type: 1000141000, ..Default::default() };
+        if has_extension(atomic_ext) {
+            atomic.next = has2.p_next;
+            has2.p_next = (&raw mut atomic).cast();
+        }
+        if has_extension(bf16_ext) {
+            bf16.next = has2.p_next;
+            has2.p_next = (&raw mut bf16).cast();
+        }
         instance.get_physical_device_features2(physical, &mut has2);
         let base = has2.features;
         if has12.buffer_device_address != vk::TRUE {
@@ -238,6 +288,7 @@ impl Device {
         let mut en12 = vk::PhysicalDeviceVulkan12Features::default();
         en12.buffer_device_address = vk::TRUE;
         en12.shader_float16 = has12.shader_float16;
+        en12.shader_subgroup_extended_types = has12.shader_subgroup_extended_types;
         en12.shader_int8 = has12.shader_int8;
         en12.storage_buffer8_bit_access = has12.storage_buffer8_bit_access;
         en12.timeline_semaphore = has12.timeline_semaphore;
@@ -271,6 +322,31 @@ impl Device {
         coop_features.cooperative_matrix = vk::TRUE;
         if coopmat {
             en2 = en2.next_physical_device_cooperative_matrix_features_khr(&mut coop_features);
+        }
+        let atomic_float_add = atomic.buffer_f32_add == vk::TRUE && atomic.shared_f32_add == vk::TRUE;
+        let shader_bfloat16 = bf16.shader_bfloat16 == vk::TRUE;
+        let mut enable_atomic = ShaderAtomicFloatFeatures {
+            s_type: atomic.s_type,
+            buffer_f32_add: atomic.buffer_f32_add,
+            shared_f32_add: atomic.shared_f32_add,
+            ..Default::default()
+        };
+        let mut enable_bf16 = ShaderBfloat16Features {
+            s_type: bf16.s_type,
+            shader_bfloat16: bf16.shader_bfloat16,
+            cooperative_matrix: if coopmat { bf16.cooperative_matrix } else { 0 },
+            dot_product: bf16.dot_product,
+            ..Default::default()
+        };
+        if enable_atomic.buffer_f32_add != 0 || enable_atomic.shared_f32_add != 0 {
+            ext_names.push(atomic_ext.as_ptr());
+            enable_atomic.next = en2.p_next;
+            en2.p_next = (&raw mut enable_atomic).cast();
+        }
+        if shader_bfloat16 || enable_bf16.cooperative_matrix != 0 || bf16.dot_product != 0 {
+            ext_names.push(bf16_ext.as_ptr());
+            enable_bf16.next = en2.p_next;
+            en2.p_next = (&raw mut enable_bf16).cast();
         }
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -321,6 +397,11 @@ impl Device {
             min_subgroup_size: if v13 { p13.min_subgroup_size } else { p11.subgroup_size },
             max_subgroup_size: if v13 { p13.max_subgroup_size } else { p11.subgroup_size },
             subgroup_size_control: en13.subgroup_size_control == vk::TRUE && en13.compute_full_subgroups == vk::TRUE,
+            atomic_float_add,
+            buffer_atomic_float_add: enable_atomic.buffer_f32_add == vk::TRUE,
+            shared_atomic_float_add: enable_atomic.shared_f32_add == vk::TRUE,
+            shader_bfloat16,
+            shader_bfloat16_coopmat: enable_bf16.cooperative_matrix != 0,
             shader_f16: en12.shader_float16 == vk::TRUE,
             shader_int8: en12.shader_int8 == vk::TRUE,
             storage_16bit: en11.storage_buffer16_bit_access == vk::TRUE,

@@ -339,7 +339,7 @@ fn encode_moments(
 ) -> Result<(Vec<f32>, usize, usize)> {
     if !gpu_device_available() {
         return Err(DiffusionError::workflow(
-            "flux2 vae encode requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
+            "flux2 vae encode requires CUDA",
         ));
     }
     if image.data.len() != 3 * image.width * image.height {
@@ -458,7 +458,7 @@ pub fn flux2_vae_decode(
 ) -> Result<Flux2VaeImage> {
     if !gpu_device_available() {
         return Err(DiffusionError::workflow(
-            "flux2 vae decode requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
+            "flux2 vae decode requires CUDA",
         ));
     }
     let z_channels = weights.config.z_channels as usize;

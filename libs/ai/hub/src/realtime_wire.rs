@@ -72,6 +72,8 @@ pub enum FrameKind {
     /// see `platform/video`'s `stream_encoder`/`stream_decoder`). A
     /// keyframe access unit always carries SPS+PPS before the IDR slice.
     H264 = 2,
+    /// One uncompressed grayscale or alpha byte per pixel, in row order.
+    Gray8 = 3,
 }
 
 impl FrameKind {
@@ -80,8 +82,9 @@ impl FrameKind {
             0 => Ok(FrameKind::Raw),
             1 => Ok(FrameKind::Png),
             2 => Ok(FrameKind::H264),
+            3 => Ok(FrameKind::Gray8),
             other => Err(AssetAiError::Params(format!(
-                "realtime frame: unknown kind byte {other} (expected 0=raw, 1=png or 2=h264)"
+                "realtime frame: unknown kind byte {other} (expected 0=raw, 1=png, 2=h264 or 3=gray8)"
             ))),
         }
     }
@@ -110,8 +113,8 @@ pub fn encode_frame(header: FrameHeader, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes one binary frame: validates the magic/kind and (for raw frames
-/// only, where the exact size is derivable) the payload length, then returns
+/// Decodes one binary frame: validates the magic/kind and (for uncompressed
+/// RGB8 and Gray8 frames) the payload length, then returns
 /// the header plus a slice of `bytes` for the payload. PNG payload validity
 /// is the decoder's job (`testpattern::decode_png_rgb8`), not this parser's.
 pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, &[u8]), AssetAiError> {
@@ -133,11 +136,16 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, &[u8]), AssetAiError> 
     let height = u16::from_le_bytes(bytes[10..12].try_into().unwrap());
     let frame_index = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     let payload = &bytes[FRAME_HEADER_LEN..];
-    if kind == FrameKind::Raw {
-        let expected = width as usize * height as usize * 3;
-        if payload.len() != expected {
+    let uncompressed = match kind {
+        FrameKind::Raw => Some((3, "raw", "RGB8")),
+        FrameKind::Gray8 => Some((1, "gray8", "Gray8")),
+        FrameKind::Png | FrameKind::H264 => None,
+    };
+    if let Some((channels, kind_name, layout)) = uncompressed {
+        let expected = u64::from(width) * u64::from(height) * channels;
+        if payload.len() as u64 != expected {
             return Err(AssetAiError::Params(format!(
-                "realtime frame: raw payload is {} bytes, expected {expected} for {width}x{height} RGB8",
+                "realtime frame: {kind_name} payload is {} bytes, expected {expected} for {width}x{height} {layout}",
                 payload.len()
             )));
         }
@@ -466,6 +474,19 @@ mod tests {
         assert_eq!(decoded, header);
         assert_eq!(decoded_payload, payload.as_slice());
         assert!(is_frame_message(&bytes));
+    }
+
+    #[test]
+    fn realtime_wire_gray8_roundtrip_and_length_check() {
+        let header = FrameHeader { kind: FrameKind::Gray8, width: 4, height: 2, frame_index: 17 };
+        let payload = [0, 1, 36, 100, 128, 187, 254, 255];
+        let bytes = encode_frame(header, &payload);
+        assert_eq!(bytes[4], 3);
+        assert_eq!(decode_frame(&bytes).unwrap(), (header, payload.as_slice()));
+        assert!(matches!(decode_frame(&bytes[..bytes.len() - 1]), Err(AssetAiError::Params(_))));
+        let mut oversized = bytes;
+        oversized.push(0);
+        assert!(matches!(decode_frame(&oversized), Err(AssetAiError::Params(_))));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Native CUDA forward for the pinned BiRefNet HR-matting checkpoint.
 //!
 //! The implementation follows the released graph literally: two Swin-L
-//! backbone passes (1024 and 512), multi-scale concatenation, the context
+//! backbone passes (full and half size), multi-scale concatenation, the context
 //! squeeze block, and the deformable ASPP decoder.  Transformer tensors use
 //! token-major `[token, channel]` storage; decoder tensors use planar
 //! `[channel, y * width + x]` storage.  The only host transfer in a warm
@@ -64,6 +64,10 @@ struct Feature {
 
 struct BackboneOutput {
     stages: Vec<Feature>,
+}
+
+fn backbone_stage_sizes(size: usize) -> [usize; 4] {
+    [size / 4, size / 8, size / 16, size / 32]
 }
 
 struct WindowIndices {
@@ -166,22 +170,42 @@ impl BiRefNetModel {
         &self,
         image: BiRefNetImage<'_>,
         cancel: Option<BiRefNetCancel<'_>>,
+        progress: Option<ProgressHook>,
+    ) -> Result<BiRefNetMatte> {
+        self.matte_at_size(image, BIREFNET_INPUT_SIZE, cancel, progress)
+    }
+
+    pub(crate) fn matte_at_size(
+        &self,
+        image: BiRefNetImage<'_>,
+        input_size: usize,
+        cancel: Option<BiRefNetCancel<'_>>,
         mut progress: Option<ProgressHook>,
     ) -> Result<BiRefNetMatte> {
         check_cancel(cancel)?;
+        if input_size < 256 || input_size % 64 != 0 {
+            return Err(DiffusionError::workflow(
+                "birefnet input size must be at least 256 and divisible by 64",
+            ));
+        }
+        // The patch gather addresses each input plane with u32 indices.
+        let pixels = input_size
+            .checked_mul(input_size)
+            .filter(|&n| {
+                u32::try_from(n).is_ok() && n <= isize::MAX as usize / (3 * size_of::<f32>())
+            })
+            .ok_or_else(|| DiffusionError::workflow("birefnet input size overflow"))?;
         crate::emit_progress(&mut progress, "birefnet preprocess", 0.0)?;
-        let input = preprocess_image(image, BIREFNET_INPUT_SIZE, BIREFNET_INPUT_SIZE);
-        let image_gpu = gpu_upload(
-            &input,
-            3,
-            BIREFNET_INPUT_SIZE * BIREFNET_INPUT_SIZE,
-        )
-        .map_err(|error| device_error("upload input", error))?;
+        let input = preprocess_image(image, input_size, input_size);
+        let image_gpu = gpu_upload(&input, 3, pixels)
+            .map_err(|error| device_error("upload input", error))?;
 
-        crate::emit_progress(&mut progress, "birefnet backbone 1024", 0.04)?;
+        if let Some(hook) = progress.as_mut() {
+            hook(&format!("birefnet backbone {input_size}"), 0.04)?;
+        }
         let full = self.backbone(
             &image_gpu,
-            BIREFNET_INPUT_SIZE,
+            input_size,
             cancel,
             &mut progress,
             0.04,
@@ -189,19 +213,22 @@ impl BiRefNetModel {
         )?;
         check_cancel(cancel)?;
 
+        let half_size = input_size / 2;
         let half_image = gpu_birefnet_resize_bilinear(
             &image_gpu,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE / 2,
-            BIREFNET_INPUT_SIZE / 2,
+            input_size,
+            input_size,
+            half_size,
+            half_size,
             true,
         )
         .map_err(|error| device_error("resize half input", error))?;
-        crate::emit_progress(&mut progress, "birefnet backbone 512", 0.46)?;
+        if let Some(hook) = progress.as_mut() {
+            hook(&format!("birefnet backbone {half_size}"), 0.46)?;
+        }
         let half = self.backbone(
             &half_image,
-            BIREFNET_INPUT_SIZE / 2,
+            half_size,
             cancel,
             &mut progress,
             0.46,
@@ -211,7 +238,7 @@ impl BiRefNetModel {
         check_cancel(cancel)?;
 
         crate::emit_progress(&mut progress, "birefnet decoder", 0.77)?;
-        let logits = self.decode(&image_gpu, full, half, cancel, &mut progress)?;
+        let logits = self.decode(&image_gpu, input_size, full, half, cancel, &mut progress)?;
         check_cancel(cancel)?;
         crate::emit_progress(&mut progress, "birefnet read matte", 0.98)?;
         let logits = gpu_download(&logits)
@@ -228,11 +255,11 @@ impl BiRefNetModel {
                 value.clamp(0.0, 1.0)
             })
             .collect();
-        if image.width != BIREFNET_INPUT_SIZE || image.height != BIREFNET_INPUT_SIZE {
+        if image.width != input_size || image.height != input_size {
             alpha = resize_plane_align_corners(
                 &alpha,
-                BIREFNET_INPUT_SIZE,
-                BIREFNET_INPUT_SIZE,
+                input_size,
+                input_size,
                 image.width,
                 image.height,
             );
@@ -344,16 +371,15 @@ impl BiRefNetModel {
         progress_span: f64,
     ) -> Result<BackboneOutput> {
         check_cancel(cancel)?;
-        let patch_size = size / 4;
-        let mut hidden = self.patch_embed(image, size, patch_size)?;
+        let stage_sizes = backbone_stage_sizes(size);
+        let mut hidden = self.patch_embed(image, size, stage_sizes[0])?;
         hidden = self.layer_norm(&hidden, "bb.patch_embed.norm")?;
 
         let total_blocks: usize = BIREFNET_DEPTHS.iter().sum();
         let mut completed_blocks = 0usize;
-        let mut width = patch_size;
-        let mut height = patch_size;
         let mut stages = Vec::with_capacity(4);
-        for stage in 0..4 {
+        for (stage, width) in stage_sizes.into_iter().enumerate() {
+            let height = width;
             for block in 0..BIREFNET_DEPTHS[stage] {
                 check_cancel(cancel)?;
                 let prefix = format!("bb.layers.{stage}.blocks.{block}");
@@ -386,8 +412,6 @@ impl BiRefNetModel {
 
             if stage < 3 {
                 hidden = self.patch_merge(hidden, width, height, stage)?;
-                width /= 2;
-                height /= 2;
             }
         }
         Ok(BackboneOutput { stages })
@@ -599,6 +623,7 @@ impl BiRefNetModel {
     fn decode(
         &self,
         image: &GpuTensor,
+        input_size: usize,
         full: BackboneOutput,
         half: BackboneOutput,
         cancel: Option<BiRefNetCancel<'_>>,
@@ -665,7 +690,7 @@ impl BiRefNetModel {
         check_cancel(cancel)?;
 
         // Decoder block 4.
-        let ipt5 = self.input_patch_branch(image, x4_width, x4_height, "decoder.ipt_blk5")?;
+        let ipt5 = self.input_patch_branch(image, input_size, x4_width, x4_height, "decoder.ipt_blk5")?;
         x4 = gpu_concat_rows(&x4, &ipt5)
             .map_err(|error| device_error("decoder ipt5 concat", error))?;
         let mut p4 = self.basic_decoder_block(
@@ -698,7 +723,7 @@ impl BiRefNetModel {
         )?;
         let mut p3_input = gpu_add(&up4, &lateral4)
             .map_err(|error| device_error("decoder lateral4", error))?;
-        let ipt4 = self.input_patch_branch(image, x3.width, x3.height, "decoder.ipt_blk4")?;
+        let ipt4 = self.input_patch_branch(image, input_size, x3.width, x3.height, "decoder.ipt_blk4")?;
         p3_input = gpu_concat_rows(&p3_input, &ipt4)
             .map_err(|error| device_error("decoder ipt4 concat", error))?;
         let mut p3 = self.basic_decoder_block(
@@ -731,7 +756,7 @@ impl BiRefNetModel {
         )?;
         let mut p2_input = gpu_add(&up3, &lateral3)
             .map_err(|error| device_error("decoder lateral3", error))?;
-        let ipt3 = self.input_patch_branch(image, x2.width, x2.height, "decoder.ipt_blk3")?;
+        let ipt3 = self.input_patch_branch(image, input_size, x2.width, x2.height, "decoder.ipt_blk3")?;
         p2_input = gpu_concat_rows(&p2_input, &ipt3)
             .map_err(|error| device_error("decoder ipt3 concat", error))?;
         let mut p2 = self.basic_decoder_block(
@@ -764,7 +789,7 @@ impl BiRefNetModel {
         )?;
         let mut p1_input = gpu_add(&up2, &lateral2)
             .map_err(|error| device_error("decoder lateral2", error))?;
-        let ipt2 = self.input_patch_branch(image, x1.width, x1.height, "decoder.ipt_blk2")?;
+        let ipt2 = self.input_patch_branch(image, input_size, x1.width, x1.height, "decoder.ipt_blk2")?;
         p1_input = gpu_concat_rows(&p1_input, &ipt2)
             .map_err(|error| device_error("decoder ipt2 concat", error))?;
         let p1 = self.basic_decoder_block(
@@ -777,15 +802,16 @@ impl BiRefNetModel {
             &p1,
             x1.width,
             x1.height,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE,
+            input_size,
+            input_size,
             true,
         )
         .map_err(|error| device_error("decoder up1", error))?;
         let ipt1 = self.input_patch_branch(
             image,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE,
+            input_size,
+            input_size,
+            input_size,
             "decoder.ipt_blk1",
         )?;
         let p1 = gpu_concat_rows(&p1, &ipt1)
@@ -793,8 +819,8 @@ impl BiRefNetModel {
         crate::emit_progress(progress, "birefnet output", 0.97)?;
         self.conv(
             &p1,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE,
+            input_size,
+            input_size,
             "decoder.conv_out1.0",
             0,
         )
@@ -803,14 +829,15 @@ impl BiRefNetModel {
     fn input_patch_branch(
         &self,
         image: &GpuTensor,
+        input_size: usize,
         width: usize,
         height: usize,
         prefix: &str,
     ) -> Result<GpuTensor> {
         let patches = gpu_birefnet_image_to_patches(
             image,
-            BIREFNET_INPUT_SIZE,
-            BIREFNET_INPUT_SIZE,
+            input_size,
+            input_size,
             width,
             height,
         )
@@ -1196,6 +1223,37 @@ fn resize_plane_align_corners(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn birefnet_rejects_invalid_live_input_size_and_accepts_512_1024() {
+        use crate::birefnet::BIREFNET_LIVE_INPUT_SIZE;
+
+        // Stop valid calls at preprocessing, before the first GPU operation.
+        let model = BiRefNetModel {
+            owner: Arc::new(WeightOwner::new("birefnet")),
+            matrices: HashMap::new(),
+            floats: HashMap::new(),
+            indices: HashMap::new(),
+        };
+        let image = BiRefNetImage::rgb8(&[0; 3], 1, 1).unwrap();
+        let mut stop_before_gpu = |stage: &str, _: f64| {
+            assert_eq!(stage, "birefnet preprocess");
+            Err(DiffusionError::Cancelled)
+        };
+        for size in [300, 128] {
+            let err = model.matte_at_size(image, size, None, Some(&mut stop_before_gpu)).unwrap_err();
+            assert!(err.to_string().contains("divisible by 64"), "size {size}: {err}");
+        }
+        for size in [BIREFNET_LIVE_INPUT_SIZE, BIREFNET_INPUT_SIZE] {
+            assert!(matches!(
+                model.matte_at_size(image, size, None, Some(&mut stop_before_gpu)),
+                Err(DiffusionError::Cancelled)
+            ));
+        }
+        assert_eq!(backbone_stage_sizes(BIREFNET_LIVE_INPUT_SIZE), [128, 64, 32, 16]);
+        assert_eq!(backbone_stage_sizes(BIREFNET_LIVE_INPUT_SIZE / 2), [64, 32, 16, 8]);
+        assert_eq!(backbone_stage_sizes(BIREFNET_INPUT_SIZE), [256, 128, 64, 32]);
+    }
 
     #[test]
     fn window_indices_cover_each_real_token_once() {

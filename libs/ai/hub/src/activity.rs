@@ -319,6 +319,7 @@ impl ActivityGate {
 
 pub struct Monitor { stop:Arc<AtomicBool>, thread:Option<std::thread::JoinHandle<()>> }
 impl Monitor {
+    #[cfg(feature = "server")]
     pub fn start(gate:Arc<ActivityGate>,jobs:crate::jobs::SharedJobs)->std::io::Result<Self> {
         let stop=Arc::new(AtomicBool::new(false));let stopping=stop.clone();
         let thread=std::thread::Builder::new().name("ai-hub-activity".into()).spawn(move || {

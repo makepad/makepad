@@ -19,7 +19,8 @@ use makepad_ai_cuda::{
     begin_stream_capture, end_stream_capture, cublasCreate_v2, cublasDestroy_v2, cublasGemmEx,
     cublasHandle_t, cublasSetStream_v2, cublasSgemm_v2, cudaFree, cudaGetDeviceCount,
     cudaFreeHost, cudaGetErrorString, cudaHostAlloc, cudaMalloc, cudaMemGetInfo, cudaMemcpyAsync,
-    cudaDeviceSynchronize, cudaMemsetAsync, cudaSetDevice,
+    cudaDeviceSynchronize, cudaEventCreate, cudaEventDestroy, cudaEventElapsedTime, cudaEventRecord,
+    cudaMemsetAsync, cudaSetDevice,
     cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamSynchronize, cudaStream_t, CudaGraphExec,
     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T,
     CUBLAS_STATUS_SUCCESS, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_R_16BF,
@@ -28,10 +29,10 @@ use makepad_ai_cuda::{
 use makepad_ai_cuda::llm_ops::{
     binary, cast_contiguous, cast_f32_bf16, cast_f32_f16_split, copy_strided, dequant_rows_bf16, device_info, fattn_mma,
     fattn_mma_fixup_bytes, fattn_vec, fattn_vec_tmp_bytes, flash_decode, gated_delta_net,
-    get_rows_16, get_rows_f32, get_rows_quant, glu, mmq_kind_j128, mmq_quant, mmq_quant_q81, mmv_f32,
+    get_rows_16, get_rows_f32, get_rows_quant, glu, mmq_kind_j128, mmv_f32,
     mmv_quant, mmv_quant_q81, mmv_quant_q81_swiglu, mul_mat_batched, norm, quant_kind_block_bytes,
     quant_kind_bytes_per_256, quant_kind_is_official_only, quant_kind_mmq_ds4, quant_kind_routes,
-    layer_norm, quantize_mmq_d4, quantize_mmq_ds4, quantize_q81, quantize_q81_batched,
+    layer_norm, quantize_mmq_d4, quantize_mmq_ds4, quantize_q81,
     dequant_q8_0_f16, rms_norm_mul, rope_multi, rope_vision, sample_weigh, set_rows, softmax_mask, ssm_conv, unary, unary_mul,
     upscale_bilinear, im2col_1d_f32, UNARY_COS, UNARY_SIN, UNARY_SQR,
 
@@ -67,20 +68,6 @@ use crate::weights::LoadedGgufWeights;
 // cudaMemcpyKind::cudaMemcpyDeviceToDevice. Official ggml-cuda cpy.cu:418.
 const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
-const COMPILED_ARCH: &str = match option_env!("MAKEPAD_LLAMA_CUDA_ARCH") {
-    Some(arch) => arch,
-    None => "unknown",
-};
-
-/// The kernels were built for Ampere or newer, so the MMA attention can
-/// stream q8_0 K/V tiles through cp.async (the device gate in
-/// `Runtime::new` keeps the device on the same major).
-fn compiled_arch_has_cp_async() -> bool {
-    COMPILED_ARCH
-        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-        .parse::<u32>()
-        .is_ok_and(|arch| arch >= 80)
-}
 /// Mat-vec kernels handle this many activation columns; larger M takes the
 /// slab-dequant cuBLAS GEMM path (prefill).
 ///
@@ -245,13 +232,6 @@ const BIN_DIV: i32 = 3;
 
 type CudaErr = i32;
 type CudaEvent = *mut c_void;
-
-extern "C" {
-    fn cudaEventCreate(event: *mut CudaEvent) -> CudaErr;
-    fn cudaEventDestroy(event: CudaEvent) -> CudaErr;
-    fn cudaEventRecord(event: CudaEvent, stream: cudaStream_t) -> CudaErr;
-    fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> CudaErr;
-}
 
 fn cuda_err_str(err: CudaErr) -> String {
     unsafe {
@@ -472,6 +452,14 @@ impl Runtime {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             check(cudaSetDevice(device), "set device")?;
+            // The kernels are compiled for the device when they load, and the PTX driver
+            // has no target below sm_80: such a device is refused here, as unsupported.
+            let kernel_arch = makepad_ai_cuda::ptx_driver::PtxDevice::primary(device)
+                .map_err(|error| LlamaError::unsupported(format!("CUDA device {device}: {error}")))?
+                .arch
+                .target_str()
+                .trim_start_matches("sm_");
+            makepad_ai_cuda::splash_llm::preload_llm_kernels(device).map_err(LlamaError::format)?;
 
             let mut name = [0u8; 256];
             let (mut cc_major, mut cc_minor, mut sm_count) = (0i32, 0i32, 0i32);
@@ -490,26 +478,6 @@ impl Runtime {
             )?;
             let name_len = name.iter().position(|&b| b == 0).unwrap_or(0);
             let device_name = String::from_utf8_lossy(&name[..name_len]).into_owned();
-
-            // SASS is compiled on the target box for that box
-            // (MAKEPAD_GGML_CUDA_ARCH=86/89/120a). Not a fat binary.
-            // Same-major, >= minor can run a given build.
-            let arch = COMPILED_ARCH.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            let (arch_major, arch_minor) = if arch.len() >= 2 {
-                let (major, minor) = arch.split_at(arch.len() - 1);
-                (
-                    major.parse::<i32>().unwrap_or(0),
-                    minor.parse::<i32>().unwrap_or(0),
-                )
-            } else {
-                (0, 0)
-            };
-            if cc_major != arch_major || cc_minor < arch_minor {
-                return Err(LlamaError::unsupported(format!(
-                    "CUDA device '{device_name}' is sm_{cc_major}{cc_minor}, but this build's \
-                     kernels target sm_{COMPILED_ARCH}; rebuild with MAKEPAD_GGML_CUDA_ARCH={cc_major}{cc_minor}"
-                )));
-            }
 
             let (mut free, mut total) = (0usize, 0usize);
             check(cudaMemGetInfo(&mut free, &mut total), "mem info")?;
@@ -572,7 +540,7 @@ impl Runtime {
                         total_vram_bytes: total as u64,
                         free_vram_bytes: free as u64,
                         sm_count: sm_count as u32,
-                        compiled_arch: COMPILED_ARCH,
+                        compiled_arch: kernel_arch,
                     },
                     scratch_weights: RefCell::new(Scratch {
                         ptr: std::ptr::null_mut(),
@@ -1400,7 +1368,7 @@ fn select_kernel(
                     && !(gqa > 4 && k.ne[1] >= 8192)
                 {
                     KernelSel::FlashVec
-                } else if gqa % 2 == 0 && (!kv_q8 || compiled_arch_has_cp_async()) {
+                } else if gqa % 2 == 0 {
                     // llama.cpp fattn.cu get_best_fattn_kernel: for D=256 on
                     // Turing+ everything that is not the n_q==1 VEC case goes
                     // to MMA_F16. The old `q.ne[1] >= 20` threshold sent two
@@ -1428,7 +1396,8 @@ fn select_kernel(
                     // slower past 8k tokens with word-identical output.
                     //
                     // A q8_0 cache expands its tiles in shared memory behind
-                    // the cp.async pipeline, which pre-Ampere parts lack.
+                    // the cp.async pipeline, which every device the PTX driver
+                    // accepts (sm_80 and up) has.
                     KernelSel::FlashMma
                 } else {
                     KernelSel::FlashDecode
@@ -1720,7 +1689,7 @@ fn keeps_quantized_activations(kernel: KernelSel) -> bool {
 }
 
 /// Kinds the official `mul_mat_vec_q` route is *verified* for. The table lives
-/// on the CUDA side (`mkllm_kind_route_mask`) next to the kernels it describes,
+/// on the CUDA side (`llm_ops::quant_kind_routes`) next to the kernels it describes,
 /// so enabling a route is a one-line change in one file. Q8_0 is absent here
 /// because its decode runs the hand-written `mmv_quant` kernel instead.
 fn mmvq_q81_kind_ok(kind: i32) -> bool {
@@ -2153,7 +2122,7 @@ impl Touches {
     }
 }
 
-/// The layout the official scan kernel takes (`mkllm_gated_delta_net`'s
+/// The layout the official scan kernel takes (`llm_ops::gated_delta_net`'s
 /// `official_ok`); only it works in the state cache.
 fn gated_delta_net_official(q: &Tensor, k: &Tensor, g: &Tensor, sv: i64) -> bool {
     matches!(sv, 16 | 32 | 64 | 128)
@@ -2649,7 +2618,7 @@ fn align_256(bytes: usize) -> usize {
 
 /// Hand back the rows of a device logits tensor as `readout` asks.
 ///
-/// Weighed rows go through `mkllm_sample_weigh` (one launch for all of them)
+/// Weighed rows go through `llm_ops::sample_weigh` (one launch for all of them)
 /// and come back as their heaviest tokens; a row whose nucleus reaches past
 /// those, by the reference's own test, also brings every weight back. Raw rows
 /// are copied as they are. Everything is queued behind the forward and the
@@ -4973,66 +4942,6 @@ impl ExecView<'_> {
         Ok(())
     }
 
-    fn gemm_quant_q81(
-        &self,
-        t: &Tensor,
-        kind: i32,
-        k: usize,
-        n: usize,
-        m: usize,
-        row_bytes: usize,
-    ) -> Result<()> {
-        let tensors = self.ctx.tensors();
-        let a_id = self.src_id(t, 0)?;
-        let b_id = self.src_id(t, 1)?;
-        let b = &tensors[b_id];
-        let stream = self.state.stream;
-        let nblk = k / 32;
-        let q_bytes = m * k;
-        let d_off = (q_bytes + 15) & !15;
-        let scratch_bytes = d_off + m * nblk * 4;
-        let scratch = self
-            .state
-            .scratch_acts
-            .borrow_mut()
-            .ensure(scratch_bytes, "q81 mmq activation scratch")?;
-        let q_ptr = scratch as *mut i8;
-        let d_ptr = unsafe { (scratch as *mut u8).add(d_off) as *mut f32 };
-        check(
-            unsafe {
-                quantize_q81_batched(
-                    self.ptr_of(b_id)? as *const f32,
-                    q_ptr,
-                    d_ptr,
-                    k as i32,
-                    m as i32,
-                    b.nb[1] / 4,
-                    stream,
-                )
-            },
-            "q81 mmq quantize",
-        )?;
-        check(
-            unsafe {
-                mmq_quant_q81(
-                    kind,
-                    self.ptr_of(a_id)?,
-                    q_ptr,
-                    d_ptr,
-                    self.ptr_of(t.id)? as *mut f32,
-                    k as i32,
-                    n as i32,
-                    m as i32,
-                    row_bytes,
-                    t.nb[1] / 4,
-                    stream,
-                )
-            },
-            "mmq_q81",
-        )?;
-        Ok(())
-    }
-
     // llama.cpp J=128 MMQ, one body for every kind. This replaces the three
     // byte-identical gemm_quant_q{4,5,6}k_j128 copies: the only per-type facts
     // are the block size (for the weight-row stride) and which activation
@@ -5138,60 +5047,6 @@ impl ExecView<'_> {
         let row_bytes = ggml_row_size_for_type(a.desc.ty, a.ne[0]).map_err(LlamaError::format)?;
         let stream = self.state.stream;
 
-        // Packed Q8_1 MMQ is compiled but disabled: p512 prefill was 84.6
-        // vs 865.7 slab+cublas and the 128-token greedy stream changed.
-        let mmq_s8_ok = false
-            && (k % 256) == 0
-            && m >= 64
-            && a.ne[2] == 1
-            && a.ne[3] == 1
-            && b.ne[2] == 1
-            && b.ne[3] == 1
-            && (kind == MKLLM_QUANT_Q4K
-                || kind == MKLLM_QUANT_Q5K
-                || kind == MKLLM_QUANT_Q6K
-                || kind == MKLLM_QUANT_Q80);
-        if mmq_s8_ok {
-            return self.gemm_quant_q81(t, kind, k, n, m, row_bytes);
-        }
-
-        // The lossless packed-dequant + BF16 WMMA experiment is compiled but
-        // disabled: p512 prefill measured 84.6 tok/s versus ~865.7 for the
-        // accepted slab+cuBLAS path. Keep the kernel for the next optimization
-        // pass without routing production work through the rejected A/B.
-        let fused_bf16_ok = false
-            && (k % 256) == 0
-            && m >= 32
-            && a.ne[2] == 1
-            && a.ne[3] == 1
-            && b.ne[2] == 1
-            && b.ne[3] == 1
-            && (kind == MKLLM_QUANT_Q4K
-                || kind == MKLLM_QUANT_Q5K
-                || kind == MKLLM_QUANT_Q6K
-                || kind == MKLLM_QUANT_Q80);
-        if fused_bf16_ok {
-            check(
-                unsafe {
-                    mmq_quant(
-                        kind,
-                        self.ptr_of(a_id)?,
-                        self.ptr_of(b_id)? as *const f32,
-                        self.ptr_of(t.id)? as *mut f32,
-                        k as i32,
-                        n as i32,
-                        m as i32,
-                        row_bytes,
-                        b.nb[1] / 4,
-                        t.nb[1] / 4,
-                        stream,
-                    )
-                },
-                "mmq_bf16",
-            )?;
-            return Ok(());
-        }
-
         // llama.cpp J=128 MMA MMQ for full J tiles (M>=128, M%128==0) on
         // Ampere+. Does not touch the shared ggml CUDA backend used by
         // diffusion / other models.
@@ -5242,7 +5097,7 @@ impl ExecView<'_> {
         }
 
         // Everything else falls through to dequant-slab + cuBLAS below, which
-        // now covers the IQ kinds too (mkllm_dequant_rows_bf16 -> iq_convert).
+        // now covers the IQ kinds too (`dequant_rows_bf16`).
 
         // Activations f32 -> bf16 once.
         let act_bytes = k * m * 2;
@@ -6052,4 +5907,26 @@ mod sampler_weigh_tests {
         assert_eq!(checked, 24);
         assert!(wide >= 4 && narrow >= 4, "wide {wide} narrow {narrow}");
     }
+}
+
+#[test]
+fn splash_preloaded_runtime_captures_llm_op() {
+    use makepad_ai_cuda::{driver, llm_ops, ptx_driver};
+    let runtime = Runtime::new().expect("CUDA graph runtime initialization");
+    let stream = runtime.state.stream;
+    let device = ptx_driver::PtxDevice::primary(ptx_driver::current_device_ordinal().unwrap()).unwrap();
+    let data = device.alloc(4).unwrap();
+    device.upload(data, &3.0f32.to_le_bytes(), stream).unwrap();
+    let ptr = data as usize as *mut c_void;
+    driver::begin_stream_capture(stream, driver::CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL).unwrap();
+    let status = unsafe { llm_ops::unary(ptr, ptr, 1, llm_ops::UNARY_SQR, stream) };
+    let graph = driver::end_stream_capture(stream);
+    assert_eq!(status, 0, "preloaded Splash op during CUDA Graph capture");
+    let graph = graph.unwrap().instantiate().unwrap();
+    graph.launch(stream).unwrap();
+    let mut output = [0; 4];
+    device.download(&mut output, data, stream).unwrap();
+    drop(graph);
+    device.free(data).unwrap();
+    assert_eq!(f32::from_le_bytes(output), 9.0);
 }

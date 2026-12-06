@@ -11,6 +11,7 @@ default = []
 metal-precompile = []
 
 [dependencies]
+makepad-script = { path = "../../../platform/script" }
 makepad-ai-loader = { path = "../loader" }
 
 # Only shim.rs's non-macOS CUDA bounce needs the CUDA store: a macOS or iOS

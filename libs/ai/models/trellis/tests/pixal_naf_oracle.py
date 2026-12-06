@@ -1,6 +1,9 @@
 """Validate the native CUDA NAF sampler against dense PyTorch operations.
 
-Build kernels/pixal.cu with nvcc -shared -O3, then pass the resulting library.
+kernels/pixal.cu is retired to libs/ai/cuda/kernels/splash/model_ops.splash
+(Splash PTX); pass a shared library that exports makepad_cuda_pixal_naf_sample_f32
+with the same signature. The Splash kernel's CPU parity test is in
+libs/ai/cuda/tests/splash_5c_ptx.rs.
 This is an offline test oracle; production inference never imports Python.
 """
 import argparse

@@ -23,9 +23,9 @@
 //! env MAKEPAD_CUDA_ROOT = /opt/cuda              # any other variable for the app
 //! ```
 //!
-//! Without `env MAKEPAD_CUDA_ROOT` the toolkit installed here is named (`/opt/cuda`,
-//! `/usr/local/cuda`, Windows' `CUDA_PATH`): without it the hub's CUDA kernels are not built
-//! and it serves no GPU model.
+//! Without `env MAKEPAD_CUDA_ROOT` the CUDA root installed here is named (`/opt/cuda`,
+//! `/usr/local/cuda`, Windows' `CUDA_PATH`). The variable is a run-time search root: the hub
+//! looks under it for cuBLAS when it runs, and no build reads it.
 //!
 //! The WM starts the app with `cargo run --release -p makepad-app-aihub --features <features>`
 //! in its checkout, with the cargo environment of every launcher (`makepad-cargo`), in the
@@ -39,6 +39,39 @@
 
 use crate::activity::ComputeMode;
 use std::path::{Path, PathBuf};
+
+/// Durable worker identity: 32 lowercase hex chars persisted as `node-key`
+/// in the cache dir. Survives restarts and exe swaps; a coordinator keys a
+/// worker on this, while the per-start `node_id` reveals restarts.
+pub fn load_or_create_node_key(cache_dir: &Path) -> String {
+    let path = cache_dir.join("node-key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let text = text.trim();
+        if text.len() == 32
+            && text
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return text.to_string();
+        }
+    }
+    // Identity, not a secret: hash of boot entropy sources is plenty unique
+    // across a LAN fleet and avoids growing a rand dependency.
+    let seed = format!(
+        "{}-{}-{}",
+        crate::discovery::mint_node_id(),
+        std::process::id(),
+        cache_dir.display()
+    );
+    let key = crate::sha256::sha256_hex(seed.as_bytes())[..32].to_string();
+    if let Err(e) = std::fs::write(&path, format!("{key}\n")) {
+        eprintln!(
+            "node-key: cannot persist {} ({e}) — identity will rotate on restart",
+            path.display()
+        );
+    }
+    key
+}
 
 /// The variable naming another settings file (the WM's, for test desktops).
 pub const CONF_ENV: &str = "MAKEPAD_WM_AI_HUB_CONF";
@@ -237,9 +270,9 @@ impl NodeConf {
             }
         }
         env.extend(self.env.iter().cloned());
-        // The hub's GPU models need its CUDA kernels, and makepad-ai-cuda builds them only
-        // when MAKEPAD_CUDA_ROOT names the toolkit. A WM's session environment never has it,
-        // so the toolkit installed on this machine is named unless the settings say otherwise.
+        // The hub's GPU models need cuBLAS, which makepad-ai-cuda loads when the hub runs, and
+        // MAKEPAD_CUDA_ROOT is the first root it looks under. A WM's session environment never
+        // has it, so the root installed on this machine is named unless the settings say otherwise.
         let explicit = env.iter().any(|(k, _)| k == CUDA_ROOT) || std::env::var_os(CUDA_ROOT).is_some();
         if !explicit {
             if let Some(root) = installed_cuda_root(&cuda_root_candidates()) {
@@ -276,10 +309,18 @@ fn cuda_root_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// The first candidate that holds nvcc.
+/// The first candidate that holds cuBLAS, the library the hub loads from it when it runs.
 fn installed_cuda_root(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let nvcc = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
-    candidates.iter().find(|root| root.join("bin").join(nvcc).is_file()).cloned()
+    let (dirs, prefix): (&[&str], &str) = if cfg!(windows) {
+        (&["lib/x64", "lib"], "cublas.lib")
+    } else {
+        (&["lib64", "targets/x86_64-linux/lib", "lib"], "libcublas.so")
+    };
+    let holds_cublas = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(prefix)))
+    };
+    candidates.iter().find(|root| dirs.iter().any(|dir| holds_cublas(root.join(dir)))).cloned()
 }
 
 #[cfg(test)]
@@ -287,13 +328,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_installed_cuda_toolkit_is_found_by_its_nvcc() {
+    fn the_installed_cuda_toolkit_is_found_by_its_cublas() {
         let base = std::env::temp_dir().join(format!("node-conf-cuda-{}", std::process::id()));
         let (none, found) = (base.join("none"), base.join("cuda"));
-        let nvcc = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
-        std::fs::create_dir_all(found.join("bin")).unwrap();
+        let (lib, cublas) = if cfg!(windows) { ("lib/x64", "cublas.lib") } else { ("lib64", "libcublas.so.12") };
+        std::fs::create_dir_all(found.join(lib)).unwrap();
+        // A root with a compiler and no libraries is not a toolkit a build can use.
         std::fs::create_dir_all(none.join("bin")).unwrap();
-        std::fs::write(found.join("bin").join(nvcc), b"").unwrap();
+        std::fs::write(none.join("bin").join("nvcc"), b"").unwrap();
+        std::fs::write(found.join(lib).join(cublas), b"").unwrap();
         assert_eq!(installed_cuda_root(&[none.clone(), found.clone()]), Some(found.clone()));
         assert_eq!(installed_cuda_root(&[none.clone()]), None);
         let _ = std::fs::remove_dir_all(&base);

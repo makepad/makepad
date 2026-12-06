@@ -1,13 +1,9 @@
 //! Shared gen-AI op surface for llama (and a future Metal backend).
 //!
-//! These Rust names are the contract. CUDA forwards them to the `mkllm_*`
-//! C ABI compiled once from makepad-ai-cuda's `kernels/llm/kernels.cu`
-//! (libs/ai/cuda, absorbed lane T4, /aiarch.md §1 + §4). Metal should
-//! later implement the same names with shaders — do not bury new launch
-//! logic only in `makepad-llama`.
-//!
-//! C symbols stay `mkllm_*` this step. A later rename can be
-//! `mkllm_*` → `makepad_cuda_*` without changing this Rust surface.
+//! These Rust names are the contract. CUDA serves every one with Splash PTX
+//! (`splash_llm`, `splash_llm::decode`, `splash_llm_mmq`, `splash_llm_fattn`).
+//! Metal should later implement the same names with shaders — do not bury new
+//! launch logic only in `makepad-llama`.
 
 use std::ffi::c_void;
 
@@ -17,10 +13,8 @@ pub mod names {
     pub const MMV_QUANT: &str = "mmv_quant";
     pub const MMV_QUANT_Q81: &str = "mmv_quant_q81";
     pub const MMV_QUANT_Q81_SWIGLU: &str = "mmv_quant_q81_swiglu";
-    pub const MMQ_QUANT_Q81: &str = "mmq_quant_q81";
     pub const MMQ_KIND_J128: &str = "mmq_kind_j128";
     pub const QUANT_KIND_INFO: &str = "quant_kind_info";
-    pub const MMQ_QUANT: &str = "mmq_quant";
     pub const MMVF_F32_M1: &str = "mmvf_f32_m1";
     pub const MMV_F32: &str = "mmv_f32";
     pub const QUANTIZE_Q81: &str = "quantize_q81";
@@ -58,12 +52,11 @@ pub mod names {
 
 /// GGUF block kind passed to quantized MMV/MMQ launchers.
 ///
-/// 0..=3 are the "legacy" kinds the hand-written kernels in `kernels.cu`
-/// template over. 4..=7 are served only by the vendored official llama.cpp
-/// templates (`fattn/mmq.cuh`, `fattn/mmvq.cuh`) plus the row dequant in
-/// `iq_convert.cuh`; they exist because unsloth's Dynamic (UD-) GGUFs mix
-/// these tensor types into otherwise-K-quant files. Must stay in sync with
-/// `MKLLM_QUANT_*` in `kernels/llm/kernels.cu`.
+/// 0..=3 are the "legacy" kinds. 4..=7 are served by the MMQ, MMVQ and row
+/// dequant ported from llama.cpp (`kernels/splash/llm_mmq.splash`,
+/// `llm_mmvq.splash`); they exist because unsloth's Dynamic (UD-) GGUFs mix
+/// these tensor types into otherwise-K-quant files. The Splash kernels are
+/// specialised on these numbers.
 pub const QUANT_Q4K: i32 = 0;
 pub const QUANT_Q5K: i32 = 1;
 pub const QUANT_Q6K: i32 = 2;
@@ -74,9 +67,9 @@ pub const QUANT_IQ4NL: i32 = 6;
 pub const QUANT_IQ3S: i32 = 7;
 pub const QUANT_COUNT: i32 = 8;
 
-/// Kinds whose weights the vendored official MMQ/MMVQ templates serve but the
-/// hand-written legacy kernels (`mmv_quant`, `mmq_quant`, `get_rows_quant`'s
-/// per-element selector) do not.
+/// Kinds whose weights the MMQ/MMVQ ported from llama.cpp serve but the
+/// float-activation kernels (`mmv_quant`, `get_rows_quant`'s per-element
+/// selector) do not.
 pub const fn quant_kind_is_official_only(kind: i32) -> bool {
     kind > QUANT_Q80 && kind < QUANT_COUNT
 }
@@ -90,668 +83,27 @@ pub const ROUTE_MMQ: i32 = 2;
 pub type Stream = *mut c_void;
 pub type CudaError = i32;
 
+/// What a Splash op answers for arguments it does not serve (`cudaErrorInvalidValue`).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod ffi {
-    #![allow(dead_code)]
-    use super::{CudaError, Stream};
-    use std::ffi::c_void;
+const UNSERVED: CudaError = 1;
 
-    // `cuda_ffi!` (see `link_gate.rs`): the real `mkllm_*` declarations when
-    // the kernels were built, link-clean stubs when they were not.
-    cuda_ffi! {
-        pub fn mkllm_device_info(
-            device: i32,
-            name: *mut u8,
-            name_cap: i32,
-            cc_major: *mut i32,
-            cc_minor: *mut i32,
-            total_mem: *mut usize,
-            sm_count: *mut i32,
-        ) -> CudaError;
-        pub fn mkllm_mmv_quant(
-            kind: i32,
-            src0: *const c_void,
-            src1: *const f32,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            src0_row_bytes: usize,
-            src1_col_elems: usize,
-            dst_col_elems: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_quantize_q81(
-            x: *const f32,
-            y: *mut c_void,
-            k: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_quantize_q81_batched(
-            x: *const f32,
-            q: *mut i8,
-            d: *mut f32,
-            k: i32,
-            m: i32,
-            col_stride: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmv_quant_q81(
-            kind: i32,
-            src0: *const c_void,
-            y: *const c_void,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            src0_row_bytes: usize,
-            dst_col_elems: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmv_quant_q81_swiglu(
-            kind: i32,
-            up: *const c_void,
-            gate: *const c_void,
-            y: *const c_void,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            up_row_bytes: usize,
-            gate_row_bytes: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmq_quant_q81(
-            kind: i32,
-            src0: *const c_void,
-            q8: *const i8,
-            d8: *const f32,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            src0_row_bytes: usize,
-            dst_col_elems: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmv_f32(
-            src0: *const f32,
-            src1: *const f32,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            src0_row_elems: usize,
-            src1_col_elems: usize,
-            dst_col_elems: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_dequant_rows_bf16(
-            kind: i32,
-            src: *const c_void,
-            dst: *mut c_void,
-            rows: i32,
-            k: i32,
-            src_row_bytes: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_quantize_mmq_ds4(
-            x: *const f32,
-            y: *mut c_void,
-            k: i32,
-            m: i32,
-            stride_col: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmq_kind_j128(
-            kind: i32,
-            x: *const c_void,
-            y: *const c_void,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            stride_row_x: i32,
-            stride_col_dst: i32,
-            nsm: i32,
-            tmp_fixup: *mut f32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_quant_kind_routes(kind: i32) -> i32;
-        pub fn mkllm_quant_kind_block_bytes(kind: i32) -> i32;
-        pub fn mkllm_quant_kind_bytes_per_256(kind: i32) -> i32;
-        pub fn mkllm_quant_kind_mmq_ds4(kind: i32) -> i32;
-        pub fn mkllm_quantize_mmq_d4(
-            x: *const f32,
-            y: *mut c_void,
-            k: i32,
-            m: i32,
-            stride_col: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mmq_quant(
-            kind: i32,
-            src0: *const c_void,
-            src1: *const f32,
-            dst: *mut f32,
-            k: i32,
-            n: i32,
-            m: i32,
-            src0_row_bytes: usize,
-            src1_col_elems: usize,
-            dst_col_elems: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_cast_f32_bf16(
-            src: *const c_void,
-            dst: *mut c_void,
-            k: i32,
-            m: i32,
-            src_nb0: usize,
-            src_nb1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_cast_f32_f16_split(
-            src: *const c_void,
-            hi: *mut c_void,
-            lo: *mut c_void,
-            k: i32,
-            m: i32,
-            src_nb0: usize,
-            src_nb1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_mul_mat_batched(
-            a_is_f16: i32,
-            a: *const c_void,
-            b: *const c_void,
-            dst: *mut c_void,
-            k: i32,
-            n: i32,
-            m: i32,
-            ne2: i32,
-            ne3: i32,
-            a_ne2: i32,
-            a_ne3: i32,
-            a_nb0: usize,
-            a_nb1: usize,
-            a_nb2: usize,
-            a_nb3: usize,
-            b_nb0: usize,
-            b_nb1: usize,
-            b_nb2: usize,
-            b_nb3: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_cast_contiguous(
-            src_type: i32, dst_type: i32, src: *const c_void, dst: *mut c_void,
-            n: usize, stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_get_rows_16(
-            is_bf16: i32, src: *const c_void, rows: *const i32, dst: *mut c_void,
-            ne0: i32, nrows: i32, src_nb1: usize, dst_nb1: usize, stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_get_rows_f32(
-            src: *const c_void,
-            rows: *const i32,
-            dst: *mut c_void,
-            ne0: i32,
-            nrows: i32,
-            src_nb1: usize,
-            dst_nb1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_get_rows_quant(
-            kind: i32,
-            src: *const c_void,
-            rows: *const i32,
-            dst: *mut c_void,
-            ne0: i32,
-            nrows: i32,
-            src_nb1: usize,
-            dst_nb1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_dequant_q8_0_f16(
-            src: *const c_void,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            nb1: usize,
-            nb2: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_set_rows(
-            dst_is_f16: i32,
-            src: *const c_void,
-            rows: *const i32,
-            dst: *mut c_void,
-            ne0: i32,
-            nrows: i32,
-            src_nb1: usize,
-            dst_nb1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_softmax_mask(
-            x: *const c_void,
-            mask: *const c_void,
-            dst: *mut c_void,
-            ncols: i32,
-            ne1: i32,
-            ne2: i32,
-            scale: f32,
-            x_nb1: usize,
-            x_nb2: usize,
-            mask_nb1: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_flash_decode(
-            q: *const c_void,
-            k: *const c_void,
-            v: *const c_void,
-            mask: *const c_void,
-            dst: *mut c_void,
-            d: i32,
-            dv: i32,
-            kc: i32,
-            n_q: i32,
-            h: i32,
-            hkv: i32,
-            scale: f32,
-            q_nb1: usize,
-            q_nb2: usize,
-            k_nb1: usize,
-            k_nb2: usize,
-            v_nb1: usize,
-            v_nb2: usize,
-            m_nb1: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            kv_q8: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_fattn_mma(
-            q: *const c_void,
-            k: *const c_void,
-            v: *const c_void,
-            mask: *const c_void,
-            dst: *mut c_void,
-            d: i32,
-            dv: i32,
-            kc: i32,
-            n_q: i32,
-            h: i32,
-            hkv: i32,
-            scale: f32,
-            q_nb1: usize,
-            q_nb2: usize,
-            k_nb1: usize,
-            k_nb2: usize,
-            v_nb1: usize,
-            v_nb2: usize,
-            m_nb1: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            nsm: i32,
-            cc: i32,
-            kv_q8: i32,
-            tmp_fixup: *mut f32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_fattn_mma_fixup_bytes(nsm: i32) -> usize;
-        pub fn mkllm_fattn_vec_tmp_bytes(n_q: i32, h: i32, kc: i32) -> usize;
-        pub fn mkllm_fattn_vec(
-            q: *const c_void,
-            k: *const c_void,
-            v: *const c_void,
-            mask: *const c_void,
-            dst: *mut c_void,
-            d: i32,
-            dv: i32,
-            kc: i32,
-            n_q: i32,
-            h: i32,
-            hkv: i32,
-            scale: f32,
-            q_nb1: usize,
-            q_nb2: usize,
-            k_nb1: usize,
-            k_nb2: usize,
-            v_nb1: usize,
-            v_nb2: usize,
-            m_nb1: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            nsm: i32,
-            kv_q8: i32,
-            tmp: *mut f32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_norm(
-            l2: i32,
-            x: *const c_void,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            eps: f32,
-            x_nb1: usize,
-            x_nb2: usize,
-            x_nb3: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_layer_norm(
-            x: *const c_void,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            eps: f32,
-            x_nb1: usize,
-            x_nb2: usize,
-            x_nb3: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_rope_vision(
-            src: *const c_void,
-            pos: *const i32,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            n_dims: i32,
-            sect_0: i32,
-            sect_1: i32,
-            freq_base: f32,
-            freq_scale: f32,
-            ext_factor: f32,
-            attn_factor: f32,
-            corr_dim0: f32,
-            corr_dim1: f32,
-            s_nb0: usize,
-            s_nb1: usize,
-            s_nb2: usize,
-            s_nb3: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        #[allow(clippy::too_many_arguments)]
-        pub fn mkllm_upscale_bilinear(
-            src: *const c_void,
-            dst: *mut c_void,
-            ne00: i32,
-            ne01: i32,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            sf2: f32,
-            sf3: f32,
-            sfx: f32,
-            sfy: f32,
-            poffs: f32,
-            aa: i32,
-            s_nb00: usize,
-            s_nb01: usize,
-            s_nb02: usize,
-            s_nb03: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_rms_norm_mul(
-            x: *const c_void,
-            mul: *const c_void,
-            add: *const c_void,
-            dst: *mut c_void,
-            ncols: i32,
-            nrows: i32,
-            nchannels: i32,
-            nsamples: i32,
-            eps: f32,
-            x_nb1: usize,
-            x_nb2: usize,
-            x_nb3: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            mul_nb1: usize,
-            mul_nb2: usize,
-            mul_nb3: usize,
-            mul_ne0: i32,
-            mul_ne1: i32,
-            mul_ne2: i32,
-            mul_ne3: i32,
-            add_nb1: usize,
-            add_nb2: usize,
-            add_nb3: usize,
-            add_ne0: i32,
-            add_ne1: i32,
-            add_ne2: i32,
-            add_ne3: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_rope_multi(
-            src: *const c_void,
-            pos: *const i32,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            is_imrope: i32,
-            n_dims: i32,
-            sect_0: i32,
-            sect_1: i32,
-            sect_2: i32,
-            sect_3: i32,
-            freq_base: f32,
-            freq_scale: f32,
-            ext_factor: f32,
-            attn_factor: f32,
-            corr_dim0: f32,
-            corr_dim1: f32,
-            s_nb0: usize,
-            s_nb1: usize,
-            s_nb2: usize,
-            s_nb3: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_unary(
-            x: *const c_void,
-            dst: *mut c_void,
-            n: usize,
-            op: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_im2col_1d_f32(
-            src: *const c_void,
-            dst: *mut c_void,
-            iw: i32,
-            ic: i32,
-            n: i32,
-            kw: i32,
-            ow: i32,
-            s0: i32,
-            p0: i32,
-            d0: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_unary_mul(
-            x: *const c_void,
-            g: *const c_void,
-            dst: *mut c_void,
-            k: usize,
-            n: i32,
-            op: i32,
-            o0: usize,
-            o1: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_glu(
-            a: *const c_void,
-            b: *const c_void,
-            dst: *mut c_void,
-            n: usize,
-            op: i32,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_binary(
-            op: i32,
-            a: *const c_void,
-            b: *const c_void,
-            dst: *mut c_void,
-            ne0: i32,
-            ne1: i32,
-            ne2: i32,
-            ne3: i32,
-            b_ne0: i32,
-            b_ne1: i32,
-            b_ne2: i32,
-            b_ne3: i32,
-            a_nb0: usize,
-            a_nb1: usize,
-            a_nb2: usize,
-            a_nb3: usize,
-            b_nb0: usize,
-            b_nb1: usize,
-            b_nb2: usize,
-            b_nb3: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_copy_strided(
-            elem_size: i32,
-            src: *const c_void,
-            dst: *mut c_void,
-            s_ne0: i32,
-            s_ne1: i32,
-            s_ne2: i32,
-            s_ne3: i32,
-            d_ne0: i32,
-            d_ne1: i32,
-            d_ne2: i32,
-            d_ne3: i32,
-            s_nb0: usize,
-            s_nb1: usize,
-            s_nb2: usize,
-            s_nb3: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            d_nb3: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_ssm_conv(
-            src0: *const c_void,
-            weight: *const c_void,
-            dst: *mut c_void,
-            d_conv: i32,
-            d_inner: i32,
-            n_tokens: i32,
-            n_seqs: i32,
-            apply_silu: i32,
-            s_nb0: usize,
-            s_nb1: usize,
-            s_nb2: usize,
-            w_nb1: usize,
-            d_nb0: usize,
-            d_nb1: usize,
-            d_nb2: usize,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_gated_delta_net(
-            q: *const c_void,
-            k: *const c_void,
-            v: *const c_void,
-            g: *const c_void,
-            b: *const c_void,
-            s: *const c_void,
-            dst: *mut c_void,
-            sv: i32,
-            h: i32,
-            n_tokens: i32,
-            n_seqs: i32,
-            gate_g: i32,
-            q_heads: i32,
-            k_heads: i32,
-            q_h_elems: usize,
-            q_t_elems: usize,
-            q_s_elems: usize,
-            k_h_elems: usize,
-            k_t_elems: usize,
-            k_s_elems: usize,
-            v_h_elems: usize,
-            v_t_elems: usize,
-            v_s_elems: usize,
-            state_checkpoints: i32,
-            state_cache: *mut c_void,
-            state_read_rows: *const c_void,
-            state_write_rows: *const c_void,
-            state_row_stride: i64,
-            stream: Stream,
-        ) -> CudaError;
-        pub fn mkllm_sample_weigh(
-            logits: *const c_void,
-            logits_stride: usize,
-            row_idx: *const i32,
-            vocab: i32,
-            rows: i32,
-            pen_off: *const i32,
-            pen_tok: *const u32,
-            pen_val: *const f32,
-            temps: *const f32,
-            w: *mut f32,
-            w_stride: usize,
-            cmax: *mut f32,
-            csum: *mut f32,
-            cap: i32,
-            out: *mut c_void,
-            out_stride: usize,
-            stream: Stream,
-        ) -> CudaError;
-    }
-}
-
-macro_rules! cuda_forward {
-    ($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty { $ffi:ident }) => {
-        #[doc = concat!("`", stringify!($name), "` — CUDA forwards to `", stringify!($ffi), "`.")]
+// Ops served by `splash_llm` and `splash_llm::decode`. There is no other path, so
+// arguments the Splash kernels do not serve answer `UNSERVED`.
+macro_rules! splash_forward {
+    ($name:ident ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty { $($path:ident)::+ }) => {
+        #[doc = concat!("`", stringify!($name), "` — Splash PTX (`splash_llm::", stringify!($($path)::+), "`).")]
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         #[inline]
         pub unsafe fn $name($($arg: $ty),*) -> $ret {
-            ffi::$ffi($($arg),*)
+            crate::splash_llm::$($path)::+($($arg),*).unwrap_or(UNSERVED)
         }
     };
 }
 
-cuda_forward!(device_info(
+/// `device_info` — the CUDA driver API (`ptx_driver::device_info`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+pub unsafe fn device_info(
     device: i32,
     name: *mut u8,
     name_cap: i32,
@@ -759,9 +111,11 @@ cuda_forward!(device_info(
     cc_minor: *mut i32,
     total_mem: *mut usize,
     sm_count: *mut i32,
-) -> CudaError { mkllm_device_info });
+) -> CudaError {
+    crate::ptx_driver::device_info(device, name, name_cap, cc_major, cc_minor, total_mem, sm_count)
+}
 
-cuda_forward!(mmv_quant(
+splash_forward!(mmv_quant(
     kind: i32,
     src0: *const c_void,
     src1: *const f32,
@@ -773,16 +127,16 @@ cuda_forward!(mmv_quant(
     src1_col_elems: usize,
     dst_col_elems: usize,
     stream: Stream,
-) -> CudaError { mkllm_mmv_quant });
+) -> CudaError { decode::try_mmv_quant });
 
-cuda_forward!(quantize_q81(
+splash_forward!(quantize_q81(
     x: *const f32,
     y: *mut c_void,
     k: i32,
     stream: Stream,
-) -> CudaError { mkllm_quantize_q81 });
+) -> CudaError { decode::try_quantize_q81 });
 
-cuda_forward!(quantize_q81_batched(
+splash_forward!(quantize_q81_batched(
     x: *const f32,
     q: *mut i8,
     d: *mut f32,
@@ -790,9 +144,9 @@ cuda_forward!(quantize_q81_batched(
     m: i32,
     col_stride: usize,
     stream: Stream,
-) -> CudaError { mkllm_quantize_q81_batched });
+) -> CudaError { decode::try_quantize_q81_batched });
 
-cuda_forward!(mmv_quant_q81(
+splash_forward!(mmv_quant_q81(
     kind: i32,
     src0: *const c_void,
     y: *const c_void,
@@ -803,9 +157,9 @@ cuda_forward!(mmv_quant_q81(
     src0_row_bytes: usize,
     dst_col_elems: usize,
     stream: Stream,
-) -> CudaError { mkllm_mmv_quant_q81 });
+) -> CudaError { decode::try_mmv_quant_q81 });
 
-cuda_forward!(mmv_quant_q81_swiglu(
+splash_forward!(mmv_quant_q81_swiglu(
     kind: i32,
     up: *const c_void,
     gate: *const c_void,
@@ -817,23 +171,9 @@ cuda_forward!(mmv_quant_q81_swiglu(
     up_row_bytes: usize,
     gate_row_bytes: usize,
     stream: Stream,
-) -> CudaError { mkllm_mmv_quant_q81_swiglu });
+) -> CudaError { decode::try_mmv_quant_q81_swiglu });
 
-cuda_forward!(mmq_quant_q81(
-    kind: i32,
-    src0: *const c_void,
-    q8: *const i8,
-    d8: *const f32,
-    dst: *mut f32,
-    k: i32,
-    n: i32,
-    m: i32,
-    src0_row_bytes: usize,
-    dst_col_elems: usize,
-    stream: Stream,
-) -> CudaError { mkllm_mmq_quant_q81 });
-
-cuda_forward!(mmvf_f32_m1(
+splash_forward!(mmvf_f32_m1(
     src0: *const f32,
     src1: *const f32,
     dst: *mut f32,
@@ -844,9 +184,9 @@ cuda_forward!(mmvf_f32_m1(
     src1_col_elems: usize,
     dst_col_elems: usize,
     stream: Stream,
-) -> CudaError { mkllm_mmv_f32 });
+) -> CudaError { decode::try_mmv_f32 });
 
-cuda_forward!(mmv_f32(
+splash_forward!(mmv_f32(
     src0: *const f32,
     src1: *const f32,
     dst: *mut f32,
@@ -857,9 +197,9 @@ cuda_forward!(mmv_f32(
     src1_col_elems: usize,
     dst_col_elems: usize,
     stream: Stream,
-) -> CudaError { mkllm_mmv_f32 });
+) -> CudaError { decode::try_mmv_f32 });
 
-cuda_forward!(dequant_rows_bf16(
+splash_forward!(dequant_rows_bf16(
     kind: i32,
     src: *const c_void,
     dst: *mut c_void,
@@ -867,23 +207,67 @@ cuda_forward!(dequant_rows_bf16(
     k: i32,
     src_row_bytes: usize,
     stream: Stream,
-) -> CudaError { mkllm_dequant_rows_bf16 });
+) -> CudaError { decode::try_dequant_rows_bf16 });
 
-cuda_forward!(quantize_mmq_ds4(
-    x: *const f32,
-    y: *mut c_void,
-    k: i32,
-    m: i32,
-    stride_col: i32,
-    stream: Stream,
-) -> CudaError { mkllm_quantize_mmq_ds4 });
+/// `quantize_mmq_ds4` — Splash PTX (`splash_llm_mmq`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+pub unsafe fn quantize_mmq_ds4(x: *const f32, y: *mut c_void, k: i32, m: i32, stride_col: i32, stream: Stream) -> CudaError {
+    crate::splash_llm_mmq::try_quantize_mmq_ds4(x, y, k, m, stride_col, stream)
+}
 
-cuda_forward!(quant_kind_routes(kind: i32) -> i32 { mkllm_quant_kind_routes });
-cuda_forward!(quant_kind_block_bytes(kind: i32) -> i32 { mkllm_quant_kind_block_bytes });
-cuda_forward!(quant_kind_bytes_per_256(kind: i32) -> i32 { mkllm_quant_kind_bytes_per_256 });
-cuda_forward!(quant_kind_mmq_ds4(kind: i32) -> i32 { mkllm_quant_kind_mmq_ds4 });
+/// Which quantized-matmul routes a kind is verified on (`ROUTE_MMVQ` decode,
+/// `ROUTE_MMQ` prefill); -1 for an unknown kind. Anything not set falls back to
+/// dequant + cuBLAS. IQ3_S is cleared on both: its official MMVQ/MMQ tiles disagree
+/// with the (bit-exact) dequant on sm_120; q8_0 decode is the float-activation
+/// `mmv_quant`. `unsafe` only for the callers' existing `unsafe` blocks.
+pub const unsafe fn quant_kind_routes(kind: i32) -> i32 {
+    match kind {
+        QUANT_Q4K | QUANT_Q5K | QUANT_Q6K | QUANT_Q3K | QUANT_IQ4NL | QUANT_IQ4XS => ROUTE_MMVQ | ROUTE_MMQ,
+        QUANT_IQ3S | QUANT_Q80 => 0,
+        _ => -1,
+    }
+}
 
-cuda_forward!(mmq_kind_j128(
+/// Bytes per GGUF storage block (q8_0 and iq4_nl are 32-value blocks); 0 for an
+/// unknown kind.
+pub const unsafe fn quant_kind_block_bytes(kind: i32) -> i32 {
+    match kind {
+        QUANT_Q4K => 144,
+        QUANT_Q5K => 176,
+        QUANT_Q6K => 210,
+        QUANT_Q80 => 34,
+        QUANT_Q3K => 110,
+        QUANT_IQ4XS => 136,
+        QUANT_IQ4NL => 18,
+        QUANT_IQ3S => 110,
+        _ => 0,
+    }
+}
+
+/// Bytes per 256 values of a weight row; 0 for an unknown kind.
+pub const unsafe fn quant_kind_bytes_per_256(kind: i32) -> i32 {
+    match kind {
+        QUANT_Q80 => 272,
+        QUANT_IQ4NL => 144,
+        other => quant_kind_block_bytes(other),
+    }
+}
+
+/// The MMQ activation scale layout: 1 = DS4 (q4_K, q5_K), 0 = D4; -1 for an
+/// unknown kind. Picking the wrong one silently corrupts the result.
+pub const unsafe fn quant_kind_mmq_ds4(kind: i32) -> i32 {
+    match kind {
+        QUANT_Q4K | QUANT_Q5K => 1,
+        QUANT_Q6K | QUANT_Q3K | QUANT_IQ4XS | QUANT_IQ4NL | QUANT_IQ3S => 0,
+        _ => -1,
+    }
+}
+
+/// `mmq_kind_j128` — Splash PTX (`splash_llm_mmq`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+pub unsafe fn mmq_kind_j128(
     kind: i32,
     x: *const c_void,
     y: *const c_void,
@@ -896,32 +280,20 @@ cuda_forward!(mmq_kind_j128(
     nsm: i32,
     tmp_fixup: *mut f32,
     stream: Stream,
-) -> CudaError { mkllm_mmq_kind_j128 });
+) -> CudaError {
+    crate::splash_llm_mmq::try_mmq_kind_j128(
+        kind, x, y, dst, k, n, m, stride_row_x, stride_col_dst, nsm, tmp_fixup, stream,
+    )
+}
 
-cuda_forward!(quantize_mmq_d4(
-    x: *const f32,
-    y: *mut c_void,
-    k: i32,
-    m: i32,
-    stride_col: i32,
-    stream: Stream,
-) -> CudaError { mkllm_quantize_mmq_d4 });
+/// `quantize_mmq_d4` — Splash PTX (`splash_llm_mmq`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+pub unsafe fn quantize_mmq_d4(x: *const f32, y: *mut c_void, k: i32, m: i32, stride_col: i32, stream: Stream) -> CudaError {
+    crate::splash_llm_mmq::try_quantize_mmq_d4(x, y, k, m, stride_col, stream)
+}
 
-cuda_forward!(mmq_quant(
-    kind: i32,
-    src0: *const c_void,
-    src1: *const f32,
-    dst: *mut f32,
-    k: i32,
-    n: i32,
-    m: i32,
-    src0_row_bytes: usize,
-    src1_col_elems: usize,
-    dst_col_elems: usize,
-    stream: Stream,
-) -> CudaError { mkllm_mmq_quant });
-
-cuda_forward!(cast_f32_bf16(
+splash_forward!(cast_f32_bf16(
     src: *const c_void,
     dst: *mut c_void,
     k: i32,
@@ -929,9 +301,9 @@ cuda_forward!(cast_f32_bf16(
     src_nb0: usize,
     src_nb1: usize,
     stream: Stream,
-) -> CudaError { mkllm_cast_f32_bf16 });
+) -> CudaError { decode::try_cast_f32_bf16 });
 
-cuda_forward!(cast_f32_f16_split(
+splash_forward!(cast_f32_f16_split(
     src: *const c_void,
     hi: *mut c_void,
     lo: *mut c_void,
@@ -940,9 +312,9 @@ cuda_forward!(cast_f32_f16_split(
     src_nb0: usize,
     src_nb1: usize,
     stream: Stream,
-) -> CudaError { mkllm_cast_f32_f16_split });
+) -> CudaError { decode::try_cast_f32_f16_split });
 
-cuda_forward!(mul_mat_batched(
+splash_forward!(mul_mat_batched(
     a_is_f16: i32,
     a: *const c_void,
     b: *const c_void,
@@ -967,19 +339,19 @@ cuda_forward!(mul_mat_batched(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_mul_mat_batched });
+) -> CudaError { decode::try_mul_mat_batched });
 
-cuda_forward!(cast_contiguous(
+splash_forward!(cast_contiguous(
     src_type: i32, dst_type: i32, src: *const c_void, dst: *mut c_void,
     n: usize, stream: Stream,
-) -> CudaError { mkllm_cast_contiguous });
+) -> CudaError { decode::try_cast_contiguous });
 
-cuda_forward!(get_rows_16(
+splash_forward!(get_rows_16(
     is_bf16: i32, src: *const c_void, rows: *const i32, dst: *mut c_void,
     ne0: i32, nrows: i32, src_nb1: usize, dst_nb1: usize, stream: Stream,
-) -> CudaError { mkllm_get_rows_16 });
+) -> CudaError { decode::try_get_rows_16 });
 
-cuda_forward!(get_rows_f32(
+splash_forward!(get_rows_f32(
     src: *const c_void,
     rows: *const i32,
     dst: *mut c_void,
@@ -988,9 +360,9 @@ cuda_forward!(get_rows_f32(
     src_nb1: usize,
     dst_nb1: usize,
     stream: Stream,
-) -> CudaError { mkllm_get_rows_f32 });
+) -> CudaError { decode::try_get_rows_f32 });
 
-cuda_forward!(get_rows_quant(
+splash_forward!(get_rows_quant(
     kind: i32,
     src: *const c_void,
     rows: *const i32,
@@ -1000,9 +372,9 @@ cuda_forward!(get_rows_quant(
     src_nb1: usize,
     dst_nb1: usize,
     stream: Stream,
-) -> CudaError { mkllm_get_rows_quant });
+) -> CudaError { decode::try_get_rows_quant });
 
-cuda_forward!(dequant_q8_0_f16(
+splash_forward!(dequant_q8_0_f16(
     src: *const c_void,
     dst: *mut c_void,
     ne0: i32,
@@ -1011,9 +383,9 @@ cuda_forward!(dequant_q8_0_f16(
     nb1: usize,
     nb2: usize,
     stream: Stream,
-) -> CudaError { mkllm_dequant_q8_0_f16 });
+) -> CudaError { decode::try_dequant_q8_0_f16 });
 
-cuda_forward!(set_rows(
+splash_forward!(set_rows(
     dst_is_f16: i32,
     src: *const c_void,
     rows: *const i32,
@@ -1023,13 +395,13 @@ cuda_forward!(set_rows(
     src_nb1: usize,
     dst_nb1: usize,
     stream: Stream,
-) -> CudaError { mkllm_set_rows });
+) -> CudaError { decode::try_set_rows });
 
 // The sampler's weighing (defined by makepad-ai-llm's `sampler.rs`): per row,
 // penalised logits, the maximum, `exp_poly((l - m) / T)` summed in 1024-token
 // halving-stride trees, and the heaviest `cap` tokens as rank keys. Strides are
 // in floats; `out` rows are `16 + 8 * cap` bytes.
-cuda_forward!(sample_weigh(
+splash_forward!(sample_weigh(
     logits: *const c_void,
     logits_stride: usize,
     row_idx: *const i32,
@@ -1047,9 +419,9 @@ cuda_forward!(sample_weigh(
     out: *mut c_void,
     out_stride: usize,
     stream: Stream,
-) -> CudaError { mkllm_sample_weigh });
+) -> CudaError { decode::try_sample_weigh });
 
-cuda_forward!(softmax_mask(
+splash_forward!(softmax_mask(
     x: *const c_void,
     mask: *const c_void,
     dst: *mut c_void,
@@ -1063,9 +435,9 @@ cuda_forward!(softmax_mask(
     d_nb1: usize,
     d_nb2: usize,
     stream: Stream,
-) -> CudaError { mkllm_softmax_mask });
+) -> CudaError { try_softmax_mask });
 
-cuda_forward!(flash_decode(
+splash_forward!(flash_decode(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -1089,9 +461,13 @@ cuda_forward!(flash_decode(
     d_nb2: usize,
     kv_q8: i32,
     stream: Stream,
-) -> CudaError { mkllm_flash_decode });
+) -> CudaError { decode::try_flash_decode });
 
-cuda_forward!(fattn_mma(
+/// `fattn_mma` — Splash PTX (`splash_llm_fattn::try_fattn_mma`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fattn_mma(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -1118,9 +494,18 @@ cuda_forward!(fattn_mma(
     kv_q8: i32,
     tmp_fixup: *mut f32,
     stream: Stream,
-) -> CudaError { mkllm_fattn_mma });
+) -> CudaError {
+    crate::splash_llm_fattn::try_fattn_mma(
+        q, k, v, mask, dst, d, dv, kc, n_q, h, hkv, scale, q_nb1, q_nb2, k_nb1, k_nb2, v_nb1, v_nb2, m_nb1, d_nb1,
+        d_nb2, nsm, cc, kv_q8, tmp_fixup, stream,
+    )
+}
 
-cuda_forward!(fattn_vec(
+/// `fattn_vec` — Splash PTX (`splash_llm_fattn::try_fattn_vec`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fattn_vec(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -1146,9 +531,14 @@ cuda_forward!(fattn_vec(
     kv_q8: i32,
     tmp: *mut f32,
     stream: Stream,
-) -> CudaError { mkllm_fattn_vec });
+) -> CudaError {
+    crate::splash_llm_fattn::try_fattn_vec(
+        q, k, v, mask, dst, d, dv, kc, n_q, h, hkv, scale, q_nb1, q_nb2, k_nb1, k_nb2, v_nb1, v_nb2, m_nb1, d_nb1,
+        d_nb2, nsm, kv_q8, tmp, stream,
+    )
+}
 
-cuda_forward!(norm(
+splash_forward!(norm(
     l2: i32,
     x: *const c_void,
     dst: *mut c_void,
@@ -1164,9 +554,9 @@ cuda_forward!(norm(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_norm });
+) -> CudaError { try_norm });
 
-cuda_forward!(layer_norm(
+splash_forward!(layer_norm(
     x: *const c_void,
     dst: *mut c_void,
     ne0: i32,
@@ -1181,9 +571,9 @@ cuda_forward!(layer_norm(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_layer_norm });
+) -> CudaError { try_layer_norm });
 
-cuda_forward!(rope_vision(
+splash_forward!(rope_vision(
     src: *const c_void,
     pos: *const i32,
     dst: *mut c_void,
@@ -1209,9 +599,9 @@ cuda_forward!(rope_vision(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_rope_vision });
+) -> CudaError { decode::try_rope_vision });
 
-cuda_forward!(upscale_bilinear(
+splash_forward!(upscale_bilinear(
     src: *const c_void,
     dst: *mut c_void,
     ne00: i32,
@@ -1234,9 +624,9 @@ cuda_forward!(upscale_bilinear(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_upscale_bilinear });
+) -> CudaError { decode::try_upscale_bilinear });
 
-cuda_forward!(rms_norm_mul(
+splash_forward!(rms_norm_mul(
     x: *const c_void,
     mul: *const c_void,
     add: *const c_void,
@@ -1267,9 +657,9 @@ cuda_forward!(rms_norm_mul(
     add_ne2: i32,
     add_ne3: i32,
     stream: Stream,
-) -> CudaError { mkllm_rms_norm_mul });
+) -> CudaError { try_rms_norm_mul });
 
-cuda_forward!(rope_multi(
+splash_forward!(rope_multi(
     src: *const c_void,
     pos: *const i32,
     dst: *mut c_void,
@@ -1298,23 +688,23 @@ cuda_forward!(rope_multi(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_rope_multi });
+) -> CudaError { try_rope_multi });
 
-cuda_forward!(unary(
+splash_forward!(unary(
     x: *const c_void,
     dst: *mut c_void,
     n: usize,
     op: i32,
     stream: Stream,
-) -> CudaError { mkllm_unary });
+) -> CudaError { try_unary });
 
 /// Codes for the standalone ggml ops `SIN`/`COS`/`SQR`, which run on the
-/// `unary` kernel above the ggml unary range (`kernels.cu`).
+/// `unary` kernel above the ggml unary range.
 pub const UNARY_SIN: i32 = 64;
 pub const UNARY_COS: i32 = 65;
 pub const UNARY_SQR: i32 = 66;
 
-cuda_forward!(im2col_1d_f32(
+splash_forward!(im2col_1d_f32(
     src: *const c_void,
     dst: *mut c_void,
     iw: i32,
@@ -1326,9 +716,9 @@ cuda_forward!(im2col_1d_f32(
     p0: i32,
     d0: i32,
     stream: Stream,
-) -> CudaError { mkllm_im2col_1d_f32 });
+) -> CudaError { decode::try_im2col_1d_f32 });
 
-cuda_forward!(unary_mul(
+splash_forward!(unary_mul(
     x: *const c_void,
     g: *const c_void,
     dst: *mut c_void,
@@ -1338,18 +728,18 @@ cuda_forward!(unary_mul(
     o0: usize,
     o1: usize,
     stream: Stream,
-) -> CudaError { mkllm_unary_mul });
+) -> CudaError { try_unary_mul });
 
-cuda_forward!(glu(
+splash_forward!(glu(
     a: *const c_void,
     b: *const c_void,
     dst: *mut c_void,
     n: usize,
     op: i32,
     stream: Stream,
-) -> CudaError { mkllm_glu });
+) -> CudaError { try_glu });
 
-cuda_forward!(binary(
+splash_forward!(binary(
     op: i32,
     a: *const c_void,
     b: *const c_void,
@@ -1375,9 +765,9 @@ cuda_forward!(binary(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_binary });
+) -> CudaError { try_binary });
 
-cuda_forward!(copy_strided(
+splash_forward!(copy_strided(
     elem_size: i32,
     src: *const c_void,
     dst: *mut c_void,
@@ -1398,9 +788,9 @@ cuda_forward!(copy_strided(
     d_nb2: usize,
     d_nb3: usize,
     stream: Stream,
-) -> CudaError { mkllm_copy_strided });
+) -> CudaError { decode::try_copy_strided });
 
-cuda_forward!(ssm_conv(
+splash_forward!(ssm_conv(
     src0: *const c_void,
     weight: *const c_void,
     dst: *mut c_void,
@@ -1417,9 +807,9 @@ cuda_forward!(ssm_conv(
     d_nb1: usize,
     d_nb2: usize,
     stream: Stream,
-) -> CudaError { mkllm_ssm_conv });
+) -> CudaError { try_ssm_conv });
 
-cuda_forward!(gated_delta_net(
+splash_forward!(gated_delta_net(
     q: *const c_void,
     k: *const c_void,
     v: *const c_void,
@@ -1449,18 +839,18 @@ cuda_forward!(gated_delta_net(
     state_write_rows: *const c_void,
     state_row_stride: i64,
     stream: Stream,
-) -> CudaError { mkllm_gated_delta_net });
+) -> CudaError { try_gated_delta_net });
 
-/// Scratch bytes for the official fattn MMA stream-K fixup.
+/// Scratch bytes for the fattn MMA stream-K fixup.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[inline]
 pub fn fattn_mma_fixup_bytes(nsm: i32) -> usize {
-    unsafe { ffi::mkllm_fattn_mma_fixup_bytes(nsm) }
+    crate::splash_llm_fattn::fattn_mma_fixup_bytes(nsm)
 }
 
-/// Scratch bytes for the official fattn-vec combine buffer.
+/// Scratch bytes for the fattn-vec split partials.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[inline]
 pub fn fattn_vec_tmp_bytes(n_q: i32, h: i32, kc: i32) -> usize {
-    unsafe { ffi::mkllm_fattn_vec_tmp_bytes(n_q, h, kc) }
+    crate::splash_llm_fattn::fattn_vec_tmp_bytes(n_q, h, kc)
 }

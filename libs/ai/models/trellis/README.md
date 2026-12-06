@@ -132,10 +132,10 @@ PyTorch convolution, group normalization, pooling, RoPE, neighborhood
 attention and grid sampling. F16 tensor-core operands account for its looser
 tolerance than the separate F32 sampling kernel test.
 
-`tests/pixal_naf_oracle.py` accepts a shared library built from
-`../../cuda/kernels/pixal.cu` with `nvcc -shared -O3` and the target GPU's
-architecture. On Windows export `makepad_cuda_pixal_naf_sample_f32` from the
-DLL. `--benchmark` measures sparse sampling only, excluding guide encoding and
+`pixal.cu` is retired to `../../cuda/kernels/splash/model_ops.splash` (Splash
+PTX), whose CPU parity test is `../../cuda/tests/splash_5c_ptx.rs`.
+`tests/pixal_naf_oracle.py` accepts a shared library that exports
+`makepad_cuda_pixal_naf_sample_f32` with the same signature. `--benchmark` measures sparse sampling only, excluding guide encoding and
 the rest of the model.
 
 ## Measured run (2026-09-06)

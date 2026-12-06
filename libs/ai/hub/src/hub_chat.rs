@@ -46,8 +46,8 @@ use crate::local_llm::{read_calls, system_text, ChatEvent, HiddenWork, LocalLlmC
 use crate::machine::Claim;
 use crate::machine::{self, ResidencyState};
 use crate::providers::provider::{validate_tool_images, ChatProvider, ProviderEvent, ToolImage, TurnInput};
-use crate::providers::qwen::{chat_offers_for, FleetQwenChatProvider, FleetTranscriptMark, FleetTransport};
-use std::collections::VecDeque;
+use crate::providers::qwen::{chat_offers_for, preferred_rank, probe_node_chat_offers, FleetQwenChatProvider, FleetTranscriptMark, FleetTransport, NodeChatProbe};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -68,7 +68,7 @@ const FLEET_POLL: Duration = Duration::from_millis(250);
 /// Set once the app shuts down: a fleet probe stops listening at its next poll.
 static FLEET_PROBES_STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// Stops every running and future [`probe_fleet_inventory`] (the app is shutting down: its
+/// Stops every running and future [`probe_fleet_inventory`] and [`probe_fleet_nodes`] (the app is shutting down: its
 /// threads must end so a relaunch does not wait for them).
 pub fn stop_fleet_probes() {
     FLEET_PROBES_STOPPED.store(true, Ordering::Relaxed);
@@ -97,7 +97,7 @@ impl ChatRoute {
 
     /// The terminal failure of a node request. Keep the node's diagnostic in the log.
     pub fn failure(&self, error: &str, log: impl FnOnce(&str)) -> ChatEvent {
-        if crate::talk::overflow_counts(error).is_some() {
+        if crate::llm_context::overflow_counts(error).is_some() {
             log(error);
             ChatEvent::Failed("This line doesn't fit in the room the model has left in this chat. Try it with fewer pictures, or start a new chat.".into())
         } else {
@@ -138,7 +138,9 @@ const ORPHAN_TOOL_RESULTS: &str = "tool results arrived after the active turn en
 
 enum WorkerMsg {
     UserTurn(String, Arc<AtomicBool>),
-    Stop,
+    /// Stop the turn. The number is the generation every later event carries:
+    /// what the stopped turn still sends keeps the old one and is dropped.
+    Stop(u64),
     Reset(u64),
     ToolResults(Vec<(String, bool)>, Arc<AtomicBool>),
     AttachImages(Vec<ToolImage>),
@@ -152,7 +154,7 @@ pub struct ContextOverflow {
 }
 
 fn overflow_of(error: &str) -> Option<ContextOverflow> {
-    crate::talk::overflow_counts(error).map(|(need, max)| ContextOverflow { need, max })
+    crate::llm_context::overflow_counts(error).map(|(need, max)| ContextOverflow { need, max })
 }
 
 /// A running hub chat. Same shape as [`crate::local_llm::LocalLlmSession`].
@@ -227,6 +229,17 @@ pub struct HubChatConfig {
 
 impl HubChatSession {
     pub fn start(config: HubChatConfig) -> Self {
+        Self::start_with_pin(config, None)
+    }
+
+    /// Run the normal chat and tool pipeline on one hub, including after a failed turn.
+    /// A nonempty base skips LAN discovery and in-process model loading.
+    pub fn start_pinned(config: HubChatConfig, pinned_base: String) -> Self {
+        Self::start_with_pin(config, Some(pinned_base))
+    }
+
+    fn start_with_pin(config: HubChatConfig, pinned_base: Option<String>) -> Self {
+        let pinned = pinned_base.map(|b| b.trim_end_matches('/').to_string()).filter(|b| !b.is_empty());
         let (event_tx, from_worker) = channel();
         let (to_worker, msg_rx) = channel();
         let cancel = Arc::new(TurnStops::default());
@@ -239,7 +252,7 @@ impl HubChatSession {
         let wake = config.wake.clone();
         std::thread::Builder::new()
             .name("ai-hub-chat".into())
-            .spawn(move || elect_and_run(config, msg_rx, event_tx, worker_cancel, initial_stop, worker_route, worker_overflow, chat_bases))
+            .spawn(move || elect_and_run(config, msg_rx, event_tx, worker_cancel, initial_stop, worker_route, worker_overflow, pinned, chat_bases))
             .expect("spawn hub chat worker");
         Self {
             awaiting_reply: Default::default(), generation: Default::default(), wake,
@@ -278,10 +291,16 @@ impl HubChatSession {
             .map_err(|_| "the hub chat worker stopped".to_string())
     }
 
+    /// Stop the turn. The conversation and the tool check stay; what the
+    /// stopped turn already sent, or still sends before the worker takes the
+    /// stop, is of an older generation and never reaches the next turn.
     pub fn cancel(&self) {
         self.awaiting_reply.set(false);
+        let next = self.generation.get().wrapping_add(1);
+        self.generation.set(next);
         self.cancel.stop();
-        let _ = self.to_worker.send(WorkerMsg::Stop);
+        while self.from_worker.try_recv().is_ok() {}
+        let _ = self.to_worker.send(WorkerMsg::Stop(next));
     }
 
     /// Start fresh on the elected route. The worker cancels any active job and
@@ -443,6 +462,7 @@ fn elect_and_run(
     initial_stop: Arc<AtomicBool>,
     route_slot: Arc<Mutex<Option<ChatRoute>>>,
     overflow_slot: Arc<Mutex<Option<ContextOverflow>>>,
+    pinned: Option<String>,
     bases: impl Fn(Option<&Discovery>) -> Vec<String>,
 ) {
     let wake = config.wake.clone();
@@ -483,7 +503,7 @@ fn elect_and_run(
         // 1. A co-located holder serving this model over loopback.
         // A named model is strict: only a node serving exactly that id answers;
         // this machine's own weights are never loaded in its place.
-        let strict = config.preferred_model.is_some();
+        let strict = config.preferred_model.is_some() || pinned.is_some();
         let has_local_file = config.llm.model.is_file() && !strict;
         let disconnected = std::cell::Cell::new(false);
         let mut wait = |duration| {
@@ -517,7 +537,7 @@ fn elect_and_run(
         // 2. A fleet chat node on the LAN: one whose model can call tools, when
         // this chat has tools and any can.
         let excluded = if nothing_passed { Vec::new() } else { tool_check.failed.clone() };
-        let discovery = reach.discovery();
+        let discovery = if pinned.is_some() { None } else { reach.discovery() };
         let fleet = fleet_provider_with(
             reach,
             &send,
@@ -525,7 +545,10 @@ fn elect_and_run(
             config.max_tokens,
             config.thinking,
             excluded,
-            || bases(discovery.as_ref()),
+            || match &pinned {
+                Some(base) => vec![base.clone()],
+                None => bases(discovery.as_ref()),
+            },
             || policy.clone(),
             fleet_patience(discovery.as_ref()),
             FLEET_POLL,
@@ -629,7 +652,7 @@ fn elect_and_run(
             Some(wanted) => format!(
                 "The required AI model {wanted} is not available: {fleet_reason}. No other model is used (MAKEPAD_AI_MODEL)."
             ),
-            None if reach == ChatReach::Machine => fleet_reason,
+            None if reach == ChatReach::Machine || pinned.is_some() => fleet_reason,
             None => no_model_message(&config.llm.model),
         };
         if !after_election_failure(&initial_stop, &mut pending, &msg_rx, &mut images, &mut history,
@@ -723,6 +746,117 @@ pub struct HubOffer {
     pub model: String,
     /// What serves it: `claude-cli` is the hub's own Claude Code.
     pub backend: String,
+}
+
+/// One physical hub offering a chat model, with the highest-ranked reachable base for that node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetNodeOffer {
+    pub base: String,
+    pub node_identity: String,
+    pub model: String,
+    pub backend: String,
+    /// `"loaded"` or `"ready"`.
+    pub state: String,
+    pub gpu: Option<String>,
+    /// Active and total decode lanes, when the node advertises them.
+    pub lanes: Option<(u32, u32)>,
+}
+
+/// Discover distinct nodes serving the required or requested model. With neither set, each node
+/// offers its preferred chat model, excluding `claude-cli`.
+/// Loaded models come first, in hub order within each group. Call from a worker thread.
+/// A warm listener supplies its roster immediately. Pass zero patience for a single sweep.
+pub fn probe_fleet_nodes(
+    reach: ChatReach,
+    model_filter: Option<&str>,
+    patience: Option<Duration>,
+    mut update: impl FnMut(&[FleetNodeOffer]),
+) -> Result<Vec<FleetNodeOffer>, String> {
+    if let Some(reason) = crate::providers::no_model() { return Err(reason.into()); }
+    let check_running = || {
+        if FLEET_PROBES_STOPPED.load(Ordering::Relaxed) { Err("the app is shutting down".to_string()) } else { Ok(()) }
+    };
+    check_running()?;
+    let required = std::env::var(crate::hub::REQUIRED_MODEL_ENV).ok().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+    if let (Some(required), Some(wanted)) = (required.as_deref(), model_filter) {
+        if wanted != required { return Err(format!("{} requires {required}, requested {wanted}", crate::hub::REQUIRED_MODEL_ENV)); }
+    }
+    let model = required.as_deref().or(model_filter);
+    let discovery = reach.discovery();
+    let patience = patience.unwrap_or_else(|| {
+        if crate::discovery::listener_age().is_some_and(|age| age >= FLEET_PATIENCE) { Duration::ZERO }
+        else { fleet_patience(discovery.as_ref()) }
+    });
+    let policy = reach.request_policy();
+    let mut probes = HashMap::new();
+    let mut previous_bases = None;
+    let mut result = Ok(Vec::new());
+    let started = Instant::now();
+    loop {
+        check_running()?;
+        let last_sweep = started.elapsed() >= patience;
+        let bases = chat_bases(discovery.as_ref());
+        if previous_bases.as_ref() != Some(&bases) {
+            let next = probe_fleet_nodes_with(reach, model, &bases, &mut probes, &policy);
+            policy.check()?;
+            check_running()?;
+            if let Ok(offers) = &next {
+                if next != result { update(offers); }
+            }
+            previous_bases = Some(bases);
+            result = next;
+        }
+        if last_sweep { return result; }
+        std::thread::sleep(FLEET_POLL.min(patience.saturating_sub(started.elapsed())));
+    }
+}
+
+fn probe_fleet_nodes_with<T: FleetTransport + Clone + Send>(
+    reach: ChatReach,
+    model: Option<&str>,
+    bases: &[String],
+    probes: &mut HashMap<String, Result<NodeChatProbe, String>>,
+    transport: &T,
+) -> Result<Vec<FleetNodeOffer>, String> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = bases.iter().filter(|base| !probes.contains_key(*base)).map(|base| {
+            let mut transport = transport.clone();
+            (base, scope.spawn(move || probe_node_chat_offers(&mut transport, base, reach)))
+        }).collect();
+        for (base, job) in jobs {
+            probes.insert(base.clone(), job.join().expect("hub probe worker panicked"));
+        }
+    });
+    // Revisit cached answers in the current hub order: a better alias may arrive on a later beacon.
+    let mut seen = HashSet::new();
+    let mut offers = Vec::new();
+    let mut last_reason = None;
+    for base in bases {
+        let probe = match &probes[base] {
+            Ok(probe) => probe,
+            Err(reason) => { last_reason = Some(reason); continue; }
+        };
+        if !seen.insert(&probe.node_identity) { continue; }
+        let offer = match model {
+            Some(wanted) => probe.offers.iter().find(|o| o.model == wanted),
+            None => probe.offers.iter().filter(|o| o.backend != crate::claude_cli::BACKEND && o.model != crate::claude_cli::MODEL_ID)
+                .min_by_key(|o| (preferred_rank(&o.model), o.state != "loaded")),
+        };
+        if let Some(o) = offer {
+            offers.push(FleetNodeOffer {
+                base: base.clone(), node_identity: probe.node_identity.clone(), model: o.model.clone(), backend: o.backend.clone(),
+                state: o.state.clone(), gpu: probe.gpu.clone(), lanes: probe.lanes,
+            });
+        }
+    }
+    if offers.is_empty() {
+        return Err(last_reason.cloned().unwrap_or_else(|| match reach {
+            ChatReach::Machine => no_machine_model(model),
+            ChatReach::Lan => format!("no fleet chat node offers {}", model.unwrap_or("an eligible model")),
+        }));
+    }
+    offers.sort_by_key(|o| o.state != "loaded");
+    Ok(offers)
 }
 
 /// The hubs' chat inventory: every chat model the reachable hubs serve, each
@@ -927,9 +1061,10 @@ fn apply_election_msg(
             pending.clear();
             generation.store(next, Ordering::Relaxed);
         }
-        WorkerMsg::Stop => {
+        WorkerMsg::Stop(next) => {
             images.clear();
             pending.clear();
+            generation.store(next, Ordering::Relaxed);
         }
         other => pending.push_back(other),
     }
@@ -1017,7 +1152,10 @@ fn wait_next_user(
                     send(ChatEvent::Failed(ORPHAN_TOOL_RESULTS.into()));
                 }
             }
-            Ok(WorkerMsg::Stop) => images.clear(),
+            Ok(WorkerMsg::Stop(next)) => {
+                images.clear();
+                generation.store(next, Ordering::Relaxed);
+            }
             Ok(WorkerMsg::AttachImages(attached)) => queue_images(images, attached),
             Err(_) => return false,
         }
@@ -1047,9 +1185,10 @@ fn local_commands(
                         has_images = !images.is_empty();
                         continue;
                     }
-                    WorkerMsg::Stop => {
+                    WorkerMsg::Stop(next) => {
+                        generation = next;
                         has_images = false;
-                        continue;
+                        crate::local_llm::WorkerMsg::Stop(next)
                     }
                     WorkerMsg::Reset(next) => {
                         generation = next;
@@ -1117,7 +1256,9 @@ fn interrupts_proxy_turn(msg: WorkerMsg, pending: &mut VecDeque<WorkerMsg>, imag
     match msg {
         WorkerMsg::AttachImages(attached) => { queue_images(images, attached); false }
         msg @ (WorkerMsg::UserTurn(..) | WorkerMsg::Reset(_)) => { pending.push_front(msg); true }
-        WorkerMsg::Stop | WorkerMsg::ToolResults(..) => { images.clear(); true }
+        // The outer loop takes the stop: it restores the turn and moves to the stop's generation.
+        WorkerMsg::Stop(next) => { images.clear(); pending.push_front(WorkerMsg::Stop(next)); true }
+        WorkerMsg::ToolResults(..) => { images.clear(); true }
     }
 }
 
@@ -1166,11 +1307,12 @@ fn run_proxy<T: FleetTransport>(
                 queue_images(images, attached);
                 continue;
             }
-            WorkerMsg::Stop => {
+            WorkerMsg::Stop(next) => {
                 if let Some(mark) = turn.take() {
                     mark.restore(&mut provider, history);
                 }
                 images.clear();
+                generation.store(next, Ordering::Relaxed);
                 continue;
             }
             WorkerMsg::UserTurn(text, stop) => {
@@ -1405,7 +1547,7 @@ fn run_proxy<T: FleetTransport>(
                         if !has_visible_text && !compacted {
                             // Both refusal texts: the node's own ("the prompt is N
                             // tokens ... context is M") and a session's ("need N").
-                            if let Some((need, max)) = crate::talk::overflow_counts(&error) {
+                            if let Some((need, max)) = crate::llm_context::overflow_counts(&error) {
                                 compacted = true;
                                 if turn.as_mut().unwrap().shorten(history, need, max) {
                                     provider.history_pruned(0);
@@ -1617,6 +1759,53 @@ mod tests {
         ]);
         // The default roles restrict .76 TO chat and leave others open.
         assert_eq!(bases, vec!["http://192.0.2.76:8123", "http://192.0.2.9:8123"]);
+    }
+
+    #[test]
+    fn probe_fleet_nodes_returns_all_distinct_gpus_and_dedups_loopback_alias() {
+        #[derive(Clone, Default)]
+        struct Roster(Arc<Mutex<HashMap<String, Value>>>);
+        impl FleetTransport for Roster {
+            fn get_json(&mut self, url: &str) -> Result<Value, String> {
+                Ok(self.0.lock().unwrap().remove(url).expect("one GET per endpoint"))
+            }
+            fn post_json(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+                panic!("discovery must never submit a job")
+            }
+        }
+        let roster = Roster::default();
+        let wanted = "qwen3.8-27b";
+        let mut bases = Vec::new();
+        for (base, key, model, state) in [
+            ("http://127.0.0.1:8124", " aaa ", wanted, "ready"),
+            ("https://192.0.2.10:8124", "aaa", wanted, "loaded"),
+            ("https://192.0.2.11:8123", "bbb", wanted, "loaded"),
+            ("https://192.0.2.12:8123", "ccc", wanted, "ready"),
+            ("https://192.0.2.13:8123", "ddd", "claude-cli", "loaded"),
+        ] {
+            let health = json::obj(vec![("node_key", json::s(key)), ("node_id", Value::Int(1)), ("gpu", json::s(" GPU ")),
+                ("capabilities", Value::Arr(vec![json::s("chat")])),
+                ("lanes", json::obj(vec![("lanes_active", Value::Int(1)), ("slots_total", Value::Int(3))]))]);
+            let row = |id, backend, state| json::obj(vec![("id", json::s(id)), ("domain", json::s("chat")),
+                ("backend", json::s(backend)), ("available", Value::Bool(true)), ("state", json::s(state))]);
+            let models = if model == "claude-cli" { vec![row(model, "claude-cli", state)] }
+                else { vec![row("qwen3.6-27b", "llm", "loaded"), row(model, "llm", state)] };
+            let mut replies = roster.0.lock().unwrap();
+            replies.insert(format!("{base}/health"), health);
+            replies.insert(format!("{base}/models"), json::obj(vec![("models", Value::Arr(models))]));
+            bases.push(base.to_owned());
+        }
+        let mut probes = HashMap::new();
+        let mut sweep = |model, bases: &[String]| probe_fleet_nodes_with(ChatReach::Lan, model, bases, &mut probes, &roster).unwrap();
+        let early = sweep(Some(wanted), &bases[1..]);
+        assert_eq!(early[0].base, bases[1], "the LAN alias is usable before loopback appears");
+        let nodes = sweep(Some(wanted), &bases);
+        assert_eq!(nodes.iter().map(|o| (&o.base, o.node_identity.as_str(), o.state.as_str())).collect::<Vec<_>>(),
+            [(&bases[2], "key:bbb", "loaded"), (&bases[0], "key:aaa", "ready"), (&bases[3], "key:ccc", "ready")]);
+        assert!(nodes.iter().all(|o| o.model == wanted && o.backend == "llm" && o.gpu.as_deref() == Some("GPU") && o.lanes == Some((1, 3))));
+        assert_eq!(sweep(None, &bases), nodes, "model rank precedes residency, and Claude requires an explicit filter");
+        assert_eq!(sweep(Some("claude-cli"), &bases)[0].base, bases[4]);
+        assert!(roster.0.lock().unwrap().is_empty(), "every candidate should receive both inventory GETs");
     }
 
     #[test]
@@ -2148,6 +2337,48 @@ mod tests {
     }
 
     #[test]
+    fn hub_chat_cancel_moves_to_a_new_generation_so_a_stopped_turn_never_leaks_into_the_next() {
+        // The session's side: what the stopped turn sent, and what it still sends
+        // before the worker takes the stop, is of the old generation and is dropped.
+        let (chat, input, tx) = scripted_session(None);
+        let send = |generation, event| tx.send(TaggedChatEvent { generation, event }).unwrap();
+        let done = |tool_calls| ChatEvent::TurnDone { tool_calls, tokens: 1, secs: 0.0, context_used: 1, context_max: 2 };
+        chat.send_user_turn("old".into());
+        send(0, ChatEvent::Delta("old".into()));
+        chat.cancel();
+        assert!(matches!(chat.from_worker.try_recv(), Err(TryRecvError::Empty)), "a stop must drain what was already queued");
+        assert!(matches!(input.try_iter().last(), Some(WorkerMsg::Stop(1))), "the stop must carry the next generation");
+        chat.send_user_turn("new".into());
+        send(0, ChatEvent::Delta("late".into()));
+        send(0, ChatEvent::ToolCall { name: "doc.read".into(), args: Vec::new() });
+        send(0, done(1));
+        send(1, ChatEvent::Delta("fresh".into()));
+        send(1, done(0));
+        let next = chat.poll();
+        assert!(matches!(next.as_slice(), [ChatEvent::Delta(s), ChatEvent::TurnDone { tool_calls: 0, .. }] if s == "fresh"), "{next:?}");
+
+        // The worker's side: a stop keeps the conversation, and what follows carries the stop's generation.
+        let node = Scripted::default();
+        node.replies.lock().unwrap().extend(["first answer".into(), "second answer".into()]);
+        let config = HubChatConfig { thinking: Some(false), ..scripted_config() };
+        let run = scripted_proxy(node.clone(), config, Vec::new(), |chat| {
+            assert!(matches!(scripted_line(chat, "one").last(), Some(ChatEvent::TurnDone { tool_calls: 0, .. })));
+            chat.cancel();
+            chat.send_user_turn("two".into());
+            let (started, mut events) = (std::time::Instant::now(), Vec::new());
+            while !matches!(events.last(), Some(ChatEvent::TurnDone { .. } | ChatEvent::Failed(_))) {
+                assert!(started.elapsed() < Duration::from_secs(20), "the worker never moved to the stop's generation: {events:?}");
+                events.extend(chat.poll());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            events
+        });
+        assert!(matches!(run.events.as_slice(), [ChatEvent::Delta(s), ChatEvent::TurnDone { tool_calls: 0, .. }] if s == "second answer"), "{:?}", run.events);
+        let sent = run.generates[1].get("chat_messages").unwrap().to_json();
+        assert!(sent.contains("one") && sent.contains("first answer") && sent.contains("two"), "a stop must keep the conversation: {sent}");
+    }
+
+    #[test]
     fn reset_history_on_open_tool_round_and_idle_session_clears_history_without_reelect() {
         let node = Scripted::default();
         node.replies.lock().unwrap().extend([
@@ -2422,6 +2653,7 @@ mod tests {
         assert_eq!(next.last().unwrap().get("text").and_then(Value::as_str), Some("next"));
     }
 
+    #[cfg(all(test, feature = "server"))]
     #[test]
     fn overflow_retry_trims_superseded_proposal_payload_and_keeps_working_version() {
         use ChatRole::{Assistant, Tool};
@@ -2447,6 +2679,7 @@ mod tests {
         assert!(text(6).contains(&working));
     }
 
+    #[cfg(all(test, feature = "server"))]
     #[test]
     fn long_proxy_session_either_shortens_or_fails_visibly_without_starving() {
         use ChatRole::{Assistant, Tool, User};
@@ -2531,6 +2764,7 @@ mod tests {
         assert!(matches!(run.events.last(), Some(ChatEvent::Failed(why)) if why == ORPHAN_TOOL_RESULTS));
         assert_eq!(run.generates.len(), 1);
         assert!(matches!(run.exit, ProxyExit::Reelect));
+        assert!(run.history.is_empty(), "a new election must not inherit the failed turn or its late tool result");
         assert!(matches!(run.pending.front(), Some(WorkerMsg::UserTurn(text, _)) if text == "recover"));
     }
 
@@ -2705,6 +2939,89 @@ mod tests {
         assert_eq!(base, "http://127.0.0.1:8123", "LAN reach prefers the local node");
     }
 
+    fn serve_test_requests(
+        listener: std::net::TcpListener, mut respond: impl FnMut(&str, &[u8], bool) -> String + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 { break; }
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                let mut length = 0;
+                for header in reader.by_ref().lines() {
+                    let header = header.unwrap();
+                    if header.is_empty() { break; }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse().unwrap(); }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let response = respond(&path, &body, paths.is_empty());
+                paths.push(path);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            paths
+        })
+    }
+
+    #[test]
+    fn start_pinned_stays_on_pinned_base_and_preserves_tools() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = listener.local_addr().unwrap();
+        let base = format!("http://{origin}");
+        let node = Scripted::default();
+        node.replies.lock().unwrap().extend([
+            r#"<tool_call>{"name":"add","arguments":{"a":17,"b":25}}</tool_call>"#.into(),
+            r#"<tool_call>{"name":"os.launch","arguments":{"app":"terminal"}}</tool_call>"#.into(),
+        ]);
+        let mut peer = node.clone();
+        let unavailable = Arc::new(AtomicBool::new(false));
+        let offline = unavailable.clone();
+        let server = serve_test_requests(listener, move |path, body, _| {
+            let reply = if path == "/models" && offline.load(Ordering::Relaxed) {
+                json::obj(vec![("models", Value::Arr(Vec::new()))])
+            } else if body.is_empty() {
+                peer.get_json(path).unwrap()
+            } else {
+                peer.post_json(path, &json::parse(body).unwrap()).unwrap()
+            }.to_json();
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len())
+        });
+        let config = HubChatConfig { tools: tools(), thinking: Some(false), ..scripted_config() };
+        let chat = HubChatSession::start_pinned(config, format!("{base}/"));
+        let first = scripted_line(&chat, "open a terminal");
+        assert!(first.iter().any(|e| matches!(e, ChatEvent::ToolCall { name, args }
+            if name == "os.launch" && args == &[("app".into(), "terminal".into())])), "{first:?}");
+        assert!(matches!(first.last(), Some(ChatEvent::TurnDone { tool_calls: 1, .. })));
+        let route = Some(ChatRoute::Fleet { base, model: "qwen3.8-27b".into() });
+        assert_eq!(chat.route(), route);
+
+        chat.send_tool_results(vec![("opened".into(), false)]);
+        let failure = collect_until_turn_done(&chat.from_worker);
+        assert!(matches!(failure.last(), Some(ChatEvent::Failed(why)) if why.contains("node went away")), "{failure:?}");
+        unavailable.store(true, Ordering::Relaxed);
+        let refused = scripted_line(&chat, "try while the model is unavailable");
+        assert!(matches!(refused.as_slice(), [ChatEvent::Failed(_)]), "the pin must fail without a LAN wait: {refused:?}");
+        assert_eq!(chat.route(), None);
+
+        unavailable.store(false, Ordering::Relaxed);
+        node.replies.lock().unwrap().push_back("back online".into());
+        let recovered = scripted_line(&chat, "try again");
+        assert!(recovered.iter().any(|e| matches!(e, ChatEvent::Delta(text) if text == "back online")), "{recovered:?}");
+        assert_eq!(chat.route(), route);
+        drop(chat);
+        drop(std::net::TcpStream::connect(origin).unwrap());
+        let paths = server.join().unwrap();
+        let failed_job = paths.iter().position(|p| p == "/job/j3").expect("failed tool continuation on the pinned node");
+        assert_eq!(&paths[failed_job + 1..], ["/health", "/models", "/health", "/models", "/generate", "/job/j4"],
+            "each new line must re-probe only the pin, and a passed tool check must survive re-election");
+    }
+
     #[test]
     fn machine_reach_uses_only_this_machines_local_runtimes_and_follows_no_redirect() {
         let local = "http://127.0.0.1:8123";
@@ -2759,7 +3076,7 @@ mod tests {
             let (events, output) = channel();
             let route = Arc::new(Mutex::new(None));
             let stops = Arc::new(TurnStops::default());
-            elect_and_run(config, input, events, stops.clone(), stops.current(), route.clone(), Arc::default(), |discovery| {
+            elect_and_run(config, input, events, stops.clone(), stops.current(), route.clone(), Arc::default(), None, |discovery| {
                 assert!(discovery.is_none(), "machine reach must never start a discovery listener");
                 bases.clone()
             });
@@ -2772,41 +3089,19 @@ mod tests {
         assert_eq!(failure(Vec::new()), "AI Hub on this computer serves no local text model",
             "an empty machine must fail with the hub reason");
 
-        use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = listener.local_addr().unwrap();
         let models = node.models.unwrap().to_json();
-        let server = std::thread::spawn(move || {
-            let mut paths = Vec::new();
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 { break; }
-                let path = line.split_whitespace().nth(1).unwrap().to_string();
-                let mut length = 0;
-                for header in reader.by_ref().lines() {
-                    let header = header.unwrap();
-                    if header.is_empty() { break; }
-                    if let Some((name, value)) = header.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse().unwrap(); }
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let response = if paths.is_empty() || path == "/generate" {
-                    format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{origin}/redirected\r\nContent-Length: 0\r\n\r\n")
-                } else if path == "/models" || path == "/health" {
-                    let body = if path == "/models" { &models[..] } else { r#"{"capabilities":["chat"]}"# };
-                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-                } else {
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".into()
-                };
-                paths.push(path);
-                stream.write_all(response.as_bytes()).unwrap();
+        let server = serve_test_requests(listener, move |path, _, first| {
+            if first || path == "/generate" {
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{origin}/redirected\r\nContent-Length: 0\r\n\r\n")
+            } else if path == "/models" || path == "/health" {
+                let body = if path == "/models" { &models[..] } else { r#"{"capabilities":["chat"]}"# };
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".into()
             }
-            paths
         });
         let reason = failure(vec![format!("http://{origin}")]);
         let mut provider = FleetQwenChatProvider::for_reach(RequestPolicy::on_device(), vec![format!("http://{origin}")], ChatReach::Machine);

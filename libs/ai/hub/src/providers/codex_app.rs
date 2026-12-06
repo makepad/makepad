@@ -989,7 +989,7 @@ impl CodexAppWorker {
         self.event_rx.try_recv().ok()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn child_pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
     }

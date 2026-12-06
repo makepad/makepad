@@ -568,7 +568,7 @@ pub fn flux2_transformer_forward(
 ) -> Result<Flux2TransformerRun> {
     if !gpu_device_available() {
         return Err(DiffusionError::workflow(
-            "flux2 dit requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
+            "flux2 dit requires CUDA",
         ));
     }
     let config = &weights.config;

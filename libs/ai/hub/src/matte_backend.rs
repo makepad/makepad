@@ -12,11 +12,15 @@
 use crate::backend::{
     ArtifactData, BackendCtx, CancelToken, ContentBackend, GenerateParams, ProgressSink,
 };
+#[cfg(feature = "server")]
+use crate::backend::{LiveFrameIn, LiveFrameOut, RgbImage};
+#[cfg(feature = "matte-native")]
+use crate::backend::Arithmetic;
 use crate::error::AssetAiError;
 use crate::subproc_img::png_header;
 #[cfg(feature = "matte-native")]
 use makepad_ai_vision::birefnet::{
-    BiRefNet, BiRefNetImage, BiRefNetWeights,
+    BiRefNet, BiRefNetImage, BiRefNetWeights, BIREFNET_INPUT_SIZE, BIREFNET_LIVE_INPUT_SIZE,
 };
 #[cfg(feature = "matte-native")]
 use makepad_ai_common::DiffusionError;
@@ -209,6 +213,69 @@ impl ContentBackend for MatteBackend {
             bytes,
         }])
     }
+
+    #[cfg(feature = "server")]
+    fn live_supported(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "server")]
+    fn live_step(
+        &mut self,
+        frame: LiveFrameIn<'_>,
+        cancel: &CancelToken,
+    ) -> Result<LiveFrameOut, AssetAiError> {
+        cancel.check()?;
+        let init = frame.init.ok_or_else(|| {
+            AssetAiError::Params("matte live step requires an input frame".to_string())
+        })?;
+        let started = std::time::Instant::now();
+        let (width, height) = (init.width as usize, init.height as usize);
+        let alpha: Vec<u8> = match &mut self.gen {
+            Gen::Stub(gen) => {
+                let input = crate::testpattern::encode_png_rgb8(&init.data, width, height)?;
+                let output = gen(&input, &mut |_, _| {})?;
+                check_matte_output(&output)?;
+                let (rgba, w, h) = crate::trellis_backend::decode_png_rgba8(&output)?;
+                if (w, h) != (width, height) {
+                    return Err(AssetAiError::Backend(format!(
+                        "matte returned {w}x{h} for a {width}x{height} input"
+                    )));
+                }
+                rgba.chunks_exact(4).map(|pixel| pixel[3]).collect()
+            }
+            #[cfg(feature = "matte-native")]
+            Gen::Native => {
+                let model = self.model.as_ref().ok_or_else(|| {
+                    AssetAiError::Backend("native matte used before ensure_loaded".to_string())
+                })?;
+                let input = BiRefNetImage::rgb8(&init.data, width, height).map_err(diffusion_err)?;
+                let input_size = if frame.config.arithmetic == Arithmetic::Fast {
+                    BIREFNET_LIVE_INPUT_SIZE
+                } else {
+                    BIREFNET_INPUT_SIZE
+                };
+                let cancelled = || cancel.is_cancelled();
+                model.matte_at_size(input, input_size, Some(&cancelled), None)
+                    .map_err(diffusion_err)?
+                    .alpha_u8()
+            }
+        };
+        cancel.check()?;
+        Ok(LiveFrameOut {
+            image: RgbImage {
+                width: init.width,
+                height: init.height,
+                data: alpha.into_iter().flat_map(|a| [a; 3]).collect(),
+            },
+            aux_json: None,
+            model_ms: started.elapsed().as_secs_f64() * 1000.0,
+            text_encode_ms: 0.0,
+            encode_ms: 0.0,
+            denoise_ms: 0.0,
+            decode_ms: 0.0,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +341,33 @@ mod tests {
         assert_eq!(artifacts[0].ext, "png");
         // Bytes pass through UNCHANGED — no re-encode, no threshold.
         assert_eq!(artifacts[0].bytes, expected);
+    }
+
+    #[test]
+    fn matte_backend_live_step_preserves_soft_alpha_and_cancels() {
+        let init = RgbImage { width: 8, height: 4, data: [22, 33, 44].repeat(32) };
+        let expected_input = init.clone();
+        let mut called = false;
+        let mut backend = MatteBackend::with_stub("birefnet-hr", Box::new(move |png, _| {
+            assert!(!called, "a cancelled frame must not invoke inference");
+            called = true;
+            let (rgb, w, h) = crate::testpattern::decode_png_rgb8(png)?;
+            assert_eq!((w, h), (expected_input.width, expected_input.height));
+            assert_eq!(rgb, expected_input.data);
+            Ok(soft_alpha_png())
+        }));
+        let config = crate::backend::LiveConfig::default();
+        let frame = |init| LiveFrameIn { init, anchor: None, frame_index: 0, config: &config };
+        let cancel = CancelToken::new();
+        assert!(backend.live_supported());
+        assert!(matches!(backend.live_step(frame(None), &cancel), Err(AssetAiError::Params(_))));
+        let out = backend.live_step(frame(Some(&init)), &cancel).unwrap();
+        let row: Vec<u8> = [0, 36, 72, 109, 145, 182, 218, 255]
+            .into_iter().flat_map(|alpha| [alpha; 3]).collect();
+        assert_eq!((out.image.width, out.image.height), (8, 4));
+        assert_eq!(out.image.data, row.repeat(4));
+        cancel.cancel();
+        assert!(matches!(backend.live_step(frame(Some(&init)), &cancel), Err(AssetAiError::Cancelled)));
     }
 
     #[test]

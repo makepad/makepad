@@ -21,6 +21,10 @@
 //!
 //! The compute is always on the box; nothing here runs a model locally.
 
+pub mod pool;
+pub mod realtime_client;
+pub mod video_fx;
+
 use makepad_ai_hub::http_client::{http_fetch, HttpClientRequest};
 use makepad_video::{StreamVideoCodec, VideoStreamEncoder, VideoStreamEncoderOptions};
 use makepad_widgets_core::makepad_micro_serde::*;
@@ -604,7 +608,7 @@ impl WireEncoder {
             fps,
             bitrate_kbps: 2500,
             keyint: 30,
-            low_latency: true, full_chroma: false,
+            low_latency: true, full_chroma: false, constrained_baseline: false,
         })
         .map_err(|e| format!("{e:?}"))?;
         Ok(WireEncoder { enc, width, height, fps, pts: 0 })

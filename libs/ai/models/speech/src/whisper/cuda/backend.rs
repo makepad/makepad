@@ -651,9 +651,9 @@ pub(crate) fn try_decoder_self_cross_ffn_step_f32(
 
 // ---------------------------------------------------------------------------
 // Device implementation. Present only where `makepad-ai-cuda`'s build.rs
-// actually compiled and linked the kernels (it emits `cargo:kernels=1`, which
+// enabled the kernels (it emits `cargo:kernels=1`, which
 // this crate's build.rs turns into `makepad_ai_cuda_kernels`). Anywhere else —
-// macOS, a Windows box with no CUDA toolkit, a Linux box with no nvcc — the
+// macOS, a Windows or Linux box with no CUDA toolkit — the
 // stub module below compiles instead and every entry point above degrades to
 // the CPU path.
 // ---------------------------------------------------------------------------

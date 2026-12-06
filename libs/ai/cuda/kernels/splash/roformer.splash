@@ -1,0 +1,811 @@
+// RoFormer primitives for the CUDA backend: batched, maskless, non-causal f32
+// attention in ggml's flash_attn_ext layout (FlashAttention-2 tiling with an
+// online softmax), and ggml's NORMAL (interleaved pair) RoPE. Strides are f32
+// elements. The two attention kernels run the same operations in the same
+// order, so they agree bit for bit; arithmetic keeps nvcc's PTX shapes.
+// Each row variant fixes `dim` and its loop counts: `dim2` = dim / 2, `q_steps`
+// and `kv_steps` = Q and K tile elements / 128, `v_steps` = V quads / 128.
+let AttnBase = {
+    workgroup_size: 128
+    min_blocks_per_sm: 2
+    q: shader.buffer(f32)
+    k: shader.buffer(f32)
+    v: shader.buffer(f32)
+    dst: shader.buffer_rw(f32)
+    n_q: shader.uniform(u32)
+    kc: shader.uniform(u32)
+    gqa: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    q_s1: shader.uniform(u64)
+    q_s2: shader.uniform(u64)
+    q_s3: shader.uniform(u64)
+    k_s1: shader.uniform(u64)
+    k_s2: shader.uniform(u64)
+    k_s3: shader.uniform(u64)
+    v_s1: shader.uniform(u64)
+    v_s2: shader.uniform(u64)
+    v_s3: shader.uniform(u64)
+    d_s1: shader.uniform(u64)
+    d_s2: shader.uniform(u64)
+    d_s3: shader.uniform(u64)
+    // expf as nvcc emits it.
+    expf: fn(x: f32) -> f32 {
+        let t = clamp(fma(x, asfloat(1002150045u), 0.5), 0.0, 1.0)
+        let p = t * 252.0
+        var k = floor(p)
+        if k == p && fma(t, 252.0, -p) < 0.0 { k = k - 1.0 }
+        var f = fma(x, asfloat(1069066811u), 126.0 - k)
+        f = fma(x, asfloat(849703008u), f)
+        return exp2(f) * asfloat(u32(k + 1.0) << 23)
+    }
+    masked: fn(s: f32, col: u32) -> f32 {
+        var r = asfloat(4286578688u)
+        if col < self.kc { r = s * self.scale }
+        return r
+    }
+    inv_l: fn(l: f32) -> f32 {
+        var r = 0.0
+        if l > 0.0 { r = 1.0 / l }
+        return r
+    }
+}
+
+// The loaders of the row kernel.
+let Attn = AttnBase{
+    vec_v: 0
+    v_steps: 0
+    // Row and column of the first element thread `tid` loads from a tile
+    // `dim` wide, 128 elements per step.
+    start: fn(tid: u32) -> vec2u {
+        var r = 0u
+        var d = tid
+        if self.dim == 72 {
+            if d >= 72u {
+                d = d - 72u
+                r = 1u
+            }
+        } else {
+            r = tid / u32(self.dim)
+            d = tid % u32(self.dim)
+        }
+        return vec2u(r, d)
+    }
+    // The next element 128 further on: `step_rows` rows and `step_cols`
+    // columns, carrying past the row end.
+    advance: fn(rd: vec2u) -> vec2u {
+        var r = rd.x + u32(self.step_rows)
+        var d = rd.y + u32(self.step_cols)
+        if self.dim == 72 {
+            if d >= 72u {
+                d = d - 72u
+                r = r + 1u
+            }
+        }
+        return vec2u(r, d)
+    }
+    // Loads `q_steps` * 128 elements of the Q tile from row `first` of `q`
+    // (row stride `stride`), zero past `limit`.
+    load_q: fn(base: u64, first: u32, limit: u32, stride: u64) {
+        let ld = u32(self.dim) + 1u
+        var rd = self.start(local_id().x)
+        for step in 0..self.q_steps {
+            var x = 0.0
+            if first + rd.x < limit { x = self.q[base + u64(first + rd.x) * stride + u64(rd.y)] }
+            self.qs[rd.x * ld + rd.y] = x
+            rd = self.advance(rd)
+        }
+    }
+    // Loads 32 keys of K and V, zero past `kc`. With `vec_v` V goes to
+    // `vv4`, `dim / 4` quads per key row.
+    load_kv: fn(kb: u64, vb: u64, key0: u32) {
+        let ld = u32(self.dim) + 1u
+        var rd = self.start(local_id().x)
+        for step in 0..self.kv_steps {
+            let gk = key0 + rd.x
+            var a = 0.0
+            var b = 0.0
+            if gk < self.kc {
+                a = self.k[kb + u64(gk) * self.k_s1 + u64(rd.y)]
+                if self.vec_v == 0 { b = self.v[vb + u64(gk) * self.v_s1 + u64(rd.y)] }
+            }
+            self.ks[rd.x * ld + rd.y] = a
+            if self.vec_v == 0 { self.vs[rd.x * ld + rd.y] = b }
+            rd = self.advance(rd)
+        }
+        if self.vec_v == 1 {
+            let quads = u32(self.dim) >> 2
+            var r = local_id().x / quads
+            let q4 = local_id().x % quads
+            for step in 0..self.v_steps {
+                let gk = key0 + r
+                var b = vec4f(0.0, 0.0, 0.0, 0.0)
+                if gk < self.kc {
+                    let at = vb + u64(gk) * self.v_s1 + u64(q4 * 4u)
+                    b = vec4f(self.v[at], self.v[at + u64(1)], self.v[at + u64(2)], self.v[at + u64(3)])
+                }
+                self.vv4[r * quads + q4] = b
+                r = r + 128u / quads
+            }
+        }
+    }
+    ks4: fn(c: u32, d: u32) -> vec4f {
+        let ld = u32(self.dim) + 1u
+        let at = c * ld + d
+        return vec4f(self.ks[at], self.ks[at + ld], self.ks[at + 2u * ld], self.ks[at + 3u * ld])
+    }
+    vs4: fn(at: u32) -> vec4f {
+        return vec4f(self.vs[at], self.vs[at + 1u], self.vs[at + 2u], self.vs[at + 3u])
+    }
+}
+
+// One query row per four threads: 32 queries x 32 keys per step, eight
+// score columns and D/4 accumulator dims per thread.
+let AttnRows = Attn{
+    ss: shader.workgroup(f32, 1056)
+    ms: shader.workgroup(f32, 32)
+    ls: shader.workgroup(f32, 32)
+    cs: shader.workgroup(f32, 32)
+    main: fn() {
+        let ld = u32(self.dim) + 1u
+        let acc_n = u32(self.dim) >> 2
+        let tid = local_id().x
+        let q0 = group_id().x * 32u
+        let head = group_id().y
+        let batch = group_id().z
+        let kv_head = head / self.gqa
+        let row = tid >> 2
+        let sub = tid & 3u
+        let col0 = sub * 8u
+        let qb = u64(head) * self.q_s2 + u64(batch) * self.q_s3
+        let kb = u64(kv_head) * self.k_s2 + u64(batch) * self.k_s3
+        let vb = u64(kv_head) * self.v_s2 + u64(batch) * self.v_s3
+        self.load_q(qb, q0, self.n_q, self.q_s1)
+        if tid < 32u {
+            self.ms[tid] = asfloat(4286578688u)
+            self.ls[tid] = 0.0
+        }
+        let zero = vec4f(0.0, 0.0, 0.0, 0.0)
+        var a0 = zero
+        var a1 = zero
+        var a2 = zero
+        var a3 = zero
+        var a4 = vec2f(0.0, 0.0)
+        let qr = row * ld
+        let sr = row * 33u
+        var key0 = 0u
+        while key0 < self.kc {
+            workgroup_barrier()
+            self.load_kv(kb, vb, key0)
+            workgroup_barrier()
+            var s0 = zero
+            var s1 = zero
+            for d2 in 0..self.dim2 {
+                let d = u32(d2) * 2u
+                let qv = self.qs[qr + d]
+                let q4 = vec4f(qv, qv, qv, qv)
+                s0 = fma(q4, self.ks4(col0, d), s0)
+                s1 = fma(q4, self.ks4(col0 + 4u, d), s1)
+                let qw = self.qs[qr + d + 1u]
+                let w4 = vec4f(qw, qw, qw, qw)
+                s0 = fma(w4, self.ks4(col0, d + 1u), s0)
+                s1 = fma(w4, self.ks4(col0 + 4u, d + 1u), s1)
+            }
+            let sb = sr + col0
+            let kcol = key0 + col0
+            self.ss[sb] = self.masked(s0.x, kcol)
+            self.ss[sb + 1u] = self.masked(s0.y, kcol + 1u)
+            self.ss[sb + 2u] = self.masked(s0.z, kcol + 2u)
+            self.ss[sb + 3u] = self.masked(s0.w, kcol + 3u)
+            self.ss[sb + 4u] = self.masked(s1.x, kcol + 4u)
+            self.ss[sb + 5u] = self.masked(s1.y, kcol + 5u)
+            self.ss[sb + 6u] = self.masked(s1.z, kcol + 6u)
+            self.ss[sb + 7u] = self.masked(s1.w, kcol + 7u)
+            workgroup_barrier()
+            // Online softmax rescale, one thread per query row.
+            if tid < 32u {
+                let tr = tid * 33u
+                let m_old = self.ms[tid]
+                var m_new = m_old
+                for c_i in 0..32 {
+                    m_new = max(m_new, self.ss[tr + u32(c_i)])
+                }
+                let corr = self.expf(m_old - m_new)
+                var l = self.ls[tid] * corr
+                for c_i in 0..32 {
+                    let c = tr + u32(c_i)
+                    let p = self.expf(self.ss[c] - m_new)
+                    self.ss[c] = p
+                    l = l + p
+                }
+                self.ms[tid] = m_new
+                self.ls[tid] = l
+                self.cs[tid] = corr
+            }
+            workgroup_barrier()
+            let corr = self.cs[row]
+            let cv = vec4f(corr, corr, corr, corr)
+            a0 = a0 * cv
+            a1 = a1 * cv
+            if acc_n >= 16u {
+                a2 = a2 * cv
+                a3 = a3 * cv
+            }
+            if self.dim == 72 {
+                a4 = a4 * vec2f(corr, corr)
+                for c_i in 0..32 {
+                    let c = u32(c_i)
+                    let p = self.ss[sr + c]
+                    let pv = vec4f(p, p, p, p)
+                    let vb0 = c * ld + sub * acc_n
+                    a0 = fma(pv, self.vs4(vb0), a0)
+                    a1 = fma(pv, self.vs4(vb0 + 4u), a1)
+                    a2 = fma(pv, self.vs4(vb0 + 8u), a2)
+                    a3 = fma(pv, self.vs4(vb0 + 12u), a3)
+                    a4 = fma(vec2f(p, p), vec2f(self.vs[vb0 + 16u], self.vs[vb0 + 17u]), a4)
+                }
+            } else {
+                // V as quads: `dim / 4` per key row, `dim / 16` per thread.
+                let quads = u32(self.dim) >> 2
+                let vq = sub * (quads >> 2)
+                for c2 in 0..16 {
+                    let c = u32(c2) * 2u
+                    let p0 = self.ss[sr + c]
+                    let pv0 = vec4f(p0, p0, p0, p0)
+                    let vb0 = c * quads + vq
+                    a0 = fma(pv0, self.vv4[vb0], a0)
+                    a1 = fma(pv0, self.vv4[vb0 + 1u], a1)
+                    if self.dim == 64 {
+                        a2 = fma(pv0, self.vv4[vb0 + 2u], a2)
+                        a3 = fma(pv0, self.vv4[vb0 + 3u], a3)
+                    }
+                    let p1 = self.ss[sr + c + 1u]
+                    let pv1 = vec4f(p1, p1, p1, p1)
+                    let vb1 = vb0 + quads
+                    a0 = fma(pv1, self.vv4[vb1], a0)
+                    a1 = fma(pv1, self.vv4[vb1 + 1u], a1)
+                    if self.dim == 64 {
+                        a2 = fma(pv1, self.vv4[vb1 + 2u], a2)
+                        a3 = fma(pv1, self.vv4[vb1 + 3u], a3)
+                    }
+                }
+            }
+            key0 += 32u
+        }
+        let gq = q0 + row
+        if gq < self.n_q {
+            let inv = self.inv_l(self.ls[row])
+            let iv = vec4f(inv, inv, inv, inv)
+            let o = u64(batch) * self.d_s3 + u64(gq) * self.d_s2 + u64(head) * self.d_s1 + u64(sub * acc_n)
+            self.store4(o, a0 * iv)
+            self.store4(o + u64(4), a1 * iv)
+            if acc_n >= 16u {
+                self.store4(o + u64(8), a2 * iv)
+                self.store4(o + u64(12), a3 * iv)
+            }
+            if acc_n == 18u {
+                self.dst[o + u64(16)] = a4.x * inv
+                self.dst[o + u64(17)] = a4.y * inv
+            }
+        }
+    }
+    store4: fn(at: u64, v: vec4f) {
+        self.dst[at] = v.x
+        self.dst[at + u64(1)] = v.y
+        self.dst[at + u64(2)] = v.z
+        self.dst[at + u64(3)] = v.w
+    }
+}
+
+// Register-tiled for long key axes: 64 queries x 32 keys per step, a 4 x 4
+// score patch and a 4-row accumulator patch per thread; two threads per row
+// share the exponentials, one sums the denominator in column order. Q and K
+// are transposed into vec4 columns and V into vec4 quads, so the hot loops
+// read 16-byte words without bank conflicts. Thread `cg` owns dims cg*4..+3,
+// 32+cg*4..+3 (D >= 64) and 64+cg (D = 72); every output still sums its
+// terms in the same order as AttnRows.
+let AttnTiled = AttnBase{
+    v4: shader.buffer(vec4f)
+    v_aligned4: shader.uniform(u32)
+    ss2: shader.workgroup(vec2f, 1088)
+    ms: shader.workgroup(f32, 64)
+    ls: shader.workgroup(f32, 64)
+    cs: shader.workgroup(f32, 64)
+    q_col_edge: fn(qb: u64, gq0: u32, d: u32) -> vec4f {
+        var v0 = 0.0
+        var v1 = 0.0
+        var v2 = 0.0
+        var v3 = 0.0
+        if gq0 < self.n_q { v0 = self.q[qb + u64(gq0) * self.q_s1 + u64(d)] }
+        if gq0 + 1u < self.n_q { v1 = self.q[qb + u64(gq0 + 1u) * self.q_s1 + u64(d)] }
+        if gq0 + 2u < self.n_q { v2 = self.q[qb + u64(gq0 + 2u) * self.q_s1 + u64(d)] }
+        if gq0 + 3u < self.n_q { v3 = self.q[qb + u64(gq0 + 3u) * self.q_s1 + u64(d)] }
+        return vec4f(v0, v1, v2, v3)
+    }
+    // Q rows q0..q0+63 into qs4[d * 16 + rg] = rows rg*4..rg*4+3 at dim d,
+    // zero past n_q.
+    load_q_t: fn(qb: u64, q0: u32) {
+        let tid = local_id().x
+        let warp = tid >> 5u
+        let lane = tid & 31u
+        for g_i in 0..4 {
+            let rg = warp + u32(g_i) * 4u
+            let gq0 = q0 + rg * 4u
+            if gq0 + 3u < self.n_q {
+                let p0 = qb + u64(gq0) * self.q_s1 + u64(lane)
+                let p1 = p0 + self.q_s1
+                let p2 = p1 + self.q_s1
+                let p3 = p2 + self.q_s1
+                self.qs4[lane * 16u + rg] = vec4f(self.q[p0], self.q[p1], self.q[p2], self.q[p3])
+                if self.dim >= 64 {
+                    self.qs4[(lane + 32u) * 16u + rg] = vec4f(
+                        self.q[p0 + u64(32)], self.q[p1 + u64(32)], self.q[p2 + u64(32)], self.q[p3 + u64(32)]
+                    )
+                }
+                if self.dim == 72 && lane < 8u {
+                    self.qs4[(lane + 64u) * 16u + rg] = vec4f(
+                        self.q[p0 + u64(64)], self.q[p1 + u64(64)], self.q[p2 + u64(64)], self.q[p3 + u64(64)]
+                    )
+                }
+            } else {
+                self.qs4[lane * 16u + rg] = self.q_col_edge(qb, gq0, lane)
+                if self.dim >= 64 {
+                    self.qs4[(lane + 32u) * 16u + rg] = self.q_col_edge(qb, gq0, lane + 32u)
+                }
+                if self.dim == 72 && lane < 8u {
+                    self.qs4[(lane + 64u) * 16u + rg] = self.q_col_edge(qb, gq0, lane + 64u)
+                }
+            }
+        }
+    }
+    k_col_edge: fn(kb: u64, gk0: u32, d: u32) -> vec4f {
+        var v0 = 0.0
+        var v1 = 0.0
+        var v2 = 0.0
+        var v3 = 0.0
+        if gk0 < self.kc { v0 = self.k[kb + u64(gk0) * self.k_s1 + u64(d)] }
+        if gk0 + 1u < self.kc { v1 = self.k[kb + u64(gk0 + 1u) * self.k_s1 + u64(d)] }
+        if gk0 + 2u < self.kc { v2 = self.k[kb + u64(gk0 + 2u) * self.k_s1 + u64(d)] }
+        if gk0 + 3u < self.kc { v3 = self.k[kb + u64(gk0 + 3u) * self.k_s1 + u64(d)] }
+        return vec4f(v0, v1, v2, v3)
+    }
+    // 32 keys from key0: K into ks4[d * 9 + cg] = keys cg*4..cg*4+3 at dim
+    // d, V dims 0..63 into vs4[r * v_quads + quad], V dims 64..71 into
+    // vs1[r * 8 + dim - 64]; zero past kc.
+    load_kv_t: fn(kb: u64, vb: u64, vb4: u64, vs1_4: u64, key0: u32) {
+        let tid = local_id().x
+        let warp = tid >> 5u
+        let lane = tid & 31u
+        for g_i in 0..2 {
+            let cg_k = warp + u32(g_i) * 4u
+            let gk0 = key0 + cg_k * 4u
+            if gk0 + 3u < self.kc {
+                let p0 = kb + u64(gk0) * self.k_s1 + u64(lane)
+                let p1 = p0 + self.k_s1
+                let p2 = p1 + self.k_s1
+                let p3 = p2 + self.k_s1
+                self.ks4[lane * 9u + cg_k] = vec4f(self.k[p0], self.k[p1], self.k[p2], self.k[p3])
+                if self.dim >= 64 {
+                    self.ks4[(lane + 32u) * 9u + cg_k] = vec4f(
+                        self.k[p0 + u64(32)], self.k[p1 + u64(32)], self.k[p2 + u64(32)], self.k[p3 + u64(32)]
+                    )
+                }
+                if self.dim == 72 && lane < 8u {
+                    self.ks4[(lane + 64u) * 9u + cg_k] = vec4f(
+                        self.k[p0 + u64(64)], self.k[p1 + u64(64)], self.k[p2 + u64(64)], self.k[p3 + u64(64)]
+                    )
+                }
+            } else {
+                self.ks4[lane * 9u + cg_k] = self.k_col_edge(kb, gk0, lane)
+                if self.dim >= 64 {
+                    self.ks4[(lane + 32u) * 9u + cg_k] = self.k_col_edge(kb, gk0, lane + 32u)
+                }
+                if self.dim == 72 && lane < 8u {
+                    self.ks4[(lane + 64u) * 9u + cg_k] = self.k_col_edge(kb, gk0, lane + 64u)
+                }
+            }
+        }
+        let vr0 = tid >> u32(self.v_quad_shift)
+        let vq = tid & u32(self.v_quad_mask)
+        let vquads = u32(self.v_quads)
+        let vstep = u32(self.v_row_step)
+        for s_i in 0..self.v_steps {
+            let r = vr0 + u32(s_i) * vstep
+            let gk = key0 + r
+            var b = vec4f(0.0, 0.0, 0.0, 0.0)
+            if gk < self.kc {
+                if self.v_aligned4 != 0u {
+                    b = self.v4[vb4 + u64(gk) * vs1_4 + u64(vq)]
+                } else {
+                    let at = vb + u64(gk) * self.v_s1 + u64(vq * 4u)
+                    b = vec4f(self.v[at], self.v[at + u64(1)], self.v[at + u64(2)], self.v[at + u64(3)])
+                }
+            }
+            self.vs4[r * vquads + vq] = b
+        }
+        if self.dim == 72 {
+            let r0_c = tid >> 3u
+            let c_c = tid & 7u
+            var b0 = 0.0
+            if key0 + r0_c < self.kc { b0 = self.v[vb + u64(key0 + r0_c) * self.v_s1 + u64(64u + c_c)] }
+            self.vs1[r0_c * 8u + c_c] = b0
+            var b1 = 0.0
+            if key0 + r0_c + 16u < self.kc { b1 = self.v[vb + u64(key0 + r0_c + 16u) * self.v_s1 + u64(64u + c_c)] }
+            self.vs1[(r0_c + 16u) * 8u + c_c] = b1
+        }
+    }
+    store_row_full: fn(at: u32, s: vec4f, sc: f32) {
+        self.ss2[at] = vec2f(s.x * sc, s.y * sc)
+        self.ss2[at + 1u] = vec2f(s.z * sc, s.w * sc)
+    }
+    store_row_edge: fn(at: u32, s: vec4f, col: u32, sc: f32) {
+        let ninf = asfloat(4286578688u)
+        var mx = ninf
+        var my = ninf
+        var mz = ninf
+        var mw = ninf
+        if col < self.kc { mx = s.x * sc }
+        if col + 1u < self.kc { my = s.y * sc }
+        if col + 2u < self.kc { mz = s.z * sc }
+        if col + 3u < self.kc { mw = s.w * sc }
+        self.ss2[at] = vec2f(mx, my)
+        self.ss2[at + 1u] = vec2f(mz, mw)
+    }
+    out_row: fn(a: u32, q0: u32, r0: u32, ob: u64, cg: u32, o0: vec4f, o1: vec4f, last: f32) {
+        let gq = q0 + r0 + a
+        if gq < self.n_q {
+            let inv = self.inv_l(self.ls[r0 + a])
+            let row = ob + u64(gq) * self.d_s2
+            let at0 = row + u64(cg * 4u)
+            self.dst[at0] = o0.x * inv
+            self.dst[at0 + u64(1)] = o0.y * inv
+            self.dst[at0 + u64(2)] = o0.z * inv
+            self.dst[at0 + u64(3)] = o0.w * inv
+            if u32(self.dim) >= 64u {
+                let at1 = at0 + u64(32)
+                self.dst[at1] = o1.x * inv
+                self.dst[at1 + u64(1)] = o1.y * inv
+                self.dst[at1 + u64(2)] = o1.z * inv
+                self.dst[at1 + u64(3)] = o1.w * inv
+            }
+            if u32(self.dim) == 72u { self.dst[row + u64(64u + cg)] = last * inv }
+        }
+    }
+    main: fn() {
+        let tid = local_id().x
+        let q0 = group_id().x * 64u
+        let head = group_id().y
+        let batch = group_id().z
+        let kv_head = head / self.gqa
+        let rg = tid >> 3u
+        let cg = tid & 7u
+        let r0 = rg * 4u
+        let c0 = cg * 4u
+        let qb = u64(head) * self.q_s2 + u64(batch) * self.q_s3
+        let kb = u64(kv_head) * self.k_s2 + u64(batch) * self.k_s3
+        let vb = u64(kv_head) * self.v_s2 + u64(batch) * self.v_s3
+        let vb4 = vb >> u64(2)
+        let vs1_4 = self.v_s1 >> u64(2)
+        self.load_q_t(qb, q0)
+        if tid < 64u {
+            self.ms[tid] = asfloat(4286578688u)
+            self.ls[tid] = 0.0
+        }
+        let zero = vec4f(0.0, 0.0, 0.0, 0.0)
+        var o0a = zero
+        var o0b = zero
+        var o1a = zero
+        var o1b = zero
+        var o2a = zero
+        var o2b = zero
+        var o3a = zero
+        var o3b = zero
+        var last = zero
+        let sc = self.scale
+        let vquads = u32(self.v_quads)
+        var key0 = 0u
+        while key0 < self.kc {
+            workgroup_barrier()
+            self.load_kv_t(kb, vb, vb4, vs1_4, key0)
+            workgroup_barrier()
+            var s0 = zero
+            var s1 = zero
+            var s2 = zero
+            var s3 = zero
+            for d_i in 0..self.dim {
+                let d = u32(d_i)
+                let qv = self.qs4[d * 16u + rg]
+                let kv = self.ks4[d * 9u + cg]
+                s0 = fma(vec4f(qv.x, qv.x, qv.x, qv.x), kv, s0)
+                s1 = fma(vec4f(qv.y, qv.y, qv.y, qv.y), kv, s1)
+                s2 = fma(vec4f(qv.z, qv.z, qv.z, qv.z), kv, s2)
+                s3 = fma(vec4f(qv.w, qv.w, qv.w, qv.w), kv, s3)
+            }
+            let kcol = key0 + c0
+            let sc2 = cg * 2u
+            if kcol + 3u < self.kc {
+                self.store_row_full(r0 * 17u + sc2, s0, sc)
+                self.store_row_full((r0 + 1u) * 17u + sc2, s1, sc)
+                self.store_row_full((r0 + 2u) * 17u + sc2, s2, sc)
+                self.store_row_full((r0 + 3u) * 17u + sc2, s3, sc)
+            } else {
+                self.store_row_edge(r0 * 17u + sc2, s0, kcol, sc)
+                self.store_row_edge((r0 + 1u) * 17u + sc2, s1, kcol, sc)
+                self.store_row_edge((r0 + 2u) * 17u + sc2, s2, kcol, sc)
+                self.store_row_edge((r0 + 3u) * 17u + sc2, s3, kcol, sc)
+            }
+            workgroup_barrier()
+            let row = tid >> 1u
+            let half = tid & 1u
+            let sr2 = row * 17u
+            let cb2 = sr2 + half * 8u
+            let m_old = self.ms[row]
+            var m_part = asfloat(4286578688u)
+            for sc_i in 0..8 {
+                let v = self.ss2[cb2 + u32(sc_i)]
+                m_part = max(m_part, v.x)
+                m_part = max(m_part, v.y)
+            }
+            let m_new = max(m_old, max(m_part, subgroup_shuffle_xor(m_part, 1u)))
+            for sc_i in 0..8 {
+                let at = cb2 + u32(sc_i)
+                let v = self.ss2[at]
+                self.ss2[at] = vec2f(self.expf(v.x - m_new), self.expf(v.y - m_new))
+            }
+            subgroup_barrier()
+            if half == 0u {
+                let cr = self.expf(m_old - m_new)
+                var l = self.ls[row] * cr
+                for sc_i in 0..16 {
+                    let v = self.ss2[sr2 + u32(sc_i)]
+                    l = l + v.x
+                    l = l + v.y
+                }
+                self.ms[row] = m_new
+                self.ls[row] = l
+                self.cs[row] = cr
+            }
+            workgroup_barrier()
+            let corr = vec4f(self.cs[r0], self.cs[r0 + 1u], self.cs[r0 + 2u], self.cs[r0 + 3u])
+            let k0 = vec4f(corr.x, corr.x, corr.x, corr.x)
+            let k1 = vec4f(corr.y, corr.y, corr.y, corr.y)
+            let k2 = vec4f(corr.z, corr.z, corr.z, corr.z)
+            let k3 = vec4f(corr.w, corr.w, corr.w, corr.w)
+            o0a = o0a * k0
+            o1a = o1a * k1
+            o2a = o2a * k2
+            o3a = o3a * k3
+            if self.dim >= 64 {
+                o0b = o0b * k0
+                o1b = o1b * k1
+                o2b = o2b * k2
+                o3b = o3b * k3
+            }
+            if self.dim == 72 { last = last * corr }
+            for c2_i in 0..16 {
+                let c2 = u32(c2_i)
+                let c = c2 * 2u
+                let sr0 = r0 * 17u + c2
+                let p0 = self.ss2[sr0]
+                let p1 = self.ss2[sr0 + 17u]
+                let p2 = self.ss2[sr0 + 34u]
+                let p3 = self.ss2[sr0 + 51u]
+                let p0a = vec4f(p0.x, p0.x, p0.x, p0.x)
+                let p1a = vec4f(p1.x, p1.x, p1.x, p1.x)
+                let p2a = vec4f(p2.x, p2.x, p2.x, p2.x)
+                let p3a = vec4f(p3.x, p3.x, p3.x, p3.x)
+                let vr_a = c * vquads + cg
+                let va_a = self.vs4[vr_a]
+                o0a = fma(p0a, va_a, o0a)
+                o1a = fma(p1a, va_a, o1a)
+                o2a = fma(p2a, va_a, o2a)
+                o3a = fma(p3a, va_a, o3a)
+                if self.dim >= 64 {
+                    let vb_a = self.vs4[vr_a + 8u]
+                    o0b = fma(p0a, vb_a, o0b)
+                    o1b = fma(p1a, vb_a, o1b)
+                    o2b = fma(p2a, vb_a, o2b)
+                    o3b = fma(p3a, vb_a, o3b)
+                }
+                if self.dim == 72 {
+                    let v1_a = c * 8u + cg
+                    let v8_a = self.vs1[v1_a]
+                    last = fma(vec4f(p0.x, p1.x, p2.x, p3.x), vec4f(v8_a, v8_a, v8_a, v8_a), last)
+                    let v8_b = self.vs1[v1_a + 8u]
+                    last = fma(vec4f(p0.y, p1.y, p2.y, p3.y), vec4f(v8_b, v8_b, v8_b, v8_b), last)
+                }
+                let p0b = vec4f(p0.y, p0.y, p0.y, p0.y)
+                let p1b = vec4f(p1.y, p1.y, p1.y, p1.y)
+                let p2b = vec4f(p2.y, p2.y, p2.y, p2.y)
+                let p3b = vec4f(p3.y, p3.y, p3.y, p3.y)
+                let vr_b = vr_a + vquads
+                let va_b = self.vs4[vr_b]
+                o0a = fma(p0b, va_b, o0a)
+                o1a = fma(p1b, va_b, o1a)
+                o2a = fma(p2b, va_b, o2a)
+                o3a = fma(p3b, va_b, o3a)
+                if self.dim >= 64 {
+                    let vb_b = self.vs4[vr_b + 8u]
+                    o0b = fma(p0b, vb_b, o0b)
+                    o1b = fma(p1b, vb_b, o1b)
+                    o2b = fma(p2b, vb_b, o2b)
+                    o3b = fma(p3b, vb_b, o3b)
+                }
+            }
+            key0 += 32u
+        }
+        let ob = u64(batch) * self.d_s3 + u64(head) * self.d_s1
+        self.out_row(0u, q0, r0, ob, cg, o0a, o0b, last.x)
+        self.out_row(1u, q0, r0, ob, cg, o1a, o1b, last.y)
+        self.out_row(2u, q0, r0, ob, cg, o2a, o2b, last.z)
+        self.out_row(3u, q0, r0, ob, cg, o3a, o3b, last.w)
+    }
+}
+
+{
+    roformer_attn_f32_32: AttnRows{
+        dim: 32
+        dim2: 16
+        step_rows: 4
+        step_cols: 0
+        q_steps: 8
+        kv_steps: 8
+        vec_v: 1
+        v_steps: 2
+        qs: shader.workgroup(f32, 1056)
+        ks: shader.workgroup(f32, 1056)
+        vs: shader.workgroup(f32, 1)
+        vv4: shader.workgroup(vec4f, 256)
+    }
+    roformer_attn_f32_64: AttnRows{
+        dim: 64
+        dim2: 32
+        step_rows: 2
+        step_cols: 0
+        q_steps: 16
+        kv_steps: 16
+        vec_v: 1
+        v_steps: 4
+        qs: shader.workgroup(f32, 2080)
+        ks: shader.workgroup(f32, 2080)
+        vs: shader.workgroup(f32, 1)
+        vv4: shader.workgroup(vec4f, 512)
+    }
+    roformer_attn_f32_72: AttnRows{
+        dim: 72
+        dim2: 36
+        step_rows: 1
+        step_cols: 56
+        q_steps: 18
+        kv_steps: 18
+        qs: shader.workgroup(f32, 2336)
+        ks: shader.workgroup(f32, 2336)
+        vs: shader.workgroup(f32, 2336)
+        vv4: shader.workgroup(vec4f, 1)
+    }
+    roformer_attn_f32_tiled_32: AttnTiled{
+        dim: 32
+        v_quads: 8
+        v_steps: 2
+        v_row_step: 16
+        v_quad_shift: 3
+        v_quad_mask: 7
+        qs4: shader.workgroup(vec4f, 512)
+        ks4: shader.workgroup(vec4f, 288)
+        vs4: shader.workgroup(vec4f, 256)
+        vs1: shader.workgroup(f32, 1)
+    }
+    roformer_attn_f32_tiled_64: AttnTiled{
+        dim: 64
+        v_quads: 16
+        v_steps: 4
+        v_row_step: 8
+        v_quad_shift: 4
+        v_quad_mask: 15
+        qs4: shader.workgroup(vec4f, 1024)
+        ks4: shader.workgroup(vec4f, 576)
+        vs4: shader.workgroup(vec4f, 512)
+        vs1: shader.workgroup(f32, 1)
+    }
+    roformer_attn_f32_tiled_72: AttnTiled{
+        dim: 72
+        v_quads: 16
+        v_steps: 4
+        v_row_step: 8
+        v_quad_shift: 4
+        v_quad_mask: 15
+        qs4: shader.workgroup(vec4f, 1152)
+        ks4: shader.workgroup(vec4f, 648)
+        vs4: shader.workgroup(vec4f, 512)
+        vs1: shader.workgroup(f32, 256)
+    }
+
+    // ggml NORMAL RoPE: rotation of adjacent pairs below n_dims, by
+    // freq_scale * pos * freq_base^(-i0 / n_dims); the host passes
+    // log2(freq_base) as two f32 words for an accurate power.
+    roformer_rope_normal_f32: {
+        workgroup_size: 64
+        src: shader.buffer(f32)
+        pos: shader.buffer(i32)
+        dst: shader.buffer_rw(f32)
+        ne0: shader.uniform(u32)
+        n_dims: shader.uniform(i32)
+        inv_ndims: shader.uniform(f32)
+        log2_base_hi: shader.uniform(f32)
+        log2_base_lo: shader.uniform(f32)
+        freq_scale: shader.uniform(f32)
+        s_s0: shader.uniform(u64)
+        s_s1: shader.uniform(u64)
+        s_s2: shader.uniform(u64)
+        s_s3: shader.uniform(u64)
+        d_s0: shader.uniform(u64)
+        d_s1: shader.uniform(u64)
+        d_s2: shader.uniform(u64)
+        d_s3: shader.uniform(u64)
+        // freq_base^e = 2^(e * log2(freq_base)), the product in two words.
+        pow_base: fn(e: f32) -> f32 {
+            if e == 0.0 { return 1.0 }
+            let yh = e * self.log2_base_hi
+            let yl = fma(e, self.log2_base_hi, -yh) + e * self.log2_base_lo
+            if abs(yh) >= 126.0 { return exp2(yh + yl) }
+            let n = round(yh)
+            let f = (yh - n) + yl
+            var p = fma(1.5252733804e-5, f, 1.5403530393e-4)
+            p = fma(p, f, 1.3333558146e-3)
+            p = fma(p, f, 9.6181291076e-3)
+            p = fma(p, f, 5.5504108665e-2)
+            p = fma(p, f, 2.4022650696e-1)
+            p = fma(p, f, 6.9314718056e-1)
+            return fma(p, f, 1.0) * asfloat(u32(i32(n) + 127) << 23)
+        }
+        // sinf/cosf with a three-part Cody-Waite reduction by pi/2.
+        sincosf: fn(x: f32) -> vec2f {
+            let j = round(x * 0.636619747)
+            var r = fma(j, -1.57079601, x)
+            r = fma(j, -3.13916473e-7, r)
+            r = fma(j, -5.39030253e-15, r)
+            let s = r * r
+            var p = fma(2.86567956e-6, s, -1.98559923e-4)
+            p = fma(p, s, 8.33338592e-3)
+            p = fma(p, s, -1.66666672e-1)
+            var sn = fma(p, r * s, r)
+            var q = fma(2.44677067e-5, s, -1.38877297e-3)
+            q = fma(q, s, 4.16666567e-2)
+            q = fma(q, s, -0.5)
+            var cs = fma(q, s, 1.0)
+            let k = u32(i32(j)) & 3u
+            if (k & 1u) != 0u {
+                let t = sn
+                sn = cs
+                cs = t
+            }
+            if (k & 2u) != 0u { sn = -sn }
+            if ((k + 1u) & 2u) != 0u { cs = -cs }
+            return vec2f(sn, cs)
+        }
+        main: fn() {
+            let i1 = group_id().x
+            let i2 = group_id().y
+            let i3 = group_id().z
+            let srow = u64(i3) * self.s_s3 + u64(i2) * self.s_s2 + u64(i1) * self.s_s1
+            let drow = u64(i3) * self.d_s3 + u64(i2) * self.d_s2 + u64(i1) * self.d_s1
+            let base = float(self.pos[i2]) * self.freq_scale
+            var i0 = 2u * local_id().x
+            while i0 < self.ne0 {
+                let x0 = self.src[srow + u64(i0) * self.s_s0]
+                let x1 = self.src[srow + u64(i0 + 1u) * self.s_s0]
+                let a0 = drow + u64(i0) * self.d_s0
+                let a1 = drow + u64(i0 + 1u) * self.d_s0
+                if i32(i0) < self.n_dims {
+                    let theta = base * self.pow_base(self.inv_ndims * float(i0))
+                    let sc = self.sincosf(theta)
+                    self.dst[a0] = x0 * sc.y - x1 * sc.x
+                    self.dst[a1] = fma(x1, sc.y, x0 * sc.x)
+                } else {
+                    self.dst[a0] = x0
+                    self.dst[a1] = x1
+                }
+                i0 += 128u
+            }
+        }
+    }
+}

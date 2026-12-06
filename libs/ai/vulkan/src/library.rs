@@ -7,7 +7,11 @@
 
 use crate::device::{Device, Result};
 use crate::kernel::Kernel;
-use makepad_script::shader_ir_compute::{compile_compute_kernel_result, ComputeTarget};
+use makepad_script::shader_ir_compute::{
+    compile_compute_kernel_with_result, CompiledKernel, ComputeCompileOptions, ComputeTarget,
+    SPIRV_EMULATE_BF16_COOPMAT, SPIRV_EMULATE_COOPMAT,
+    SPIRV_EMULATE_F32_ATOMIC_BUFFER, SPIRV_EMULATE_F32_ATOMIC_SHARED,
+};
 use makepad_script::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +73,20 @@ impl Library {
     /// Specializes a file-based kernel through a prototype's number fields.
     /// No source text is constructed and the library's base stays reusable.
     pub fn compile_constants(&mut self, name: &str, constants: &[(&str, u32)]) -> Result<makepad_script::shader_ir_compute::CompiledKernel> {
+        self.compile_with_flags(name, constants, 0)
+    }
+
+    pub fn compile_for_device(&mut self, device: &Device, name: &str, constants: &[(&str, u32)]) -> Result<CompiledKernel> {
+        let features = &device.features;
+        let mut flags = 0;
+        if !features.buffer_atomic_float_add { flags |= SPIRV_EMULATE_F32_ATOMIC_BUFFER; }
+        if !features.shared_atomic_float_add { flags |= SPIRV_EMULATE_F32_ATOMIC_SHARED; }
+        if !features.cooperative_matrix { flags |= SPIRV_EMULATE_COOPMAT; }
+        if !features.shader_bfloat16_coopmat { flags |= SPIRV_EMULATE_BF16_COOPMAT; }
+        self.compile_with_flags(name, constants, flags)
+    }
+
+    fn compile_with_flags(&mut self, name: &str, constants: &[(&str, u32)], spirv_flags: u32) -> Result<CompiledKernel> {
         let obj = *self.kernels.get(name).ok_or_else(|| format!("no kernel `{name}`"))?;
         let obj = if constants.is_empty() { obj } else {
             let variant = self.vm.heap_mut().new_with_proto(obj.into());
@@ -77,7 +95,8 @@ impl Library {
             }
             variant
         };
-        let r = compile_compute_kernel_result(&mut self.vm, obj, ComputeTarget::Spirv).view().to_kernel();
+        let options = ComputeCompileOptions { target: ComputeTarget::Spirv, spirv_flags, ..Default::default() };
+        let r = compile_compute_kernel_with_result(&mut self.vm, obj, options).view().to_kernel();
         let errors = self.vm.take_errors();
         let k = r.map_err(|e| format!("kernel {name}: {e}"))?;
         if !errors.is_empty() {
@@ -104,7 +123,7 @@ impl Library {
         if let Some(k) = self.built.get(&key) {
             return Ok(k.clone());
         }
-        let compiled = self.compile_constants(name, constants)?;
+        let compiled = self.compile_for_device(device, name, constants)?;
         let k = Arc::new(device.kernel(name, &compiled, subgroup)?);
         self.built.insert(key, k.clone());
         Ok(k)

@@ -5,10 +5,10 @@ use std::process::Command;
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     // `makepad-ai-cuda` sets `links = "makepad_ai_cuda"` and emits
-    // `cargo:kernels=1` only when nvcc actually built and archived its .cu
-    // objects. Cargo forwards that to us as DEP_MAKEPAD_AI_CUDA_KERNELS, which
-    // is the only honest signal that `src/cuda/backend.rs` can link against a
-    // CUDA runtime. Without it the CUDA backend compiles to stubs and
+    // `cargo:kernels=1` only when its `cuda` build found cuBLAS and enabled
+    // its kernels. Cargo forwards that to us as DEP_MAKEPAD_AI_CUDA_KERNELS, which
+    // is the only honest signal that `src/cuda/backend.rs` has CUDA entry
+    // points to call. Without it the CUDA backend compiles to stubs and
     // `src/accel.rs` falls back to Metal (Apple) or the CPU.
     println!("cargo:rustc-check-cfg=cfg(makepad_ai_cuda_kernels)");
     if env::var("DEP_MAKEPAD_AI_CUDA_KERNELS").as_deref() == Ok("1") {

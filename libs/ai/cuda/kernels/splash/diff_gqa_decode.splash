@@ -1,0 +1,1032 @@
+// Grouped-query attention decode for the music and speech models (one query
+// row per beam over a KV cache), CUDA-only (PTX).
+//
+// These kernels reproduce the CUDA C reference bit for bit: the same f32
+// operations in the same order, the same fused multiply-adds nvcc forms from
+// `a * b + c`, and nvcc's precise expf (no fast math), spelled out in `expf`
+// below. precise_math keeps every other multiply and add separately rounded.
+//
+//   - gqa_decode_bf16 / gqa_pair_out: softmax(q k * scale) v with the
+//     probabilities rounded to bf16, one block per (query head, beam). The
+//     row maximum, the exponentials and the probabilities run in parallel;
+//     the denominator is summed serially in position order, as the
+//     reference does.
+//   - gqa_pair_dots: the q . k dots of the (cond, uncond) pair, one warp per
+//     position, reduced in the reference's block-reduction order.
+//   - gqa_split / gqa_merge: flash-decoding over 32-position splits with a
+//     130-float (max, sum, acc[128]) record per (query head, split), then a
+//     merge per query head.
+
+let GqaMath = {
+    // nvcc's expf: a 2^j scale from a rounded-down fma and a two-term
+    // log2(e) reduction into ex2. The round-down fma is exact here: its
+    // result is 2^23 + 2^22 + 1 + floor(t * 252) with t in [0, 1].
+    expf: fn(x) {
+        let t = min(max(fma(x, asfloat(1002150045u), 0.5), 0.0), 1.0)
+        let product = t * 252.0
+        let error = fma(t, 252.0, 0.0 - product)
+        var whole = floor(product)
+        if whole == product && error < 0.0 {
+            whole = whole - 1.0
+        }
+        let j = whole + 12582913.0
+        let reduced = fma(x, asfloat(849703008u), fma(x, asfloat(1069066811u), 0.0 - (j - 12583039.0)))
+        return exp2(reduced) * asfloat(asuint(j) << 23u)
+    }
+    // Round to bf16, nearest even (finite inputs).
+    bf16_round: fn(x) {
+        let u = asuint(x)
+        return asfloat((u + 32767u + ((u >> 16u) & 1u)) & 4294901760u)
+    }
+    // One 32-wide chunk of a dot product, reduced in the order of the
+    // reference's shuffle-down tree; nvcc fuses its first step into an fma.
+    // Lane 0 holds the reference value; it is broadcast.
+    chunk: fn(q, k) {
+        var v = fma(q, k, subgroup_shuffle_xor(q * k, 16u))
+        v = v + subgroup_shuffle_xor(v, 8u)
+        v = v + subgroup_shuffle_xor(v, 4u)
+        v = v + subgroup_shuffle_xor(v, 2u)
+        v = v + subgroup_shuffle_xor(v, 1u)
+        return subgroup_shuffle(v, 0u)
+    }
+}
+
+// ---- softmax(q k) v, bf16 probabilities ----------------------------------------------
+//
+// pair 0 (gqa_decode_bf16): q [beams, query_heads * head_dim]; k / v
+// [beams * sequence, kv_heads * head_dim]; the dots are computed here.
+// pair 1 (gqa_pair_out): beam 0 reads value, beam 1 value1, each
+// [sequence, kv_heads * head_dim]; the dots come from gqa_pair_dots, laid
+// out [beam, query head, position].
+// out [beams, query_heads * head_dim]. Grid: [query_heads, beams].
+let GqaSoftmax = GqaMath{
+    workgroup_size: 128
+    precise_math: true
+    pair: 0
+    query: shader.buffer(f32)
+    key: shader.buffer(f32)
+    dots: shader.buffer(f32)
+    value: shader.buffer(f32)
+    value1: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    q_sm: shader.workgroup(f32, 1024)
+    // Dots, then exponentials, then probabilities, of up to 8192 positions
+    // at a time.
+    cache: shader.workgroup(f32, 8192)
+    red: shader.workgroup(f32, 8)
+    sequence: shader.uniform(u32)
+    query_heads: shader.uniform(u32)
+    kv_width: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    group: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    // The dot of q with the K row at `row`, by one warp (every lane gets it):
+    // per 32-dimension chunk the reference's warp tree, then its second
+    // tree over the chunk sums placed on lanes 0, 1, ...
+    warp_dot: fn(row, lane) {
+        let hd = self.head_dim
+        var mine = 0.0
+        if hd == 128u {
+            let w0 = self.chunk(self.q_sm[lane], self.key[row + u64(lane)])
+            let w1 = self.chunk(self.q_sm[lane + 32u], self.key[row + u64(lane + 32u)])
+            let w2 = self.chunk(self.q_sm[lane + 64u], self.key[row + u64(lane + 64u)])
+            let w3 = self.chunk(self.q_sm[lane + 96u], self.key[row + u64(lane + 96u)])
+            // The second tree over lanes (w0, w1, w2, w3, 0, ...).
+            return (w0 + w2) + (w1 + w3)
+        }
+        var c = 0u
+        while c * 32u < hd {
+            let d = c * 32u + lane
+            var q = 0.0
+            var k = 0.0
+            if d < hd {
+                q = self.q_sm[d]
+                k = self.key[row + u64(d)]
+            }
+            let w = self.chunk(q, k)
+            if lane == c {
+                mine = w
+            }
+            c += 1u
+        }
+        return subgroup_add(mine)
+    }
+    // Positions c0..c0 + n of the dots into the cache.
+    fill: fn(c0, n, krow, drow) {
+        let tid = local_id().x
+        if self.pair != 0 {
+            var i = tid
+            while i + 384u < n {
+                let a = self.dots[drow + u64(c0 + i)]
+                let b = self.dots[drow + u64(c0 + i + 128u)]
+                let c = self.dots[drow + u64(c0 + i + 256u)]
+                let d = self.dots[drow + u64(c0 + i + 384u)]
+                self.cache[i] = a
+                self.cache[i + 128u] = b
+                self.cache[i + 256u] = c
+                self.cache[i + 384u] = d
+                i += 512u
+            }
+            while i < n {
+                self.cache[i] = self.dots[drow + u64(c0 + i)]
+                i += 128u
+            }
+        } else {
+            let lane = subgroup_lane()
+            var i = tid >> 5u
+            while i < n {
+                let dot = self.warp_dot(krow + u64(c0 + i) * u64(self.kv_width), lane)
+                if lane == 0u {
+                    self.cache[i] = dot
+                }
+                i += 4u
+            }
+        }
+    }
+    // The cache's dots, in place, to expf(dot * scale - maximum).
+    exponentials: fn(n, maximum) {
+        var i = local_id().x
+        while i < n {
+            self.cache[i] = self.expf(fma(self.cache[i], self.scale, 0.0 - maximum))
+            i += 128u
+        }
+    }
+    // Pair: positions c0..c0 + n of the dots into the cache, and the running
+    // maximum of dot * scale over them (each thread its own positions).
+    fill_max: fn(c0, n, drow, start) {
+        var mx = start
+        var i = local_id().x
+        while i + 384u < n {
+            let a = self.dots[drow + u64(c0 + i)]
+            let b = self.dots[drow + u64(c0 + i + 128u)]
+            let c = self.dots[drow + u64(c0 + i + 256u)]
+            let d = self.dots[drow + u64(c0 + i + 384u)]
+            self.cache[i] = a
+            self.cache[i + 128u] = b
+            self.cache[i + 256u] = c
+            self.cache[i + 384u] = d
+            mx = max(mx, a * self.scale)
+            mx = max(mx, b * self.scale)
+            mx = max(mx, c * self.scale)
+            mx = max(mx, d * self.scale)
+            i += 512u
+        }
+        while i < n {
+            let a = self.dots[drow + u64(c0 + i)]
+            self.cache[i] = a
+            mx = max(mx, a * self.scale)
+            i += 128u
+        }
+        return mx
+    }
+    // The cache's dots, in place, to the bf16 probabilities
+    // bf16(expf(dot * scale - maximum) / denominator).
+    probs: fn(n, maximum, denominator) {
+        var i = local_id().x
+        while i < n {
+            self.cache[i] = self.bf16_round(self.expf(fma(self.cache[i], self.scale, 0.0 - maximum)) / denominator)
+            i += 128u
+        }
+    }
+    main: fn() {
+        let tid = local_id().x
+        let warp = tid >> 5u
+        let lane = subgroup_lane()
+        let qh = group_id().x
+        let beam = group_id().y
+        let hd = self.head_dim
+        let seq = self.sequence
+        let ninf = asfloat(4286578688u)
+        let kvw = u64(self.kv_width)
+        let out_row = u64(beam * self.query_heads + qh) * u64(hd)
+        // Element offset of position 0's K / V segment for this head.
+        var krow = u64((qh / self.group) * hd)
+        if self.pair == 0 {
+            krow += u64(beam) * u64(seq) * kvw
+            var d = tid
+            while d < hd {
+                self.q_sm[d] = self.query[out_row + u64(d)]
+                d += 128u
+            }
+            workgroup_barrier()
+        }
+        let drow = u64(beam * self.query_heads + qh) * u64(seq)
+        let single = seq <= 8192u
+
+        // Row maximum of dot * scale.
+        var local_max = ninf
+        var c0 = 0u
+        while c0 < seq {
+            let n = min(8192u, seq - c0)
+            if self.pair != 0 {
+                // Every cache entry is written and later read by the same
+                // thread until the denominator pass's barrier.
+                local_max = self.fill_max(c0, n, drow, local_max)
+            } else {
+                self.fill(c0, n, krow, drow)
+                workgroup_barrier()
+                var i = tid
+                while i < n {
+                    local_max = max(local_max, self.cache[i] * self.scale)
+                    i += 128u
+                }
+                workgroup_barrier()
+            }
+            c0 += 8192u
+        }
+        let wm = subgroup_max(local_max)
+        if lane == 0u {
+            self.red[warp] = wm
+        }
+        workgroup_barrier()
+        let maximum = max(max(self.red[0], self.red[1]), max(self.red[2], self.red[3]))
+
+        // The denominator, serially in position order on thread 0.
+        var denominator = 0.0
+        c0 = 0u
+        while c0 < seq {
+            let n = min(8192u, seq - c0)
+            if !single {
+                self.fill(c0, n, krow, drow)
+                workgroup_barrier()
+            }
+            self.exponentials(n, maximum)
+            workgroup_barrier()
+            if tid == 0u {
+                var i = 0u
+                while i + 8u <= n {
+                    let e0 = self.cache[i]
+                    let e1 = self.cache[i + 1u]
+                    let e2 = self.cache[i + 2u]
+                    let e3 = self.cache[i + 3u]
+                    let e4 = self.cache[i + 4u]
+                    let e5 = self.cache[i + 5u]
+                    let e6 = self.cache[i + 6u]
+                    let e7 = self.cache[i + 7u]
+                    denominator = denominator + e0
+                    denominator = denominator + e1
+                    denominator = denominator + e2
+                    denominator = denominator + e3
+                    denominator = denominator + e4
+                    denominator = denominator + e5
+                    denominator = denominator + e6
+                    denominator = denominator + e7
+                    i += 8u
+                }
+                while i < n {
+                    denominator = denominator + self.cache[i]
+                    i += 1u
+                }
+            }
+            workgroup_barrier()
+            c0 += 8192u
+        }
+        if tid == 0u {
+            self.red[4] = denominator
+        }
+        workgroup_barrier()
+        let denom = self.red[4]
+        // The probabilities, once per position for the whole block (the
+        // V pass reads them from the cache).
+        if single {
+            var i = tid
+            while i < seq {
+                self.cache[i] = self.bf16_round(self.cache[i] / denom)
+                i += 128u
+            }
+            workgroup_barrier()
+        }
+
+        // Thread t owns dimensions t, t + 128, ...: bf16 probabilities times
+        // V, accumulated in position order, V loads batched sixteen deep.
+        var db = 0u
+        while db < hd {
+            let d = db + tid
+            var acc = 0.0
+            c0 = 0u
+            while c0 < seq {
+                let n = min(8192u, seq - c0)
+                if !single {
+                    self.fill(c0, n, krow, drow)
+                    workgroup_barrier()
+                    self.probs(n, maximum, denom)
+                    workgroup_barrier()
+                }
+                if d < hd {
+                    // u32 indices when they provably fit: one chunk of at
+                    // most 8192 positions of 524288-element rows is < 2^32.
+                    if self.pair != 0 && single && self.kv_width <= 524288u {
+                        let base = u32(krow) + d
+                        let step = self.kv_width
+                        if beam != 0u {
+                            var a = base
+                            var i = 0u
+                            while i + 16u <= n {
+                                let v0 = self.value1[a]
+                                a += step
+                                let v1 = self.value1[a]
+                                a += step
+                                let v2 = self.value1[a]
+                                a += step
+                                let v3 = self.value1[a]
+                                a += step
+                                let v4 = self.value1[a]
+                                a += step
+                                let v5 = self.value1[a]
+                                a += step
+                                let v6 = self.value1[a]
+                                a += step
+                                let v7 = self.value1[a]
+                                a += step
+                                let v8 = self.value1[a]
+                                a += step
+                                let v9 = self.value1[a]
+                                a += step
+                                let v10 = self.value1[a]
+                                a += step
+                                let v11 = self.value1[a]
+                                a += step
+                                let v12 = self.value1[a]
+                                a += step
+                                let v13 = self.value1[a]
+                                a += step
+                                let v14 = self.value1[a]
+                                a += step
+                                let v15 = self.value1[a]
+                                a += step
+                                let p0 = self.cache[i + 0u]
+                                let p1 = self.cache[i + 1u]
+                                let p2 = self.cache[i + 2u]
+                                let p3 = self.cache[i + 3u]
+                                let p4 = self.cache[i + 4u]
+                                let p5 = self.cache[i + 5u]
+                                let p6 = self.cache[i + 6u]
+                                let p7 = self.cache[i + 7u]
+                                acc = fma(p0, v0, acc)
+                                acc = fma(p1, v1, acc)
+                                acc = fma(p2, v2, acc)
+                                acc = fma(p3, v3, acc)
+                                acc = fma(p4, v4, acc)
+                                acc = fma(p5, v5, acc)
+                                acc = fma(p6, v6, acc)
+                                acc = fma(p7, v7, acc)
+                                let p8 = self.cache[i + 8u]
+                                let p9 = self.cache[i + 9u]
+                                let p10 = self.cache[i + 10u]
+                                let p11 = self.cache[i + 11u]
+                                let p12 = self.cache[i + 12u]
+                                let p13 = self.cache[i + 13u]
+                                let p14 = self.cache[i + 14u]
+                                let p15 = self.cache[i + 15u]
+                                acc = fma(p8, v8, acc)
+                                acc = fma(p9, v9, acc)
+                                acc = fma(p10, v10, acc)
+                                acc = fma(p11, v11, acc)
+                                acc = fma(p12, v12, acc)
+                                acc = fma(p13, v13, acc)
+                                acc = fma(p14, v14, acc)
+                                acc = fma(p15, v15, acc)
+                                i += 16u
+                            }
+                            while i < n {
+                                acc = fma(self.cache[i], self.value1[a], acc)
+                                a += step
+                                i += 1u
+                            }
+                        } else {
+                            var a = base
+                            var i = 0u
+                            while i + 16u <= n {
+                                let v0 = self.value[a]
+                                a += step
+                                let v1 = self.value[a]
+                                a += step
+                                let v2 = self.value[a]
+                                a += step
+                                let v3 = self.value[a]
+                                a += step
+                                let v4 = self.value[a]
+                                a += step
+                                let v5 = self.value[a]
+                                a += step
+                                let v6 = self.value[a]
+                                a += step
+                                let v7 = self.value[a]
+                                a += step
+                                let v8 = self.value[a]
+                                a += step
+                                let v9 = self.value[a]
+                                a += step
+                                let v10 = self.value[a]
+                                a += step
+                                let v11 = self.value[a]
+                                a += step
+                                let v12 = self.value[a]
+                                a += step
+                                let v13 = self.value[a]
+                                a += step
+                                let v14 = self.value[a]
+                                a += step
+                                let v15 = self.value[a]
+                                a += step
+                                let p0 = self.cache[i + 0u]
+                                let p1 = self.cache[i + 1u]
+                                let p2 = self.cache[i + 2u]
+                                let p3 = self.cache[i + 3u]
+                                let p4 = self.cache[i + 4u]
+                                let p5 = self.cache[i + 5u]
+                                let p6 = self.cache[i + 6u]
+                                let p7 = self.cache[i + 7u]
+                                acc = fma(p0, v0, acc)
+                                acc = fma(p1, v1, acc)
+                                acc = fma(p2, v2, acc)
+                                acc = fma(p3, v3, acc)
+                                acc = fma(p4, v4, acc)
+                                acc = fma(p5, v5, acc)
+                                acc = fma(p6, v6, acc)
+                                acc = fma(p7, v7, acc)
+                                let p8 = self.cache[i + 8u]
+                                let p9 = self.cache[i + 9u]
+                                let p10 = self.cache[i + 10u]
+                                let p11 = self.cache[i + 11u]
+                                let p12 = self.cache[i + 12u]
+                                let p13 = self.cache[i + 13u]
+                                let p14 = self.cache[i + 14u]
+                                let p15 = self.cache[i + 15u]
+                                acc = fma(p8, v8, acc)
+                                acc = fma(p9, v9, acc)
+                                acc = fma(p10, v10, acc)
+                                acc = fma(p11, v11, acc)
+                                acc = fma(p12, v12, acc)
+                                acc = fma(p13, v13, acc)
+                                acc = fma(p14, v14, acc)
+                                acc = fma(p15, v15, acc)
+                                i += 16u
+                            }
+                            while i < n {
+                                acc = fma(self.cache[i], self.value[a], acc)
+                                a += step
+                                i += 1u
+                            }
+                        }
+                    } else {
+                        let base = krow + u64(d) + u64(c0) * kvw
+                        let step = kvw
+                        if self.pair != 0 && beam != 0u {
+                            var a = base
+                            var i = 0u
+                            while i + 16u <= n {
+                                let v0 = self.value1[a]
+                                a += step
+                                let v1 = self.value1[a]
+                                a += step
+                                let v2 = self.value1[a]
+                                a += step
+                                let v3 = self.value1[a]
+                                a += step
+                                let v4 = self.value1[a]
+                                a += step
+                                let v5 = self.value1[a]
+                                a += step
+                                let v6 = self.value1[a]
+                                a += step
+                                let v7 = self.value1[a]
+                                a += step
+                                let v8 = self.value1[a]
+                                a += step
+                                let v9 = self.value1[a]
+                                a += step
+                                let v10 = self.value1[a]
+                                a += step
+                                let v11 = self.value1[a]
+                                a += step
+                                let v12 = self.value1[a]
+                                a += step
+                                let v13 = self.value1[a]
+                                a += step
+                                let v14 = self.value1[a]
+                                a += step
+                                let v15 = self.value1[a]
+                                a += step
+                                let p0 = self.cache[i + 0u]
+                                let p1 = self.cache[i + 1u]
+                                let p2 = self.cache[i + 2u]
+                                let p3 = self.cache[i + 3u]
+                                let p4 = self.cache[i + 4u]
+                                let p5 = self.cache[i + 5u]
+                                let p6 = self.cache[i + 6u]
+                                let p7 = self.cache[i + 7u]
+                                acc = fma(p0, v0, acc)
+                                acc = fma(p1, v1, acc)
+                                acc = fma(p2, v2, acc)
+                                acc = fma(p3, v3, acc)
+                                acc = fma(p4, v4, acc)
+                                acc = fma(p5, v5, acc)
+                                acc = fma(p6, v6, acc)
+                                acc = fma(p7, v7, acc)
+                                let p8 = self.cache[i + 8u]
+                                let p9 = self.cache[i + 9u]
+                                let p10 = self.cache[i + 10u]
+                                let p11 = self.cache[i + 11u]
+                                let p12 = self.cache[i + 12u]
+                                let p13 = self.cache[i + 13u]
+                                let p14 = self.cache[i + 14u]
+                                let p15 = self.cache[i + 15u]
+                                acc = fma(p8, v8, acc)
+                                acc = fma(p9, v9, acc)
+                                acc = fma(p10, v10, acc)
+                                acc = fma(p11, v11, acc)
+                                acc = fma(p12, v12, acc)
+                                acc = fma(p13, v13, acc)
+                                acc = fma(p14, v14, acc)
+                                acc = fma(p15, v15, acc)
+                                i += 16u
+                            }
+                            while i < n {
+                                acc = fma(self.cache[i], self.value1[a], acc)
+                                a += step
+                                i += 1u
+                            }
+                        } else {
+                            var a = base
+                            var i = 0u
+                            while i + 16u <= n {
+                                let v0 = self.value[a]
+                                a += step
+                                let v1 = self.value[a]
+                                a += step
+                                let v2 = self.value[a]
+                                a += step
+                                let v3 = self.value[a]
+                                a += step
+                                let v4 = self.value[a]
+                                a += step
+                                let v5 = self.value[a]
+                                a += step
+                                let v6 = self.value[a]
+                                a += step
+                                let v7 = self.value[a]
+                                a += step
+                                let v8 = self.value[a]
+                                a += step
+                                let v9 = self.value[a]
+                                a += step
+                                let v10 = self.value[a]
+                                a += step
+                                let v11 = self.value[a]
+                                a += step
+                                let v12 = self.value[a]
+                                a += step
+                                let v13 = self.value[a]
+                                a += step
+                                let v14 = self.value[a]
+                                a += step
+                                let v15 = self.value[a]
+                                a += step
+                                let p0 = self.cache[i + 0u]
+                                let p1 = self.cache[i + 1u]
+                                let p2 = self.cache[i + 2u]
+                                let p3 = self.cache[i + 3u]
+                                let p4 = self.cache[i + 4u]
+                                let p5 = self.cache[i + 5u]
+                                let p6 = self.cache[i + 6u]
+                                let p7 = self.cache[i + 7u]
+                                acc = fma(p0, v0, acc)
+                                acc = fma(p1, v1, acc)
+                                acc = fma(p2, v2, acc)
+                                acc = fma(p3, v3, acc)
+                                acc = fma(p4, v4, acc)
+                                acc = fma(p5, v5, acc)
+                                acc = fma(p6, v6, acc)
+                                acc = fma(p7, v7, acc)
+                                let p8 = self.cache[i + 8u]
+                                let p9 = self.cache[i + 9u]
+                                let p10 = self.cache[i + 10u]
+                                let p11 = self.cache[i + 11u]
+                                let p12 = self.cache[i + 12u]
+                                let p13 = self.cache[i + 13u]
+                                let p14 = self.cache[i + 14u]
+                                let p15 = self.cache[i + 15u]
+                                acc = fma(p8, v8, acc)
+                                acc = fma(p9, v9, acc)
+                                acc = fma(p10, v10, acc)
+                                acc = fma(p11, v11, acc)
+                                acc = fma(p12, v12, acc)
+                                acc = fma(p13, v13, acc)
+                                acc = fma(p14, v14, acc)
+                                acc = fma(p15, v15, acc)
+                                i += 16u
+                            }
+                            while i < n {
+                                acc = fma(self.cache[i], self.value[a], acc)
+                                a += step
+                                i += 1u
+                            }
+                        }
+                    }
+                }
+                if !single {
+                    workgroup_barrier()
+                }
+                c0 += 8192u
+            }
+            if d < hd {
+                self.output[out_row + u64(d)] = acc
+            }
+            db += 128u
+        }
+    }
+}
+
+// ---- pair dots -----------------------------------------------------------------------
+//
+// dots[beam, query head, position] = q . k for the cond (beam 0: key) and
+// uncond (beam 1: key1) caches, each [sequence, kv_heads * head_dim]; q
+// [2, query_heads * head_dim]. One warp per position, the K segment read
+// once per query head of its group. Grid: [ceil(sequence / 4), kv_heads, 2].
+let GqaPairDots = GqaMath{
+    workgroup_size: 128
+    precise_math: true
+    query: shader.buffer(f32)
+    key: shader.buffer(f32)
+    key1: shader.buffer(f32)
+    dots: shader.buffer_rw(f32)
+    sequence: shader.uniform(u32)
+    query_heads: shader.uniform(u32)
+    kv_width: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    group: shader.uniform(u32)
+    k_at: fn(beam, at) {
+        var k = 0.0
+        if beam != 0u {
+            k = self.key1[at]
+        } else {
+            k = self.key[at]
+        }
+        return k
+    }
+    // The lane's four 32-dimension slices of the K row at `krow` (head_dim
+    // 128), one branch on the beam around the four loads.
+    k_at4: fn(beam, krow, lane) {
+        let at = krow + u64(lane)
+        var k = vec4f(0.0, 0.0, 0.0, 0.0)
+        if beam != 0u {
+            k = vec4f(self.key1[at], self.key1[at + u64(32)], self.key1[at + u64(64)], self.key1[at + u64(96)])
+        } else {
+            k = vec4f(self.key[at], self.key[at + u64(32)], self.key[at + u64(64)], self.key[at + u64(96)])
+        }
+        return k
+    }
+    main: fn() {
+        let lane = subgroup_lane()
+        let p = group_id().x * 4u + (local_id().x >> 5u)
+        let kv_head = group_id().y
+        let beam = group_id().z
+        if p >= self.sequence {
+            return
+        }
+        let hd = self.head_dim
+        let krow = u64(p) * u64(self.kv_width) + u64(kv_head * hd)
+        // head_dim 128: the K row is read once for the whole group.
+        var k4 = vec4f(0.0, 0.0, 0.0, 0.0)
+        if hd == 128u {
+            k4 = self.k_at4(beam, krow, lane)
+        }
+        var g = 0u
+        while g < self.group {
+            let qh = kv_head * self.group + g
+            let qrow = u64(beam * self.query_heads + qh) * u64(hd)
+            var dot = 0.0
+            if hd == 128u {
+                let qb = qrow + u64(lane)
+                let w0 = self.chunk(self.query[qb], k4.x)
+                let w1 = self.chunk(self.query[qb + u64(32)], k4.y)
+                let w2 = self.chunk(self.query[qb + u64(64)], k4.z)
+                let w3 = self.chunk(self.query[qb + u64(96)], k4.w)
+                dot = (w0 + w2) + (w1 + w3)
+            } else {
+                var mine = 0.0
+                var c = 0u
+                while c * 32u < hd {
+                    let d = c * 32u + lane
+                    var q = 0.0
+                    var k = 0.0
+                    if d < hd {
+                        q = self.query[qrow + u64(d)]
+                        k = self.k_at(beam, krow + u64(d))
+                    }
+                    let w = self.chunk(q, k)
+                    if lane == c {
+                        mine = w
+                    }
+                    c += 1u
+                }
+                dot = subgroup_add(mine)
+            }
+            if lane == 0u {
+                self.dots[u64(beam * self.query_heads + qh) * u64(self.sequence) + u64(p)] = dot
+            }
+            g += 1u
+        }
+    }
+}
+
+// ---- flash-decoding splits -----------------------------------------------------------
+//
+// q [query_heads * 128] f32; k / v [>= sequence, kv_heads * 128], f32 or
+// (cache_bf16) bf16. Block (kv head, split) covers positions split * 32 ..
+// + 32: thread t takes position t / 4 and its quad's 8-column slices; each
+// query head of the group gets one (max, sum, acc[128]) record at
+// partial[((kv_head * group + g) * splits + split) * 130]. has_dev_seq clips
+// the sequence to sequence_device[0] (fixed launch geometry for graphs).
+// Grid: [kv_heads, splits].
+let GqaSplit = GqaMath{
+    workgroup_size: 128
+    precise_math: true
+    group: 1
+    cache_bf16: 0
+    has_dev_seq: 0
+    query4: shader.buffer(vec4f)
+    key4: shader.buffer(vec4f)
+    value4: shader.buffer(vec4f)
+    keyb: shader.buffer(vec4u)
+    valueb: shader.buffer(vec4u)
+    sequence_device: shader.buffer(u32)
+    partial: shader.buffer_rw(f32)
+    sm_query: shader.workgroup(vec4f, 128)
+    // [position][132]: a row of 128 values plus 4 of padding.
+    sm_value: shader.workgroup(f32, 4224)
+    sm_weight: shader.workgroup(f32, 128)
+    sequence: shader.uniform(u32)
+    kv_heads: shader.uniform(u32)
+    splits: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    // The scaled query slice of head g at `col` dotted with 8 key values,
+    // in the reference's left-to-right order with nvcc's contractions.
+    dot8: fn(g, col, k_lo, k_hi) {
+        let a = self.sm_query[g * 32u + (col >> 2u)]
+        let b = self.sm_query[g * 32u + (col >> 2u) + 1u]
+        let lo = fma(a.w, k_lo.w, fma(a.z, k_lo.z, fma(a.x, k_lo.x, a.y * k_lo.y)))
+        let hi = fma(b.w, k_hi.w, fma(b.z, k_hi.z, fma(b.x, k_hi.x, b.y * k_hi.y)))
+        return lo + hi
+    }
+    // The quad's sum, then the masked score of the quad's position.
+    quad: fn(dot, live) {
+        var d = dot + subgroup_shuffle_xor(dot, 2u)
+        d = d + subgroup_shuffle_xor(d, 1u)
+        var r = asfloat(4286578688u)
+        if live {
+            r = d
+        }
+        return r
+    }
+    record: fn(g, split) {
+        return (u64(group_id().x * self.group + g) * u64(self.splits) + u64(split)) * u64(130)
+    }
+    main: fn() {
+        let tid = local_id().x
+        var seq = self.sequence
+        if self.has_dev_seq != 0 {
+            seq = min(seq, subgroup_first(self.sequence_device[0]))
+        }
+        let kv_head = group_id().x
+        let split = group_id().y
+        let p0 = split * 32u
+        if p0 >= seq {
+            return
+        }
+        let lane = subgroup_lane()
+        let warp = tid >> 5u
+        let position = tid >> 2u
+        let p = p0 + position
+        let live = p < seq
+        if tid < 32u * self.group {
+            self.sm_query[tid] = self.query4[u64(kv_head * self.group * 32u + tid)] * self.scale
+        }
+        workgroup_barrier()
+
+        var dot0 = 0.0
+        var dot1 = 0.0
+        var dot2 = 0.0
+        var dot3 = 0.0
+        var tile = 0u
+        while tile < 4u {
+            let col = tile * 32u + (lane & 3u) * 8u
+            var k_lo = vec4f(0.0, 0.0, 0.0, 0.0)
+            var k_hi = vec4f(0.0, 0.0, 0.0, 0.0)
+            var v_lo = vec4f(0.0, 0.0, 0.0, 0.0)
+            var v_hi = vec4f(0.0, 0.0, 0.0, 0.0)
+            if live {
+                let at = u64(p) * u64(self.kv_heads * 128u) + u64(kv_head * 128u + col)
+                if self.cache_bf16 != 0 {
+                    // Eight bf16 values in one 16-byte load, widened exactly.
+                    let kb = self.keyb[at >> u64(3)]
+                    let vb = self.valueb[at >> u64(3)]
+                    k_lo = vec4f(asfloat(kb.x << 16u), asfloat(kb.x & 4294901760u), asfloat(kb.y << 16u), asfloat(kb.y & 4294901760u))
+                    k_hi = vec4f(asfloat(kb.z << 16u), asfloat(kb.z & 4294901760u), asfloat(kb.w << 16u), asfloat(kb.w & 4294901760u))
+                    v_lo = vec4f(asfloat(vb.x << 16u), asfloat(vb.x & 4294901760u), asfloat(vb.y << 16u), asfloat(vb.y & 4294901760u))
+                    v_hi = vec4f(asfloat(vb.z << 16u), asfloat(vb.z & 4294901760u), asfloat(vb.w << 16u), asfloat(vb.w & 4294901760u))
+                } else {
+                    k_lo = self.key4[at >> u64(2)]
+                    k_hi = self.key4[(at >> u64(2)) + u64(1)]
+                    v_lo = self.value4[at >> u64(2)]
+                    v_hi = self.value4[(at >> u64(2)) + u64(1)]
+                }
+            }
+            let sv = position * 132u + col
+            self.sm_value[sv] = v_lo.x
+            self.sm_value[sv + 1u] = v_lo.y
+            self.sm_value[sv + 2u] = v_lo.z
+            self.sm_value[sv + 3u] = v_lo.w
+            self.sm_value[sv + 4u] = v_hi.x
+            self.sm_value[sv + 5u] = v_hi.y
+            self.sm_value[sv + 6u] = v_hi.z
+            self.sm_value[sv + 7u] = v_hi.w
+            dot0 = dot0 + self.dot8(0u, col, k_lo, k_hi)
+            if self.group > 1 {
+                dot1 = dot1 + self.dot8(1u, col, k_lo, k_hi)
+            }
+            if self.group > 2 {
+                dot2 = dot2 + self.dot8(2u, col, k_lo, k_hi)
+            }
+            if self.group > 3 {
+                dot3 = dot3 + self.dot8(3u, col, k_lo, k_hi)
+            }
+            tile += 1u
+        }
+        // Every lane, the tail's dead positions included, takes part.
+        let quad_lead = (lane & 3u) == 0u
+        let s0 = self.quad(dot0, live)
+        if quad_lead {
+            self.sm_weight[position] = s0
+        }
+        if self.group > 1 {
+            let s1 = self.quad(dot1, live)
+            if quad_lead {
+                self.sm_weight[32u + position] = s1
+            }
+        }
+        if self.group > 2 {
+            let s2 = self.quad(dot2, live)
+            if quad_lead {
+                self.sm_weight[64u + position] = s2
+            }
+        }
+        if self.group > 3 {
+            let s3 = self.quad(dot3, live)
+            if quad_lead {
+                self.sm_weight[96u + position] = s3
+            }
+        }
+        workgroup_barrier()
+
+        // Warp g: the split's max and sum for query head g, lane = position.
+        if warp < self.group {
+            let score = self.sm_weight[warp * 32u + lane]
+            let maximum = subgroup_max(score)
+            let weight = self.expf(score - maximum)
+            self.sm_weight[warp * 32u + lane] = weight
+            let sum = subgroup_add(weight)
+            if lane == 0u {
+                let rec = self.record(warp, split)
+                self.partial[rec] = maximum
+                self.partial[rec + u64(1)] = sum
+            }
+        }
+        workgroup_barrier()
+
+        // Thread t owns dimension t: the weighted V sum per query head.
+        var acc0 = 0.0
+        var acc1 = 0.0
+        var acc2 = 0.0
+        var acc3 = 0.0
+        var pos = 0u
+        while pos < 32u {
+            let v = self.sm_value[pos * 132u + tid]
+            acc0 = fma(self.sm_weight[pos], v, acc0)
+            if self.group > 1 {
+                acc1 = fma(self.sm_weight[32u + pos], v, acc1)
+            }
+            if self.group > 2 {
+                acc2 = fma(self.sm_weight[64u + pos], v, acc2)
+            }
+            if self.group > 3 {
+                acc3 = fma(self.sm_weight[96u + pos], v, acc3)
+            }
+            pos += 1u
+        }
+        self.partial[self.record(0u, split) + u64(2 + tid)] = acc0
+        if self.group > 1 {
+            self.partial[self.record(1u, split) + u64(2 + tid)] = acc1
+        }
+        if self.group > 2 {
+            self.partial[self.record(2u, split) + u64(2 + tid)] = acc2
+        }
+        if self.group > 3 {
+            self.partial[self.record(3u, split) + u64(2 + tid)] = acc3
+        }
+    }
+}
+
+// ---- split merge ---------------------------------------------------------------------
+//
+// out[query head * 128 + d] from the head's split records: rescale each
+// split to the global maximum, accumulate in split order. has_dev_seq reads
+// only the live splits of sequence_device[0]. Grid: [query_heads].
+let GqaMerge = GqaMath{
+    workgroup_size: 128
+    precise_math: true
+    has_dev_seq: 0
+    partial: shader.buffer(f32)
+    sequence_device: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    weights: shader.workgroup(f32, 128)
+    red: shader.workgroup(f32, 8)
+    splits: shader.uniform(u32)
+    main: fn() {
+        let tid = local_id().x
+        let warp = tid >> 5u
+        let lane = subgroup_lane()
+        let qh = group_id().x
+        let ninf = asfloat(4286578688u)
+        let base = u64(qh) * u64(self.splits) * u64(130)
+        var live = self.splits
+        if self.has_dev_seq != 0 {
+            let s = subgroup_first(self.sequence_device[0])
+            var chunks = s >> 5u
+            if (s & 31u) != 0u {
+                chunks += 1u
+            }
+            live = min(live, chunks)
+        }
+        var mm = ninf
+        var s = tid
+        while s < live {
+            mm = max(mm, self.partial[base + u64(s) * u64(130)])
+            s += 128u
+        }
+        let wm = subgroup_max(mm)
+        if lane == 0u {
+            self.red[warp] = wm
+        }
+        workgroup_barrier()
+        let maximum = max(max(self.red[0], self.red[1]), max(self.red[2], self.red[3]))
+        var ll = 0.0
+        var aa = 0.0
+        var first = 0u
+        while first < live {
+            let count = min(128u, live - first)
+            var f = 0.0
+            if tid < count {
+                let at = base + u64(first + tid) * u64(130)
+                let ms = self.partial[at]
+                if ms != ninf {
+                    f = self.expf(ms - maximum)
+                }
+                ll = fma(self.partial[at + u64(1)], f, ll)
+            }
+            self.weights[tid] = f
+            workgroup_barrier()
+            let col = base + u64(2 + tid)
+            var j = 0u
+            while j + 4u <= count {
+                let at = col + u64(first + j) * u64(130)
+                let a0 = self.partial[at]
+                let a1 = self.partial[at + u64(130)]
+                let a2 = self.partial[at + u64(260)]
+                let a3 = self.partial[at + u64(390)]
+                aa = fma(a0, self.weights[j], aa)
+                aa = fma(a1, self.weights[j + 1u], aa)
+                aa = fma(a2, self.weights[j + 2u], aa)
+                aa = fma(a3, self.weights[j + 3u], aa)
+                j += 4u
+            }
+            while j < count {
+                aa = fma(self.partial[col + u64(first + j) * u64(130)], self.weights[j], aa)
+                j += 1u
+            }
+            workgroup_barrier()
+            first += 128u
+        }
+        // The reference's block sum: warp trees, then (w0 + w2) + (w1 + w3).
+        let ws = subgroup_add(ll)
+        if lane == 0u {
+            self.red[4u + warp] = ws
+        }
+        workgroup_barrier()
+        let total = (self.red[4] + self.red[6]) + (self.red[5] + self.red[7])
+        var o = 0.0
+        if total > 0.0 {
+            o = aa / total
+        }
+        self.output[u64(qh * 128u + tid)] = o
+    }
+}
+
+{
+    gqa_decode_bf16: GqaSoftmax{}
+    gqa_pair_out: GqaSoftmax{pair: 1}
+    gqa_pair_dots: GqaPairDots{}
+    gqa_split: GqaSplit{}
+    gqa_merge: GqaMerge{}
+}

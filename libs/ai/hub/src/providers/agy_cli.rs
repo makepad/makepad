@@ -31,18 +31,31 @@ use makepad_strict_json::{self as json, Value};
 use std::path::{Path, PathBuf};
 
 /// Session settings for every turn (`--settings`, never saved by agy).
+/// On Windows, terminal sandboxing requires AppContainer (Windows 11 24H2+) and
+/// fails on older builds; every tool is still denied twice (below and by the
+/// PreToolUse hook) and any non-error tool step kills the turn.
+#[cfg(not(windows))]
 pub const LOCKDOWN_SETTINGS: &str = concat!(
     r#"{"toolPermission":"strict","agentMode":"","enableTerminalSandbox":true,"allowNonWorkspaceAccess":false,"#,
     r#""permissions":{"allow":[],"deny":["command(*)","unsandboxed(*)","read_file(*)","read_file(/)","#,
     r#""write_file(*)","write_file(/)","read_url(*)","execute_url(*)","mcp(*)"]}}"#
 );
+#[cfg(windows)]
+pub const LOCKDOWN_SETTINGS: &str = concat!(
+    r#"{"toolPermission":"strict","agentMode":"","enableTerminalSandbox":false,"allowNonWorkspaceAccess":false,"#,
+    r#""permissions":{"allow":[],"deny":["command(*)","unsandboxed(*)","read_file(*)","read_file(/)","#,
+    r#""write_file(*)","write_file(/)","read_url(*)","execute_url(*)","mcp(*)"]}}"#
+);
 
-/// The hook command: print the refusal. agy runs it with `sh -c`, or
-/// `cmd /c` on Windows, whose `echo` keeps the quotes.
+/// JSON body returned by the PreToolUse deny-every-tool hook.
+const DENY_RESPONSE: &str = r#"{"decision":"deny","reason":"chat only: tools are disabled"}"#;
+
+/// The hook command: print the refusal. On Windows, printing from a file via
+/// `type` avoids `cmd /c` quote-mangling of inline JSON.
 #[cfg(not(windows))]
 const DENY_COMMAND: &str = r#"cat >/dev/null; printf %s '{"decision":"deny","reason":"chat only: tools are disabled"}'"#;
 #[cfg(windows)]
-const DENY_COMMAND: &str = r#"echo {"decision":"deny","reason":"chat only: tools are disabled"}"#;
+const DENY_COMMAND: &str = r#"type .agents\deny.json"#;
 
 /// Heads the system block, so the model does not spend the turn on tools
 /// that will all be refused.
@@ -79,26 +92,49 @@ impl AgyCliChatProvider {
 
 /// `AGY_CLI_PATH`, else `agy` on `$PATH` or in its installer's dir.
 pub fn find_agy() -> Option<PathBuf> {
-    find_cli("AGY_CLI_PATH", "agy", &["~/.local/bin/agy"])
+    find_cli(
+        "AGY_CLI_PATH",
+        "agy",
+        &[
+            "~/.local/bin/agy",
+            "%LOCALAPPDATA%/agy/bin/agy",
+            "%LOCALAPPDATA%/Programs/Antigravity/bin/agy",
+            "%LOCALAPPDATA%/Antigravity/bin/agy",
+            "%APPDATA%/npm/agy",
+            "~/.antigravity/bin/agy",
+        ],
+    )
+}
+
+/// Path to the session settings file written by [`write_lockdown`]. Passing a
+/// file path rather than inline JSON avoids `cmd.exe` mangling quotes/commas
+/// when `agy` is launched through a Windows `.cmd` wrapper.
+pub fn settings_path(cwd: &Path) -> PathBuf {
+    cwd.join(".agents").join("session-settings.json")
 }
 
 /// argv after the executable, pure for testing. `-p=` is the empty prompt
 /// flag: the message arrives on stdin as stream-json, so chat content never
 /// shows in a process listing. Never `--agent`.
 pub fn build_args(model: &Option<String>, resume: &Option<String>) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-p=",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--sandbox",
-        "--disable-slash-commands",
-        "--settings",
-        LOCKDOWN_SETTINGS,
-    ]
-    .map(String::from)
-    .to_vec();
+    build_args_with_settings(model, resume, LOCKDOWN_SETTINGS)
+}
+
+/// [`build_args`] with an explicit `--settings` argument (either inline JSON or
+/// [`settings_path`]).
+pub fn build_args_with_settings(model: &Option<String>, resume: &Option<String>, settings: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p=".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+    ];
+    #[cfg(not(windows))]
+    args.push("--sandbox".into());
+    args.push("--disable-slash-commands".into());
+    args.push("--settings".into());
+    args.push(settings.into());
     if let Some(m) = model {
         args.push("--model".into());
         args.push(m.clone());
@@ -110,14 +146,16 @@ pub fn build_args(model: &Option<String>, resume: &Option<String>) -> Vec<String
     args
 }
 
-/// Write the deny-every-tool hook into the turn's directory.
+/// Write the deny-every-tool hook and session settings file into the turn's directory.
 pub fn write_lockdown(cwd: &Path) -> std::io::Result<()> {
     let handler = json::obj(vec![("type", json::s("command")), ("command", json::s(DENY_COMMAND))]);
     let group = json::obj(vec![("matcher", json::s("*")), ("hooks", Value::Arr(vec![handler]))]);
     let hooks = json::obj(vec![("chat-only", json::obj(vec![("PreToolUse", Value::Arr(vec![group]))]))]);
     let dir = cwd.join(".agents");
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("hooks.json"), hooks.to_json())
+    std::fs::write(dir.join("deny.json"), DENY_RESPONSE)?;
+    std::fs::write(dir.join("hooks.json"), hooks.to_json())?;
+    std::fs::write(settings_path(cwd), LOCKDOWN_SETTINGS)
 }
 
 /// The turn's text: the system block when the conversation does not hold it
@@ -234,7 +272,8 @@ impl ChatProvider for AgyCliChatProvider {
             return Err(format!("failed to lock down agy: {e}"));
         }
         let mut command = cli_command(&cli, &cwd);
-        command.args(build_args(&self.model, &self.resume));
+        let settings = settings_path(&cwd).to_string_lossy().into_owned();
+        command.args(build_args_with_settings(&self.model, &self.resume, &settings));
         let turn = CliTurn::spawn(command, Some(stdin_line(&prompt)), "agy", Some(cwd))?;
         self.turn = Some((turn, ParseState::default(), input.system.clone()));
         Ok(())
@@ -336,7 +375,11 @@ mod tests {
         ] {
             assert!(args.windows(2).any(|w| w == pair), "{pair:?} is missing");
         }
-        assert!(args.iter().any(|a| a == "--sandbox") && args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+        #[cfg(not(windows))]
+        assert!(args.iter().any(|a| a == "--sandbox"));
+        #[cfg(windows)]
+        assert!(!args.iter().any(|a| a == "--sandbox"));
         for banned in ["--agent", "--dangerously-skip-permissions", "--add-dir", "--mode"] {
             assert!(!args.iter().any(|a| a == banned), "{banned} must never be passed");
         }
@@ -344,6 +387,12 @@ mod tests {
         assert!(!bare.iter().any(|a| a == "--model" || a == "--conversation"));
         let settings = json::parse(LOCKDOWN_SETTINGS.as_bytes()).expect("agy must be able to read the settings");
         assert_eq!(settings.get("toolPermission").and_then(Value::as_str), Some("strict"));
+        #[cfg(windows)]
+        assert_eq!(settings.get("enableTerminalSandbox").and_then(Value::as_bool), Some(false));
+        #[cfg(not(windows))]
+        assert_eq!(settings.get("enableTerminalSandbox").and_then(Value::as_bool), Some(true));
+        let file_args = build_args_with_settings(&None, &None, "/tmp/session-settings.json");
+        assert!(file_args.windows(2).any(|w| w == ["--settings", "/tmp/session-settings.json"]));
     }
 
     #[test]
@@ -356,11 +405,25 @@ mod tests {
             panic!("no PreToolUse group")
         };
         assert_eq!(groups[0].get("matcher").and_then(Value::as_str), Some("*"), "the hook must match every tool");
+        let saved_settings = std::fs::read(settings_path(&dir)).unwrap();
+        let parsed_settings = json::parse(&saved_settings).expect("session-settings.json must parse");
+        assert_eq!(parsed_settings.get("toolPermission").and_then(Value::as_str), Some("strict"));
         // What the hook prints is what agy obeys.
         #[cfg(unix)]
         {
             let out = std::process::Command::new("/bin/sh").args(["-c", DENY_COMMAND]).stdin(std::process::Stdio::null()).output().unwrap();
             let answer = json::parse(&out.stdout).expect("the hook must print JSON");
+            assert_eq!(answer.get("decision").and_then(Value::as_str), Some("deny"));
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .current_dir(&dir)
+                .args(["/c", DENY_COMMAND])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let answer = json::parse(&out.stdout).expect("Windows cmd /c hook must print valid JSON");
             assert_eq!(answer.get("decision").and_then(Value::as_str), Some("deny"));
         }
         std::fs::remove_dir_all(dir).unwrap();

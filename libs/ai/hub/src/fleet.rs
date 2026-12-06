@@ -517,7 +517,7 @@ pub fn vram_admission_for_model(snapshot: &BoxSnapshot, model: &ModelInfoJson) -
 }
 
 fn exceeded_video_canvas(model: &ModelInfoJson, request: &GenerateRequestJson) -> Option<(u64, u64)> {
-    use crate::h3_backend::{video_max_pixel_frames, DEFAULT_FRAMES, DEFAULT_HEIGHT, DEFAULT_WIDTH};
+    use crate::protocol::{video_max_pixel_frames, DEFAULT_FRAMES, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 
     if model.domain != "video" {
         return None;
@@ -574,7 +574,7 @@ fn vram_admission(
     let enforcing = health.vram_reserve_mb.is_some();
     let reserve_mb = health
         .vram_reserve_mb
-        .unwrap_or(crate::residency::DEFAULT_RESERVE_MB);
+        .unwrap_or(crate::protocol::DEFAULT_RESERVE_MB);
     let workspace_and_reserve_mb = request_workspace_mb.saturating_add(reserve_mb);
     let required_total_mb = estimate_mb.saturating_add(workspace_and_reserve_mb);
     // New nodes publish the ceiling measured with every service resident

@@ -256,6 +256,7 @@ pub(crate) fn parse_tool_call(body: &str) -> Result<(String, Vec<(String, String
 
 /// A call as the model writes it: the inverse of [`parse_tool_call`], for a history turn the
 /// hub renders again.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn tool_call_markup(name: &str, args: &[(String, String)]) -> String {
     let mut out = format!("<tool_call>\n<function={name}>\n");
     for (key, value) in args {

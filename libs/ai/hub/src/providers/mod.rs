@@ -5,7 +5,9 @@ pub mod claude_api;
 pub mod cli;
 pub mod codex_app;
 pub mod codex_cli;
+#[cfg(feature = "design-listener")]
 pub mod design_listener;
+#[cfg(feature = "design-listener")]
 pub mod design_worker;
 pub mod fleet_http;
 pub mod grok;

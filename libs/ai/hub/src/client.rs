@@ -247,6 +247,7 @@ impl LocalService {
     }
 
     /// Retain queued work across confirmed capacity refusals until its owner cancels it.
+    #[cfg(feature = "server")]
     pub(crate) fn wait_for_capacity(mut self, wait: impl Fn(std::time::Duration) -> bool + Send + Sync + 'static) -> Self {
         self.capacity_wait = Some(std::sync::Arc::new(wait));
         self

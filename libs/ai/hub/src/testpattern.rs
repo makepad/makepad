@@ -3,11 +3,13 @@
 //! entire service (registry, queue, job states, artifact serving, client)
 //! can be exercised end-to-end on any machine, including CI.
 
+#[cfg(feature = "server")]
 use crate::backend::{
     ArtifactData, BackendCtx, CancelToken, ContentBackend, GenerateParams, LiveFrameIn,
     LiveFrameOut, ProgressSink, RgbImage,
 };
 use crate::error::AssetAiError;
+#[cfg(any(feature = "server", test))]
 use crate::sha256::Sha256;
 use makepad_zune_core::bit_depth::BitDepth;
 use makepad_zune_core::colorspace::ColorSpace;
@@ -15,10 +17,12 @@ use makepad_zune_core::options::{DecoderOptions, EncoderOptions};
 use makepad_zune_png::{PngDecoder, PngEncoder};
 use std::io::BufReader;
 
+#[cfg(feature = "server")]
 pub struct TestPatternBackend {
     model_id: String,
 }
 
+#[cfg(feature = "server")]
 impl TestPatternBackend {
     pub fn new(model_id: &str) -> Self {
         Self {
@@ -27,6 +31,7 @@ impl TestPatternBackend {
     }
 }
 
+#[cfg(feature = "server")]
 impl ContentBackend for TestPatternBackend {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -127,6 +132,7 @@ impl ContentBackend for TestPatternBackend {
 /// sha256(prompt, seed) (stable across frames, sensitive to prompt changes —
 /// same determinism convention as [`render_pattern`]); the ring phase
 /// advances with `frame_index` so consecutive live frames visibly move.
+#[cfg(feature = "server")]
 fn render_live_pattern(prompt: &str, seed: u64, frame_index: u64, width: u32, height: u32) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(prompt.as_bytes());
@@ -160,6 +166,7 @@ fn render_live_pattern(prompt: &str, seed: u64, frame_index: u64, width: u32, he
 }
 
 /// `out = init*(1-strength) + pattern*strength`, elementwise over RGB8.
+#[cfg(feature = "server")]
 fn blend_rgb8(init: &[u8], pattern: &[u8], strength: f32) -> Vec<u8> {
     init.iter()
         .zip(pattern.iter())
@@ -174,6 +181,7 @@ fn blend_rgb8(init: &[u8], pattern: &[u8], strength: f32) -> Vec<u8> {
 /// input frame, or a feedback-warped previous output) is not guaranteed to
 /// already match the current `config.width`/`height` (a control update can
 /// change them mid-session).
+#[cfg(feature = "server")]
 fn resize_nearest_rgb8(image: &RgbImage, width: u32, height: u32) -> Vec<u8> {
     let src_w = image.width.max(1);
     let src_h = image.height.max(1);
@@ -195,6 +203,7 @@ fn resize_nearest_rgb8(image: &RgbImage, width: u32, height: u32) -> Vec<u8> {
 /// Deterministic plasma-ish pattern; all frequencies/phases/palette come from
 /// sha256(prompt, seed), so the same request always renders the same image
 /// and different prompts are visually distinct.
+#[cfg(any(feature = "server", test))]
 fn render_pattern(prompt: &str, seed: u64, width: u32, height: u32) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(prompt.as_bytes());
@@ -416,6 +425,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn live_step_pass_through_at_zero_strength() {
         let mut backend = TestPatternBackend::new("testpattern");
@@ -439,6 +449,7 @@ mod tests {
         assert_eq!(out.image.data, init.data, "strength 0.0 is pass-through");
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn live_step_pure_pattern_at_full_strength_and_no_init() {
         let mut backend = TestPatternBackend::new("testpattern");
@@ -458,6 +469,7 @@ mod tests {
         assert_eq!(out.image.data.len(), 4 * 4 * 3);
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn live_step_animates_across_frame_index() {
         let mut backend = TestPatternBackend::new("testpattern");

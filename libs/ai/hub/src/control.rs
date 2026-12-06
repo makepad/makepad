@@ -170,7 +170,7 @@ pub fn note_caller(client: &str, addr: std::net::IpAddr, app: Option<&str>) {
     let key = format!("{client}@{addr}");
     let seen = map.entry(key).or_insert_with(|| ClientSeen { client: client.to_string(), addr: addr.to_string(), app: None, requests: 0, last_ms: 0 });
     seen.requests += 1;
-    seen.last_ms = crate::jobs::now_ms();
+    seen.last_ms = crate::protocol::now_ms();
     if let Some(app) = app {
         seen.app = Some(app.to_string());
     }
@@ -184,7 +184,7 @@ pub fn note_caller(client: &str, addr: std::net::IpAddr, app: Option<&str>) {
 
 /// The clients heard within `within_ms`, newest first.
 pub fn clients_seen(within_ms: u64) -> Vec<ClientSeen> {
-    let now = crate::jobs::now_ms();
+    let now = crate::protocol::now_ms();
     let mut list: Vec<ClientSeen> = clients().lock().unwrap_or_else(|e| e.into_inner()).values().filter(|c| now.saturating_sub(c.last_ms) <= within_ms).cloned().collect();
     list.sort_by(|a, b| b.last_ms.cmp(&a.last_ms));
     list

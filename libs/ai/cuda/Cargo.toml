@@ -2,17 +2,19 @@
 name = "makepad-ai-cuda"
 version = "0.1.0"
 edition = "2021"
-description = "THE CUDA store for Makepad AI models: driver/cuDNN FFI (absorbed from libs/cuda) plus every .cu kernel and the nvcc build (absorbed from libs/ggml)."
+description = "THE CUDA store for Makepad AI models: the driver, cuBLAS and cuDNN loaded at run time, plus every kernel, written in Splash and compiled to PTX for the device when it loads."
 license = "MIT"
 links = "makepad_ai_cuda"
 
 [features]
-# Compile and link the CUDA kernels (build.rs; the toolkit named by MAKEPAD_CUDA_ROOT).
-# Only the AI Hub enables it (apps/aihub `node`, apps/ai-hub): apps stay CPU-only and
-# never share a unit with the hub's CUDA build. Without it every extern is a link-clean stub.
+# Enable the CUDA kernels and entry points (build.rs). Nothing is linked: the driver and
+# cuBLAS load at run time, so the build needs no CUDA toolkit. Only the AI Hub enables it
+# (apps/aihub `node`, apps/ai-hub): apps stay CPU-only and never share a unit with the hub's
+# CUDA build. Without it every entry point is a stub that loads nothing.
 cuda = []
 
 [dependencies]
+makepad-script = { path = "../../../platform/script" }
 makepad-ai-loader = { path = "../loader" }
 
 [[bin]]
@@ -27,5 +29,5 @@ path = "src/bin/swap_bench.rs"
 makepad-windows-sys = {path = "../../windows/sys", version = "0.1.0"}
 
 [package.metadata.relax]
-# the GPU kernel build stays until its replacement is decided
+# build.rs sets the kernels cfg and the links-metadata handshake for dependents
 build-script = "keep"

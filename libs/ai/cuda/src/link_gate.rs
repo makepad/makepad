@@ -1,35 +1,30 @@
-//! The link gate: how this crate declares its C FFI so that a machine with
-//! no usable CUDA toolkit still **links**.
+//! The link gate: how this crate keeps its CUDA entry points out of a build
+//! that has no CUDA, and out of every link.
 //!
 //! `makepad-ai-cuda` is an unconditional dependency of every AI family crate
 //! (`ai-common`, `ai-llm`, `ai-metal`, `voice`, and through them `ai-stems`),
 //! and therefore of standalone apps — the VJ — that must build and run on
 //! machines that have no CUDA at all. `build.rs` is the single authority on
-//! whether this machine actually compiled the `.cu` kernels; it emits
-//! `cargo:rustc-cfg=makepad_ai_cuda_kernels` (and the matching
-//! `cargo:rustc-link-lib=dylib=cudart` / `cublas` / `cublasLt` lines) only
-//! then.
+//! whether this build has CUDA (the `cuda` feature, on Linux or Windows,
+//! without `MAKEPAD_GGML_NO_CUDA`); it emits
+//! `cargo:rustc-cfg=makepad_ai_cuda_kernels` only then.
 //!
-//! When it does not, nothing in the final binary may *reference* a `cuda*`,
-//! `cublas*` or `mkllm_*` symbol. A declaration alone is not the problem — a
-//! declaration that reachable code CALLS is: MSVC's linker then fails the
-//! whole build with `unresolved external symbol cudaFree`, which is exactly
-//! how a toolkit-less (or failed-kernel-build) Windows machine lost the VJ.
-//! Gating only on `target_os` is not enough, because "Windows" and "has a
-//! working CUDA toolkit" are different questions.
-//!
-//! So every extern block in this crate is written through [`cuda_ffi!`],
-//! which emits either the real `unsafe extern "C"` declarations, or
-//! same-signature Rust functions that fail closed. The public API, the
-//! wrapper types and every call site are identical in both modes — only the
-//! linker can tell the difference. Runtime behaviour in stub mode is an
-//! error return, which the existing `CudaError` paths already handle: no
-//! device is found, so callers fall through to Metal or the CPU.
+//! No build links a CUDA library: the driver, cuBLAS and cuDNN are loaded at
+//! run time (`dynlib.rs`), so there is no CUDA extern block here and nothing
+//! for a linker to miss. What the gate decides is what an entry point does. The
+//! CUDA runtime entry points over the Driver API (`driver_rt.rs`) and the
+//! cuBLAS ones over the loaded libraries (`cublas_rt.rs`) are written through
+//! [`cuda_rt!`], which emits either the function as written, or a
+//! same-signature Rust function that fails closed and loads nothing. The
+//! public API, the wrapper types and every call site are identical in both
+//! modes. Runtime behaviour in stub mode is an error return, which the
+//! existing `CudaError` paths already handle: no device is found, so callers
+//! fall through to Metal or the CPU.
 
-/// The value a stubbed FFI function returns when this build has no CUDA.
+/// The value a stubbed entry point returns when this build has no CUDA.
 ///
 /// Implemented only for the return types that actually appear in this
-/// crate's extern blocks, deliberately: a blanket pointer impl would
+/// crate's entry points, deliberately: a blanket pointer impl would
 /// silently hand a null to some future string getter.
 #[cfg(not(makepad_ai_cuda_kernels))]
 pub(crate) trait NoCudaValue {
@@ -46,15 +41,6 @@ impl NoCudaValue for std::ffi::c_int {
     }
 }
 
-/// Scratch-size queries (`mkllm_fattn_*_bytes`). Zero: nothing to allocate
-/// for a launch that cannot happen.
-#[cfg(not(makepad_ai_cuda_kernels))]
-impl NoCudaValue for usize {
-    fn no_cuda_value() -> Self {
-        0
-    }
-}
-
 /// `cudaGetErrorString`. Callers null-check, but a real message beats a
 /// null: `CudaError::message()` then says why there is no CUDA rather than
 /// printing a bare code.
@@ -65,25 +51,22 @@ impl NoCudaValue for *const std::ffi::c_char {
     }
 }
 
-/// Declare a C FFI block that disappears cleanly when this build has no CUDA.
-///
-/// Takes exactly what an `unsafe extern "C"` block takes, except that every
-/// function must have an explicit return type (there is no useful stub for a
-/// `void` CUDA call — add an arm here if one ever appears).
-macro_rules! cuda_ffi {
+/// Define CUDA entry points written in Rust (`driver_rt.rs` over the Driver
+/// API, `cublas_rt.rs` over the loaded cuBLAS): the function as written in a
+/// build with CUDA, and in a build without, a stub of the same signature that
+/// returns [`NoCudaValue::no_cuda_value`]. Every function has an explicit
+/// return type: there is no useful stub for a `void` CUDA call.
+macro_rules! cuda_rt {
     ($(
         $(#[$attr:meta])*
-        pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;
+        pub unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block
     )*) => {
-        #[cfg(makepad_ai_cuda_kernels)]
-        unsafe extern "C" {
-            $(
-                $(#[$attr])*
-                pub fn $name($($arg: $ty),*) -> $ret;
-            )*
-        }
-
         $(
+            $(#[$attr])*
+            #[cfg(makepad_ai_cuda_kernels)]
+            #[allow(non_snake_case, clippy::missing_safety_doc)]
+            pub unsafe fn $name($($arg: $ty),*) -> $ret $body
+
             $(#[$attr])*
             #[cfg(not(makepad_ai_cuda_kernels))]
             #[allow(non_snake_case, unused_variables, clippy::missing_safety_doc)]

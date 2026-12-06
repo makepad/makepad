@@ -43,29 +43,14 @@ pub struct GeometryMap {
     pub cost: Vec<f32>,
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_ai_cuda_kernels))]
-pub(crate) mod ffi {
-    use super::{GeometryCamera, GeometryParams};
-    use crate::{cudaError_t, cudaStream_t};
-    cuda_ffi! {
-        pub fn makepad_cuda_geometry_init(
-            images: *const f32, cameras: *const GeometryCamera,
-            params: GeometryParams, map: *mut f32, initial: u32,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-        pub fn makepad_cuda_geometry_sweep(
-            images: *const f32, cameras: *const GeometryCamera,
-            params: GeometryParams, map: *mut f32, sweep: GeometrySweep,
-            stream: cudaStream_t,
-        ) -> cudaError_t;
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct GeometrySweep {
-        pub iteration: u64,
-        pub colour: u32,
-        pub scale: f32,
-    }
+/// One red (`colour` 0) or black (1) sweep of iteration `iteration`; `scale` is the
+/// refinement's perturbation scale (halved each iteration).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GeometrySweep {
+    pub iteration: u64,
+    pub colour: u32,
+    pub scale: f32,
 }
 
 /// Run init and all red/black sweeps on the backend stream, then download once.

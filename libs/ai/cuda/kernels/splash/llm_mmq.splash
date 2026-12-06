@@ -1,0 +1,2359 @@
+// LLM prefill quantized matmul (MMQ), CUDA-only (PTX): the q8_1_mmq activation
+// quantizers and the J=128 Tensor Core MMQ with its stream-k fixup for six GGUF
+// kinds (q4_K, q5_K, q6_K, q3_K, iq4_xs, iq4_nl). The algorithms follow
+// llama.cpp's quantize.cu and mmq.cuh (MIT, the ggml authors; see
+// libs/ai/NOTICE); the tile pipeline and the stream-k schedule are
+// nvfp4_mmq.splash's.
+//
+// Layouts: a q8_1_mmq block covers 128 values of one activation column: four
+// scale words (f32 d per 32 values, or half2 (d, sum of the unquantized
+// values)) then 128 signed bytes; blocks are interleaved by column ([k/128][m]).
+// The result is dst[col * dst_stride + row]. A tile is 128 weight rows by 128
+// columns; one stream-k unit is 256 values of K. A tile row holds the 256
+// decoded weight bytes in value order (64 u32) and then the scales: one per
+// 32 values (half2 (d*sc, -dmin*m) for q4_K/q5_K) for the m16n8k32 kinds; for
+// q6_K d and the sixteen signed 8-bit scales, for q3_K sixteen float scales
+// (m16n8k16). A warp owns 32 rows by 64 columns of the tile. Weights are read in
+// their GGUF block encoding as u32 words where every block is 4-byte aligned
+// (q4_K 144 B, q5_K 176 B, iq4_xs 136 B) and as u16 halfwords otherwise
+// (q6_K 210 B, q3_K 110 B, iq4_nl 18 B). Masks and table words are decimal:
+// Splash has no hex literals.
+
+// One thread per four values, eight lanes per 32-value scale: llama.cpp's
+// quantize_mmq_q8_1 with roundf (halfway cases away from zero). grid [m, k/512].
+let QuantizeMmq = {
+    workgroup_size: 128
+    precise_math: true
+    ds4: 1
+    x: shader.buffer(f32)
+    y: shader.buffer_rw(u32)
+    k: shader.uniform(u32)
+    m: shader.uniform(u32)
+    stride_col: shader.uniform(u32)
+    round_away: fn(x) {
+        let a = abs(x)
+        let t = trunc(a)
+        let r = t + step(0.5, a - t)
+        return asfloat(asuint(r) | (asuint(x) & 2147483648u))
+    }
+    byte: fn(x) {
+        return u32(i32(self.round_away(x))) & 255u
+    }
+    main: fn() {
+        // Whole warps fall past k together (k is a multiple of 128): they load
+        // nothing and store nothing, but keep the shuffles full-warp.
+        let i0 = (group_id().y * 128 + local_id().x) * 4
+        let live = (group_id().y * 128 + (local_id().x >> 5) * 32) * 4 < self.k
+        let col = group_id().x
+        // Element reads: an activation view's start is only 4-byte aligned.
+        let at = u64(col) * u64(self.stride_col) + u64(i0)
+        var x0 = 0.0
+        var x1 = 0.0
+        var x2 = 0.0
+        var x3 = 0.0
+        if live {
+            x0 = self.x[at]
+            x1 = self.x[at + u64(1)]
+            x2 = self.x[at + u64(2)]
+            x3 = self.x[at + u64(3)]
+        }
+        var amax = max(max(abs(x0), abs(x1)), max(abs(x2), abs(x3)))
+        amax = max(amax, subgroup_shuffle_xor(amax, 4))
+        amax = max(amax, subgroup_shuffle_xor(amax, 2))
+        amax = max(amax, subgroup_shuffle_xor(amax, 1))
+        var sum = x0 + x1 + x2 + x3
+        sum += subgroup_shuffle_xor(sum, 4)
+        sum += subgroup_shuffle_xor(sum, 2)
+        sum += subgroup_shuffle_xor(sum, 1)
+        var d_inv = 0.0
+        if amax > 0.0 { d_inv = 127.0 / amax }
+        let word = self.byte(x0 * d_inv) | (self.byte(x1 * d_inv) << 8)
+            | (self.byte(x2 * d_inv) << 16) | (self.byte(x3 * d_inv) << 24)
+        var d = 0.0
+        if d_inv > 0.0 { d = 1.0 / d_inv }
+        if !live { return }
+        let iqs = i0 & 127u
+        let block = (u64(i0 >> 7) * u64(self.m) + u64(col)) * u64(36)
+        self.y[block + u64(4u + (iqs >> 2))] = word
+        if (iqs & 31u) == 0 {
+            if self.ds4 != 0 {
+                self.y[block + u64(iqs >> 5)] = pack_half2(vec2f(d, sum))
+            } else {
+                self.y[block + u64(iqs >> 5)] = asuint(d)
+            }
+        }
+    }
+}
+
+// One group per SM owns a contiguous interval of 256-value K steps across the
+// output tiles (row tiles outermost, so neighbouring groups share weights).
+let StreamK = {
+    workgroup_size: 32
+    workgroup_size_y: 8
+    min_blocks_per_sm: 1
+    need_check: 0
+    dst: shader.buffer_rw(f32)
+    tmp_fixup: shader.buffer_rw(f32)
+    // K steps per tile (k / 256), weight rows (n), columns (m, a multiple of
+    // 128), the destination's column stride and the launched groups.
+    iters: shader.uniform(u32)
+    n_rows: shader.uniform(u32)
+    n_cols: shader.uniform(u32)
+    dst_stride: shader.uniform(u32)
+    grid_x: shader.uniform(u32)
+    cut: fn(cta, work) {
+        if work <= u64(16777215) && self.grid_x < 256 {
+            return u64((cta * u32(work)) / self.grid_x)
+        }
+        return u64(cta) * work / u64(self.grid_x)
+    }
+    quotient: fn(n, d) {
+        if n <= u64(4294967295u) { return u64(u32(n) / u32(d)) }
+        return n / d
+    }
+    origin: fn(tile, cols) {
+        let r = self.quotient(tile, u64(cols))
+        return vec2u(u32(r) * 128, u32(tile - r * u64(cols)) * 128)
+    }
+}
+
+let Mmq = StreamK{
+    w32: shader.buffer(u32)
+    w16: shader.buffer(u16)
+    y4: shader.buffer(vec4u)
+    y32: shader.buffer(u32)
+    aligned_y: shader.uniform(u32)
+    // A weight row's stride in buffer units (u32 or u16 per kind).
+    row_units: shader.uniform(u64)
+    // Two plane slots of 128 columns x 36 words: four scale words, then 128
+    // bytes per column. Half h of a K step reads slot h; the next plane is
+    // copied into the other slot while a half computes.
+    tile_y: shader.workgroup(u32, 9216)
+    // q6_K / q3_K: the weights are 4-byte aligned with an even row stride in
+    // halfwords, so even K steps can be read as words.
+    x_words: shader.uniform(u32)
+    // Buffer units per 256 values.
+    iter_units: 36
+    ds4: 0
+
+    half_lo: fn(h) {
+        return unpack_half2(h).x
+    }
+    // kvalues_iq4nl: the 16 signed codebook bytes of iq4_nl / iq4_xs at the
+    // eight 4-bit indices of `q4`; .x the low nibbles, .y the high ones.
+    decode_iq4nl: fn(q4) {
+        let t0 = 3215825025u
+        let t1 = 4142587343u
+        let t2 = 639175937u
+        let t3 = 1901675829u
+        // prmt reads bit 3 of a selector nibble as sign replication: keep the
+        // three index bits, pick the table half with bit 3 below.
+        let q7 = q4 & 2004318071u
+        let pick = 839922192u | ((q4 & 2290649224u) >> 1)
+        let lo0 = byte_perm(t0, t1, q7)
+        let hi0 = byte_perm(t2, t3, q7)
+        let m0 = byte_perm(lo0, hi0, pick)
+        let q7h = q7 >> 16
+        let lo1 = byte_perm(t0, t1, q7h)
+        let hi1 = byte_perm(t2, t3, q7h)
+        let m1 = byte_perm(lo1, hi1, pick >> 16)
+        return vec2u(byte_perm(m0, m1, 25632u), byte_perm(m0, m1, 30001u))
+    }
+    // The first buffer unit of tile row r's K step kb (rows past the matrix
+    // repeat its last row; their results are never stored).
+    row_base: fn(row0, r, kb) {
+        var row = row0 + r
+        if self.need_check != 0 { row = min(row, self.n_rows - 1) }
+        return u64(row) * self.row_units + u64(kb) * u64(self.iter_units)
+    }
+    copy_words: fn(idx, base, dst) {
+        let w = (base + u64(idx)) * u64(4)
+        let s = dst + idx * 4u
+        self.tile_y[s] = self.y32[w]
+        self.tile_y[s + 1u] = self.y32[w + u64(1)]
+        self.tile_y[s + 2u] = self.y32[w + u64(2)]
+        self.tile_y[s + 3u] = self.y32[w + u64(3)]
+    }
+    // One 128-value plane of the 128 columns: 1152 16-byte pieces.
+    load_inputs: fn(col0, plane, dst) {
+        let base = (plane * u64(self.n_cols) + u64(col0)) * u64(9)
+        let tid = local_id().y * 32 + local_id().x
+        if self.aligned_y != 0 {
+            async_copy_16(self.tile_y[dst + tid * 4u], self.y4[base + u64(tid)], 16u)
+            async_copy_16(self.tile_y[dst + tid * 4u + 1024u], self.y4[base + u64(tid + 256u)], 16u)
+            async_copy_16(self.tile_y[dst + tid * 4u + 2048u], self.y4[base + u64(tid + 512u)], 16u)
+            async_copy_16(self.tile_y[dst + tid * 4u + 3072u], self.y4[base + u64(tid + 768u)], 16u)
+            if tid < 128u {
+                async_copy_16(self.tile_y[dst + tid * 4u + 4096u], self.y4[base + u64(tid + 1024u)], 16u)
+            }
+            async_commit()
+        } else {
+            self.copy_words(tid, base, dst)
+            self.copy_words(tid + 256u, base, dst)
+            self.copy_words(tid + 512u, base, dst)
+            self.copy_words(tid + 768u, base, dst)
+            if tid < 128u { self.copy_words(tid + 1024u, base, dst) }
+        }
+    }
+    store_partial: fn(i, j, v) {
+        let r = i + coopmat_row_of(self.C, 0)
+        let c = j + coopmat_col_of(self.C, 0)
+        let at = (u64(group_id().x) * u64(128) + u64(c)) * u64(128) + u64(r)
+        self.tmp_fixup[at] = v.x
+        self.tmp_fixup[at + u64(128)] = v.y
+        self.tmp_fixup[at + u64(8)] = v.z
+        self.tmp_fixup[at + u64(136)] = v.w
+    }
+    store_output: fn(row0, col0, i, j, v) {
+        let r = i + coopmat_row_of(self.C, 0)
+        let c = j + coopmat_col_of(self.C, 0)
+        let at = u64(col0 + c) * u64(self.dst_stride) + u64(row0 + r)
+        if self.need_check == 0 || r < self.n_rows - row0 {
+            self.dst[at] = v.x
+            self.dst[at + u64(self.dst_stride)] = v.y
+        }
+        if self.need_check == 0 || r + 8 < self.n_rows - row0 {
+            self.dst[at + u64(8)] = v.z
+            self.dst[at + u64(self.dst_stride) + u64(8)] = v.w
+        }
+    }
+}
+
+let Mmq32 = Mmq{
+    C: shader.coopmat(i32, 16, 16, shader.matrix_accumulator)
+    A: shader.coopmat(shader.i8, 16, 32, shader.matrix_a)
+    B: shader.coopmat(shader.i8, 32, 16, shader.matrix_b)
+    // 128 rows x 76 words: 64 of bytes, the 8 scales, 4 pad.
+    tile_x: shader.workgroup(u32, 9728)
+    main: fn() {
+        let iters = u64(self.iters)
+        let cols = self.n_cols >> 7
+        let rows = ((self.n_rows - 1) >> 7) + 1
+        let work = u64(cols) * u64(rows) * iters
+        var pos = self.cut(group_id().x, work)
+        let stop = self.cut(group_id().x + 1, work)
+        let warp = local_id().y
+        // Rows i..i+31, columns j..j+63 of the tile.
+        let i = (warp >> 1) * 32u
+        let j = (warp & 1u) * 64u
+        let row0_sc = (i + coopmat_row_of(self.C, 0)) * 76u + 64u
+        let row8_sc = row0_sc + 608u
+        let row16_sc = row0_sc + 1216u
+        let row24_sc = row0_sc + 1824u
+        let col = (j + coopmat_col_of(self.C, 0)) * 36u
+        while pos < stop {
+            let tile = self.quotient(pos, iters)
+            let origin = self.origin(tile, cols)
+            var kb = u32(pos - tile * iters)
+            let limit = u32(min(iters, u64(kb) + (stop - pos)))
+            var s00 = vec4f(0.0)
+            var s01 = vec4f(0.0)
+            var s10 = vec4f(0.0)
+            var s11 = vec4f(0.0)
+            var s20 = vec4f(0.0)
+            var s21 = vec4f(0.0)
+            var s30 = vec4f(0.0)
+            var s31 = vec4f(0.0)
+            var s40 = vec4f(0.0)
+            var s41 = vec4f(0.0)
+            var s50 = vec4f(0.0)
+            var s51 = vec4f(0.0)
+            var s60 = vec4f(0.0)
+            var s61 = vec4f(0.0)
+            var s70 = vec4f(0.0)
+            var s71 = vec4f(0.0)
+            if kb < limit { self.load_inputs(origin.y, u64(kb) * u64(2), 0u) }
+            while kb < limit {
+                self.load_qs(origin.x, kb)
+                self.load_scales(origin.x, kb)
+                async_wait_all()
+                self.load_inputs(origin.y, u64(kb) * u64(2) + u64(1), 4608u)
+                barrier()
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a0 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 0u], 76, shader.row_major)
+                    let a1 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 0u], 76, shader.row_major)
+                    if self.ds4 != 0 {
+                        let w0 = unpack_half2(self.tile_x[row0_sc + 0u + pu])
+                        let w8 = unpack_half2(self.tile_x[row8_sc + 0u + pu])
+                        let w16 = unpack_half2(self.tile_x[row16_sc + 0u + pu])
+                        let w24 = unpack_half2(self.tile_x[row24_sc + 0u + pu])
+                        let dx0 = vec4f(w0.x, w0.x, w8.x, w8.x)
+                        let dy0 = vec4f(w0.y, w0.y, w8.y, w8.y)
+                        let dx1 = vec4f(w16.x, w16.x, w24.x, w24.x)
+                        let dy1 = vec4f(w16.y, w16.y, w24.y, w24.y)
+                        let b0 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c00 = coopmat_mul_add(a0, b0, z)
+                        let c01 = coopmat_mul_add(a1, b0, z)
+                        let ea0 = unpack_half2(self.tile_y[col + 0u + pu])
+                        let eb0 = unpack_half2(self.tile_y[col + 36u + pu])
+                        let ex0 = vec4f(ea0.x, eb0.x, ea0.x, eb0.x)
+                        let ey0 = vec4f(ea0.y, eb0.y, ea0.y, eb0.y)
+                        s00 = fma(vec4f(float(coopmat_get(c00, 0)), float(coopmat_get(c00, 1)), float(coopmat_get(c00, 2)), float(coopmat_get(c00, 3))), dx0 * ex0, fma(dy0, ey0, s00))
+                        s01 = fma(vec4f(float(coopmat_get(c01, 0)), float(coopmat_get(c01, 1)), float(coopmat_get(c01, 2)), float(coopmat_get(c01, 3))), dx1 * ex0, fma(dy1, ey0, s01))
+                        let ea1 = unpack_half2(self.tile_y[col + 288u + pu])
+                        let eb1 = unpack_half2(self.tile_y[col + 324u + pu])
+                        let ex1 = vec4f(ea1.x, eb1.x, ea1.x, eb1.x)
+                        let ey1 = vec4f(ea1.y, eb1.y, ea1.y, eb1.y)
+                        s10 = fma(vec4f(float(coopmat_get(c00, 4)), float(coopmat_get(c00, 5)), float(coopmat_get(c00, 6)), float(coopmat_get(c00, 7))), dx0 * ex1, fma(dy0, ey1, s10))
+                        s11 = fma(vec4f(float(coopmat_get(c01, 4)), float(coopmat_get(c01, 5)), float(coopmat_get(c01, 6)), float(coopmat_get(c01, 7))), dx1 * ex1, fma(dy1, ey1, s11))
+                        let b1 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c10 = coopmat_mul_add(a0, b1, z)
+                        let c11 = coopmat_mul_add(a1, b1, z)
+                        let ea2 = unpack_half2(self.tile_y[col + 576u + pu])
+                        let eb2 = unpack_half2(self.tile_y[col + 612u + pu])
+                        let ex2 = vec4f(ea2.x, eb2.x, ea2.x, eb2.x)
+                        let ey2 = vec4f(ea2.y, eb2.y, ea2.y, eb2.y)
+                        s20 = fma(vec4f(float(coopmat_get(c10, 0)), float(coopmat_get(c10, 1)), float(coopmat_get(c10, 2)), float(coopmat_get(c10, 3))), dx0 * ex2, fma(dy0, ey2, s20))
+                        s21 = fma(vec4f(float(coopmat_get(c11, 0)), float(coopmat_get(c11, 1)), float(coopmat_get(c11, 2)), float(coopmat_get(c11, 3))), dx1 * ex2, fma(dy1, ey2, s21))
+                        let ea3 = unpack_half2(self.tile_y[col + 864u + pu])
+                        let eb3 = unpack_half2(self.tile_y[col + 900u + pu])
+                        let ex3 = vec4f(ea3.x, eb3.x, ea3.x, eb3.x)
+                        let ey3 = vec4f(ea3.y, eb3.y, ea3.y, eb3.y)
+                        s30 = fma(vec4f(float(coopmat_get(c10, 4)), float(coopmat_get(c10, 5)), float(coopmat_get(c10, 6)), float(coopmat_get(c10, 7))), dx0 * ex3, fma(dy0, ey3, s30))
+                        s31 = fma(vec4f(float(coopmat_get(c11, 4)), float(coopmat_get(c11, 5)), float(coopmat_get(c11, 6)), float(coopmat_get(c11, 7))), dx1 * ex3, fma(dy1, ey3, s31))
+                        let b2 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c20 = coopmat_mul_add(a0, b2, z)
+                        let c21 = coopmat_mul_add(a1, b2, z)
+                        let ea4 = unpack_half2(self.tile_y[col + 1152u + pu])
+                        let eb4 = unpack_half2(self.tile_y[col + 1188u + pu])
+                        let ex4 = vec4f(ea4.x, eb4.x, ea4.x, eb4.x)
+                        let ey4 = vec4f(ea4.y, eb4.y, ea4.y, eb4.y)
+                        s40 = fma(vec4f(float(coopmat_get(c20, 0)), float(coopmat_get(c20, 1)), float(coopmat_get(c20, 2)), float(coopmat_get(c20, 3))), dx0 * ex4, fma(dy0, ey4, s40))
+                        s41 = fma(vec4f(float(coopmat_get(c21, 0)), float(coopmat_get(c21, 1)), float(coopmat_get(c21, 2)), float(coopmat_get(c21, 3))), dx1 * ex4, fma(dy1, ey4, s41))
+                        let ea5 = unpack_half2(self.tile_y[col + 1440u + pu])
+                        let eb5 = unpack_half2(self.tile_y[col + 1476u + pu])
+                        let ex5 = vec4f(ea5.x, eb5.x, ea5.x, eb5.x)
+                        let ey5 = vec4f(ea5.y, eb5.y, ea5.y, eb5.y)
+                        s50 = fma(vec4f(float(coopmat_get(c20, 4)), float(coopmat_get(c20, 5)), float(coopmat_get(c20, 6)), float(coopmat_get(c20, 7))), dx0 * ex5, fma(dy0, ey5, s50))
+                        s51 = fma(vec4f(float(coopmat_get(c21, 4)), float(coopmat_get(c21, 5)), float(coopmat_get(c21, 6)), float(coopmat_get(c21, 7))), dx1 * ex5, fma(dy1, ey5, s51))
+                        let b3 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c30 = coopmat_mul_add(a0, b3, z)
+                        let c31 = coopmat_mul_add(a1, b3, z)
+                        let ea6 = unpack_half2(self.tile_y[col + 1728u + pu])
+                        let eb6 = unpack_half2(self.tile_y[col + 1764u + pu])
+                        let ex6 = vec4f(ea6.x, eb6.x, ea6.x, eb6.x)
+                        let ey6 = vec4f(ea6.y, eb6.y, ea6.y, eb6.y)
+                        s60 = fma(vec4f(float(coopmat_get(c30, 0)), float(coopmat_get(c30, 1)), float(coopmat_get(c30, 2)), float(coopmat_get(c30, 3))), dx0 * ex6, fma(dy0, ey6, s60))
+                        s61 = fma(vec4f(float(coopmat_get(c31, 0)), float(coopmat_get(c31, 1)), float(coopmat_get(c31, 2)), float(coopmat_get(c31, 3))), dx1 * ex6, fma(dy1, ey6, s61))
+                        let ea7 = unpack_half2(self.tile_y[col + 2016u + pu])
+                        let eb7 = unpack_half2(self.tile_y[col + 2052u + pu])
+                        let ex7 = vec4f(ea7.x, eb7.x, ea7.x, eb7.x)
+                        let ey7 = vec4f(ea7.y, eb7.y, ea7.y, eb7.y)
+                        s70 = fma(vec4f(float(coopmat_get(c30, 4)), float(coopmat_get(c30, 5)), float(coopmat_get(c30, 6)), float(coopmat_get(c30, 7))), dx0 * ex7, fma(dy0, ey7, s70))
+                        s71 = fma(vec4f(float(coopmat_get(c31, 4)), float(coopmat_get(c31, 5)), float(coopmat_get(c31, 6)), float(coopmat_get(c31, 7))), dx1 * ex7, fma(dy1, ey7, s71))
+                    } else {
+                        let w0 = asfloat(self.tile_x[row0_sc + 0u + pu])
+                        let w8 = asfloat(self.tile_x[row8_sc + 0u + pu])
+                        let w16 = asfloat(self.tile_x[row16_sc + 0u + pu])
+                        let w24 = asfloat(self.tile_x[row24_sc + 0u + pu])
+                        let d0 = vec4f(w0, w0, w8, w8)
+                        let d1 = vec4f(w16, w16, w24, w24)
+                        let b0 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c00 = coopmat_mul_add(a0, b0, z)
+                        let c01 = coopmat_mul_add(a1, b0, z)
+                        let ex0 = asfloat(self.tile_y[col + 0u + pu])
+                        let ey0 = asfloat(self.tile_y[col + 36u + pu])
+                        let e0 = vec4f(ex0, ey0, ex0, ey0)
+                        s00 = fma(vec4f(float(coopmat_get(c00, 0)), float(coopmat_get(c00, 1)), float(coopmat_get(c00, 2)), float(coopmat_get(c00, 3))), d0 * e0, s00)
+                        s01 = fma(vec4f(float(coopmat_get(c01, 0)), float(coopmat_get(c01, 1)), float(coopmat_get(c01, 2)), float(coopmat_get(c01, 3))), d1 * e0, s01)
+                        let ex1 = asfloat(self.tile_y[col + 288u + pu])
+                        let ey1 = asfloat(self.tile_y[col + 324u + pu])
+                        let e1 = vec4f(ex1, ey1, ex1, ey1)
+                        s10 = fma(vec4f(float(coopmat_get(c00, 4)), float(coopmat_get(c00, 5)), float(coopmat_get(c00, 6)), float(coopmat_get(c00, 7))), d0 * e1, s10)
+                        s11 = fma(vec4f(float(coopmat_get(c01, 4)), float(coopmat_get(c01, 5)), float(coopmat_get(c01, 6)), float(coopmat_get(c01, 7))), d1 * e1, s11)
+                        let b1 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c10 = coopmat_mul_add(a0, b1, z)
+                        let c11 = coopmat_mul_add(a1, b1, z)
+                        let ex2 = asfloat(self.tile_y[col + 576u + pu])
+                        let ey2 = asfloat(self.tile_y[col + 612u + pu])
+                        let e2 = vec4f(ex2, ey2, ex2, ey2)
+                        s20 = fma(vec4f(float(coopmat_get(c10, 0)), float(coopmat_get(c10, 1)), float(coopmat_get(c10, 2)), float(coopmat_get(c10, 3))), d0 * e2, s20)
+                        s21 = fma(vec4f(float(coopmat_get(c11, 0)), float(coopmat_get(c11, 1)), float(coopmat_get(c11, 2)), float(coopmat_get(c11, 3))), d1 * e2, s21)
+                        let ex3 = asfloat(self.tile_y[col + 864u + pu])
+                        let ey3 = asfloat(self.tile_y[col + 900u + pu])
+                        let e3 = vec4f(ex3, ey3, ex3, ey3)
+                        s30 = fma(vec4f(float(coopmat_get(c10, 4)), float(coopmat_get(c10, 5)), float(coopmat_get(c10, 6)), float(coopmat_get(c10, 7))), d0 * e3, s30)
+                        s31 = fma(vec4f(float(coopmat_get(c11, 4)), float(coopmat_get(c11, 5)), float(coopmat_get(c11, 6)), float(coopmat_get(c11, 7))), d1 * e3, s31)
+                        let b2 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c20 = coopmat_mul_add(a0, b2, z)
+                        let c21 = coopmat_mul_add(a1, b2, z)
+                        let ex4 = asfloat(self.tile_y[col + 1152u + pu])
+                        let ey4 = asfloat(self.tile_y[col + 1188u + pu])
+                        let e4 = vec4f(ex4, ey4, ex4, ey4)
+                        s40 = fma(vec4f(float(coopmat_get(c20, 0)), float(coopmat_get(c20, 1)), float(coopmat_get(c20, 2)), float(coopmat_get(c20, 3))), d0 * e4, s40)
+                        s41 = fma(vec4f(float(coopmat_get(c21, 0)), float(coopmat_get(c21, 1)), float(coopmat_get(c21, 2)), float(coopmat_get(c21, 3))), d1 * e4, s41)
+                        let ex5 = asfloat(self.tile_y[col + 1440u + pu])
+                        let ey5 = asfloat(self.tile_y[col + 1476u + pu])
+                        let e5 = vec4f(ex5, ey5, ex5, ey5)
+                        s50 = fma(vec4f(float(coopmat_get(c20, 4)), float(coopmat_get(c20, 5)), float(coopmat_get(c20, 6)), float(coopmat_get(c20, 7))), d0 * e5, s50)
+                        s51 = fma(vec4f(float(coopmat_get(c21, 4)), float(coopmat_get(c21, 5)), float(coopmat_get(c21, 6)), float(coopmat_get(c21, 7))), d1 * e5, s51)
+                        let b3 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                        let c30 = coopmat_mul_add(a0, b3, z)
+                        let c31 = coopmat_mul_add(a1, b3, z)
+                        let ex6 = asfloat(self.tile_y[col + 1728u + pu])
+                        let ey6 = asfloat(self.tile_y[col + 1764u + pu])
+                        let e6 = vec4f(ex6, ey6, ex6, ey6)
+                        s60 = fma(vec4f(float(coopmat_get(c30, 0)), float(coopmat_get(c30, 1)), float(coopmat_get(c30, 2)), float(coopmat_get(c30, 3))), d0 * e6, s60)
+                        s61 = fma(vec4f(float(coopmat_get(c31, 0)), float(coopmat_get(c31, 1)), float(coopmat_get(c31, 2)), float(coopmat_get(c31, 3))), d1 * e6, s61)
+                        let ex7 = asfloat(self.tile_y[col + 2016u + pu])
+                        let ey7 = asfloat(self.tile_y[col + 2052u + pu])
+                        let e7 = vec4f(ex7, ey7, ex7, ey7)
+                        s70 = fma(vec4f(float(coopmat_get(c30, 4)), float(coopmat_get(c30, 5)), float(coopmat_get(c30, 6)), float(coopmat_get(c30, 7))), d0 * e7, s70)
+                        s71 = fma(vec4f(float(coopmat_get(c31, 4)), float(coopmat_get(c31, 5)), float(coopmat_get(c31, 6)), float(coopmat_get(c31, 7))), d1 * e7, s71)
+                    }
+                }
+                async_wait_all()
+                barrier()
+                if kb + 1u < limit { self.load_inputs(origin.y, u64(kb) * u64(2) + u64(2), 0u) }
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a0 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 32u], 76, shader.row_major)
+                    let a1 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 32u], 76, shader.row_major)
+                    if self.ds4 != 0 {
+                        let w0 = unpack_half2(self.tile_x[row0_sc + 4u + pu])
+                        let w8 = unpack_half2(self.tile_x[row8_sc + 4u + pu])
+                        let w16 = unpack_half2(self.tile_x[row16_sc + 4u + pu])
+                        let w24 = unpack_half2(self.tile_x[row24_sc + 4u + pu])
+                        let dx0 = vec4f(w0.x, w0.x, w8.x, w8.x)
+                        let dy0 = vec4f(w0.y, w0.y, w8.y, w8.y)
+                        let dx1 = vec4f(w16.x, w16.x, w24.x, w24.x)
+                        let dy1 = vec4f(w16.y, w16.y, w24.y, w24.y)
+                        let b0 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c00 = coopmat_mul_add(a0, b0, z)
+                        let c01 = coopmat_mul_add(a1, b0, z)
+                        let ea0 = unpack_half2(self.tile_y[col + 4608u + pu])
+                        let eb0 = unpack_half2(self.tile_y[col + 4644u + pu])
+                        let ex0 = vec4f(ea0.x, eb0.x, ea0.x, eb0.x)
+                        let ey0 = vec4f(ea0.y, eb0.y, ea0.y, eb0.y)
+                        s00 = fma(vec4f(float(coopmat_get(c00, 0)), float(coopmat_get(c00, 1)), float(coopmat_get(c00, 2)), float(coopmat_get(c00, 3))), dx0 * ex0, fma(dy0, ey0, s00))
+                        s01 = fma(vec4f(float(coopmat_get(c01, 0)), float(coopmat_get(c01, 1)), float(coopmat_get(c01, 2)), float(coopmat_get(c01, 3))), dx1 * ex0, fma(dy1, ey0, s01))
+                        let ea1 = unpack_half2(self.tile_y[col + 4896u + pu])
+                        let eb1 = unpack_half2(self.tile_y[col + 4932u + pu])
+                        let ex1 = vec4f(ea1.x, eb1.x, ea1.x, eb1.x)
+                        let ey1 = vec4f(ea1.y, eb1.y, ea1.y, eb1.y)
+                        s10 = fma(vec4f(float(coopmat_get(c00, 4)), float(coopmat_get(c00, 5)), float(coopmat_get(c00, 6)), float(coopmat_get(c00, 7))), dx0 * ex1, fma(dy0, ey1, s10))
+                        s11 = fma(vec4f(float(coopmat_get(c01, 4)), float(coopmat_get(c01, 5)), float(coopmat_get(c01, 6)), float(coopmat_get(c01, 7))), dx1 * ex1, fma(dy1, ey1, s11))
+                        let b1 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c10 = coopmat_mul_add(a0, b1, z)
+                        let c11 = coopmat_mul_add(a1, b1, z)
+                        let ea2 = unpack_half2(self.tile_y[col + 5184u + pu])
+                        let eb2 = unpack_half2(self.tile_y[col + 5220u + pu])
+                        let ex2 = vec4f(ea2.x, eb2.x, ea2.x, eb2.x)
+                        let ey2 = vec4f(ea2.y, eb2.y, ea2.y, eb2.y)
+                        s20 = fma(vec4f(float(coopmat_get(c10, 0)), float(coopmat_get(c10, 1)), float(coopmat_get(c10, 2)), float(coopmat_get(c10, 3))), dx0 * ex2, fma(dy0, ey2, s20))
+                        s21 = fma(vec4f(float(coopmat_get(c11, 0)), float(coopmat_get(c11, 1)), float(coopmat_get(c11, 2)), float(coopmat_get(c11, 3))), dx1 * ex2, fma(dy1, ey2, s21))
+                        let ea3 = unpack_half2(self.tile_y[col + 5472u + pu])
+                        let eb3 = unpack_half2(self.tile_y[col + 5508u + pu])
+                        let ex3 = vec4f(ea3.x, eb3.x, ea3.x, eb3.x)
+                        let ey3 = vec4f(ea3.y, eb3.y, ea3.y, eb3.y)
+                        s30 = fma(vec4f(float(coopmat_get(c10, 4)), float(coopmat_get(c10, 5)), float(coopmat_get(c10, 6)), float(coopmat_get(c10, 7))), dx0 * ex3, fma(dy0, ey3, s30))
+                        s31 = fma(vec4f(float(coopmat_get(c11, 4)), float(coopmat_get(c11, 5)), float(coopmat_get(c11, 6)), float(coopmat_get(c11, 7))), dx1 * ex3, fma(dy1, ey3, s31))
+                        let b2 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c20 = coopmat_mul_add(a0, b2, z)
+                        let c21 = coopmat_mul_add(a1, b2, z)
+                        let ea4 = unpack_half2(self.tile_y[col + 5760u + pu])
+                        let eb4 = unpack_half2(self.tile_y[col + 5796u + pu])
+                        let ex4 = vec4f(ea4.x, eb4.x, ea4.x, eb4.x)
+                        let ey4 = vec4f(ea4.y, eb4.y, ea4.y, eb4.y)
+                        s40 = fma(vec4f(float(coopmat_get(c20, 0)), float(coopmat_get(c20, 1)), float(coopmat_get(c20, 2)), float(coopmat_get(c20, 3))), dx0 * ex4, fma(dy0, ey4, s40))
+                        s41 = fma(vec4f(float(coopmat_get(c21, 0)), float(coopmat_get(c21, 1)), float(coopmat_get(c21, 2)), float(coopmat_get(c21, 3))), dx1 * ex4, fma(dy1, ey4, s41))
+                        let ea5 = unpack_half2(self.tile_y[col + 6048u + pu])
+                        let eb5 = unpack_half2(self.tile_y[col + 6084u + pu])
+                        let ex5 = vec4f(ea5.x, eb5.x, ea5.x, eb5.x)
+                        let ey5 = vec4f(ea5.y, eb5.y, ea5.y, eb5.y)
+                        s50 = fma(vec4f(float(coopmat_get(c20, 4)), float(coopmat_get(c20, 5)), float(coopmat_get(c20, 6)), float(coopmat_get(c20, 7))), dx0 * ex5, fma(dy0, ey5, s50))
+                        s51 = fma(vec4f(float(coopmat_get(c21, 4)), float(coopmat_get(c21, 5)), float(coopmat_get(c21, 6)), float(coopmat_get(c21, 7))), dx1 * ex5, fma(dy1, ey5, s51))
+                        let b3 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c30 = coopmat_mul_add(a0, b3, z)
+                        let c31 = coopmat_mul_add(a1, b3, z)
+                        let ea6 = unpack_half2(self.tile_y[col + 6336u + pu])
+                        let eb6 = unpack_half2(self.tile_y[col + 6372u + pu])
+                        let ex6 = vec4f(ea6.x, eb6.x, ea6.x, eb6.x)
+                        let ey6 = vec4f(ea6.y, eb6.y, ea6.y, eb6.y)
+                        s60 = fma(vec4f(float(coopmat_get(c30, 0)), float(coopmat_get(c30, 1)), float(coopmat_get(c30, 2)), float(coopmat_get(c30, 3))), dx0 * ex6, fma(dy0, ey6, s60))
+                        s61 = fma(vec4f(float(coopmat_get(c31, 0)), float(coopmat_get(c31, 1)), float(coopmat_get(c31, 2)), float(coopmat_get(c31, 3))), dx1 * ex6, fma(dy1, ey6, s61))
+                        let ea7 = unpack_half2(self.tile_y[col + 6624u + pu])
+                        let eb7 = unpack_half2(self.tile_y[col + 6660u + pu])
+                        let ex7 = vec4f(ea7.x, eb7.x, ea7.x, eb7.x)
+                        let ey7 = vec4f(ea7.y, eb7.y, ea7.y, eb7.y)
+                        s70 = fma(vec4f(float(coopmat_get(c30, 4)), float(coopmat_get(c30, 5)), float(coopmat_get(c30, 6)), float(coopmat_get(c30, 7))), dx0 * ex7, fma(dy0, ey7, s70))
+                        s71 = fma(vec4f(float(coopmat_get(c31, 4)), float(coopmat_get(c31, 5)), float(coopmat_get(c31, 6)), float(coopmat_get(c31, 7))), dx1 * ex7, fma(dy1, ey7, s71))
+                    } else {
+                        let w0 = asfloat(self.tile_x[row0_sc + 4u + pu])
+                        let w8 = asfloat(self.tile_x[row8_sc + 4u + pu])
+                        let w16 = asfloat(self.tile_x[row16_sc + 4u + pu])
+                        let w24 = asfloat(self.tile_x[row24_sc + 4u + pu])
+                        let d0 = vec4f(w0, w0, w8, w8)
+                        let d1 = vec4f(w16, w16, w24, w24)
+                        let b0 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c00 = coopmat_mul_add(a0, b0, z)
+                        let c01 = coopmat_mul_add(a1, b0, z)
+                        let ex0 = asfloat(self.tile_y[col + 4608u + pu])
+                        let ey0 = asfloat(self.tile_y[col + 4644u + pu])
+                        let e0 = vec4f(ex0, ey0, ex0, ey0)
+                        s00 = fma(vec4f(float(coopmat_get(c00, 0)), float(coopmat_get(c00, 1)), float(coopmat_get(c00, 2)), float(coopmat_get(c00, 3))), d0 * e0, s00)
+                        s01 = fma(vec4f(float(coopmat_get(c01, 0)), float(coopmat_get(c01, 1)), float(coopmat_get(c01, 2)), float(coopmat_get(c01, 3))), d1 * e0, s01)
+                        let ex1 = asfloat(self.tile_y[col + 4896u + pu])
+                        let ey1 = asfloat(self.tile_y[col + 4932u + pu])
+                        let e1 = vec4f(ex1, ey1, ex1, ey1)
+                        s10 = fma(vec4f(float(coopmat_get(c00, 4)), float(coopmat_get(c00, 5)), float(coopmat_get(c00, 6)), float(coopmat_get(c00, 7))), d0 * e1, s10)
+                        s11 = fma(vec4f(float(coopmat_get(c01, 4)), float(coopmat_get(c01, 5)), float(coopmat_get(c01, 6)), float(coopmat_get(c01, 7))), d1 * e1, s11)
+                        let b1 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c10 = coopmat_mul_add(a0, b1, z)
+                        let c11 = coopmat_mul_add(a1, b1, z)
+                        let ex2 = asfloat(self.tile_y[col + 5184u + pu])
+                        let ey2 = asfloat(self.tile_y[col + 5220u + pu])
+                        let e2 = vec4f(ex2, ey2, ex2, ey2)
+                        s20 = fma(vec4f(float(coopmat_get(c10, 0)), float(coopmat_get(c10, 1)), float(coopmat_get(c10, 2)), float(coopmat_get(c10, 3))), d0 * e2, s20)
+                        s21 = fma(vec4f(float(coopmat_get(c11, 0)), float(coopmat_get(c11, 1)), float(coopmat_get(c11, 2)), float(coopmat_get(c11, 3))), d1 * e2, s21)
+                        let ex3 = asfloat(self.tile_y[col + 5472u + pu])
+                        let ey3 = asfloat(self.tile_y[col + 5508u + pu])
+                        let e3 = vec4f(ex3, ey3, ex3, ey3)
+                        s30 = fma(vec4f(float(coopmat_get(c10, 4)), float(coopmat_get(c10, 5)), float(coopmat_get(c10, 6)), float(coopmat_get(c10, 7))), d0 * e3, s30)
+                        s31 = fma(vec4f(float(coopmat_get(c11, 4)), float(coopmat_get(c11, 5)), float(coopmat_get(c11, 6)), float(coopmat_get(c11, 7))), d1 * e3, s31)
+                        let b2 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c20 = coopmat_mul_add(a0, b2, z)
+                        let c21 = coopmat_mul_add(a1, b2, z)
+                        let ex4 = asfloat(self.tile_y[col + 5760u + pu])
+                        let ey4 = asfloat(self.tile_y[col + 5796u + pu])
+                        let e4 = vec4f(ex4, ey4, ex4, ey4)
+                        s40 = fma(vec4f(float(coopmat_get(c20, 0)), float(coopmat_get(c20, 1)), float(coopmat_get(c20, 2)), float(coopmat_get(c20, 3))), d0 * e4, s40)
+                        s41 = fma(vec4f(float(coopmat_get(c21, 0)), float(coopmat_get(c21, 1)), float(coopmat_get(c21, 2)), float(coopmat_get(c21, 3))), d1 * e4, s41)
+                        let ex5 = asfloat(self.tile_y[col + 6048u + pu])
+                        let ey5 = asfloat(self.tile_y[col + 6084u + pu])
+                        let e5 = vec4f(ex5, ey5, ex5, ey5)
+                        s50 = fma(vec4f(float(coopmat_get(c20, 4)), float(coopmat_get(c20, 5)), float(coopmat_get(c20, 6)), float(coopmat_get(c20, 7))), d0 * e5, s50)
+                        s51 = fma(vec4f(float(coopmat_get(c21, 4)), float(coopmat_get(c21, 5)), float(coopmat_get(c21, 6)), float(coopmat_get(c21, 7))), d1 * e5, s51)
+                        let b3 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                        let c30 = coopmat_mul_add(a0, b3, z)
+                        let c31 = coopmat_mul_add(a1, b3, z)
+                        let ex6 = asfloat(self.tile_y[col + 6336u + pu])
+                        let ey6 = asfloat(self.tile_y[col + 6372u + pu])
+                        let e6 = vec4f(ex6, ey6, ex6, ey6)
+                        s60 = fma(vec4f(float(coopmat_get(c30, 0)), float(coopmat_get(c30, 1)), float(coopmat_get(c30, 2)), float(coopmat_get(c30, 3))), d0 * e6, s60)
+                        s61 = fma(vec4f(float(coopmat_get(c31, 0)), float(coopmat_get(c31, 1)), float(coopmat_get(c31, 2)), float(coopmat_get(c31, 3))), d1 * e6, s61)
+                        let ex7 = asfloat(self.tile_y[col + 6624u + pu])
+                        let ey7 = asfloat(self.tile_y[col + 6660u + pu])
+                        let e7 = vec4f(ex7, ey7, ex7, ey7)
+                        s70 = fma(vec4f(float(coopmat_get(c30, 4)), float(coopmat_get(c30, 5)), float(coopmat_get(c30, 6)), float(coopmat_get(c30, 7))), d0 * e7, s70)
+                        s71 = fma(vec4f(float(coopmat_get(c31, 4)), float(coopmat_get(c31, 5)), float(coopmat_get(c31, 6)), float(coopmat_get(c31, 7))), d1 * e7, s71)
+                    }
+                }
+                barrier()
+                kb += 1u
+            }
+            if u64(limit) != iters {
+                self.store_partial(i + 0u, j + 0u, s00)
+                self.store_partial(i + 16u, j + 0u, s01)
+                self.store_partial(i + 0u, j + 8u, s10)
+                self.store_partial(i + 16u, j + 8u, s11)
+                self.store_partial(i + 0u, j + 16u, s20)
+                self.store_partial(i + 16u, j + 16u, s21)
+                self.store_partial(i + 0u, j + 24u, s30)
+                self.store_partial(i + 16u, j + 24u, s31)
+                self.store_partial(i + 0u, j + 32u, s40)
+                self.store_partial(i + 16u, j + 32u, s41)
+                self.store_partial(i + 0u, j + 40u, s50)
+                self.store_partial(i + 16u, j + 40u, s51)
+                self.store_partial(i + 0u, j + 48u, s60)
+                self.store_partial(i + 16u, j + 48u, s61)
+                self.store_partial(i + 0u, j + 56u, s70)
+                self.store_partial(i + 16u, j + 56u, s71)
+            } else {
+                self.store_output(origin.x, origin.y, i + 0u, j + 0u, s00)
+                self.store_output(origin.x, origin.y, i + 16u, j + 0u, s01)
+                self.store_output(origin.x, origin.y, i + 0u, j + 8u, s10)
+                self.store_output(origin.x, origin.y, i + 16u, j + 8u, s11)
+                self.store_output(origin.x, origin.y, i + 0u, j + 16u, s20)
+                self.store_output(origin.x, origin.y, i + 16u, j + 16u, s21)
+                self.store_output(origin.x, origin.y, i + 0u, j + 24u, s30)
+                self.store_output(origin.x, origin.y, i + 16u, j + 24u, s31)
+                self.store_output(origin.x, origin.y, i + 0u, j + 32u, s40)
+                self.store_output(origin.x, origin.y, i + 16u, j + 32u, s41)
+                self.store_output(origin.x, origin.y, i + 0u, j + 40u, s50)
+                self.store_output(origin.x, origin.y, i + 16u, j + 40u, s51)
+                self.store_output(origin.x, origin.y, i + 0u, j + 48u, s60)
+                self.store_output(origin.x, origin.y, i + 16u, j + 48u, s61)
+                self.store_output(origin.x, origin.y, i + 0u, j + 56u, s70)
+                self.store_output(origin.x, origin.y, i + 16u, j + 56u, s71)
+            }
+            pos = tile * iters + u64(limit)
+        }
+    }
+}
+
+let Mmq16Q6k = Mmq{
+    C: shader.coopmat(i32, 16, 16, shader.matrix_accumulator)
+    A: shader.coopmat(shader.i8, 16, 16, shader.matrix_a)
+    B: shader.coopmat(shader.i8, 16, 16, shader.matrix_b)
+    // 128 rows x 76 words: 64 of bytes, d, the 16 scale bytes, 7 pad.
+    tile_x: shader.workgroup(u32, 9728)
+    main: fn() {
+        let iters = u64(self.iters)
+        let cols = self.n_cols >> 7
+        let rows = ((self.n_rows - 1) >> 7) + 1
+        let work = u64(cols) * u64(rows) * iters
+        var pos = self.cut(group_id().x, work)
+        let stop = self.cut(group_id().x + 1, work)
+        let warp = local_id().y
+        // Rows i..i+31, columns j..j+63 of the tile.
+        let i = (warp >> 1) * 32u
+        let j = (warp & 1u) * 64u
+        let row0_sc = (i + coopmat_row_of(self.C, 0)) * 76u + 64u
+        let row8_sc = row0_sc + 608u
+        let row16_sc = row0_sc + 1216u
+        let row24_sc = row0_sc + 1824u
+        let col = (j + coopmat_col_of(self.C, 0)) * 36u
+        while pos < stop {
+            let tile = self.quotient(pos, iters)
+            let origin = self.origin(tile, cols)
+            var kb = u32(pos - tile * iters)
+            let limit = u32(min(iters, u64(kb) + (stop - pos)))
+            var s00 = vec4f(0.0)
+            var s01 = vec4f(0.0)
+            var s10 = vec4f(0.0)
+            var s11 = vec4f(0.0)
+            var s20 = vec4f(0.0)
+            var s21 = vec4f(0.0)
+            var s30 = vec4f(0.0)
+            var s31 = vec4f(0.0)
+            var s40 = vec4f(0.0)
+            var s41 = vec4f(0.0)
+            var s50 = vec4f(0.0)
+            var s51 = vec4f(0.0)
+            var s60 = vec4f(0.0)
+            var s61 = vec4f(0.0)
+            var s70 = vec4f(0.0)
+            var s71 = vec4f(0.0)
+            if kb < limit { self.load_inputs(origin.y, u64(kb) * u64(2), 0u) }
+            while kb < limit {
+                self.load_qs(origin.x, kb)
+                self.load_scales(origin.x, kb)
+                async_wait_all()
+                self.load_inputs(origin.y, u64(kb) * u64(2) + u64(1), 4608u)
+                barrier()
+                let dw0 = asfloat(self.tile_x[row0_sc])
+                let dw8 = asfloat(self.tile_x[row8_sc])
+                let dw16 = asfloat(self.tile_x[row16_sc])
+                let dw24 = asfloat(self.tile_x[row24_sc])
+                let dA0 = vec4f(dw0, dw0, dw8, dw8)
+                let dA1 = vec4f(dw16, dw16, dw24, dw24)
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a00 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 0u], 76, shader.row_major)
+                    let a01 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 4u], 76, shader.row_major)
+                    let a10 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 0u], 76, shader.row_major)
+                    let a11 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 4u], 76, shader.row_major)
+                    let sh = (pu & 1u) * 16u
+                    let q0 = i32(self.tile_x[row0_sc + 1u + (pu >> 1)])
+                    let g0_0 = extract_bits(q0, sh + 0u, 8u)
+                    let g0_1 = extract_bits(q0, sh + 8u, 8u)
+                    let q8 = i32(self.tile_x[row8_sc + 1u + (pu >> 1)])
+                    let g8_0 = extract_bits(q8, sh + 0u, 8u)
+                    let g8_1 = extract_bits(q8, sh + 8u, 8u)
+                    let q16 = i32(self.tile_x[row16_sc + 1u + (pu >> 1)])
+                    let g16_0 = extract_bits(q16, sh + 0u, 8u)
+                    let g16_1 = extract_bits(q16, sh + 8u, 8u)
+                    let q24 = i32(self.tile_x[row24_sc + 1u + (pu >> 1)])
+                    let g24_0 = extract_bits(q24, sh + 0u, 8u)
+                    let g24_1 = extract_bits(q24, sh + 8u, 8u)
+                    let b00 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b01 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c000 = coopmat_mul_add(a00, b00, z)
+                    let c001 = coopmat_mul_add(a01, b01, z)
+                    let c010 = coopmat_mul_add(a10, b00, z)
+                    let c011 = coopmat_mul_add(a11, b01, z)
+                    let ex0 = asfloat(self.tile_y[col + 0u + pu])
+                    let ey0 = asfloat(self.tile_y[col + 36u + pu])
+                    let e0 = vec4f(ex0, ey0, ex0, ey0)
+                    s00 = fma(vec4f(float(coopmat_get(c000, 0) * g0_0 + coopmat_get(c001, 0) * g0_1), float(coopmat_get(c000, 1) * g0_0 + coopmat_get(c001, 1) * g0_1), float(coopmat_get(c000, 2) * g8_0 + coopmat_get(c001, 2) * g8_1), float(coopmat_get(c000, 3) * g8_0 + coopmat_get(c001, 3) * g8_1)), dA0 * e0, s00)
+                    s01 = fma(vec4f(float(coopmat_get(c010, 0) * g16_0 + coopmat_get(c011, 0) * g16_1), float(coopmat_get(c010, 1) * g16_0 + coopmat_get(c011, 1) * g16_1), float(coopmat_get(c010, 2) * g24_0 + coopmat_get(c011, 2) * g24_1), float(coopmat_get(c010, 3) * g24_0 + coopmat_get(c011, 3) * g24_1)), dA1 * e0, s01)
+                    let ex1 = asfloat(self.tile_y[col + 288u + pu])
+                    let ey1 = asfloat(self.tile_y[col + 324u + pu])
+                    let e1 = vec4f(ex1, ey1, ex1, ey1)
+                    s10 = fma(vec4f(float(coopmat_get(c000, 4) * g0_0 + coopmat_get(c001, 4) * g0_1), float(coopmat_get(c000, 5) * g0_0 + coopmat_get(c001, 5) * g0_1), float(coopmat_get(c000, 6) * g8_0 + coopmat_get(c001, 6) * g8_1), float(coopmat_get(c000, 7) * g8_0 + coopmat_get(c001, 7) * g8_1)), dA0 * e1, s10)
+                    s11 = fma(vec4f(float(coopmat_get(c010, 4) * g16_0 + coopmat_get(c011, 4) * g16_1), float(coopmat_get(c010, 5) * g16_0 + coopmat_get(c011, 5) * g16_1), float(coopmat_get(c010, 6) * g24_0 + coopmat_get(c011, 6) * g24_1), float(coopmat_get(c010, 7) * g24_0 + coopmat_get(c011, 7) * g24_1)), dA1 * e1, s11)
+                    let b10 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b11 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c100 = coopmat_mul_add(a00, b10, z)
+                    let c101 = coopmat_mul_add(a01, b11, z)
+                    let c110 = coopmat_mul_add(a10, b10, z)
+                    let c111 = coopmat_mul_add(a11, b11, z)
+                    let ex2 = asfloat(self.tile_y[col + 576u + pu])
+                    let ey2 = asfloat(self.tile_y[col + 612u + pu])
+                    let e2 = vec4f(ex2, ey2, ex2, ey2)
+                    s20 = fma(vec4f(float(coopmat_get(c100, 0) * g0_0 + coopmat_get(c101, 0) * g0_1), float(coopmat_get(c100, 1) * g0_0 + coopmat_get(c101, 1) * g0_1), float(coopmat_get(c100, 2) * g8_0 + coopmat_get(c101, 2) * g8_1), float(coopmat_get(c100, 3) * g8_0 + coopmat_get(c101, 3) * g8_1)), dA0 * e2, s20)
+                    s21 = fma(vec4f(float(coopmat_get(c110, 0) * g16_0 + coopmat_get(c111, 0) * g16_1), float(coopmat_get(c110, 1) * g16_0 + coopmat_get(c111, 1) * g16_1), float(coopmat_get(c110, 2) * g24_0 + coopmat_get(c111, 2) * g24_1), float(coopmat_get(c110, 3) * g24_0 + coopmat_get(c111, 3) * g24_1)), dA1 * e2, s21)
+                    let ex3 = asfloat(self.tile_y[col + 864u + pu])
+                    let ey3 = asfloat(self.tile_y[col + 900u + pu])
+                    let e3 = vec4f(ex3, ey3, ex3, ey3)
+                    s30 = fma(vec4f(float(coopmat_get(c100, 4) * g0_0 + coopmat_get(c101, 4) * g0_1), float(coopmat_get(c100, 5) * g0_0 + coopmat_get(c101, 5) * g0_1), float(coopmat_get(c100, 6) * g8_0 + coopmat_get(c101, 6) * g8_1), float(coopmat_get(c100, 7) * g8_0 + coopmat_get(c101, 7) * g8_1)), dA0 * e3, s30)
+                    s31 = fma(vec4f(float(coopmat_get(c110, 4) * g16_0 + coopmat_get(c111, 4) * g16_1), float(coopmat_get(c110, 5) * g16_0 + coopmat_get(c111, 5) * g16_1), float(coopmat_get(c110, 6) * g24_0 + coopmat_get(c111, 6) * g24_1), float(coopmat_get(c110, 7) * g24_0 + coopmat_get(c111, 7) * g24_1)), dA1 * e3, s31)
+                    let b20 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b21 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c200 = coopmat_mul_add(a00, b20, z)
+                    let c201 = coopmat_mul_add(a01, b21, z)
+                    let c210 = coopmat_mul_add(a10, b20, z)
+                    let c211 = coopmat_mul_add(a11, b21, z)
+                    let ex4 = asfloat(self.tile_y[col + 1152u + pu])
+                    let ey4 = asfloat(self.tile_y[col + 1188u + pu])
+                    let e4 = vec4f(ex4, ey4, ex4, ey4)
+                    s40 = fma(vec4f(float(coopmat_get(c200, 0) * g0_0 + coopmat_get(c201, 0) * g0_1), float(coopmat_get(c200, 1) * g0_0 + coopmat_get(c201, 1) * g0_1), float(coopmat_get(c200, 2) * g8_0 + coopmat_get(c201, 2) * g8_1), float(coopmat_get(c200, 3) * g8_0 + coopmat_get(c201, 3) * g8_1)), dA0 * e4, s40)
+                    s41 = fma(vec4f(float(coopmat_get(c210, 0) * g16_0 + coopmat_get(c211, 0) * g16_1), float(coopmat_get(c210, 1) * g16_0 + coopmat_get(c211, 1) * g16_1), float(coopmat_get(c210, 2) * g24_0 + coopmat_get(c211, 2) * g24_1), float(coopmat_get(c210, 3) * g24_0 + coopmat_get(c211, 3) * g24_1)), dA1 * e4, s41)
+                    let ex5 = asfloat(self.tile_y[col + 1440u + pu])
+                    let ey5 = asfloat(self.tile_y[col + 1476u + pu])
+                    let e5 = vec4f(ex5, ey5, ex5, ey5)
+                    s50 = fma(vec4f(float(coopmat_get(c200, 4) * g0_0 + coopmat_get(c201, 4) * g0_1), float(coopmat_get(c200, 5) * g0_0 + coopmat_get(c201, 5) * g0_1), float(coopmat_get(c200, 6) * g8_0 + coopmat_get(c201, 6) * g8_1), float(coopmat_get(c200, 7) * g8_0 + coopmat_get(c201, 7) * g8_1)), dA0 * e5, s50)
+                    s51 = fma(vec4f(float(coopmat_get(c210, 4) * g16_0 + coopmat_get(c211, 4) * g16_1), float(coopmat_get(c210, 5) * g16_0 + coopmat_get(c211, 5) * g16_1), float(coopmat_get(c210, 6) * g24_0 + coopmat_get(c211, 6) * g24_1), float(coopmat_get(c210, 7) * g24_0 + coopmat_get(c211, 7) * g24_1)), dA1 * e5, s51)
+                    let b30 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b31 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c300 = coopmat_mul_add(a00, b30, z)
+                    let c301 = coopmat_mul_add(a01, b31, z)
+                    let c310 = coopmat_mul_add(a10, b30, z)
+                    let c311 = coopmat_mul_add(a11, b31, z)
+                    let ex6 = asfloat(self.tile_y[col + 1728u + pu])
+                    let ey6 = asfloat(self.tile_y[col + 1764u + pu])
+                    let e6 = vec4f(ex6, ey6, ex6, ey6)
+                    s60 = fma(vec4f(float(coopmat_get(c300, 0) * g0_0 + coopmat_get(c301, 0) * g0_1), float(coopmat_get(c300, 1) * g0_0 + coopmat_get(c301, 1) * g0_1), float(coopmat_get(c300, 2) * g8_0 + coopmat_get(c301, 2) * g8_1), float(coopmat_get(c300, 3) * g8_0 + coopmat_get(c301, 3) * g8_1)), dA0 * e6, s60)
+                    s61 = fma(vec4f(float(coopmat_get(c310, 0) * g16_0 + coopmat_get(c311, 0) * g16_1), float(coopmat_get(c310, 1) * g16_0 + coopmat_get(c311, 1) * g16_1), float(coopmat_get(c310, 2) * g24_0 + coopmat_get(c311, 2) * g24_1), float(coopmat_get(c310, 3) * g24_0 + coopmat_get(c311, 3) * g24_1)), dA1 * e6, s61)
+                    let ex7 = asfloat(self.tile_y[col + 2016u + pu])
+                    let ey7 = asfloat(self.tile_y[col + 2052u + pu])
+                    let e7 = vec4f(ex7, ey7, ex7, ey7)
+                    s70 = fma(vec4f(float(coopmat_get(c300, 4) * g0_0 + coopmat_get(c301, 4) * g0_1), float(coopmat_get(c300, 5) * g0_0 + coopmat_get(c301, 5) * g0_1), float(coopmat_get(c300, 6) * g8_0 + coopmat_get(c301, 6) * g8_1), float(coopmat_get(c300, 7) * g8_0 + coopmat_get(c301, 7) * g8_1)), dA0 * e7, s70)
+                    s71 = fma(vec4f(float(coopmat_get(c310, 4) * g16_0 + coopmat_get(c311, 4) * g16_1), float(coopmat_get(c310, 5) * g16_0 + coopmat_get(c311, 5) * g16_1), float(coopmat_get(c310, 6) * g24_0 + coopmat_get(c311, 6) * g24_1), float(coopmat_get(c310, 7) * g24_0 + coopmat_get(c311, 7) * g24_1)), dA1 * e7, s71)
+                }
+                async_wait_all()
+                barrier()
+                if kb + 1u < limit { self.load_inputs(origin.y, u64(kb) * u64(2) + u64(2), 0u) }
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a00 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 32u], 76, shader.row_major)
+                    let a01 = coopmat_load(self.A, self.tile_x[(i + 0u) * 76u + pu * 8u + 36u], 76, shader.row_major)
+                    let a10 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 32u], 76, shader.row_major)
+                    let a11 = coopmat_load(self.A, self.tile_x[(i + 16u) * 76u + pu * 8u + 36u], 76, shader.row_major)
+                    let sh = (pu & 1u) * 16u
+                    let q0 = i32(self.tile_x[row0_sc + 3u + (pu >> 1)])
+                    let g0_0 = extract_bits(q0, sh + 0u, 8u)
+                    let g0_1 = extract_bits(q0, sh + 8u, 8u)
+                    let q8 = i32(self.tile_x[row8_sc + 3u + (pu >> 1)])
+                    let g8_0 = extract_bits(q8, sh + 0u, 8u)
+                    let g8_1 = extract_bits(q8, sh + 8u, 8u)
+                    let q16 = i32(self.tile_x[row16_sc + 3u + (pu >> 1)])
+                    let g16_0 = extract_bits(q16, sh + 0u, 8u)
+                    let g16_1 = extract_bits(q16, sh + 8u, 8u)
+                    let q24 = i32(self.tile_x[row24_sc + 3u + (pu >> 1)])
+                    let g24_0 = extract_bits(q24, sh + 0u, 8u)
+                    let g24_1 = extract_bits(q24, sh + 8u, 8u)
+                    let b00 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b01 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c000 = coopmat_mul_add(a00, b00, z)
+                    let c001 = coopmat_mul_add(a01, b01, z)
+                    let c010 = coopmat_mul_add(a10, b00, z)
+                    let c011 = coopmat_mul_add(a11, b01, z)
+                    let ex0 = asfloat(self.tile_y[col + 4608u + pu])
+                    let ey0 = asfloat(self.tile_y[col + 4644u + pu])
+                    let e0 = vec4f(ex0, ey0, ex0, ey0)
+                    s00 = fma(vec4f(float(coopmat_get(c000, 0) * g0_0 + coopmat_get(c001, 0) * g0_1), float(coopmat_get(c000, 1) * g0_0 + coopmat_get(c001, 1) * g0_1), float(coopmat_get(c000, 2) * g8_0 + coopmat_get(c001, 2) * g8_1), float(coopmat_get(c000, 3) * g8_0 + coopmat_get(c001, 3) * g8_1)), dA0 * e0, s00)
+                    s01 = fma(vec4f(float(coopmat_get(c010, 0) * g16_0 + coopmat_get(c011, 0) * g16_1), float(coopmat_get(c010, 1) * g16_0 + coopmat_get(c011, 1) * g16_1), float(coopmat_get(c010, 2) * g24_0 + coopmat_get(c011, 2) * g24_1), float(coopmat_get(c010, 3) * g24_0 + coopmat_get(c011, 3) * g24_1)), dA1 * e0, s01)
+                    let ex1 = asfloat(self.tile_y[col + 4896u + pu])
+                    let ey1 = asfloat(self.tile_y[col + 4932u + pu])
+                    let e1 = vec4f(ex1, ey1, ex1, ey1)
+                    s10 = fma(vec4f(float(coopmat_get(c000, 4) * g0_0 + coopmat_get(c001, 4) * g0_1), float(coopmat_get(c000, 5) * g0_0 + coopmat_get(c001, 5) * g0_1), float(coopmat_get(c000, 6) * g8_0 + coopmat_get(c001, 6) * g8_1), float(coopmat_get(c000, 7) * g8_0 + coopmat_get(c001, 7) * g8_1)), dA0 * e1, s10)
+                    s11 = fma(vec4f(float(coopmat_get(c010, 4) * g16_0 + coopmat_get(c011, 4) * g16_1), float(coopmat_get(c010, 5) * g16_0 + coopmat_get(c011, 5) * g16_1), float(coopmat_get(c010, 6) * g24_0 + coopmat_get(c011, 6) * g24_1), float(coopmat_get(c010, 7) * g24_0 + coopmat_get(c011, 7) * g24_1)), dA1 * e1, s11)
+                    let b10 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b11 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c100 = coopmat_mul_add(a00, b10, z)
+                    let c101 = coopmat_mul_add(a01, b11, z)
+                    let c110 = coopmat_mul_add(a10, b10, z)
+                    let c111 = coopmat_mul_add(a11, b11, z)
+                    let ex2 = asfloat(self.tile_y[col + 5184u + pu])
+                    let ey2 = asfloat(self.tile_y[col + 5220u + pu])
+                    let e2 = vec4f(ex2, ey2, ex2, ey2)
+                    s20 = fma(vec4f(float(coopmat_get(c100, 0) * g0_0 + coopmat_get(c101, 0) * g0_1), float(coopmat_get(c100, 1) * g0_0 + coopmat_get(c101, 1) * g0_1), float(coopmat_get(c100, 2) * g8_0 + coopmat_get(c101, 2) * g8_1), float(coopmat_get(c100, 3) * g8_0 + coopmat_get(c101, 3) * g8_1)), dA0 * e2, s20)
+                    s21 = fma(vec4f(float(coopmat_get(c110, 0) * g16_0 + coopmat_get(c111, 0) * g16_1), float(coopmat_get(c110, 1) * g16_0 + coopmat_get(c111, 1) * g16_1), float(coopmat_get(c110, 2) * g24_0 + coopmat_get(c111, 2) * g24_1), float(coopmat_get(c110, 3) * g24_0 + coopmat_get(c111, 3) * g24_1)), dA1 * e2, s21)
+                    let ex3 = asfloat(self.tile_y[col + 5472u + pu])
+                    let ey3 = asfloat(self.tile_y[col + 5508u + pu])
+                    let e3 = vec4f(ex3, ey3, ex3, ey3)
+                    s30 = fma(vec4f(float(coopmat_get(c100, 4) * g0_0 + coopmat_get(c101, 4) * g0_1), float(coopmat_get(c100, 5) * g0_0 + coopmat_get(c101, 5) * g0_1), float(coopmat_get(c100, 6) * g8_0 + coopmat_get(c101, 6) * g8_1), float(coopmat_get(c100, 7) * g8_0 + coopmat_get(c101, 7) * g8_1)), dA0 * e3, s30)
+                    s31 = fma(vec4f(float(coopmat_get(c110, 4) * g16_0 + coopmat_get(c111, 4) * g16_1), float(coopmat_get(c110, 5) * g16_0 + coopmat_get(c111, 5) * g16_1), float(coopmat_get(c110, 6) * g24_0 + coopmat_get(c111, 6) * g24_1), float(coopmat_get(c110, 7) * g24_0 + coopmat_get(c111, 7) * g24_1)), dA1 * e3, s31)
+                    let b20 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b21 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c200 = coopmat_mul_add(a00, b20, z)
+                    let c201 = coopmat_mul_add(a01, b21, z)
+                    let c210 = coopmat_mul_add(a10, b20, z)
+                    let c211 = coopmat_mul_add(a11, b21, z)
+                    let ex4 = asfloat(self.tile_y[col + 5760u + pu])
+                    let ey4 = asfloat(self.tile_y[col + 5796u + pu])
+                    let e4 = vec4f(ex4, ey4, ex4, ey4)
+                    s40 = fma(vec4f(float(coopmat_get(c200, 0) * g0_0 + coopmat_get(c201, 0) * g0_1), float(coopmat_get(c200, 1) * g0_0 + coopmat_get(c201, 1) * g0_1), float(coopmat_get(c200, 2) * g8_0 + coopmat_get(c201, 2) * g8_1), float(coopmat_get(c200, 3) * g8_0 + coopmat_get(c201, 3) * g8_1)), dA0 * e4, s40)
+                    s41 = fma(vec4f(float(coopmat_get(c210, 0) * g16_0 + coopmat_get(c211, 0) * g16_1), float(coopmat_get(c210, 1) * g16_0 + coopmat_get(c211, 1) * g16_1), float(coopmat_get(c210, 2) * g24_0 + coopmat_get(c211, 2) * g24_1), float(coopmat_get(c210, 3) * g24_0 + coopmat_get(c211, 3) * g24_1)), dA1 * e4, s41)
+                    let ex5 = asfloat(self.tile_y[col + 6048u + pu])
+                    let ey5 = asfloat(self.tile_y[col + 6084u + pu])
+                    let e5 = vec4f(ex5, ey5, ex5, ey5)
+                    s50 = fma(vec4f(float(coopmat_get(c200, 4) * g0_0 + coopmat_get(c201, 4) * g0_1), float(coopmat_get(c200, 5) * g0_0 + coopmat_get(c201, 5) * g0_1), float(coopmat_get(c200, 6) * g8_0 + coopmat_get(c201, 6) * g8_1), float(coopmat_get(c200, 7) * g8_0 + coopmat_get(c201, 7) * g8_1)), dA0 * e5, s50)
+                    s51 = fma(vec4f(float(coopmat_get(c210, 4) * g16_0 + coopmat_get(c211, 4) * g16_1), float(coopmat_get(c210, 5) * g16_0 + coopmat_get(c211, 5) * g16_1), float(coopmat_get(c210, 6) * g24_0 + coopmat_get(c211, 6) * g24_1), float(coopmat_get(c210, 7) * g24_0 + coopmat_get(c211, 7) * g24_1)), dA1 * e5, s51)
+                    let b30 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b31 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c300 = coopmat_mul_add(a00, b30, z)
+                    let c301 = coopmat_mul_add(a01, b31, z)
+                    let c310 = coopmat_mul_add(a10, b30, z)
+                    let c311 = coopmat_mul_add(a11, b31, z)
+                    let ex6 = asfloat(self.tile_y[col + 6336u + pu])
+                    let ey6 = asfloat(self.tile_y[col + 6372u + pu])
+                    let e6 = vec4f(ex6, ey6, ex6, ey6)
+                    s60 = fma(vec4f(float(coopmat_get(c300, 0) * g0_0 + coopmat_get(c301, 0) * g0_1), float(coopmat_get(c300, 1) * g0_0 + coopmat_get(c301, 1) * g0_1), float(coopmat_get(c300, 2) * g8_0 + coopmat_get(c301, 2) * g8_1), float(coopmat_get(c300, 3) * g8_0 + coopmat_get(c301, 3) * g8_1)), dA0 * e6, s60)
+                    s61 = fma(vec4f(float(coopmat_get(c310, 0) * g16_0 + coopmat_get(c311, 0) * g16_1), float(coopmat_get(c310, 1) * g16_0 + coopmat_get(c311, 1) * g16_1), float(coopmat_get(c310, 2) * g24_0 + coopmat_get(c311, 2) * g24_1), float(coopmat_get(c310, 3) * g24_0 + coopmat_get(c311, 3) * g24_1)), dA1 * e6, s61)
+                    let ex7 = asfloat(self.tile_y[col + 6624u + pu])
+                    let ey7 = asfloat(self.tile_y[col + 6660u + pu])
+                    let e7 = vec4f(ex7, ey7, ex7, ey7)
+                    s70 = fma(vec4f(float(coopmat_get(c300, 4) * g0_0 + coopmat_get(c301, 4) * g0_1), float(coopmat_get(c300, 5) * g0_0 + coopmat_get(c301, 5) * g0_1), float(coopmat_get(c300, 6) * g8_0 + coopmat_get(c301, 6) * g8_1), float(coopmat_get(c300, 7) * g8_0 + coopmat_get(c301, 7) * g8_1)), dA0 * e7, s70)
+                    s71 = fma(vec4f(float(coopmat_get(c310, 4) * g16_0 + coopmat_get(c311, 4) * g16_1), float(coopmat_get(c310, 5) * g16_0 + coopmat_get(c311, 5) * g16_1), float(coopmat_get(c310, 6) * g24_0 + coopmat_get(c311, 6) * g24_1), float(coopmat_get(c310, 7) * g24_0 + coopmat_get(c311, 7) * g24_1)), dA1 * e7, s71)
+                }
+                barrier()
+                kb += 1u
+            }
+            if u64(limit) != iters {
+                self.store_partial(i + 0u, j + 0u, s00)
+                self.store_partial(i + 16u, j + 0u, s01)
+                self.store_partial(i + 0u, j + 8u, s10)
+                self.store_partial(i + 16u, j + 8u, s11)
+                self.store_partial(i + 0u, j + 16u, s20)
+                self.store_partial(i + 16u, j + 16u, s21)
+                self.store_partial(i + 0u, j + 24u, s30)
+                self.store_partial(i + 16u, j + 24u, s31)
+                self.store_partial(i + 0u, j + 32u, s40)
+                self.store_partial(i + 16u, j + 32u, s41)
+                self.store_partial(i + 0u, j + 40u, s50)
+                self.store_partial(i + 16u, j + 40u, s51)
+                self.store_partial(i + 0u, j + 48u, s60)
+                self.store_partial(i + 16u, j + 48u, s61)
+                self.store_partial(i + 0u, j + 56u, s70)
+                self.store_partial(i + 16u, j + 56u, s71)
+            } else {
+                self.store_output(origin.x, origin.y, i + 0u, j + 0u, s00)
+                self.store_output(origin.x, origin.y, i + 16u, j + 0u, s01)
+                self.store_output(origin.x, origin.y, i + 0u, j + 8u, s10)
+                self.store_output(origin.x, origin.y, i + 16u, j + 8u, s11)
+                self.store_output(origin.x, origin.y, i + 0u, j + 16u, s20)
+                self.store_output(origin.x, origin.y, i + 16u, j + 16u, s21)
+                self.store_output(origin.x, origin.y, i + 0u, j + 24u, s30)
+                self.store_output(origin.x, origin.y, i + 16u, j + 24u, s31)
+                self.store_output(origin.x, origin.y, i + 0u, j + 32u, s40)
+                self.store_output(origin.x, origin.y, i + 16u, j + 32u, s41)
+                self.store_output(origin.x, origin.y, i + 0u, j + 40u, s50)
+                self.store_output(origin.x, origin.y, i + 16u, j + 40u, s51)
+                self.store_output(origin.x, origin.y, i + 0u, j + 48u, s60)
+                self.store_output(origin.x, origin.y, i + 16u, j + 48u, s61)
+                self.store_output(origin.x, origin.y, i + 0u, j + 56u, s70)
+                self.store_output(origin.x, origin.y, i + 16u, j + 56u, s71)
+            }
+            pos = tile * iters + u64(limit)
+        }
+    }
+}
+
+let Mmq16Q3k = Mmq{
+    C: shader.coopmat(i32, 16, 16, shader.matrix_accumulator)
+    A: shader.coopmat(shader.i8, 16, 16, shader.matrix_a)
+    B: shader.coopmat(shader.i8, 16, 16, shader.matrix_b)
+    // 128 rows x 84 words: 64 of bytes, the 16 scales, 4 pad.
+    tile_x: shader.workgroup(u32, 10752)
+    main: fn() {
+        let iters = u64(self.iters)
+        let cols = self.n_cols >> 7
+        let rows = ((self.n_rows - 1) >> 7) + 1
+        let work = u64(cols) * u64(rows) * iters
+        var pos = self.cut(group_id().x, work)
+        let stop = self.cut(group_id().x + 1, work)
+        let warp = local_id().y
+        // Rows i..i+31, columns j..j+63 of the tile.
+        let i = (warp >> 1) * 32u
+        let j = (warp & 1u) * 64u
+        let row0_sc = (i + coopmat_row_of(self.C, 0)) * 84u + 64u
+        let row8_sc = row0_sc + 672u
+        let row16_sc = row0_sc + 1344u
+        let row24_sc = row0_sc + 2016u
+        let col = (j + coopmat_col_of(self.C, 0)) * 36u
+        while pos < stop {
+            let tile = self.quotient(pos, iters)
+            let origin = self.origin(tile, cols)
+            var kb = u32(pos - tile * iters)
+            let limit = u32(min(iters, u64(kb) + (stop - pos)))
+            var s00 = vec4f(0.0)
+            var s01 = vec4f(0.0)
+            var s10 = vec4f(0.0)
+            var s11 = vec4f(0.0)
+            var s20 = vec4f(0.0)
+            var s21 = vec4f(0.0)
+            var s30 = vec4f(0.0)
+            var s31 = vec4f(0.0)
+            var s40 = vec4f(0.0)
+            var s41 = vec4f(0.0)
+            var s50 = vec4f(0.0)
+            var s51 = vec4f(0.0)
+            var s60 = vec4f(0.0)
+            var s61 = vec4f(0.0)
+            var s70 = vec4f(0.0)
+            var s71 = vec4f(0.0)
+            if kb < limit { self.load_inputs(origin.y, u64(kb) * u64(2), 0u) }
+            while kb < limit {
+                self.load_qs(origin.x, kb)
+                self.load_scales(origin.x, kb)
+                async_wait_all()
+                self.load_inputs(origin.y, u64(kb) * u64(2) + u64(1), 4608u)
+                barrier()
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a00 = coopmat_load(self.A, self.tile_x[(i + 0u) * 84u + pu * 8u + 0u], 84, shader.row_major)
+                    let a01 = coopmat_load(self.A, self.tile_x[(i + 0u) * 84u + pu * 8u + 4u], 84, shader.row_major)
+                    let a10 = coopmat_load(self.A, self.tile_x[(i + 16u) * 84u + pu * 8u + 0u], 84, shader.row_major)
+                    let a11 = coopmat_load(self.A, self.tile_x[(i + 16u) * 84u + pu * 8u + 4u], 84, shader.row_major)
+                    let w0_0 = asfloat(self.tile_x[row0_sc + 0u + pu * 2u])
+                    let w0_1 = asfloat(self.tile_x[row0_sc + 1u + pu * 2u])
+                    let w8_0 = asfloat(self.tile_x[row8_sc + 0u + pu * 2u])
+                    let w8_1 = asfloat(self.tile_x[row8_sc + 1u + pu * 2u])
+                    let w16_0 = asfloat(self.tile_x[row16_sc + 0u + pu * 2u])
+                    let w16_1 = asfloat(self.tile_x[row16_sc + 1u + pu * 2u])
+                    let w24_0 = asfloat(self.tile_x[row24_sc + 0u + pu * 2u])
+                    let w24_1 = asfloat(self.tile_x[row24_sc + 1u + pu * 2u])
+                    let d00 = vec4f(w0_0, w0_0, w8_0, w8_0)
+                    let d01 = vec4f(w0_1, w0_1, w8_1, w8_1)
+                    let d10 = vec4f(w16_0, w16_0, w24_0, w24_0)
+                    let d11 = vec4f(w16_1, w16_1, w24_1, w24_1)
+                    let b00 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b01 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c000 = coopmat_mul_add(a00, b00, z)
+                    let c001 = coopmat_mul_add(a01, b01, z)
+                    let c010 = coopmat_mul_add(a10, b00, z)
+                    let c011 = coopmat_mul_add(a11, b01, z)
+                    let ex0 = asfloat(self.tile_y[col + 0u + pu])
+                    let ey0 = asfloat(self.tile_y[col + 36u + pu])
+                    let e0 = vec4f(ex0, ey0, ex0, ey0)
+                    s00 = fma(e0, fma(vec4f(float(coopmat_get(c000, 0)), float(coopmat_get(c000, 1)), float(coopmat_get(c000, 2)), float(coopmat_get(c000, 3))), d00, vec4f(float(coopmat_get(c001, 0)), float(coopmat_get(c001, 1)), float(coopmat_get(c001, 2)), float(coopmat_get(c001, 3))) * d01), s00)
+                    s01 = fma(e0, fma(vec4f(float(coopmat_get(c010, 0)), float(coopmat_get(c010, 1)), float(coopmat_get(c010, 2)), float(coopmat_get(c010, 3))), d10, vec4f(float(coopmat_get(c011, 0)), float(coopmat_get(c011, 1)), float(coopmat_get(c011, 2)), float(coopmat_get(c011, 3))) * d11), s01)
+                    let ex1 = asfloat(self.tile_y[col + 288u + pu])
+                    let ey1 = asfloat(self.tile_y[col + 324u + pu])
+                    let e1 = vec4f(ex1, ey1, ex1, ey1)
+                    s10 = fma(e1, fma(vec4f(float(coopmat_get(c000, 4)), float(coopmat_get(c000, 5)), float(coopmat_get(c000, 6)), float(coopmat_get(c000, 7))), d00, vec4f(float(coopmat_get(c001, 4)), float(coopmat_get(c001, 5)), float(coopmat_get(c001, 6)), float(coopmat_get(c001, 7))) * d01), s10)
+                    s11 = fma(e1, fma(vec4f(float(coopmat_get(c010, 4)), float(coopmat_get(c010, 5)), float(coopmat_get(c010, 6)), float(coopmat_get(c010, 7))), d10, vec4f(float(coopmat_get(c011, 4)), float(coopmat_get(c011, 5)), float(coopmat_get(c011, 6)), float(coopmat_get(c011, 7))) * d11), s11)
+                    let b10 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b11 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c100 = coopmat_mul_add(a00, b10, z)
+                    let c101 = coopmat_mul_add(a01, b11, z)
+                    let c110 = coopmat_mul_add(a10, b10, z)
+                    let c111 = coopmat_mul_add(a11, b11, z)
+                    let ex2 = asfloat(self.tile_y[col + 576u + pu])
+                    let ey2 = asfloat(self.tile_y[col + 612u + pu])
+                    let e2 = vec4f(ex2, ey2, ex2, ey2)
+                    s20 = fma(e2, fma(vec4f(float(coopmat_get(c100, 0)), float(coopmat_get(c100, 1)), float(coopmat_get(c100, 2)), float(coopmat_get(c100, 3))), d00, vec4f(float(coopmat_get(c101, 0)), float(coopmat_get(c101, 1)), float(coopmat_get(c101, 2)), float(coopmat_get(c101, 3))) * d01), s20)
+                    s21 = fma(e2, fma(vec4f(float(coopmat_get(c110, 0)), float(coopmat_get(c110, 1)), float(coopmat_get(c110, 2)), float(coopmat_get(c110, 3))), d10, vec4f(float(coopmat_get(c111, 0)), float(coopmat_get(c111, 1)), float(coopmat_get(c111, 2)), float(coopmat_get(c111, 3))) * d11), s21)
+                    let ex3 = asfloat(self.tile_y[col + 864u + pu])
+                    let ey3 = asfloat(self.tile_y[col + 900u + pu])
+                    let e3 = vec4f(ex3, ey3, ex3, ey3)
+                    s30 = fma(e3, fma(vec4f(float(coopmat_get(c100, 4)), float(coopmat_get(c100, 5)), float(coopmat_get(c100, 6)), float(coopmat_get(c100, 7))), d00, vec4f(float(coopmat_get(c101, 4)), float(coopmat_get(c101, 5)), float(coopmat_get(c101, 6)), float(coopmat_get(c101, 7))) * d01), s30)
+                    s31 = fma(e3, fma(vec4f(float(coopmat_get(c110, 4)), float(coopmat_get(c110, 5)), float(coopmat_get(c110, 6)), float(coopmat_get(c110, 7))), d10, vec4f(float(coopmat_get(c111, 4)), float(coopmat_get(c111, 5)), float(coopmat_get(c111, 6)), float(coopmat_get(c111, 7))) * d11), s31)
+                    let b20 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b21 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c200 = coopmat_mul_add(a00, b20, z)
+                    let c201 = coopmat_mul_add(a01, b21, z)
+                    let c210 = coopmat_mul_add(a10, b20, z)
+                    let c211 = coopmat_mul_add(a11, b21, z)
+                    let ex4 = asfloat(self.tile_y[col + 1152u + pu])
+                    let ey4 = asfloat(self.tile_y[col + 1188u + pu])
+                    let e4 = vec4f(ex4, ey4, ex4, ey4)
+                    s40 = fma(e4, fma(vec4f(float(coopmat_get(c200, 0)), float(coopmat_get(c200, 1)), float(coopmat_get(c200, 2)), float(coopmat_get(c200, 3))), d00, vec4f(float(coopmat_get(c201, 0)), float(coopmat_get(c201, 1)), float(coopmat_get(c201, 2)), float(coopmat_get(c201, 3))) * d01), s40)
+                    s41 = fma(e4, fma(vec4f(float(coopmat_get(c210, 0)), float(coopmat_get(c210, 1)), float(coopmat_get(c210, 2)), float(coopmat_get(c210, 3))), d10, vec4f(float(coopmat_get(c211, 0)), float(coopmat_get(c211, 1)), float(coopmat_get(c211, 2)), float(coopmat_get(c211, 3))) * d11), s41)
+                    let ex5 = asfloat(self.tile_y[col + 1440u + pu])
+                    let ey5 = asfloat(self.tile_y[col + 1476u + pu])
+                    let e5 = vec4f(ex5, ey5, ex5, ey5)
+                    s50 = fma(e5, fma(vec4f(float(coopmat_get(c200, 4)), float(coopmat_get(c200, 5)), float(coopmat_get(c200, 6)), float(coopmat_get(c200, 7))), d00, vec4f(float(coopmat_get(c201, 4)), float(coopmat_get(c201, 5)), float(coopmat_get(c201, 6)), float(coopmat_get(c201, 7))) * d01), s50)
+                    s51 = fma(e5, fma(vec4f(float(coopmat_get(c210, 4)), float(coopmat_get(c210, 5)), float(coopmat_get(c210, 6)), float(coopmat_get(c210, 7))), d10, vec4f(float(coopmat_get(c211, 4)), float(coopmat_get(c211, 5)), float(coopmat_get(c211, 6)), float(coopmat_get(c211, 7))) * d11), s51)
+                    let b30 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4u], 36, shader.column_major)
+                    let b31 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 8u], 36, shader.column_major)
+                    let c300 = coopmat_mul_add(a00, b30, z)
+                    let c301 = coopmat_mul_add(a01, b31, z)
+                    let c310 = coopmat_mul_add(a10, b30, z)
+                    let c311 = coopmat_mul_add(a11, b31, z)
+                    let ex6 = asfloat(self.tile_y[col + 1728u + pu])
+                    let ey6 = asfloat(self.tile_y[col + 1764u + pu])
+                    let e6 = vec4f(ex6, ey6, ex6, ey6)
+                    s60 = fma(e6, fma(vec4f(float(coopmat_get(c300, 0)), float(coopmat_get(c300, 1)), float(coopmat_get(c300, 2)), float(coopmat_get(c300, 3))), d00, vec4f(float(coopmat_get(c301, 0)), float(coopmat_get(c301, 1)), float(coopmat_get(c301, 2)), float(coopmat_get(c301, 3))) * d01), s60)
+                    s61 = fma(e6, fma(vec4f(float(coopmat_get(c310, 0)), float(coopmat_get(c310, 1)), float(coopmat_get(c310, 2)), float(coopmat_get(c310, 3))), d10, vec4f(float(coopmat_get(c311, 0)), float(coopmat_get(c311, 1)), float(coopmat_get(c311, 2)), float(coopmat_get(c311, 3))) * d11), s61)
+                    let ex7 = asfloat(self.tile_y[col + 2016u + pu])
+                    let ey7 = asfloat(self.tile_y[col + 2052u + pu])
+                    let e7 = vec4f(ex7, ey7, ex7, ey7)
+                    s70 = fma(e7, fma(vec4f(float(coopmat_get(c300, 4)), float(coopmat_get(c300, 5)), float(coopmat_get(c300, 6)), float(coopmat_get(c300, 7))), d00, vec4f(float(coopmat_get(c301, 4)), float(coopmat_get(c301, 5)), float(coopmat_get(c301, 6)), float(coopmat_get(c301, 7))) * d01), s70)
+                    s71 = fma(e7, fma(vec4f(float(coopmat_get(c310, 4)), float(coopmat_get(c310, 5)), float(coopmat_get(c310, 6)), float(coopmat_get(c310, 7))), d10, vec4f(float(coopmat_get(c311, 4)), float(coopmat_get(c311, 5)), float(coopmat_get(c311, 6)), float(coopmat_get(c311, 7))) * d11), s71)
+                }
+                async_wait_all()
+                barrier()
+                if kb + 1u < limit { self.load_inputs(origin.y, u64(kb) * u64(2) + u64(2), 0u) }
+                for p in 0..4 {
+                    let pu = u32(p)
+                    let z = coopmat_fill(self.C, 0)
+                    let a00 = coopmat_load(self.A, self.tile_x[(i + 0u) * 84u + pu * 8u + 32u], 84, shader.row_major)
+                    let a01 = coopmat_load(self.A, self.tile_x[(i + 0u) * 84u + pu * 8u + 36u], 84, shader.row_major)
+                    let a10 = coopmat_load(self.A, self.tile_x[(i + 16u) * 84u + pu * 8u + 32u], 84, shader.row_major)
+                    let a11 = coopmat_load(self.A, self.tile_x[(i + 16u) * 84u + pu * 8u + 36u], 84, shader.row_major)
+                    let w0_0 = asfloat(self.tile_x[row0_sc + 8u + pu * 2u])
+                    let w0_1 = asfloat(self.tile_x[row0_sc + 9u + pu * 2u])
+                    let w8_0 = asfloat(self.tile_x[row8_sc + 8u + pu * 2u])
+                    let w8_1 = asfloat(self.tile_x[row8_sc + 9u + pu * 2u])
+                    let w16_0 = asfloat(self.tile_x[row16_sc + 8u + pu * 2u])
+                    let w16_1 = asfloat(self.tile_x[row16_sc + 9u + pu * 2u])
+                    let w24_0 = asfloat(self.tile_x[row24_sc + 8u + pu * 2u])
+                    let w24_1 = asfloat(self.tile_x[row24_sc + 9u + pu * 2u])
+                    let d00 = vec4f(w0_0, w0_0, w8_0, w8_0)
+                    let d01 = vec4f(w0_1, w0_1, w8_1, w8_1)
+                    let d10 = vec4f(w16_0, w16_0, w24_0, w24_0)
+                    let d11 = vec4f(w16_1, w16_1, w24_1, w24_1)
+                    let b00 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b01 = coopmat_load(self.B, self.tile_y[(j + 0u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c000 = coopmat_mul_add(a00, b00, z)
+                    let c001 = coopmat_mul_add(a01, b01, z)
+                    let c010 = coopmat_mul_add(a10, b00, z)
+                    let c011 = coopmat_mul_add(a11, b01, z)
+                    let ex0 = asfloat(self.tile_y[col + 4608u + pu])
+                    let ey0 = asfloat(self.tile_y[col + 4644u + pu])
+                    let e0 = vec4f(ex0, ey0, ex0, ey0)
+                    s00 = fma(e0, fma(vec4f(float(coopmat_get(c000, 0)), float(coopmat_get(c000, 1)), float(coopmat_get(c000, 2)), float(coopmat_get(c000, 3))), d00, vec4f(float(coopmat_get(c001, 0)), float(coopmat_get(c001, 1)), float(coopmat_get(c001, 2)), float(coopmat_get(c001, 3))) * d01), s00)
+                    s01 = fma(e0, fma(vec4f(float(coopmat_get(c010, 0)), float(coopmat_get(c010, 1)), float(coopmat_get(c010, 2)), float(coopmat_get(c010, 3))), d10, vec4f(float(coopmat_get(c011, 0)), float(coopmat_get(c011, 1)), float(coopmat_get(c011, 2)), float(coopmat_get(c011, 3))) * d11), s01)
+                    let ex1 = asfloat(self.tile_y[col + 4896u + pu])
+                    let ey1 = asfloat(self.tile_y[col + 4932u + pu])
+                    let e1 = vec4f(ex1, ey1, ex1, ey1)
+                    s10 = fma(e1, fma(vec4f(float(coopmat_get(c000, 4)), float(coopmat_get(c000, 5)), float(coopmat_get(c000, 6)), float(coopmat_get(c000, 7))), d00, vec4f(float(coopmat_get(c001, 4)), float(coopmat_get(c001, 5)), float(coopmat_get(c001, 6)), float(coopmat_get(c001, 7))) * d01), s10)
+                    s11 = fma(e1, fma(vec4f(float(coopmat_get(c010, 4)), float(coopmat_get(c010, 5)), float(coopmat_get(c010, 6)), float(coopmat_get(c010, 7))), d10, vec4f(float(coopmat_get(c011, 4)), float(coopmat_get(c011, 5)), float(coopmat_get(c011, 6)), float(coopmat_get(c011, 7))) * d11), s11)
+                    let b10 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b11 = coopmat_load(self.B, self.tile_y[(j + 16u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c100 = coopmat_mul_add(a00, b10, z)
+                    let c101 = coopmat_mul_add(a01, b11, z)
+                    let c110 = coopmat_mul_add(a10, b10, z)
+                    let c111 = coopmat_mul_add(a11, b11, z)
+                    let ex2 = asfloat(self.tile_y[col + 5184u + pu])
+                    let ey2 = asfloat(self.tile_y[col + 5220u + pu])
+                    let e2 = vec4f(ex2, ey2, ex2, ey2)
+                    s20 = fma(e2, fma(vec4f(float(coopmat_get(c100, 0)), float(coopmat_get(c100, 1)), float(coopmat_get(c100, 2)), float(coopmat_get(c100, 3))), d00, vec4f(float(coopmat_get(c101, 0)), float(coopmat_get(c101, 1)), float(coopmat_get(c101, 2)), float(coopmat_get(c101, 3))) * d01), s20)
+                    s21 = fma(e2, fma(vec4f(float(coopmat_get(c110, 0)), float(coopmat_get(c110, 1)), float(coopmat_get(c110, 2)), float(coopmat_get(c110, 3))), d10, vec4f(float(coopmat_get(c111, 0)), float(coopmat_get(c111, 1)), float(coopmat_get(c111, 2)), float(coopmat_get(c111, 3))) * d11), s21)
+                    let ex3 = asfloat(self.tile_y[col + 5472u + pu])
+                    let ey3 = asfloat(self.tile_y[col + 5508u + pu])
+                    let e3 = vec4f(ex3, ey3, ex3, ey3)
+                    s30 = fma(e3, fma(vec4f(float(coopmat_get(c100, 4)), float(coopmat_get(c100, 5)), float(coopmat_get(c100, 6)), float(coopmat_get(c100, 7))), d00, vec4f(float(coopmat_get(c101, 4)), float(coopmat_get(c101, 5)), float(coopmat_get(c101, 6)), float(coopmat_get(c101, 7))) * d01), s30)
+                    s31 = fma(e3, fma(vec4f(float(coopmat_get(c110, 4)), float(coopmat_get(c110, 5)), float(coopmat_get(c110, 6)), float(coopmat_get(c110, 7))), d10, vec4f(float(coopmat_get(c111, 4)), float(coopmat_get(c111, 5)), float(coopmat_get(c111, 6)), float(coopmat_get(c111, 7))) * d11), s31)
+                    let b20 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b21 = coopmat_load(self.B, self.tile_y[(j + 32u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c200 = coopmat_mul_add(a00, b20, z)
+                    let c201 = coopmat_mul_add(a01, b21, z)
+                    let c210 = coopmat_mul_add(a10, b20, z)
+                    let c211 = coopmat_mul_add(a11, b21, z)
+                    let ex4 = asfloat(self.tile_y[col + 5760u + pu])
+                    let ey4 = asfloat(self.tile_y[col + 5796u + pu])
+                    let e4 = vec4f(ex4, ey4, ex4, ey4)
+                    s40 = fma(e4, fma(vec4f(float(coopmat_get(c200, 0)), float(coopmat_get(c200, 1)), float(coopmat_get(c200, 2)), float(coopmat_get(c200, 3))), d00, vec4f(float(coopmat_get(c201, 0)), float(coopmat_get(c201, 1)), float(coopmat_get(c201, 2)), float(coopmat_get(c201, 3))) * d01), s40)
+                    s41 = fma(e4, fma(vec4f(float(coopmat_get(c210, 0)), float(coopmat_get(c210, 1)), float(coopmat_get(c210, 2)), float(coopmat_get(c210, 3))), d10, vec4f(float(coopmat_get(c211, 0)), float(coopmat_get(c211, 1)), float(coopmat_get(c211, 2)), float(coopmat_get(c211, 3))) * d11), s41)
+                    let ex5 = asfloat(self.tile_y[col + 6048u + pu])
+                    let ey5 = asfloat(self.tile_y[col + 6084u + pu])
+                    let e5 = vec4f(ex5, ey5, ex5, ey5)
+                    s50 = fma(e5, fma(vec4f(float(coopmat_get(c200, 4)), float(coopmat_get(c200, 5)), float(coopmat_get(c200, 6)), float(coopmat_get(c200, 7))), d00, vec4f(float(coopmat_get(c201, 4)), float(coopmat_get(c201, 5)), float(coopmat_get(c201, 6)), float(coopmat_get(c201, 7))) * d01), s50)
+                    s51 = fma(e5, fma(vec4f(float(coopmat_get(c210, 4)), float(coopmat_get(c210, 5)), float(coopmat_get(c210, 6)), float(coopmat_get(c210, 7))), d10, vec4f(float(coopmat_get(c211, 4)), float(coopmat_get(c211, 5)), float(coopmat_get(c211, 6)), float(coopmat_get(c211, 7))) * d11), s51)
+                    let b30 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4612u], 36, shader.column_major)
+                    let b31 = coopmat_load(self.B, self.tile_y[(j + 48u) * 36u + pu * 8u + 4616u], 36, shader.column_major)
+                    let c300 = coopmat_mul_add(a00, b30, z)
+                    let c301 = coopmat_mul_add(a01, b31, z)
+                    let c310 = coopmat_mul_add(a10, b30, z)
+                    let c311 = coopmat_mul_add(a11, b31, z)
+                    let ex6 = asfloat(self.tile_y[col + 6336u + pu])
+                    let ey6 = asfloat(self.tile_y[col + 6372u + pu])
+                    let e6 = vec4f(ex6, ey6, ex6, ey6)
+                    s60 = fma(e6, fma(vec4f(float(coopmat_get(c300, 0)), float(coopmat_get(c300, 1)), float(coopmat_get(c300, 2)), float(coopmat_get(c300, 3))), d00, vec4f(float(coopmat_get(c301, 0)), float(coopmat_get(c301, 1)), float(coopmat_get(c301, 2)), float(coopmat_get(c301, 3))) * d01), s60)
+                    s61 = fma(e6, fma(vec4f(float(coopmat_get(c310, 0)), float(coopmat_get(c310, 1)), float(coopmat_get(c310, 2)), float(coopmat_get(c310, 3))), d10, vec4f(float(coopmat_get(c311, 0)), float(coopmat_get(c311, 1)), float(coopmat_get(c311, 2)), float(coopmat_get(c311, 3))) * d11), s61)
+                    let ex7 = asfloat(self.tile_y[col + 6624u + pu])
+                    let ey7 = asfloat(self.tile_y[col + 6660u + pu])
+                    let e7 = vec4f(ex7, ey7, ex7, ey7)
+                    s70 = fma(e7, fma(vec4f(float(coopmat_get(c300, 4)), float(coopmat_get(c300, 5)), float(coopmat_get(c300, 6)), float(coopmat_get(c300, 7))), d00, vec4f(float(coopmat_get(c301, 4)), float(coopmat_get(c301, 5)), float(coopmat_get(c301, 6)), float(coopmat_get(c301, 7))) * d01), s70)
+                    s71 = fma(e7, fma(vec4f(float(coopmat_get(c310, 4)), float(coopmat_get(c310, 5)), float(coopmat_get(c310, 6)), float(coopmat_get(c310, 7))), d10, vec4f(float(coopmat_get(c311, 4)), float(coopmat_get(c311, 5)), float(coopmat_get(c311, 6)), float(coopmat_get(c311, 7))) * d11), s71)
+                }
+                barrier()
+                kb += 1u
+            }
+            if u64(limit) != iters {
+                self.store_partial(i + 0u, j + 0u, s00)
+                self.store_partial(i + 16u, j + 0u, s01)
+                self.store_partial(i + 0u, j + 8u, s10)
+                self.store_partial(i + 16u, j + 8u, s11)
+                self.store_partial(i + 0u, j + 16u, s20)
+                self.store_partial(i + 16u, j + 16u, s21)
+                self.store_partial(i + 0u, j + 24u, s30)
+                self.store_partial(i + 16u, j + 24u, s31)
+                self.store_partial(i + 0u, j + 32u, s40)
+                self.store_partial(i + 16u, j + 32u, s41)
+                self.store_partial(i + 0u, j + 40u, s50)
+                self.store_partial(i + 16u, j + 40u, s51)
+                self.store_partial(i + 0u, j + 48u, s60)
+                self.store_partial(i + 16u, j + 48u, s61)
+                self.store_partial(i + 0u, j + 56u, s70)
+                self.store_partial(i + 16u, j + 56u, s71)
+            } else {
+                self.store_output(origin.x, origin.y, i + 0u, j + 0u, s00)
+                self.store_output(origin.x, origin.y, i + 16u, j + 0u, s01)
+                self.store_output(origin.x, origin.y, i + 0u, j + 8u, s10)
+                self.store_output(origin.x, origin.y, i + 16u, j + 8u, s11)
+                self.store_output(origin.x, origin.y, i + 0u, j + 16u, s20)
+                self.store_output(origin.x, origin.y, i + 16u, j + 16u, s21)
+                self.store_output(origin.x, origin.y, i + 0u, j + 24u, s30)
+                self.store_output(origin.x, origin.y, i + 16u, j + 24u, s31)
+                self.store_output(origin.x, origin.y, i + 0u, j + 32u, s40)
+                self.store_output(origin.x, origin.y, i + 16u, j + 32u, s41)
+                self.store_output(origin.x, origin.y, i + 0u, j + 40u, s50)
+                self.store_output(origin.x, origin.y, i + 16u, j + 40u, s51)
+                self.store_output(origin.x, origin.y, i + 0u, j + 48u, s60)
+                self.store_output(origin.x, origin.y, i + 16u, j + 48u, s61)
+                self.store_output(origin.x, origin.y, i + 0u, j + 56u, s70)
+                self.store_output(origin.x, origin.y, i + 16u, j + 56u, s71)
+            }
+            pos = tile * iters + u64(limit)
+        }
+    }
+}
+
+// ---- weight decoders: each fills one K step (256 values) of the 128-row tile,
+// a warp per row and a 32-bit word per lane (q3_K: two rows of 16 lanes), as
+// llama.cpp's load_tiles; a scale pass gives a thread one half of a row.
+
+// q4_K: d, dmin (word 0), 12 scale bytes (words 1..3), qs (words 4..35). Low
+// nibbles of qs words 8c..8c+7 are sub-block 2c, the high nibbles 2c+1.
+let qs_q4k = fn(row0, kb) {
+    let lx = local_id().x
+    let k0 = 16u * (lx >> 3) + (lx & 7u)
+    let step = u64(8) * self.row_units
+    let r0 = local_id().y
+    let s0 = r0 * 76u + k0
+    let b0 = self.row_base(row0, r0, kb)
+    var b1 = b0 + step
+    if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+    var b2 = b1 + step
+    if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+    var b3 = b2 + step
+    if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+    var b4 = b3 + step
+    if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+    var b5 = b4 + step
+    if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+    var b6 = b5 + step
+    if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+    var b7 = b6 + step
+    if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+    var b8 = b7 + step
+    if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+    var b9 = b8 + step
+    if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+    var b10 = b9 + step
+    if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+    var b11 = b10 + step
+    if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+    var b12 = b11 + step
+    if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+    var b13 = b12 + step
+    if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+    var b14 = b13 + step
+    if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+    var b15 = b14 + step
+    if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+    let q0 = self.w32[b0 + u64(4u + lx)]
+    let q1 = self.w32[b1 + u64(4u + lx)]
+    let q2 = self.w32[b2 + u64(4u + lx)]
+    let q3 = self.w32[b3 + u64(4u + lx)]
+    let q4 = self.w32[b4 + u64(4u + lx)]
+    let q5 = self.w32[b5 + u64(4u + lx)]
+    let q6 = self.w32[b6 + u64(4u + lx)]
+    let q7 = self.w32[b7 + u64(4u + lx)]
+    let q8 = self.w32[b8 + u64(4u + lx)]
+    let q9 = self.w32[b9 + u64(4u + lx)]
+    let q10 = self.w32[b10 + u64(4u + lx)]
+    let q11 = self.w32[b11 + u64(4u + lx)]
+    let q12 = self.w32[b12 + u64(4u + lx)]
+    let q13 = self.w32[b13 + u64(4u + lx)]
+    let q14 = self.w32[b14 + u64(4u + lx)]
+    let q15 = self.w32[b15 + u64(4u + lx)]
+    self.tile_x[s0 + 0u] = q0 & 252645135u
+    self.tile_x[s0 + 0u + 8u] = (q0 >> 4) & 252645135u
+    self.tile_x[s0 + 608u] = q1 & 252645135u
+    self.tile_x[s0 + 608u + 8u] = (q1 >> 4) & 252645135u
+    self.tile_x[s0 + 1216u] = q2 & 252645135u
+    self.tile_x[s0 + 1216u + 8u] = (q2 >> 4) & 252645135u
+    self.tile_x[s0 + 1824u] = q3 & 252645135u
+    self.tile_x[s0 + 1824u + 8u] = (q3 >> 4) & 252645135u
+    self.tile_x[s0 + 2432u] = q4 & 252645135u
+    self.tile_x[s0 + 2432u + 8u] = (q4 >> 4) & 252645135u
+    self.tile_x[s0 + 3040u] = q5 & 252645135u
+    self.tile_x[s0 + 3040u + 8u] = (q5 >> 4) & 252645135u
+    self.tile_x[s0 + 3648u] = q6 & 252645135u
+    self.tile_x[s0 + 3648u + 8u] = (q6 >> 4) & 252645135u
+    self.tile_x[s0 + 4256u] = q7 & 252645135u
+    self.tile_x[s0 + 4256u + 8u] = (q7 >> 4) & 252645135u
+    self.tile_x[s0 + 4864u] = q8 & 252645135u
+    self.tile_x[s0 + 4864u + 8u] = (q8 >> 4) & 252645135u
+    self.tile_x[s0 + 5472u] = q9 & 252645135u
+    self.tile_x[s0 + 5472u + 8u] = (q9 >> 4) & 252645135u
+    self.tile_x[s0 + 6080u] = q10 & 252645135u
+    self.tile_x[s0 + 6080u + 8u] = (q10 >> 4) & 252645135u
+    self.tile_x[s0 + 6688u] = q11 & 252645135u
+    self.tile_x[s0 + 6688u + 8u] = (q11 >> 4) & 252645135u
+    self.tile_x[s0 + 7296u] = q12 & 252645135u
+    self.tile_x[s0 + 7296u + 8u] = (q12 >> 4) & 252645135u
+    self.tile_x[s0 + 7904u] = q13 & 252645135u
+    self.tile_x[s0 + 7904u + 8u] = (q13 >> 4) & 252645135u
+    self.tile_x[s0 + 8512u] = q14 & 252645135u
+    self.tile_x[s0 + 8512u + 8u] = (q14 >> 4) & 252645135u
+    self.tile_x[s0 + 9120u] = q15 & 252645135u
+    self.tile_x[s0 + 9120u + 8u] = (q15 >> 4) & 252645135u
+}
+
+
+// q5_K: as q4_K with the fifth bits in qh (words 4..11), qs at words 12..43.
+let qs_q5k = fn(row0, kb) {
+    let lx = local_id().x
+    let k0 = 16u * (lx >> 3) + (lx & 7u)
+    let shift = 2u * (lx >> 3)
+    let step = u64(8) * self.row_units
+    let r0 = local_id().y
+    let s0 = r0 * 76u + k0
+    let b0 = self.row_base(row0, r0, kb)
+    var b1 = b0 + step
+    if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+    var b2 = b1 + step
+    if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+    var b3 = b2 + step
+    if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+    var b4 = b3 + step
+    if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+    var b5 = b4 + step
+    if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+    var b6 = b5 + step
+    if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+    var b7 = b6 + step
+    if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+    var b8 = b7 + step
+    if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+    var b9 = b8 + step
+    if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+    var b10 = b9 + step
+    if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+    var b11 = b10 + step
+    if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+    var b12 = b11 + step
+    if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+    var b13 = b12 + step
+    if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+    var b14 = b13 + step
+    if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+    var b15 = b14 + step
+    if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+    let ql0 = self.w32[b0 + u64(12u + lx)]
+    let qh0 = self.w32[b0 + u64(4u + (lx & 7u))]
+    let ql1 = self.w32[b1 + u64(12u + lx)]
+    let qh1 = self.w32[b1 + u64(4u + (lx & 7u))]
+    let ql2 = self.w32[b2 + u64(12u + lx)]
+    let qh2 = self.w32[b2 + u64(4u + (lx & 7u))]
+    let ql3 = self.w32[b3 + u64(12u + lx)]
+    let qh3 = self.w32[b3 + u64(4u + (lx & 7u))]
+    let ql4 = self.w32[b4 + u64(12u + lx)]
+    let qh4 = self.w32[b4 + u64(4u + (lx & 7u))]
+    let ql5 = self.w32[b5 + u64(12u + lx)]
+    let qh5 = self.w32[b5 + u64(4u + (lx & 7u))]
+    let ql6 = self.w32[b6 + u64(12u + lx)]
+    let qh6 = self.w32[b6 + u64(4u + (lx & 7u))]
+    let ql7 = self.w32[b7 + u64(12u + lx)]
+    let qh7 = self.w32[b7 + u64(4u + (lx & 7u))]
+    let ql8 = self.w32[b8 + u64(12u + lx)]
+    let qh8 = self.w32[b8 + u64(4u + (lx & 7u))]
+    let ql9 = self.w32[b9 + u64(12u + lx)]
+    let qh9 = self.w32[b9 + u64(4u + (lx & 7u))]
+    let ql10 = self.w32[b10 + u64(12u + lx)]
+    let qh10 = self.w32[b10 + u64(4u + (lx & 7u))]
+    let ql11 = self.w32[b11 + u64(12u + lx)]
+    let qh11 = self.w32[b11 + u64(4u + (lx & 7u))]
+    let ql12 = self.w32[b12 + u64(12u + lx)]
+    let qh12 = self.w32[b12 + u64(4u + (lx & 7u))]
+    let ql13 = self.w32[b13 + u64(12u + lx)]
+    let qh13 = self.w32[b13 + u64(4u + (lx & 7u))]
+    let ql14 = self.w32[b14 + u64(12u + lx)]
+    let qh14 = self.w32[b14 + u64(4u + (lx & 7u))]
+    let ql15 = self.w32[b15 + u64(12u + lx)]
+    let qh15 = self.w32[b15 + u64(4u + (lx & 7u))]
+    let h0 = qh0 >> shift
+    self.tile_x[s0 + 0u] = (ql0 & 252645135u) | ((h0 << 4) & 269488144u)
+    self.tile_x[s0 + 0u + 8u] = ((ql0 >> 4) & 252645135u) | ((h0 << 3) & 269488144u)
+    let h1 = qh1 >> shift
+    self.tile_x[s0 + 608u] = (ql1 & 252645135u) | ((h1 << 4) & 269488144u)
+    self.tile_x[s0 + 608u + 8u] = ((ql1 >> 4) & 252645135u) | ((h1 << 3) & 269488144u)
+    let h2 = qh2 >> shift
+    self.tile_x[s0 + 1216u] = (ql2 & 252645135u) | ((h2 << 4) & 269488144u)
+    self.tile_x[s0 + 1216u + 8u] = ((ql2 >> 4) & 252645135u) | ((h2 << 3) & 269488144u)
+    let h3 = qh3 >> shift
+    self.tile_x[s0 + 1824u] = (ql3 & 252645135u) | ((h3 << 4) & 269488144u)
+    self.tile_x[s0 + 1824u + 8u] = ((ql3 >> 4) & 252645135u) | ((h3 << 3) & 269488144u)
+    let h4 = qh4 >> shift
+    self.tile_x[s0 + 2432u] = (ql4 & 252645135u) | ((h4 << 4) & 269488144u)
+    self.tile_x[s0 + 2432u + 8u] = ((ql4 >> 4) & 252645135u) | ((h4 << 3) & 269488144u)
+    let h5 = qh5 >> shift
+    self.tile_x[s0 + 3040u] = (ql5 & 252645135u) | ((h5 << 4) & 269488144u)
+    self.tile_x[s0 + 3040u + 8u] = ((ql5 >> 4) & 252645135u) | ((h5 << 3) & 269488144u)
+    let h6 = qh6 >> shift
+    self.tile_x[s0 + 3648u] = (ql6 & 252645135u) | ((h6 << 4) & 269488144u)
+    self.tile_x[s0 + 3648u + 8u] = ((ql6 >> 4) & 252645135u) | ((h6 << 3) & 269488144u)
+    let h7 = qh7 >> shift
+    self.tile_x[s0 + 4256u] = (ql7 & 252645135u) | ((h7 << 4) & 269488144u)
+    self.tile_x[s0 + 4256u + 8u] = ((ql7 >> 4) & 252645135u) | ((h7 << 3) & 269488144u)
+    let h8 = qh8 >> shift
+    self.tile_x[s0 + 4864u] = (ql8 & 252645135u) | ((h8 << 4) & 269488144u)
+    self.tile_x[s0 + 4864u + 8u] = ((ql8 >> 4) & 252645135u) | ((h8 << 3) & 269488144u)
+    let h9 = qh9 >> shift
+    self.tile_x[s0 + 5472u] = (ql9 & 252645135u) | ((h9 << 4) & 269488144u)
+    self.tile_x[s0 + 5472u + 8u] = ((ql9 >> 4) & 252645135u) | ((h9 << 3) & 269488144u)
+    let h10 = qh10 >> shift
+    self.tile_x[s0 + 6080u] = (ql10 & 252645135u) | ((h10 << 4) & 269488144u)
+    self.tile_x[s0 + 6080u + 8u] = ((ql10 >> 4) & 252645135u) | ((h10 << 3) & 269488144u)
+    let h11 = qh11 >> shift
+    self.tile_x[s0 + 6688u] = (ql11 & 252645135u) | ((h11 << 4) & 269488144u)
+    self.tile_x[s0 + 6688u + 8u] = ((ql11 >> 4) & 252645135u) | ((h11 << 3) & 269488144u)
+    let h12 = qh12 >> shift
+    self.tile_x[s0 + 7296u] = (ql12 & 252645135u) | ((h12 << 4) & 269488144u)
+    self.tile_x[s0 + 7296u + 8u] = ((ql12 >> 4) & 252645135u) | ((h12 << 3) & 269488144u)
+    let h13 = qh13 >> shift
+    self.tile_x[s0 + 7904u] = (ql13 & 252645135u) | ((h13 << 4) & 269488144u)
+    self.tile_x[s0 + 7904u + 8u] = ((ql13 >> 4) & 252645135u) | ((h13 << 3) & 269488144u)
+    let h14 = qh14 >> shift
+    self.tile_x[s0 + 8512u] = (ql14 & 252645135u) | ((h14 << 4) & 269488144u)
+    self.tile_x[s0 + 8512u + 8u] = ((ql14 >> 4) & 252645135u) | ((h14 << 3) & 269488144u)
+    let h15 = qh15 >> shift
+    self.tile_x[s0 + 9120u] = (ql15 & 252645135u) | ((h15 << 4) & 269488144u)
+    self.tile_x[s0 + 9120u + 8u] = ((ql15 >> 4) & 252645135u) | ((h15 << 3) & 269488144u)
+}
+
+
+// q4_K / q5_K scales: the 6-bit (sc, m) pairs of sub-blocks 4h..4h+3 as half2
+// (d*sc, -dmin*m), rounded once to f16 like llama.cpp's half2 product.
+let sc_k4 = fn(row0, kb) {
+    let tid = local_id().y * 32 + local_id().x
+    let r = tid >> 1
+    let h = tid & 1u
+    let b = self.row_base(row0, r, kb)
+    let dm = unpack_half2(self.w32[b])
+    let s0 = self.w32[b + u64(1)]
+    let s1 = self.w32[b + u64(2)]
+    let s2 = self.w32[b + u64(3)]
+    var sc = s0 & 1061109567u
+    var mn = s1 & 1061109567u
+    if h != 0u {
+        sc = (s2 & 252645135u) | ((s0 >> 2) & 808464432u)
+        mn = ((s2 >> 4) & 252645135u) | ((s1 >> 2) & 808464432u)
+    }
+    let d = dm.x
+    let nm = -dm.y
+    let s = r * 76u + 64u + 4u * h
+    self.tile_x[s] = pack_half2(vec2f(d * float(sc & 255u), nm * float(mn & 255u)))
+    self.tile_x[s + 1u] = pack_half2(vec2f(d * float((sc >> 8) & 255u), nm * float((mn >> 8) & 255u)))
+    self.tile_x[s + 2u] = pack_half2(vec2f(d * float((sc >> 16) & 255u), nm * float((mn >> 16) & 255u)))
+    self.tile_x[s + 3u] = pack_half2(vec2f(d * float(sc >> 24), nm * float(mn >> 24)))
+}
+
+// iq4_xs: d and scales_h (word 0), scales_l (word 1), qs (words 2..33): four
+// qs words per 32-value sub-block, low nibbles first.
+let qs_iq4xs = fn(row0, kb) {
+    let lx = local_id().x
+    let k0 = 8u * (lx >> 2) + (lx & 3u)
+    let step = u64(8) * self.row_units
+    let r0 = local_id().y
+    let s0 = r0 * 76u + k0
+    let b0 = self.row_base(row0, r0, kb)
+    var b1 = b0 + step
+    if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+    var b2 = b1 + step
+    if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+    var b3 = b2 + step
+    if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+    var b4 = b3 + step
+    if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+    var b5 = b4 + step
+    if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+    var b6 = b5 + step
+    if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+    var b7 = b6 + step
+    if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+    var b8 = b7 + step
+    if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+    var b9 = b8 + step
+    if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+    var b10 = b9 + step
+    if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+    var b11 = b10 + step
+    if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+    var b12 = b11 + step
+    if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+    var b13 = b12 + step
+    if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+    var b14 = b13 + step
+    if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+    var b15 = b14 + step
+    if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+    let q0 = self.w32[b0 + u64(2u + lx)]
+    let q1 = self.w32[b1 + u64(2u + lx)]
+    let q2 = self.w32[b2 + u64(2u + lx)]
+    let q3 = self.w32[b3 + u64(2u + lx)]
+    let q4 = self.w32[b4 + u64(2u + lx)]
+    let q5 = self.w32[b5 + u64(2u + lx)]
+    let q6 = self.w32[b6 + u64(2u + lx)]
+    let q7 = self.w32[b7 + u64(2u + lx)]
+    let q8 = self.w32[b8 + u64(2u + lx)]
+    let q9 = self.w32[b9 + u64(2u + lx)]
+    let q10 = self.w32[b10 + u64(2u + lx)]
+    let q11 = self.w32[b11 + u64(2u + lx)]
+    let q12 = self.w32[b12 + u64(2u + lx)]
+    let q13 = self.w32[b13 + u64(2u + lx)]
+    let q14 = self.w32[b14 + u64(2u + lx)]
+    let q15 = self.w32[b15 + u64(2u + lx)]
+    let v0 = self.decode_iq4nl(q0)
+    self.tile_x[s0 + 0u] = v0.x
+    self.tile_x[s0 + 0u + 4u] = v0.y
+    let v1 = self.decode_iq4nl(q1)
+    self.tile_x[s0 + 608u] = v1.x
+    self.tile_x[s0 + 608u + 4u] = v1.y
+    let v2 = self.decode_iq4nl(q2)
+    self.tile_x[s0 + 1216u] = v2.x
+    self.tile_x[s0 + 1216u + 4u] = v2.y
+    let v3 = self.decode_iq4nl(q3)
+    self.tile_x[s0 + 1824u] = v3.x
+    self.tile_x[s0 + 1824u + 4u] = v3.y
+    let v4 = self.decode_iq4nl(q4)
+    self.tile_x[s0 + 2432u] = v4.x
+    self.tile_x[s0 + 2432u + 4u] = v4.y
+    let v5 = self.decode_iq4nl(q5)
+    self.tile_x[s0 + 3040u] = v5.x
+    self.tile_x[s0 + 3040u + 4u] = v5.y
+    let v6 = self.decode_iq4nl(q6)
+    self.tile_x[s0 + 3648u] = v6.x
+    self.tile_x[s0 + 3648u + 4u] = v6.y
+    let v7 = self.decode_iq4nl(q7)
+    self.tile_x[s0 + 4256u] = v7.x
+    self.tile_x[s0 + 4256u + 4u] = v7.y
+    let v8 = self.decode_iq4nl(q8)
+    self.tile_x[s0 + 4864u] = v8.x
+    self.tile_x[s0 + 4864u + 4u] = v8.y
+    let v9 = self.decode_iq4nl(q9)
+    self.tile_x[s0 + 5472u] = v9.x
+    self.tile_x[s0 + 5472u + 4u] = v9.y
+    let v10 = self.decode_iq4nl(q10)
+    self.tile_x[s0 + 6080u] = v10.x
+    self.tile_x[s0 + 6080u + 4u] = v10.y
+    let v11 = self.decode_iq4nl(q11)
+    self.tile_x[s0 + 6688u] = v11.x
+    self.tile_x[s0 + 6688u + 4u] = v11.y
+    let v12 = self.decode_iq4nl(q12)
+    self.tile_x[s0 + 7296u] = v12.x
+    self.tile_x[s0 + 7296u + 4u] = v12.y
+    let v13 = self.decode_iq4nl(q13)
+    self.tile_x[s0 + 7904u] = v13.x
+    self.tile_x[s0 + 7904u + 4u] = v13.y
+    let v14 = self.decode_iq4nl(q14)
+    self.tile_x[s0 + 8512u] = v14.x
+    self.tile_x[s0 + 8512u + 4u] = v14.y
+    let v15 = self.decode_iq4nl(q15)
+    self.tile_x[s0 + 9120u] = v15.x
+    self.tile_x[s0 + 9120u + 4u] = v15.y
+}
+
+
+let sc_iq4xs = fn(row0, kb) {
+    let tid = local_id().y * 32 + local_id().x
+    let r = tid >> 1
+    let h = tid & 1u
+    let b = self.row_base(row0, r, kb)
+    let w0 = self.w32[b]
+    let w1 = self.w32[b + u64(1)]
+    let d = self.half_lo(w0)
+    let lo = w1 >> (16u * h)
+    let hi = w0 >> (16u + 8u * h)
+    let s = r * 76u + 64u + 4u * h
+    self.tile_x[s] = asuint(d * float(i32((lo & 15u) | ((hi & 3u) << 4)) - 32))
+    self.tile_x[s + 1u] = asuint(d * float(i32(((lo >> 4) & 15u) | (((hi >> 2) & 3u) << 4)) - 32))
+    self.tile_x[s + 2u] = asuint(d * float(i32(((lo >> 8) & 15u) | (((hi >> 4) & 3u) << 4)) - 32))
+    self.tile_x[s + 3u] = asuint(d * float(i32(((lo >> 12) & 15u) | (((hi >> 6) & 3u) << 4)) - 32))
+}
+
+// iq4_nl: eight 18-byte blocks per K step (d, then 16 qs bytes), halfwords.
+let qs_iq4nl = fn(row0, kb) {
+    let lx = local_id().x
+    let k0 = 8u * (lx >> 2) + (lx & 3u)
+    let off = u64(9u * (lx >> 2) + 1u + 2u * (lx & 3u))
+    let step = u64(8) * self.row_units
+    let r0 = local_id().y
+    let s0 = r0 * 76u + k0
+    let b0 = self.row_base(row0, r0, kb)
+    var b1 = b0 + step
+    if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+    var b2 = b1 + step
+    if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+    var b3 = b2 + step
+    if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+    var b4 = b3 + step
+    if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+    var b5 = b4 + step
+    if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+    var b6 = b5 + step
+    if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+    var b7 = b6 + step
+    if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+    var b8 = b7 + step
+    if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+    var b9 = b8 + step
+    if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+    var b10 = b9 + step
+    if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+    var b11 = b10 + step
+    if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+    var b12 = b11 + step
+    if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+    var b13 = b12 + step
+    if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+    var b14 = b13 + step
+    if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+    var b15 = b14 + step
+    if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+    let lo0 = u32(self.w16[b0 + off])
+    let hi0 = u32(self.w16[b0 + off + u64(1)])
+    let lo1 = u32(self.w16[b1 + off])
+    let hi1 = u32(self.w16[b1 + off + u64(1)])
+    let lo2 = u32(self.w16[b2 + off])
+    let hi2 = u32(self.w16[b2 + off + u64(1)])
+    let lo3 = u32(self.w16[b3 + off])
+    let hi3 = u32(self.w16[b3 + off + u64(1)])
+    let lo4 = u32(self.w16[b4 + off])
+    let hi4 = u32(self.w16[b4 + off + u64(1)])
+    let lo5 = u32(self.w16[b5 + off])
+    let hi5 = u32(self.w16[b5 + off + u64(1)])
+    let lo6 = u32(self.w16[b6 + off])
+    let hi6 = u32(self.w16[b6 + off + u64(1)])
+    let lo7 = u32(self.w16[b7 + off])
+    let hi7 = u32(self.w16[b7 + off + u64(1)])
+    let lo8 = u32(self.w16[b8 + off])
+    let hi8 = u32(self.w16[b8 + off + u64(1)])
+    let lo9 = u32(self.w16[b9 + off])
+    let hi9 = u32(self.w16[b9 + off + u64(1)])
+    let lo10 = u32(self.w16[b10 + off])
+    let hi10 = u32(self.w16[b10 + off + u64(1)])
+    let lo11 = u32(self.w16[b11 + off])
+    let hi11 = u32(self.w16[b11 + off + u64(1)])
+    let lo12 = u32(self.w16[b12 + off])
+    let hi12 = u32(self.w16[b12 + off + u64(1)])
+    let lo13 = u32(self.w16[b13 + off])
+    let hi13 = u32(self.w16[b13 + off + u64(1)])
+    let lo14 = u32(self.w16[b14 + off])
+    let hi14 = u32(self.w16[b14 + off + u64(1)])
+    let lo15 = u32(self.w16[b15 + off])
+    let hi15 = u32(self.w16[b15 + off + u64(1)])
+    let v0 = self.decode_iq4nl(lo0 | (hi0 << 16))
+    self.tile_x[s0 + 0u] = v0.x
+    self.tile_x[s0 + 0u + 4u] = v0.y
+    let v1 = self.decode_iq4nl(lo1 | (hi1 << 16))
+    self.tile_x[s0 + 608u] = v1.x
+    self.tile_x[s0 + 608u + 4u] = v1.y
+    let v2 = self.decode_iq4nl(lo2 | (hi2 << 16))
+    self.tile_x[s0 + 1216u] = v2.x
+    self.tile_x[s0 + 1216u + 4u] = v2.y
+    let v3 = self.decode_iq4nl(lo3 | (hi3 << 16))
+    self.tile_x[s0 + 1824u] = v3.x
+    self.tile_x[s0 + 1824u + 4u] = v3.y
+    let v4 = self.decode_iq4nl(lo4 | (hi4 << 16))
+    self.tile_x[s0 + 2432u] = v4.x
+    self.tile_x[s0 + 2432u + 4u] = v4.y
+    let v5 = self.decode_iq4nl(lo5 | (hi5 << 16))
+    self.tile_x[s0 + 3040u] = v5.x
+    self.tile_x[s0 + 3040u + 4u] = v5.y
+    let v6 = self.decode_iq4nl(lo6 | (hi6 << 16))
+    self.tile_x[s0 + 3648u] = v6.x
+    self.tile_x[s0 + 3648u + 4u] = v6.y
+    let v7 = self.decode_iq4nl(lo7 | (hi7 << 16))
+    self.tile_x[s0 + 4256u] = v7.x
+    self.tile_x[s0 + 4256u + 4u] = v7.y
+    let v8 = self.decode_iq4nl(lo8 | (hi8 << 16))
+    self.tile_x[s0 + 4864u] = v8.x
+    self.tile_x[s0 + 4864u + 4u] = v8.y
+    let v9 = self.decode_iq4nl(lo9 | (hi9 << 16))
+    self.tile_x[s0 + 5472u] = v9.x
+    self.tile_x[s0 + 5472u + 4u] = v9.y
+    let v10 = self.decode_iq4nl(lo10 | (hi10 << 16))
+    self.tile_x[s0 + 6080u] = v10.x
+    self.tile_x[s0 + 6080u + 4u] = v10.y
+    let v11 = self.decode_iq4nl(lo11 | (hi11 << 16))
+    self.tile_x[s0 + 6688u] = v11.x
+    self.tile_x[s0 + 6688u + 4u] = v11.y
+    let v12 = self.decode_iq4nl(lo12 | (hi12 << 16))
+    self.tile_x[s0 + 7296u] = v12.x
+    self.tile_x[s0 + 7296u + 4u] = v12.y
+    let v13 = self.decode_iq4nl(lo13 | (hi13 << 16))
+    self.tile_x[s0 + 7904u] = v13.x
+    self.tile_x[s0 + 7904u + 4u] = v13.y
+    let v14 = self.decode_iq4nl(lo14 | (hi14 << 16))
+    self.tile_x[s0 + 8512u] = v14.x
+    self.tile_x[s0 + 8512u + 4u] = v14.y
+    let v15 = self.decode_iq4nl(lo15 | (hi15 << 16))
+    self.tile_x[s0 + 9120u] = v15.x
+    self.tile_x[s0 + 9120u + 4u] = v15.y
+}
+
+
+let sc_iq4nl = fn(row0, kb) {
+    let tid = local_id().y * 32 + local_id().x
+    let r = tid >> 1
+    let h = tid & 1u
+    let b = self.row_base(row0, r, kb) + u64(36u * h)
+    let s = r * 76u + 64u + 4u * h
+    self.tile_x[s] = asuint(self.half_lo(u32(self.w16[b])))
+    self.tile_x[s + 1u] = asuint(self.half_lo(u32(self.w16[b + u64(9)])))
+    self.tile_x[s + 2u] = asuint(self.half_lo(u32(self.w16[b + u64(18)])))
+    self.tile_x[s + 3u] = asuint(self.half_lo(u32(self.w16[b + u64(27)])))
+}
+
+// q6_K (halfwords): ql (0..63), qh (64..95), 16 signed scales (96..103), d
+// (104). ql word w holds values 128*(w/16) + 4*(w%16) (low nibbles) and +64
+// (high); qh word 8*(w/16) + w%8 holds their bits 4..5 at 2*((w/8)%2).
+// (q & 63) - 32 per byte: q + 96 stays in 96..159 (no carry between bytes)
+// and flipping bit 7 maps it to q - 32. Even K steps of word-aligned
+// weights read words.
+let qs_q6k = fn(row0, kb) {
+    let lx = local_id().x
+    let k0 = 32u * (lx >> 4) + (lx & 15u)
+    let ql_off = u64(2u * lx)
+    let qh_off = u64(64u + 16u * (lx >> 4) + 2u * (lx & 7u))
+    let qh_word = u64(32u + 8u * (lx >> 4) + (lx & 7u))
+    let shift = (lx & 8u) >> 2
+    if self.x_words != 0 && (kb & 1u) == 0u {
+        let step = u64(8) * self.row_units
+        let r0 = local_id().y
+        let s0 = r0 * 76u + k0
+        let b0 = self.row_base(row0, r0, kb)
+        var b1 = b0 + step
+        if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+        var b2 = b1 + step
+        if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+        var b3 = b2 + step
+        if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+        var b4 = b3 + step
+        if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+        var b5 = b4 + step
+        if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+        var b6 = b5 + step
+        if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+        var b7 = b6 + step
+        if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+        var b8 = b7 + step
+        if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+        var b9 = b8 + step
+        if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+        var b10 = b9 + step
+        if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+        var b11 = b10 + step
+        if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+        var b12 = b11 + step
+        if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+        var b13 = b12 + step
+        if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+        var b14 = b13 + step
+        if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+        var b15 = b14 + step
+        if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+        let ql0 = self.w32[(b0 >> 1) + u64(lx)]
+        let qh0 = self.w32[(b0 >> 1) + qh_word]
+        let ql1 = self.w32[(b1 >> 1) + u64(lx)]
+        let qh1 = self.w32[(b1 >> 1) + qh_word]
+        let ql2 = self.w32[(b2 >> 1) + u64(lx)]
+        let qh2 = self.w32[(b2 >> 1) + qh_word]
+        let ql3 = self.w32[(b3 >> 1) + u64(lx)]
+        let qh3 = self.w32[(b3 >> 1) + qh_word]
+        let ql4 = self.w32[(b4 >> 1) + u64(lx)]
+        let qh4 = self.w32[(b4 >> 1) + qh_word]
+        let ql5 = self.w32[(b5 >> 1) + u64(lx)]
+        let qh5 = self.w32[(b5 >> 1) + qh_word]
+        let ql6 = self.w32[(b6 >> 1) + u64(lx)]
+        let qh6 = self.w32[(b6 >> 1) + qh_word]
+        let ql7 = self.w32[(b7 >> 1) + u64(lx)]
+        let qh7 = self.w32[(b7 >> 1) + qh_word]
+        let h0 = qh0 >> shift
+        self.tile_x[s0 + 0u] = (((ql0 & 252645135u) | ((h0 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 16u] = ((((ql0 >> 4) & 252645135u) | (h0 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h1 = qh1 >> shift
+        self.tile_x[s0 + 608u] = (((ql1 & 252645135u) | ((h1 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 608u + 16u] = ((((ql1 >> 4) & 252645135u) | (h1 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h2 = qh2 >> shift
+        self.tile_x[s0 + 1216u] = (((ql2 & 252645135u) | ((h2 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 1216u + 16u] = ((((ql2 >> 4) & 252645135u) | (h2 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h3 = qh3 >> shift
+        self.tile_x[s0 + 1824u] = (((ql3 & 252645135u) | ((h3 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 1824u + 16u] = ((((ql3 >> 4) & 252645135u) | (h3 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h4 = qh4 >> shift
+        self.tile_x[s0 + 2432u] = (((ql4 & 252645135u) | ((h4 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 2432u + 16u] = ((((ql4 >> 4) & 252645135u) | (h4 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h5 = qh5 >> shift
+        self.tile_x[s0 + 3040u] = (((ql5 & 252645135u) | ((h5 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 3040u + 16u] = ((((ql5 >> 4) & 252645135u) | (h5 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h6 = qh6 >> shift
+        self.tile_x[s0 + 3648u] = (((ql6 & 252645135u) | ((h6 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 3648u + 16u] = ((((ql6 >> 4) & 252645135u) | (h6 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h7 = qh7 >> shift
+        self.tile_x[s0 + 4256u] = (((ql7 & 252645135u) | ((h7 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 4256u + 16u] = ((((ql7 >> 4) & 252645135u) | (h7 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let ql8 = self.w32[(b8 >> 1) + u64(lx)]
+        let qh8 = self.w32[(b8 >> 1) + qh_word]
+        let ql9 = self.w32[(b9 >> 1) + u64(lx)]
+        let qh9 = self.w32[(b9 >> 1) + qh_word]
+        let ql10 = self.w32[(b10 >> 1) + u64(lx)]
+        let qh10 = self.w32[(b10 >> 1) + qh_word]
+        let ql11 = self.w32[(b11 >> 1) + u64(lx)]
+        let qh11 = self.w32[(b11 >> 1) + qh_word]
+        let ql12 = self.w32[(b12 >> 1) + u64(lx)]
+        let qh12 = self.w32[(b12 >> 1) + qh_word]
+        let ql13 = self.w32[(b13 >> 1) + u64(lx)]
+        let qh13 = self.w32[(b13 >> 1) + qh_word]
+        let ql14 = self.w32[(b14 >> 1) + u64(lx)]
+        let qh14 = self.w32[(b14 >> 1) + qh_word]
+        let ql15 = self.w32[(b15 >> 1) + u64(lx)]
+        let qh15 = self.w32[(b15 >> 1) + qh_word]
+        let h8 = qh8 >> shift
+        self.tile_x[s0 + 4864u] = (((ql8 & 252645135u) | ((h8 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 4864u + 16u] = ((((ql8 >> 4) & 252645135u) | (h8 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h9 = qh9 >> shift
+        self.tile_x[s0 + 5472u] = (((ql9 & 252645135u) | ((h9 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 5472u + 16u] = ((((ql9 >> 4) & 252645135u) | (h9 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h10 = qh10 >> shift
+        self.tile_x[s0 + 6080u] = (((ql10 & 252645135u) | ((h10 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 6080u + 16u] = ((((ql10 >> 4) & 252645135u) | (h10 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h11 = qh11 >> shift
+        self.tile_x[s0 + 6688u] = (((ql11 & 252645135u) | ((h11 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 6688u + 16u] = ((((ql11 >> 4) & 252645135u) | (h11 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h12 = qh12 >> shift
+        self.tile_x[s0 + 7296u] = (((ql12 & 252645135u) | ((h12 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 7296u + 16u] = ((((ql12 >> 4) & 252645135u) | (h12 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h13 = qh13 >> shift
+        self.tile_x[s0 + 7904u] = (((ql13 & 252645135u) | ((h13 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 7904u + 16u] = ((((ql13 >> 4) & 252645135u) | (h13 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h14 = qh14 >> shift
+        self.tile_x[s0 + 8512u] = (((ql14 & 252645135u) | ((h14 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 8512u + 16u] = ((((ql14 >> 4) & 252645135u) | (h14 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h15 = qh15 >> shift
+        self.tile_x[s0 + 9120u] = (((ql15 & 252645135u) | ((h15 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 9120u + 16u] = ((((ql15 >> 4) & 252645135u) | (h15 & 808464432u)) + 1616928864u) ^ 2155905152u
+    } else {
+        let step = u64(8) * self.row_units
+        let r0 = local_id().y
+        let s0 = r0 * 76u + k0
+        let b0 = self.row_base(row0, r0, kb)
+        var b1 = b0 + step
+        if self.need_check != 0 { b1 = self.row_base(row0, r0 + 8u, kb) }
+        var b2 = b1 + step
+        if self.need_check != 0 { b2 = self.row_base(row0, r0 + 16u, kb) }
+        var b3 = b2 + step
+        if self.need_check != 0 { b3 = self.row_base(row0, r0 + 24u, kb) }
+        var b4 = b3 + step
+        if self.need_check != 0 { b4 = self.row_base(row0, r0 + 32u, kb) }
+        var b5 = b4 + step
+        if self.need_check != 0 { b5 = self.row_base(row0, r0 + 40u, kb) }
+        var b6 = b5 + step
+        if self.need_check != 0 { b6 = self.row_base(row0, r0 + 48u, kb) }
+        var b7 = b6 + step
+        if self.need_check != 0 { b7 = self.row_base(row0, r0 + 56u, kb) }
+        var b8 = b7 + step
+        if self.need_check != 0 { b8 = self.row_base(row0, r0 + 64u, kb) }
+        var b9 = b8 + step
+        if self.need_check != 0 { b9 = self.row_base(row0, r0 + 72u, kb) }
+        var b10 = b9 + step
+        if self.need_check != 0 { b10 = self.row_base(row0, r0 + 80u, kb) }
+        var b11 = b10 + step
+        if self.need_check != 0 { b11 = self.row_base(row0, r0 + 88u, kb) }
+        var b12 = b11 + step
+        if self.need_check != 0 { b12 = self.row_base(row0, r0 + 96u, kb) }
+        var b13 = b12 + step
+        if self.need_check != 0 { b13 = self.row_base(row0, r0 + 104u, kb) }
+        var b14 = b13 + step
+        if self.need_check != 0 { b14 = self.row_base(row0, r0 + 112u, kb) }
+        var b15 = b14 + step
+        if self.need_check != 0 { b15 = self.row_base(row0, r0 + 120u, kb) }
+        let la0 = u32(self.w16[b0 + ql_off])
+        let lb0 = u32(self.w16[b0 + ql_off + u64(1)])
+        let ha0 = u32(self.w16[b0 + qh_off])
+        let hb0 = u32(self.w16[b0 + qh_off + u64(1)])
+        let la1 = u32(self.w16[b1 + ql_off])
+        let lb1 = u32(self.w16[b1 + ql_off + u64(1)])
+        let ha1 = u32(self.w16[b1 + qh_off])
+        let hb1 = u32(self.w16[b1 + qh_off + u64(1)])
+        let la2 = u32(self.w16[b2 + ql_off])
+        let lb2 = u32(self.w16[b2 + ql_off + u64(1)])
+        let ha2 = u32(self.w16[b2 + qh_off])
+        let hb2 = u32(self.w16[b2 + qh_off + u64(1)])
+        let la3 = u32(self.w16[b3 + ql_off])
+        let lb3 = u32(self.w16[b3 + ql_off + u64(1)])
+        let ha3 = u32(self.w16[b3 + qh_off])
+        let hb3 = u32(self.w16[b3 + qh_off + u64(1)])
+        let la4 = u32(self.w16[b4 + ql_off])
+        let lb4 = u32(self.w16[b4 + ql_off + u64(1)])
+        let ha4 = u32(self.w16[b4 + qh_off])
+        let hb4 = u32(self.w16[b4 + qh_off + u64(1)])
+        let la5 = u32(self.w16[b5 + ql_off])
+        let lb5 = u32(self.w16[b5 + ql_off + u64(1)])
+        let ha5 = u32(self.w16[b5 + qh_off])
+        let hb5 = u32(self.w16[b5 + qh_off + u64(1)])
+        let la6 = u32(self.w16[b6 + ql_off])
+        let lb6 = u32(self.w16[b6 + ql_off + u64(1)])
+        let ha6 = u32(self.w16[b6 + qh_off])
+        let hb6 = u32(self.w16[b6 + qh_off + u64(1)])
+        let la7 = u32(self.w16[b7 + ql_off])
+        let lb7 = u32(self.w16[b7 + ql_off + u64(1)])
+        let ha7 = u32(self.w16[b7 + qh_off])
+        let hb7 = u32(self.w16[b7 + qh_off + u64(1)])
+        let h0 = (ha0 | (hb0 << 16)) >> shift
+        self.tile_x[s0 + 0u] = ((((la0 | (lb0 << 16)) & 252645135u) | ((h0 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 16u] = (((((la0 | (lb0 << 16)) >> 4) & 252645135u) | (h0 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h1 = (ha1 | (hb1 << 16)) >> shift
+        self.tile_x[s0 + 608u] = ((((la1 | (lb1 << 16)) & 252645135u) | ((h1 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 608u + 16u] = (((((la1 | (lb1 << 16)) >> 4) & 252645135u) | (h1 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h2 = (ha2 | (hb2 << 16)) >> shift
+        self.tile_x[s0 + 1216u] = ((((la2 | (lb2 << 16)) & 252645135u) | ((h2 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 1216u + 16u] = (((((la2 | (lb2 << 16)) >> 4) & 252645135u) | (h2 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h3 = (ha3 | (hb3 << 16)) >> shift
+        self.tile_x[s0 + 1824u] = ((((la3 | (lb3 << 16)) & 252645135u) | ((h3 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 1824u + 16u] = (((((la3 | (lb3 << 16)) >> 4) & 252645135u) | (h3 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h4 = (ha4 | (hb4 << 16)) >> shift
+        self.tile_x[s0 + 2432u] = ((((la4 | (lb4 << 16)) & 252645135u) | ((h4 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 2432u + 16u] = (((((la4 | (lb4 << 16)) >> 4) & 252645135u) | (h4 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h5 = (ha5 | (hb5 << 16)) >> shift
+        self.tile_x[s0 + 3040u] = ((((la5 | (lb5 << 16)) & 252645135u) | ((h5 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 3040u + 16u] = (((((la5 | (lb5 << 16)) >> 4) & 252645135u) | (h5 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h6 = (ha6 | (hb6 << 16)) >> shift
+        self.tile_x[s0 + 3648u] = ((((la6 | (lb6 << 16)) & 252645135u) | ((h6 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 3648u + 16u] = (((((la6 | (lb6 << 16)) >> 4) & 252645135u) | (h6 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h7 = (ha7 | (hb7 << 16)) >> shift
+        self.tile_x[s0 + 4256u] = ((((la7 | (lb7 << 16)) & 252645135u) | ((h7 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 4256u + 16u] = (((((la7 | (lb7 << 16)) >> 4) & 252645135u) | (h7 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let la8 = u32(self.w16[b8 + ql_off])
+        let lb8 = u32(self.w16[b8 + ql_off + u64(1)])
+        let ha8 = u32(self.w16[b8 + qh_off])
+        let hb8 = u32(self.w16[b8 + qh_off + u64(1)])
+        let la9 = u32(self.w16[b9 + ql_off])
+        let lb9 = u32(self.w16[b9 + ql_off + u64(1)])
+        let ha9 = u32(self.w16[b9 + qh_off])
+        let hb9 = u32(self.w16[b9 + qh_off + u64(1)])
+        let la10 = u32(self.w16[b10 + ql_off])
+        let lb10 = u32(self.w16[b10 + ql_off + u64(1)])
+        let ha10 = u32(self.w16[b10 + qh_off])
+        let hb10 = u32(self.w16[b10 + qh_off + u64(1)])
+        let la11 = u32(self.w16[b11 + ql_off])
+        let lb11 = u32(self.w16[b11 + ql_off + u64(1)])
+        let ha11 = u32(self.w16[b11 + qh_off])
+        let hb11 = u32(self.w16[b11 + qh_off + u64(1)])
+        let la12 = u32(self.w16[b12 + ql_off])
+        let lb12 = u32(self.w16[b12 + ql_off + u64(1)])
+        let ha12 = u32(self.w16[b12 + qh_off])
+        let hb12 = u32(self.w16[b12 + qh_off + u64(1)])
+        let la13 = u32(self.w16[b13 + ql_off])
+        let lb13 = u32(self.w16[b13 + ql_off + u64(1)])
+        let ha13 = u32(self.w16[b13 + qh_off])
+        let hb13 = u32(self.w16[b13 + qh_off + u64(1)])
+        let la14 = u32(self.w16[b14 + ql_off])
+        let lb14 = u32(self.w16[b14 + ql_off + u64(1)])
+        let ha14 = u32(self.w16[b14 + qh_off])
+        let hb14 = u32(self.w16[b14 + qh_off + u64(1)])
+        let la15 = u32(self.w16[b15 + ql_off])
+        let lb15 = u32(self.w16[b15 + ql_off + u64(1)])
+        let ha15 = u32(self.w16[b15 + qh_off])
+        let hb15 = u32(self.w16[b15 + qh_off + u64(1)])
+        let h8 = (ha8 | (hb8 << 16)) >> shift
+        self.tile_x[s0 + 4864u] = ((((la8 | (lb8 << 16)) & 252645135u) | ((h8 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 4864u + 16u] = (((((la8 | (lb8 << 16)) >> 4) & 252645135u) | (h8 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h9 = (ha9 | (hb9 << 16)) >> shift
+        self.tile_x[s0 + 5472u] = ((((la9 | (lb9 << 16)) & 252645135u) | ((h9 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 5472u + 16u] = (((((la9 | (lb9 << 16)) >> 4) & 252645135u) | (h9 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h10 = (ha10 | (hb10 << 16)) >> shift
+        self.tile_x[s0 + 6080u] = ((((la10 | (lb10 << 16)) & 252645135u) | ((h10 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 6080u + 16u] = (((((la10 | (lb10 << 16)) >> 4) & 252645135u) | (h10 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h11 = (ha11 | (hb11 << 16)) >> shift
+        self.tile_x[s0 + 6688u] = ((((la11 | (lb11 << 16)) & 252645135u) | ((h11 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 6688u + 16u] = (((((la11 | (lb11 << 16)) >> 4) & 252645135u) | (h11 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h12 = (ha12 | (hb12 << 16)) >> shift
+        self.tile_x[s0 + 7296u] = ((((la12 | (lb12 << 16)) & 252645135u) | ((h12 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 7296u + 16u] = (((((la12 | (lb12 << 16)) >> 4) & 252645135u) | (h12 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h13 = (ha13 | (hb13 << 16)) >> shift
+        self.tile_x[s0 + 7904u] = ((((la13 | (lb13 << 16)) & 252645135u) | ((h13 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 7904u + 16u] = (((((la13 | (lb13 << 16)) >> 4) & 252645135u) | (h13 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h14 = (ha14 | (hb14 << 16)) >> shift
+        self.tile_x[s0 + 8512u] = ((((la14 | (lb14 << 16)) & 252645135u) | ((h14 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 8512u + 16u] = (((((la14 | (lb14 << 16)) >> 4) & 252645135u) | (h14 & 808464432u)) + 1616928864u) ^ 2155905152u
+        let h15 = (ha15 | (hb15 << 16)) >> shift
+        self.tile_x[s0 + 9120u] = ((((la15 | (lb15 << 16)) & 252645135u) | ((h15 << 4) & 808464432u)) + 1616928864u) ^ 2155905152u
+        self.tile_x[s0 + 9120u + 16u] = (((((la15 | (lb15 << 16)) >> 4) & 252645135u) | (h15 & 808464432u)) + 1616928864u) ^ 2155905152u
+    }
+}
+
+
+// q6_K scales: d (word 64) and the 16 signed scale bytes as they are (65..68).
+let sc_q6k = fn(row0, kb) {
+    let tid = local_id().y * 32 + local_id().x
+    let r = tid >> 1
+    let h = tid & 1u
+    let rb = self.row_base(row0, r, kb)
+    let s = r * 76u + 65u + 2u * h
+    self.tile_x[s] = (u32(self.w16[rb + u64(96u + 4u * h)]) | (u32(self.w16[rb + u64(96u + 4u * h) + u64(1)]) << 16))
+    self.tile_x[s + 1u] = (u32(self.w16[rb + u64(98u + 4u * h)]) | (u32(self.w16[rb + u64(98u + 4u * h) + u64(1)]) << 16))
+    if h == 0u { self.tile_x[r * 76u + 64u] = asuint(self.half_lo(u32(self.w16[rb + u64(104)]))) }
+}
+
+// q3_K (halfwords): hmask (0..15), qs (16..47), 12 scale bytes (48..53), d
+// (54). Sixteen lanes per row, one qs word each: value 4k..4k+3 of tile word
+// k = 32*(w/8) + 8*l + w%8 is plane l of qs word w, its high bit hmask bit
+// 4*(w/8) + l; ((v | 128) - 4) ^ 128 is v - 4 per byte with no borrow. Even
+// K steps of word-aligned weights read words.
+let qs_q3k = fn(row0, kb) {
+    let lx = local_id().x
+    let kq = lx & 15u
+    let k0 = 32u * (kq >> 3) + (kq & 7u)
+    let ql_off = u64(16u + 2u * kq)
+    let qh_off = u64(2u * (kq & 7u))
+    let shift = 4u * (kq >> 3)
+    if self.x_words != 0 && (kb & 1u) == 0u {
+        let step = u64(16) * self.row_units
+        let r0 = (local_id().y * 2u + (lx >> 4))
+        let s0 = r0 * 84u + k0
+        let b0 = self.row_base(row0, r0, kb)
+        var b1 = b0 + step
+        if self.need_check != 0 { b1 = self.row_base(row0, r0 + 16u, kb) }
+        var b2 = b1 + step
+        if self.need_check != 0 { b2 = self.row_base(row0, r0 + 32u, kb) }
+        var b3 = b2 + step
+        if self.need_check != 0 { b3 = self.row_base(row0, r0 + 48u, kb) }
+        var b4 = b3 + step
+        if self.need_check != 0 { b4 = self.row_base(row0, r0 + 64u, kb) }
+        var b5 = b4 + step
+        if self.need_check != 0 { b5 = self.row_base(row0, r0 + 80u, kb) }
+        var b6 = b5 + step
+        if self.need_check != 0 { b6 = self.row_base(row0, r0 + 96u, kb) }
+        var b7 = b6 + step
+        if self.need_check != 0 { b7 = self.row_base(row0, r0 + 112u, kb) }
+        let ql0 = self.w32[(b0 >> 1) + u64(8u + kq)]
+        let qh0 = self.w32[(b0 >> 1) + u64(kq & 7u)]
+        let ql1 = self.w32[(b1 >> 1) + u64(8u + kq)]
+        let qh1 = self.w32[(b1 >> 1) + u64(kq & 7u)]
+        let ql2 = self.w32[(b2 >> 1) + u64(8u + kq)]
+        let qh2 = self.w32[(b2 >> 1) + u64(kq & 7u)]
+        let ql3 = self.w32[(b3 >> 1) + u64(8u + kq)]
+        let qh3 = self.w32[(b3 >> 1) + u64(kq & 7u)]
+        let ql4 = self.w32[(b4 >> 1) + u64(8u + kq)]
+        let qh4 = self.w32[(b4 >> 1) + u64(kq & 7u)]
+        let ql5 = self.w32[(b5 >> 1) + u64(8u + kq)]
+        let qh5 = self.w32[(b5 >> 1) + u64(kq & 7u)]
+        let ql6 = self.w32[(b6 >> 1) + u64(8u + kq)]
+        let qh6 = self.w32[(b6 >> 1) + u64(kq & 7u)]
+        let ql7 = self.w32[(b7 >> 1) + u64(8u + kq)]
+        let qh7 = self.w32[(b7 >> 1) + u64(kq & 7u)]
+        let l0 = ql0
+        let h0 = qh0 >> shift
+        self.tile_x[s0 + 0u + 0u] = ((((l0 >> 0) & 50529027u) | (((h0 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 8u] = ((((l0 >> 2) & 50529027u) | (((h0 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 16u] = ((((l0 >> 4) & 50529027u) | (((h0 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 24u] = ((((l0 >> 6) & 50529027u) | (((h0 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l1 = ql1
+        let h1 = qh1 >> shift
+        self.tile_x[s0 + 1344u + 0u] = ((((l1 >> 0) & 50529027u) | (((h1 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 8u] = ((((l1 >> 2) & 50529027u) | (((h1 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 16u] = ((((l1 >> 4) & 50529027u) | (((h1 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 24u] = ((((l1 >> 6) & 50529027u) | (((h1 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l2 = ql2
+        let h2 = qh2 >> shift
+        self.tile_x[s0 + 2688u + 0u] = ((((l2 >> 0) & 50529027u) | (((h2 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 8u] = ((((l2 >> 2) & 50529027u) | (((h2 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 16u] = ((((l2 >> 4) & 50529027u) | (((h2 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 24u] = ((((l2 >> 6) & 50529027u) | (((h2 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l3 = ql3
+        let h3 = qh3 >> shift
+        self.tile_x[s0 + 4032u + 0u] = ((((l3 >> 0) & 50529027u) | (((h3 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 8u] = ((((l3 >> 2) & 50529027u) | (((h3 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 16u] = ((((l3 >> 4) & 50529027u) | (((h3 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 24u] = ((((l3 >> 6) & 50529027u) | (((h3 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l4 = ql4
+        let h4 = qh4 >> shift
+        self.tile_x[s0 + 5376u + 0u] = ((((l4 >> 0) & 50529027u) | (((h4 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 8u] = ((((l4 >> 2) & 50529027u) | (((h4 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 16u] = ((((l4 >> 4) & 50529027u) | (((h4 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 24u] = ((((l4 >> 6) & 50529027u) | (((h4 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l5 = ql5
+        let h5 = qh5 >> shift
+        self.tile_x[s0 + 6720u + 0u] = ((((l5 >> 0) & 50529027u) | (((h5 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 8u] = ((((l5 >> 2) & 50529027u) | (((h5 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 16u] = ((((l5 >> 4) & 50529027u) | (((h5 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 24u] = ((((l5 >> 6) & 50529027u) | (((h5 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l6 = ql6
+        let h6 = qh6 >> shift
+        self.tile_x[s0 + 8064u + 0u] = ((((l6 >> 0) & 50529027u) | (((h6 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 8u] = ((((l6 >> 2) & 50529027u) | (((h6 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 16u] = ((((l6 >> 4) & 50529027u) | (((h6 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 24u] = ((((l6 >> 6) & 50529027u) | (((h6 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l7 = ql7
+        let h7 = qh7 >> shift
+        self.tile_x[s0 + 9408u + 0u] = ((((l7 >> 0) & 50529027u) | (((h7 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 8u] = ((((l7 >> 2) & 50529027u) | (((h7 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 16u] = ((((l7 >> 4) & 50529027u) | (((h7 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 24u] = ((((l7 >> 6) & 50529027u) | (((h7 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+    } else {
+        let step = u64(16) * self.row_units
+        let r0 = (local_id().y * 2u + (lx >> 4))
+        let s0 = r0 * 84u + k0
+        let b0 = self.row_base(row0, r0, kb)
+        var b1 = b0 + step
+        if self.need_check != 0 { b1 = self.row_base(row0, r0 + 16u, kb) }
+        var b2 = b1 + step
+        if self.need_check != 0 { b2 = self.row_base(row0, r0 + 32u, kb) }
+        var b3 = b2 + step
+        if self.need_check != 0 { b3 = self.row_base(row0, r0 + 48u, kb) }
+        var b4 = b3 + step
+        if self.need_check != 0 { b4 = self.row_base(row0, r0 + 64u, kb) }
+        var b5 = b4 + step
+        if self.need_check != 0 { b5 = self.row_base(row0, r0 + 80u, kb) }
+        var b6 = b5 + step
+        if self.need_check != 0 { b6 = self.row_base(row0, r0 + 96u, kb) }
+        var b7 = b6 + step
+        if self.need_check != 0 { b7 = self.row_base(row0, r0 + 112u, kb) }
+        let la0 = u32(self.w16[b0 + ql_off])
+        let lb0 = u32(self.w16[b0 + ql_off + u64(1)])
+        let ha0 = u32(self.w16[b0 + qh_off])
+        let hb0 = u32(self.w16[b0 + qh_off + u64(1)])
+        let la1 = u32(self.w16[b1 + ql_off])
+        let lb1 = u32(self.w16[b1 + ql_off + u64(1)])
+        let ha1 = u32(self.w16[b1 + qh_off])
+        let hb1 = u32(self.w16[b1 + qh_off + u64(1)])
+        let la2 = u32(self.w16[b2 + ql_off])
+        let lb2 = u32(self.w16[b2 + ql_off + u64(1)])
+        let ha2 = u32(self.w16[b2 + qh_off])
+        let hb2 = u32(self.w16[b2 + qh_off + u64(1)])
+        let la3 = u32(self.w16[b3 + ql_off])
+        let lb3 = u32(self.w16[b3 + ql_off + u64(1)])
+        let ha3 = u32(self.w16[b3 + qh_off])
+        let hb3 = u32(self.w16[b3 + qh_off + u64(1)])
+        let la4 = u32(self.w16[b4 + ql_off])
+        let lb4 = u32(self.w16[b4 + ql_off + u64(1)])
+        let ha4 = u32(self.w16[b4 + qh_off])
+        let hb4 = u32(self.w16[b4 + qh_off + u64(1)])
+        let la5 = u32(self.w16[b5 + ql_off])
+        let lb5 = u32(self.w16[b5 + ql_off + u64(1)])
+        let ha5 = u32(self.w16[b5 + qh_off])
+        let hb5 = u32(self.w16[b5 + qh_off + u64(1)])
+        let la6 = u32(self.w16[b6 + ql_off])
+        let lb6 = u32(self.w16[b6 + ql_off + u64(1)])
+        let ha6 = u32(self.w16[b6 + qh_off])
+        let hb6 = u32(self.w16[b6 + qh_off + u64(1)])
+        let la7 = u32(self.w16[b7 + ql_off])
+        let lb7 = u32(self.w16[b7 + ql_off + u64(1)])
+        let ha7 = u32(self.w16[b7 + qh_off])
+        let hb7 = u32(self.w16[b7 + qh_off + u64(1)])
+        let l0 = (la0 | (lb0 << 16))
+        let h0 = (ha0 | (hb0 << 16)) >> shift
+        self.tile_x[s0 + 0u + 0u] = ((((l0 >> 0) & 50529027u) | (((h0 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 8u] = ((((l0 >> 2) & 50529027u) | (((h0 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 16u] = ((((l0 >> 4) & 50529027u) | (((h0 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 0u + 24u] = ((((l0 >> 6) & 50529027u) | (((h0 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l1 = (la1 | (lb1 << 16))
+        let h1 = (ha1 | (hb1 << 16)) >> shift
+        self.tile_x[s0 + 1344u + 0u] = ((((l1 >> 0) & 50529027u) | (((h1 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 8u] = ((((l1 >> 2) & 50529027u) | (((h1 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 16u] = ((((l1 >> 4) & 50529027u) | (((h1 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 1344u + 24u] = ((((l1 >> 6) & 50529027u) | (((h1 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l2 = (la2 | (lb2 << 16))
+        let h2 = (ha2 | (hb2 << 16)) >> shift
+        self.tile_x[s0 + 2688u + 0u] = ((((l2 >> 0) & 50529027u) | (((h2 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 8u] = ((((l2 >> 2) & 50529027u) | (((h2 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 16u] = ((((l2 >> 4) & 50529027u) | (((h2 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 2688u + 24u] = ((((l2 >> 6) & 50529027u) | (((h2 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l3 = (la3 | (lb3 << 16))
+        let h3 = (ha3 | (hb3 << 16)) >> shift
+        self.tile_x[s0 + 4032u + 0u] = ((((l3 >> 0) & 50529027u) | (((h3 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 8u] = ((((l3 >> 2) & 50529027u) | (((h3 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 16u] = ((((l3 >> 4) & 50529027u) | (((h3 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 4032u + 24u] = ((((l3 >> 6) & 50529027u) | (((h3 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l4 = (la4 | (lb4 << 16))
+        let h4 = (ha4 | (hb4 << 16)) >> shift
+        self.tile_x[s0 + 5376u + 0u] = ((((l4 >> 0) & 50529027u) | (((h4 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 8u] = ((((l4 >> 2) & 50529027u) | (((h4 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 16u] = ((((l4 >> 4) & 50529027u) | (((h4 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 5376u + 24u] = ((((l4 >> 6) & 50529027u) | (((h4 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l5 = (la5 | (lb5 << 16))
+        let h5 = (ha5 | (hb5 << 16)) >> shift
+        self.tile_x[s0 + 6720u + 0u] = ((((l5 >> 0) & 50529027u) | (((h5 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 8u] = ((((l5 >> 2) & 50529027u) | (((h5 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 16u] = ((((l5 >> 4) & 50529027u) | (((h5 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 6720u + 24u] = ((((l5 >> 6) & 50529027u) | (((h5 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l6 = (la6 | (lb6 << 16))
+        let h6 = (ha6 | (hb6 << 16)) >> shift
+        self.tile_x[s0 + 8064u + 0u] = ((((l6 >> 0) & 50529027u) | (((h6 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 8u] = ((((l6 >> 2) & 50529027u) | (((h6 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 16u] = ((((l6 >> 4) & 50529027u) | (((h6 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 8064u + 24u] = ((((l6 >> 6) & 50529027u) | (((h6 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        let l7 = (la7 | (lb7 << 16))
+        let h7 = (ha7 | (hb7 << 16)) >> shift
+        self.tile_x[s0 + 9408u + 0u] = ((((l7 >> 0) & 50529027u) | (((h7 >> 0) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 8u] = ((((l7 >> 2) & 50529027u) | (((h7 >> 1) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 16u] = ((((l7 >> 4) & 50529027u) | (((h7 >> 2) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+        self.tile_x[s0 + 9408u + 24u] = ((((l7 >> 6) & 50529027u) | (((h7 >> 3) << 2) & 67372036u) | 2155905152u) - 67372036u) ^ 2155905152u
+    }
+}
+
+
+// q3_K scales: the sixteen 6-bit scales minus 32, times d; scale group ksc
+// (2h, 2h+1) holds four: low nibbles from word ksc%2 >> 4h, high pairs from
+// word 2 >> 2*ksc.
+let sc_q3k = fn(row0, kb) {
+    let tid = local_id().y * 32 + local_id().x
+    let r = tid >> 1
+    let h = tid & 1u
+    let rb = self.row_base(row0, r, kb)
+    let d = self.half_lo(u32(self.w16[rb + u64(54)]))
+    let lo0 = ((u32(self.w16[rb + u64(48)]) | (u32(self.w16[rb + u64(48) + u64(1)]) << 16)) >> (4u * h)) & 252645135u
+    let lo1 = ((u32(self.w16[rb + u64(50)]) | (u32(self.w16[rb + u64(50) + u64(1)]) << 16)) >> (4u * h)) & 252645135u
+    let hw = (u32(self.w16[rb + u64(52)]) | (u32(self.w16[rb + u64(52) + u64(1)]) << 16))
+    let a = lo0 | (((hw >> (4u * h)) << 4) & 808464432u)
+    let c = lo1 | (((hw >> (4u * h + 2u)) << 4) & 808464432u)
+    let s = r * 84u + 64u + 8u * h
+    self.tile_x[s] = asuint(d * float(i32(a & 255u) - 32))
+    self.tile_x[s + 1u] = asuint(d * float(i32((a >> 8) & 255u) - 32))
+    self.tile_x[s + 2u] = asuint(d * float(i32((a >> 16) & 255u) - 32))
+    self.tile_x[s + 3u] = asuint(d * float(i32(a >> 24) - 32))
+    self.tile_x[s + 4u] = asuint(d * float(i32(c & 255u) - 32))
+    self.tile_x[s + 5u] = asuint(d * float(i32((c >> 8) & 255u) - 32))
+    self.tile_x[s + 6u] = asuint(d * float(i32((c >> 16) & 255u) - 32))
+    self.tile_x[s + 7u] = asuint(d * float(i32(c >> 24) - 32))
+}
+
+// The group whose interval starts inside a tile and finishes it adds the
+// partial sums of the groups before it (scratch slot = group, 128 x 128 f32).
+// With at least one K step per group no interval is empty.
+let Fixup = StreamK{
+    output4: shader.buffer_rw(vec4f)
+    tmp_fixup4: shader.buffer(vec4f)
+    aligned_output: shader.uniform(u32)
+    main: fn() {
+        let iters = u64(self.iters)
+        let cols = self.n_cols >> 7
+        let rows = ((self.n_rows - 1) >> 7) + 1
+        let work = u64(cols) * u64(rows) * iters
+        let id = group_id().x
+        let start = self.cut(id, work)
+        let stop = self.cut(id + 1, work)
+        let tile = self.quotient(start, iters)
+        let tile_start = tile * iters
+        if start == tile_start || stop - tile_start < iters { return }
+        let origin = self.origin(tile, cols)
+        var first = id
+        while first > 0 {
+            first -= 1
+            if self.cut(first, work) <= tile_start { break }
+        }
+        let i = local_id().x
+        if self.aligned_output != 0 && work >= u64(self.grid_x) {
+            // Lane i owns rows 4i..4i+3 of columns j0 + 8a.
+            if self.need_check != 0 && origin.x + i * 4u >= self.n_rows { return }
+            var a0 = vec4f(0.0)
+            var a1 = vec4f(0.0)
+            var a2 = vec4f(0.0)
+            var a3 = vec4f(0.0)
+            var a4 = vec4f(0.0)
+            var a5 = vec4f(0.0)
+            var a6 = vec4f(0.0)
+            var a7 = vec4f(0.0)
+            var a8 = vec4f(0.0)
+            var a9 = vec4f(0.0)
+            var a10 = vec4f(0.0)
+            var a11 = vec4f(0.0)
+            var a12 = vec4f(0.0)
+            var a13 = vec4f(0.0)
+            var a14 = vec4f(0.0)
+            var a15 = vec4f(0.0)
+            let j0 = local_id().y
+            var prev = id
+            var base = (u64(id) * u64(128) + u64(j0)) * u64(32) + u64(i)
+            while prev > first {
+                prev -= 1
+                base -= u64(4096)
+                a0 += self.tmp_fixup4[base]
+                a1 += self.tmp_fixup4[base + u64(256)]
+                a2 += self.tmp_fixup4[base + u64(512)]
+                a3 += self.tmp_fixup4[base + u64(768)]
+                a4 += self.tmp_fixup4[base + u64(1024)]
+                a5 += self.tmp_fixup4[base + u64(1280)]
+                a6 += self.tmp_fixup4[base + u64(1536)]
+                a7 += self.tmp_fixup4[base + u64(1792)]
+                a8 += self.tmp_fixup4[base + u64(2048)]
+                a9 += self.tmp_fixup4[base + u64(2304)]
+                a10 += self.tmp_fixup4[base + u64(2560)]
+                a11 += self.tmp_fixup4[base + u64(2816)]
+                a12 += self.tmp_fixup4[base + u64(3072)]
+                a13 += self.tmp_fixup4[base + u64(3328)]
+                a14 += self.tmp_fixup4[base + u64(3584)]
+                a15 += self.tmp_fixup4[base + u64(3840)]
+            }
+            if self.need_check == 0 || origin.x + i * 4u + 4u <= self.n_rows {
+                let stride4 = u64(self.dst_stride >> 2)
+                let step = u64(8) * stride4
+                var at = u64(origin.y + j0) * stride4 + u64((origin.x >> 2) + i)
+                self.output4[at] += a0
+                at += step
+                self.output4[at] += a1
+                at += step
+                self.output4[at] += a2
+                at += step
+                self.output4[at] += a3
+                at += step
+                self.output4[at] += a4
+                at += step
+                self.output4[at] += a5
+                at += step
+                self.output4[at] += a6
+                at += step
+                self.output4[at] += a7
+                at += step
+                self.output4[at] += a8
+                at += step
+                self.output4[at] += a9
+                at += step
+                self.output4[at] += a10
+                at += step
+                self.output4[at] += a11
+                at += step
+                self.output4[at] += a12
+                at += step
+                self.output4[at] += a13
+                at += step
+                self.output4[at] += a14
+                at += step
+                self.output4[at] += a15
+            } else {
+                let rem = self.n_rows - (origin.x + i * 4u)
+                let step = u64(8) * u64(self.dst_stride)
+                var at = u64(origin.y + j0) * u64(self.dst_stride) + u64(origin.x + i * 4u)
+                self.dst[at] += a0.x
+                if rem > 1u { self.dst[at + u64(1)] += a0.y }
+                if rem > 2u { self.dst[at + u64(2)] += a0.z }
+                at += step
+                self.dst[at] += a1.x
+                if rem > 1u { self.dst[at + u64(1)] += a1.y }
+                if rem > 2u { self.dst[at + u64(2)] += a1.z }
+                at += step
+                self.dst[at] += a2.x
+                if rem > 1u { self.dst[at + u64(1)] += a2.y }
+                if rem > 2u { self.dst[at + u64(2)] += a2.z }
+                at += step
+                self.dst[at] += a3.x
+                if rem > 1u { self.dst[at + u64(1)] += a3.y }
+                if rem > 2u { self.dst[at + u64(2)] += a3.z }
+                at += step
+                self.dst[at] += a4.x
+                if rem > 1u { self.dst[at + u64(1)] += a4.y }
+                if rem > 2u { self.dst[at + u64(2)] += a4.z }
+                at += step
+                self.dst[at] += a5.x
+                if rem > 1u { self.dst[at + u64(1)] += a5.y }
+                if rem > 2u { self.dst[at + u64(2)] += a5.z }
+                at += step
+                self.dst[at] += a6.x
+                if rem > 1u { self.dst[at + u64(1)] += a6.y }
+                if rem > 2u { self.dst[at + u64(2)] += a6.z }
+                at += step
+                self.dst[at] += a7.x
+                if rem > 1u { self.dst[at + u64(1)] += a7.y }
+                if rem > 2u { self.dst[at + u64(2)] += a7.z }
+                at += step
+                self.dst[at] += a8.x
+                if rem > 1u { self.dst[at + u64(1)] += a8.y }
+                if rem > 2u { self.dst[at + u64(2)] += a8.z }
+                at += step
+                self.dst[at] += a9.x
+                if rem > 1u { self.dst[at + u64(1)] += a9.y }
+                if rem > 2u { self.dst[at + u64(2)] += a9.z }
+                at += step
+                self.dst[at] += a10.x
+                if rem > 1u { self.dst[at + u64(1)] += a10.y }
+                if rem > 2u { self.dst[at + u64(2)] += a10.z }
+                at += step
+                self.dst[at] += a11.x
+                if rem > 1u { self.dst[at + u64(1)] += a11.y }
+                if rem > 2u { self.dst[at + u64(2)] += a11.z }
+                at += step
+                self.dst[at] += a12.x
+                if rem > 1u { self.dst[at + u64(1)] += a12.y }
+                if rem > 2u { self.dst[at + u64(2)] += a12.z }
+                at += step
+                self.dst[at] += a13.x
+                if rem > 1u { self.dst[at + u64(1)] += a13.y }
+                if rem > 2u { self.dst[at + u64(2)] += a13.z }
+                at += step
+                self.dst[at] += a14.x
+                if rem > 1u { self.dst[at + u64(1)] += a14.y }
+                if rem > 2u { self.dst[at + u64(2)] += a14.z }
+                at += step
+                self.dst[at] += a15.x
+                if rem > 1u { self.dst[at + u64(1)] += a15.y }
+                if rem > 2u { self.dst[at + u64(2)] += a15.z }
+            }
+            return
+        }
+        let vector = self.need_check == 0 && self.aligned_output != 0
+        var j = local_id().y
+        while j < 128u {
+            var acc = vec4f(0.0)
+            var prev = id
+            var end = start
+            while prev > first {
+                prev -= 1
+                var nonempty = true
+                if work < u64(self.grid_x) {
+                    let begin = self.cut(prev, work)
+                    nonempty = begin < end
+                    end = begin
+                }
+                if nonempty {
+                    let base = u64(prev) * u64(128) + u64(j)
+                    if vector { acc += self.tmp_fixup4[base * u64(32) + u64(i)] }
+                    else { acc += self.read4(base * u64(128) + u64(i)) }
+                }
+            }
+            if vector {
+                let at = u64(origin.y + j) * u64(self.dst_stride >> 2) + u64((origin.x >> 2) + i)
+                self.output4[at] += acc
+            } else { self.add4(origin.x, origin.y, i, j, acc) }
+            j += 8
+        }
+    }
+    read4: fn(at) {
+        return vec4f(self.tmp_fixup[at], self.tmp_fixup[at + u64(32)],
+                     self.tmp_fixup[at + u64(64)], self.tmp_fixup[at + u64(96)])
+    }
+    add4: fn(row0, col0, i, j, v) {
+        let at = u64(col0 + j) * u64(self.dst_stride) + u64(row0) + u64(i)
+        if self.need_check == 0 || i + 0 < self.n_rows - row0 { self.dst[at] += v.x }
+        if self.need_check == 0 || i + 32 < self.n_rows - row0 { self.dst[at + u64(32)] += v.y }
+        if self.need_check == 0 || i + 64 < self.n_rows - row0 { self.dst[at + u64(64)] += v.z }
+        if self.need_check == 0 || i + 96 < self.n_rows - row0 { self.dst[at + u64(96)] += v.w }
+    }
+}
+
+{
+    quantize_mmq_ds4: QuantizeMmq{ds4: 1}
+    quantize_mmq_d4: QuantizeMmq{ds4: 0}
+    mmq_q4k: Mmq32{ds4: 1 iter_units: 36 load_qs: qs_q4k load_scales: sc_k4}
+    mmq_q5k: Mmq32{ds4: 1 iter_units: 44 load_qs: qs_q5k load_scales: sc_k4}
+    mmq_iq4xs: Mmq32{ds4: 0 iter_units: 34 load_qs: qs_iq4xs load_scales: sc_iq4xs}
+    mmq_iq4nl: Mmq32{ds4: 0 iter_units: 72 load_qs: qs_iq4nl load_scales: sc_iq4nl}
+    mmq_q6k: Mmq16Q6k{iter_units: 105 load_qs: qs_q6k load_scales: sc_q6k}
+    mmq_q3k: Mmq16Q3k{iter_units: 55 load_qs: qs_q3k load_scales: sc_q3k}
+    mmq_fixup: Fixup{}
+}

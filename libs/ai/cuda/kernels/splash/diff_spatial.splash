@@ -1,0 +1,1083 @@
+// Planar (channel-major [c][y][x]) spatial kernels of the diffusion, vision
+// and upscaling models, CUDA-only (PTX): conv2d, im2col, group norm,
+// nearest upsampling, pixel shuffle, row/column/neighbour gathers, the beam
+// cache reorder and the RealESRGAN epilogues.
+//
+// They replace the kernels of libs/ai/cuda/kernels/diffusion_ops.cu and keep
+// their arithmetic: an explicit fma stands wherever nvcc contracts a multiply
+// into an add, so results agree bit for bit. Group norm is the exception: its
+// statistics are double-single (a float pair, 48-bit significand) where the
+// CUDA kernels summed in f64, and agree to the last float bit or one below.
+//
+// Grids are 2-D or 3-D so no element pays a 64-bit division: a "row" is
+// group_id().y + 65535 * group_id().z (rows_grid on the host), and the
+// per-row quotients are computed once per workgroup.
+//
+// Masks are decimal: Splash has no hex literals.
+
+let SpatialHelpers = {
+    // The f16 (round to nearest even) of x in the low 16 bits.
+    f16_bits: fn(x) {
+        return pack_half2(vec2f(x, 0.0)) & 65535u
+    }
+    // The row a workgroup covers: grid y plus 65535 times grid z.
+    row_id: fn() {
+        return group_id().y + group_id().z * 65535u
+    }
+    leaky: fn(v, slope) {
+        if v > 0.0 {
+            return v
+        }
+        return v * slope
+    }
+}
+
+// ---- conv2d ----------------------------------------------------------------
+//
+// out[oc][y][x] = bias[oc] + sum_{ic, ky, kx} w[oc][ic][ky][kx] * in[ic][y*S + ky - pad_y][x*S + kx - pad_x]
+// summed in that order, one fma per tap, as the CUDA kernel did. Taps outside
+// the plane add nothing.
+//
+// A 3x3 conv stages, per 16x16 output tile, the input halo of `chunk` input
+// channels in shared memory, and each thread keeps four output channels, so
+// every input value is read from memory once per tile and every staged value
+// feeds four fmas. Weights for the four channels sit in one vec4 per tap.
+let Conv3x3 = SpatialHelpers{
+    workgroup_size: 16
+    workgroup_size_y: 16
+    input: shader.buffer(f32)
+    weights: shader.buffer(f32)
+    bias: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    in_width: shader.uniform(u32)
+    in_height: shader.uniform(u32)
+    out_width: shader.uniform(u32)
+    out_height: shader.uniform(u32)
+    in_channels: shader.uniform(u32)
+    out_channels: shader.uniform(u32)
+    pad_x: shader.uniform(u32)
+    pad_y: shader.uniform(u32)
+    weight_at: fn(oc, ic, tap) {
+        if oc < self.out_channels {
+            return self.weights[(u64(oc) * u64(self.in_channels) + u64(ic)) * u64(9) + u64(tap)]
+        }
+        return 0.0
+    }
+    main: fn() {
+        let s = u32(self.stride)
+        let tw = u32(self.tile_w)
+        let per = tw * tw
+        let lx = local_id().x
+        let ly = local_id().y
+        let tid = ly * 16u + lx
+        let ox = group_id().x * 16u + lx
+        let oy = group_id().y * 16u + ly
+        let oc0 = group_id().z * 4u
+        let x0 = group_id().x * 16u * s - self.pad_x
+        let y0 = group_id().y * 16u * s - self.pad_y
+        let in_plane = u64(self.in_width) * u64(self.in_height)
+        let last = self.out_channels - 1u
+        var acc0 = self.bias[min(oc0, last)]
+        var acc1 = self.bias[min(oc0 + 1u, last)]
+        var acc2 = self.bias[min(oc0 + 2u, last)]
+        var acc3 = self.bias[min(oc0 + 3u, last)]
+        let at = (ly * s) * tw + lx * s
+        var c0 = 0u
+        while c0 < self.in_channels {
+            let nch = min(u32(self.chunk), self.in_channels - c0)
+            var i = tid
+            while i < nch * per {
+                let ch = i / per
+                let r = i - ch * per
+                let ty = r / tw
+                let tx = r - ty * tw
+                let gy = y0 + ty
+                let gx = x0 + tx
+                var v = 0.0
+                if gy < self.in_height && gx < self.in_width {
+                    v = self.input[u64(c0 + ch) * in_plane + u64(gy) * u64(self.in_width) + u64(gx)]
+                }
+                self.tile[i] = v
+                i += 256u
+            }
+            if tid < nch * 9u {
+                let ch = tid / 9u
+                let tap = tid - ch * 9u
+                self.wt[tid] = vec4f(self.weight_at(oc0, c0 + ch, tap), self.weight_at(oc0 + 1u, c0 + ch, tap),
+                    self.weight_at(oc0 + 2u, c0 + ch, tap), self.weight_at(oc0 + 3u, c0 + ch, tap))
+            }
+            workgroup_barrier()
+            var ch = 0u
+            while ch < nch {
+                let b = ch * per + at
+                let wb = ch * 9u
+                let t0 = self.tile[b]
+                let t1 = self.tile[b + 1u]
+                let t2 = self.tile[b + 2u]
+                let t3 = self.tile[b + tw]
+                let t4 = self.tile[b + tw + 1u]
+                let t5 = self.tile[b + tw + 2u]
+                let t6 = self.tile[b + 2u * tw]
+                let t7 = self.tile[b + 2u * tw + 1u]
+                let t8 = self.tile[b + 2u * tw + 2u]
+                let w0 = self.wt[wb]
+                acc0 = fma(t0, w0.x, acc0)
+                acc1 = fma(t0, w0.y, acc1)
+                acc2 = fma(t0, w0.z, acc2)
+                acc3 = fma(t0, w0.w, acc3)
+                let w1 = self.wt[wb + 1u]
+                acc0 = fma(t1, w1.x, acc0)
+                acc1 = fma(t1, w1.y, acc1)
+                acc2 = fma(t1, w1.z, acc2)
+                acc3 = fma(t1, w1.w, acc3)
+                let w2 = self.wt[wb + 2u]
+                acc0 = fma(t2, w2.x, acc0)
+                acc1 = fma(t2, w2.y, acc1)
+                acc2 = fma(t2, w2.z, acc2)
+                acc3 = fma(t2, w2.w, acc3)
+                let w3 = self.wt[wb + 3u]
+                acc0 = fma(t3, w3.x, acc0)
+                acc1 = fma(t3, w3.y, acc1)
+                acc2 = fma(t3, w3.z, acc2)
+                acc3 = fma(t3, w3.w, acc3)
+                let w4 = self.wt[wb + 4u]
+                acc0 = fma(t4, w4.x, acc0)
+                acc1 = fma(t4, w4.y, acc1)
+                acc2 = fma(t4, w4.z, acc2)
+                acc3 = fma(t4, w4.w, acc3)
+                let w5 = self.wt[wb + 5u]
+                acc0 = fma(t5, w5.x, acc0)
+                acc1 = fma(t5, w5.y, acc1)
+                acc2 = fma(t5, w5.z, acc2)
+                acc3 = fma(t5, w5.w, acc3)
+                let w6 = self.wt[wb + 6u]
+                acc0 = fma(t6, w6.x, acc0)
+                acc1 = fma(t6, w6.y, acc1)
+                acc2 = fma(t6, w6.z, acc2)
+                acc3 = fma(t6, w6.w, acc3)
+                let w7 = self.wt[wb + 7u]
+                acc0 = fma(t7, w7.x, acc0)
+                acc1 = fma(t7, w7.y, acc1)
+                acc2 = fma(t7, w7.z, acc2)
+                acc3 = fma(t7, w7.w, acc3)
+                let w8 = self.wt[wb + 8u]
+                acc0 = fma(t8, w8.x, acc0)
+                acc1 = fma(t8, w8.y, acc1)
+                acc2 = fma(t8, w8.z, acc2)
+                acc3 = fma(t8, w8.w, acc3)
+                ch += 1u
+            }
+            workgroup_barrier()
+            c0 += u32(self.chunk)
+        }
+        if ox < self.out_width && oy < self.out_height {
+            let out_plane = u64(self.out_width) * u64(self.out_height)
+            let o = u64(oy) * u64(self.out_width) + u64(ox)
+            self.output[u64(oc0) * out_plane + o] = acc0
+            if oc0 + 1u < self.out_channels {
+                self.output[u64(oc0 + 1u) * out_plane + o] = acc1
+            }
+            if oc0 + 2u < self.out_channels {
+                self.output[u64(oc0 + 2u) * out_plane + o] = acc2
+            }
+            if oc0 + 3u < self.out_channels {
+                self.output[u64(oc0 + 3u) * out_plane + o] = acc3
+            }
+        }
+    }
+}
+
+// Stride 1: an 18x18 halo, 8 input channels per stage (10.4 KiB).
+let diff_conv3x3_s1 = Conv3x3{
+    stride: 1
+    tile_w: 18
+    chunk: 8
+    tile: shader.workgroup(f32, 2592)
+    wt: shader.workgroup(vec4f, 72)
+}
+
+// Stride 2: a 33x33 halo, 4 input channels per stage (17.4 KiB).
+let diff_conv3x3_s2 = Conv3x3{
+    stride: 2
+    tile_w: 33
+    chunk: 4
+    tile: shader.workgroup(f32, 4356)
+    wt: shader.workgroup(vec4f, 36)
+}
+
+// Any kernel size and stride: the CUDA kernel's direct loop.
+let diff_conv2d_direct = SpatialHelpers{
+    workgroup_size: 16
+    workgroup_size_y: 16
+    input: shader.buffer(f32)
+    weights: shader.buffer(f32)
+    bias: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    in_width: shader.uniform(u32)
+    in_height: shader.uniform(u32)
+    out_width: shader.uniform(u32)
+    out_height: shader.uniform(u32)
+    in_channels: shader.uniform(u32)
+    out_channels: shader.uniform(u32)
+    kw: shader.uniform(u32)
+    kh: shader.uniform(u32)
+    pad_x: shader.uniform(u32)
+    pad_y: shader.uniform(u32)
+    stride_x: shader.uniform(u32)
+    stride_y: shader.uniform(u32)
+    main: fn() {
+        let x = group_id().x * 16u + local_id().x
+        let y = group_id().y * 16u + local_id().y
+        let oc = group_id().z
+        if x >= self.out_width || y >= self.out_height {
+            return
+        }
+        let in_plane = u64(self.in_width) * u64(self.in_height)
+        let taps = self.kw * self.kh
+        var acc = self.bias[oc]
+        var ic = 0u
+        while ic < self.in_channels {
+            let src = u64(ic) * in_plane
+            let wb = (u64(oc) * u64(self.in_channels) + u64(ic)) * u64(taps)
+            var ky = 0u
+            while ky < self.kh {
+                let iy = y * self.stride_y + ky - self.pad_y
+                if iy < self.in_height {
+                    var kx = 0u
+                    while kx < self.kw {
+                        let ix = x * self.stride_x + kx - self.pad_x
+                        if ix < self.in_width {
+                            acc = fma(self.input[src + u64(iy) * u64(self.in_width) + u64(ix)],
+                                self.weights[wb + u64(ky * self.kw + kx)], acc)
+                        }
+                        kx += 1u
+                    }
+                }
+                ky += 1u
+            }
+            ic += 1u
+        }
+        let out_plane = u64(self.out_width) * u64(self.out_height)
+        self.output[u64(oc) * out_plane + u64(y) * u64(self.out_width) + u64(x)] = acc
+    }
+}
+
+// ---- im2col ----------------------------------------------------------------
+//
+// The column-major (m_chunk x k_total) f16 slab of a stride-1 conv: column
+// col = (ic * kh + ky) * kw + kx, row = output pixel p0 + row, zero where a tap
+// falls outside the plane. The column's tap is a per-workgroup quotient; with
+// `pair`, each thread writes two rows as one 32-bit word.
+let diff_im2col_f16 = SpatialHelpers{
+    workgroup_size: 256
+    pair: 0
+    input: shader.buffer(f32)
+    out16: shader.buffer_rw(u16)
+    out32: shader.buffer_rw(u32)
+    width: shader.uniform(u32)
+    height: shader.uniform(u32)
+    kw: shader.uniform(u32)
+    kh: shader.uniform(u32)
+    pad_x: shader.uniform(u32)
+    pad_y: shader.uniform(u32)
+    p0: shader.uniform(u32)
+    m_chunk: shader.uniform(u32)
+    sample: fn(ic, y, x, kx, ky) {
+        let sy = y + ky - self.pad_y
+        let sx = x + kx - self.pad_x
+        if sy < self.height && sx < self.width {
+            return self.input[(u64(ic) * u64(self.height) + u64(sy)) * u64(self.width) + u64(sx)]
+        }
+        return 0.0
+    }
+    rows: shader.uniform(u32)
+    main: fn() {
+        let col = self.row_id()
+        if col >= self.rows {
+            return
+        }
+        let kx = col % self.kw
+        let rest = col / self.kw
+        let ky = rest % self.kh
+        let ic = rest / self.kh
+        let base = u64(col) * u64(self.m_chunk)
+        if self.pair != 0 {
+            let row = (group_id().x * 256u + local_id().x) * 2u
+            if row >= self.m_chunk {
+                return
+            }
+            let p = self.p0 + row
+            let y = p / self.width
+            let x = p - y * self.width
+            var x1 = x + 1u
+            var y1 = y
+            if x1 == self.width {
+                x1 = 0u
+                y1 = y + 1u
+            }
+            let lo = self.f16_bits(self.sample(ic, y, x, kx, ky))
+            let hi = self.f16_bits(self.sample(ic, y1, x1, kx, ky))
+            self.out32[(base + u64(row)) >> u64(1)] = lo | (hi << 16)
+        } else {
+            let row = group_id().x * 256u + local_id().x
+            if row >= self.m_chunk {
+                return
+            }
+            let p = self.p0 + row
+            let y = p / self.width
+            let x = p - y * self.width
+            self.out16[base + u64(row)] = u16(self.f16_bits(self.sample(ic, y, x, kx, ky)))
+        }
+    }
+}
+
+// ---- group norm ------------------------------------------------------------
+//
+// Statistics over each group's plane * channels_per_group values in
+// double-single arithmetic: a value is an unevaluated float pair hi + lo, and
+// every sum keeps its rounding error (Knuth's TwoSum, Dekker's product by
+// fma). These kernels are precise_math, so nothing contracts or reassociates
+// the error terms. Per element, a sum and a sum of squares; then the
+// workgroup combines pairs exactly, and the mean and E[x^2] are double-single
+// quotients rounded once to float, as the CUDA kernel rounded its f64
+// quotients:
+//   mean = f32(sum / n), var = max(f32(sum_sq / n) - mean * mean, 0),
+//   inv_std = rsqrt(var + eps).
+let GroupNormHelpers = SpatialHelpers{
+    two_sum: fn(a, b) {
+        let s = a + b
+        let v = s - a
+        return vec2f(s, (a - (s - v)) + (b - v))
+    }
+    fast_two_sum: fn(a, b) {
+        let s = a + b
+        return vec2f(s, b - (s - a))
+    }
+    // a + b for double-single a and b, rounding errors kept.
+    ds_add: fn(a, b) {
+        let s = self.two_sum(a.x, b.x)
+        let t = self.two_sum(a.y, b.y)
+        let u = self.fast_two_sum(s.x, s.y + t.x)
+        return self.fast_two_sum(u.x, t.y + u.y)
+    }
+    // a + b with b's low part folded in once (the per-element accumulation).
+    ds_add_lite: fn(a, b) {
+        let s = self.two_sum(a.x, b.x)
+        return self.fast_two_sum(s.x, s.y + (a.y + b.y))
+    }
+    // (sum, sum of squares) after adding x.
+    accumulate: fn(acc, x) {
+        let p = x * x
+        let sum = self.ds_add_lite(vec2f(acc.x, acc.y), vec2f(x, 0.0))
+        let sq = self.ds_add_lite(vec2f(acc.z, acc.w), vec2f(p, fma(x, x, -p)))
+        return vec4f(sum.x, sum.y, sq.x, sq.y)
+    }
+    combine: fn(a, b) {
+        let sum = self.ds_add(vec2f(a.x, a.y), vec2f(b.x, b.y))
+        let sq = self.ds_add(vec2f(a.z, a.w), vec2f(b.z, b.w))
+        return vec4f(sum.x, sum.y, sq.x, sq.y)
+    }
+    // The workgroup's combined (sum, sum of squares); exact in every lane of warp 0.
+    reduce: fn(acc) {
+        var v = acc
+        v = self.combine(v, subgroup_shuffle_xor(v, 16u))
+        v = self.combine(v, subgroup_shuffle_xor(v, 8u))
+        v = self.combine(v, subgroup_shuffle_xor(v, 4u))
+        v = self.combine(v, subgroup_shuffle_xor(v, 2u))
+        v = self.combine(v, subgroup_shuffle_xor(v, 1u))
+        let tid = local_id().x
+        if (tid & 31u) == 0u {
+            self.warp_sums[tid >> 5] = v
+        }
+        workgroup_barrier()
+        var r = vec4f(0.0, 0.0, 0.0, 0.0)
+        if tid < 32u {
+            if tid < (u32(self.workgroup_size) >> 5) {
+                r = self.warp_sums[tid]
+            }
+            r = self.combine(r, subgroup_shuffle_xor(r, 16u))
+            r = self.combine(r, subgroup_shuffle_xor(r, 8u))
+            r = self.combine(r, subgroup_shuffle_xor(r, 4u))
+            r = self.combine(r, subgroup_shuffle_xor(r, 2u))
+            r = self.combine(r, subgroup_shuffle_xor(r, 1u))
+        }
+        return r
+    }
+    // a / b for double-single a and b, to about 2^-44.
+    ds_div: fn(a, b) {
+        let q1 = a.x / b.x
+        let p = q1 * b.x
+        let pe = fma(q1, b.x, -p)
+        let r = self.ds_add(a, vec2f(-p, -pe))
+        let r2 = fma(-q1, b.y, r.x) + r.y
+        return self.fast_two_sum(q1, r2 / b.x)
+    }
+    // Writes group `group`'s (mean, inv_std).
+    finish: fn(group, sums, count_hi, count_lo) {
+        let n = self.fast_two_sum(float(count_hi) * 16777216.0, float(count_lo))
+        let mean = self.ds_div(vec2f(sums.x, sums.y), n).x
+        let ex2 = self.ds_div(vec2f(sums.z, sums.w), n).x
+        let variance = max(fma(-mean, mean, ex2), 0.0)
+        self.stats[group * 2u] = mean
+        self.stats[group * 2u + 1u] = inverseSqrt(variance + self.eps)
+    }
+    // The (sum, sum of squares) of this thread's share of [begin, end).
+    span: fn(group, begin, end) {
+        var acc = vec4f(0.0, 0.0, 0.0, 0.0)
+        let base = u64(group) * self.group_elems
+        let wg = u64(self.workgroup_size)
+        if self.vec4 != 0 {
+            var i = (begin >> u64(2)) + u64(local_id().x)
+            let stop = end >> u64(2)
+            while i < stop {
+                let v = self.input4[(base >> u64(2)) + i]
+                acc = self.accumulate(acc, v.x)
+                acc = self.accumulate(acc, v.y)
+                acc = self.accumulate(acc, v.z)
+                acc = self.accumulate(acc, v.w)
+                i += wg
+            }
+        } else {
+            var i = begin + u64(local_id().x)
+            while i < end {
+                acc = self.accumulate(acc, self.input[base + i])
+                i += wg
+            }
+        }
+        return acc
+    }
+}
+
+// One workgroup per group: the statistics straight to `stats`.
+let diff_gn_stats = GroupNormHelpers{
+    workgroup_size: 1024
+    precise_math: true
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    stats: shader.buffer_rw(f32)
+    warp_sums: shader.workgroup(vec4f, 32)
+    group_elems: shader.uniform(u64)
+    count_hi: shader.uniform(u32)
+    count_lo: shader.uniform(u32)
+    eps: shader.uniform(f32)
+    main: fn() {
+        let group = group_id().x
+        let r = self.reduce(self.span(group, u64(0), self.group_elems))
+        if local_id().x == 0u {
+            self.finish(group, r, self.count_hi, self.count_lo)
+        }
+    }
+}
+
+// One workgroup per (group, chunk): a double-single partial per slot, the
+// 16 bytes of the caller's two-f64 slot as (sum_hi, sum_lo, sq_hi, sq_lo).
+let diff_gn_partials = GroupNormHelpers{
+    workgroup_size: 256
+    precise_math: true
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    partials: shader.buffer_rw(vec4f)
+    warp_sums: shader.workgroup(vec4f, 8)
+    group_elems: shader.uniform(u64)
+    chunk_len: shader.uniform(u64)
+    chunk_count: shader.uniform(u32)
+    main: fn() {
+        let group = group_id().x
+        let chunk = group_id().y
+        let begin = min(u64(chunk) * self.chunk_len, self.group_elems)
+        let end = min(begin + self.chunk_len, self.group_elems)
+        let r = self.reduce(self.span(group, begin, end))
+        if local_id().x == 0u {
+            self.partials[u64(group) * u64(self.chunk_count) + u64(chunk)] = r
+        }
+    }
+}
+
+let diff_gn_combine = GroupNormHelpers{
+    workgroup_size: 256
+    precise_math: true
+    partials: shader.buffer(vec4f)
+    stats: shader.buffer_rw(f32)
+    warp_sums: shader.workgroup(vec4f, 8)
+    chunk_count: shader.uniform(u32)
+    count_hi: shader.uniform(u32)
+    count_lo: shader.uniform(u32)
+    eps: shader.uniform(f32)
+    main: fn() {
+        let group = group_id().x
+        var acc = vec4f(0.0, 0.0, 0.0, 0.0)
+        var i = local_id().x
+        while i < self.chunk_count {
+            acc = self.combine(acc, self.partials[u64(group) * u64(self.chunk_count) + u64(i)])
+            i += 256u
+        }
+        let r = self.reduce(acc)
+        if local_id().x == 0u {
+            self.finish(group, r, self.count_hi, self.count_lo)
+        }
+    }
+}
+
+// out = (x - mean) * inv_std * gamma[c] + beta[c]: one channel per grid row.
+let diff_gn_apply = SpatialHelpers{
+    workgroup_size: 256
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    gamma: shader.buffer(f32)
+    beta: shader.buffer(f32)
+    stats: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    plane: shader.uniform(u32)
+    channels_per_group: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let c = self.row_id()
+        if c >= self.rows {
+            return
+        }
+        let group = c / self.channels_per_group
+        let mean = self.stats[group * 2u]
+        let inv = self.stats[group * 2u + 1u]
+        let g = self.gamma[c]
+        let b = self.beta[c]
+        let i = group_id().x * 256u + local_id().x
+        if self.vec4 != 0 {
+            if i < (self.plane >> 2u) {
+                let at = u64(c) * u64(self.plane >> 2u) + u64(i)
+                let v = self.input4[at]
+                self.output4[at] = vec4f(fma((v.x - mean) * inv, g, b), fma((v.y - mean) * inv, g, b),
+                    fma((v.z - mean) * inv, g, b), fma((v.w - mean) * inv, g, b))
+            }
+        } else {
+            if i < self.plane {
+                let at = u64(c) * u64(self.plane) + u64(i)
+                self.output[at] = fma((self.input[at] - mean) * inv, g, b)
+            }
+        }
+    }
+}
+
+// ---- layout ------------------------------------------------------------------
+
+// Nearest 2x upsampling. `row` sits on `group_id().x` (up to 2^31 - 1, zero
+// dead CTAs past 65535 rows) and columns along `group_id().y`. With `vec`: one
+// grid x per (channel, input row), a thread per two inputs (`vec2f` load)
+// writing one coalesced `vec4f` to each of its two output rows; the workgroup
+// is sized to `width / 2` (32 to 256 threads). Scalar: one grid x per
+// (channel, output row), using `row >> 1u == c * height + (y >> 1u)`.
+let diff_upsample2x = SpatialHelpers{
+    workgroup_size: 256
+    vec: 0
+    src: shader.buffer(f32)
+    src2: shader.buffer(vec2f)
+    dst: shader.buffer_rw(f32)
+    dst4: shader.buffer_rw(vec4f)
+    width: shader.uniform(u32)
+    main: fn() {
+        let row = group_id().x
+        let i = group_id().y * u32(self.workgroup_size) + local_id().x
+        if self.vec != 0 {
+            let half_w = self.width >> 1u
+            if i < half_w {
+                let base = u64(row) * u64(half_w)
+                let v = self.src2[base + u64(i)]
+                let out = vec4f(v.x, v.x, v.y, v.y)
+                let at = base + base + u64(i)
+                self.dst4[at] = out
+                self.dst4[at + u64(half_w)] = out
+            }
+        } else {
+            let out_w = self.width * 2u
+            if i < out_w {
+                let src_row = u64(row >> 1u) * u64(self.width)
+                let dst_row = u64(row) * u64(out_w)
+                self.dst[dst_row + u64(i)] = self.src[src_row + u64(i >> 1u)]
+            }
+        }
+    }
+}
+
+// out[c][oy][ox] = in[(c * s + oy % s) * s + ox % s][oy / s][ox / s] + bias[c].
+let diff_pixel_shuffle = SpatialHelpers{
+    workgroup_size: 256
+    input: shader.buffer(f32)
+    bias: shader.buffer(f32)
+    output: shader.buffer_rw(f32)
+    in_width: shader.uniform(u32)
+    in_height: shader.uniform(u32)
+    scale: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let out_w = self.in_width * self.scale
+        let out_h = self.in_height * self.scale
+        let c = row / out_h
+        let oy = row - c * out_h
+        let iy = oy / self.scale
+        let ky = oy - iy * self.scale
+        let ox = group_id().x * 256u + local_id().x
+        if ox >= out_w {
+            return
+        }
+        let ix = ox / self.scale
+        let kx = ox - ix * self.scale
+        let feature = (c * self.scale + ky) * self.scale + kx
+        let in_plane = u64(self.in_width) * u64(self.in_height)
+        self.output[u64(row) * u64(out_w) + u64(ox)] =
+            self.input[u64(feature) * in_plane + u64(iy) * u64(self.in_width) + u64(ix)] + self.bias[c]
+    }
+}
+
+// ---- gathers -----------------------------------------------------------------
+
+// out[i][0..block_cols] = src[row_idx[i]][colblock_idx[i] * block_cols ..], zeros
+// for row index 4294967295. One warp per output row, four rows per workgroup.
+let diff_gather_rows_colblock = SpatialHelpers{
+    workgroup_size: 128
+    has_colblock: 0
+    vec4: 0
+    src: shader.buffer(f32)
+    src4: shader.buffer(vec4f)
+    row_idx: shader.buffer(u32)
+    colblock_idx: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    out_rows: shader.uniform(u32)
+    src_row_stride: shader.uniform(u32)
+    block_cols: shader.uniform(u32)
+    main: fn() {
+        let row = group_id().x * 4u + (local_id().x >> 5u)
+        if row >= self.out_rows {
+            return
+        }
+        let lane = local_id().x & 31u
+        let src_row = self.row_idx[row]
+        var block = 0u
+        if self.has_colblock != 0 {
+            block = self.colblock_idx[row]
+        }
+        let src = u64(src_row) * u64(self.src_row_stride) + u64(block) * u64(self.block_cols)
+        let dst = u64(row) * u64(self.block_cols)
+        if self.vec4 != 0 {
+            let n4 = self.block_cols >> 2u
+            var i = lane
+            while i < n4 {
+                var v = vec4f(0.0, 0.0, 0.0, 0.0)
+                if src_row != 4294967295u {
+                    v = self.src4[(src >> u64(2)) + u64(i)]
+                }
+                self.output4[(dst >> u64(2)) + u64(i)] = v
+                i += 32u
+            }
+        } else {
+            var i = lane
+            while i < self.block_cols {
+                var v = 0.0
+                if src_row != 4294967295u {
+                    v = self.src[src + u64(i)]
+                }
+                self.output[dst + u64(i)] = v
+                i += 32u
+            }
+        }
+    }
+}
+
+// out[r][j] = src[r][col_idx[j]]; with `vec4` four columns per thread.
+let diff_gather_cols = SpatialHelpers{
+    workgroup_size: 256
+    vec4: 0
+    src: shader.buffer(f32)
+    col_idx: shader.buffer(u32)
+    col_idx4: shader.buffer(vec4u)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    src_cols: shader.uniform(u32)
+    out_cols: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let col = group_id().x * 256u + local_id().x
+        let s = u64(row) * u64(self.src_cols)
+        if self.vec4 != 0 {
+            if col < (self.out_cols >> 2u) {
+                let j = self.col_idx4[col]
+                self.output4[u64(row) * u64(self.out_cols >> 2u) + u64(col)] =
+                    vec4f(self.src[s + u64(j.x)], self.src[s + u64(j.y)], self.src[s + u64(j.z)], self.src[s + u64(j.w)])
+            }
+        } else {
+            if col < self.out_cols {
+                self.output[u64(row) * u64(self.out_cols) + u64(col)] = self.src[s + u64(self.col_idx[col])]
+            }
+        }
+    }
+}
+
+// Slab row r = the 27 neighbour rows of voxel row0 + r, tap-major, as f16;
+// absent neighbours (4294967295) are zero. One workgroup per slab row. The
+// row's (tap, channel) units are walked without a division per unit: each
+// thread steps by the workgroup size in that mixed radix. A unit is a pair
+// (`width` 2) or a quad (`width` 4) of channels.
+let diff_gather27_f16 = SpatialHelpers{
+    workgroup_size: 256
+    width: 1
+    src: shader.buffer(f32)
+    src2: shader.buffer(vec2f)
+    src4: shader.buffer(vec4f)
+    neighbors: shader.buffer(u32)
+    out16: shader.buffer_rw(u16)
+    out32: shader.buffer_rw(u32)
+    out64: shader.buffer_rw(vec2u)
+    nbr: shader.workgroup(u32, 27)
+    row0: shader.uniform(u32)
+    n_total: shader.uniform(u32)
+    ci: shader.uniform(u32)
+    main: fn() {
+        let row = group_id().x
+        let tid = local_id().x
+        if tid < 27u {
+            self.nbr[tid] = self.neighbors[u64(tid) * u64(self.n_total) + u64(self.row0 + row)]
+        }
+        workgroup_barrier()
+        let w = u32(self.width)
+        let units = self.ci / w
+        let total = 27u * units
+        let out_row = u64(row) * u64(27u * units)
+        var tap = tid / units
+        var c = tid - tap * units
+        let step_tap = 256u / units
+        let step_c = 256u - step_tap * units
+        var u = tid
+        while u < total {
+            let src_row = self.nbr[tap]
+            if w == 4u {
+                var v = vec4f(0.0, 0.0, 0.0, 0.0)
+                if src_row != 4294967295u {
+                    v = self.src4[u64(src_row) * u64(units) + u64(c)]
+                }
+                self.out64[out_row + u64(u)] = vec2u(pack_half2(vec2f(v.x, v.y)), pack_half2(vec2f(v.z, v.w)))
+            } else if w == 2u {
+                var v = vec2f(0.0, 0.0)
+                if src_row != 4294967295u {
+                    v = self.src2[u64(src_row) * u64(units) + u64(c)]
+                }
+                self.out32[out_row + u64(u)] = pack_half2(v)
+            } else {
+                var v = 0.0
+                if src_row != 4294967295u {
+                    v = self.src[u64(src_row) * u64(units) + u64(c)]
+                }
+                self.out16[out_row + u64(u)] = u16(self.f16_bits(v))
+            }
+            u += 256u
+            tap += step_tap
+            c += step_c
+            if c >= units {
+                c -= units
+                tap += 1u
+            }
+        }
+    }
+}
+
+// out[beam][pos][col] = pos < prior ? prior[parents[beam]][pos][col] : step[beam][col].
+// One grid row per (beam, position).
+let diff_beam_reorder_append = SpatialHelpers{
+    workgroup_size: 256
+    vec4: 0
+    prior: shader.buffer(f32)
+    prior4: shader.buffer(vec4f)
+    step: shader.buffer(f32)
+    step4: shader.buffer(vec4f)
+    parents: shader.buffer(u32)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    prior_sequence: shader.uniform(u32)
+    cols: shader.uniform(u32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let row = self.row_id()
+        if row >= self.rows {
+            return
+        }
+        let seq = self.prior_sequence + 1u
+        let beam = row / seq
+        let pos = row - beam * seq
+        var src = u64(beam)
+        if pos < self.prior_sequence {
+            src = u64(self.parents[beam]) * u64(self.prior_sequence) + u64(pos)
+        }
+        let i = group_id().x * 256u + local_id().x
+        if self.vec4 != 0 {
+            let n4 = self.cols >> 2u
+            if i < n4 {
+                let o = u64(row) * u64(n4) + u64(i)
+                if pos < self.prior_sequence {
+                    self.output4[o] = self.prior4[src * u64(n4) + u64(i)]
+                } else {
+                    self.output4[o] = self.step4[src * u64(n4) + u64(i)]
+                }
+            }
+        } else {
+            if i < self.cols {
+                let o = u64(row) * u64(self.cols) + u64(i)
+                if pos < self.prior_sequence {
+                    self.output[o] = self.prior[src * u64(self.cols) + u64(i)]
+                } else {
+                    self.output[o] = self.step[src * u64(self.cols) + u64(i)]
+                }
+            }
+        }
+    }
+}
+
+// ---- RealESRGAN --------------------------------------------------------------
+//
+// Flat element counts are 64-bit; `vec4` kernels take four elements per
+// thread when the count is a multiple of four and the pointers are 16-byte
+// aligned. The per-channel epilogues run one grid row per channel of `plane`
+// elements (the last one partial when n is not a multiple of plane).
+
+// op 0: LeakyReLU(input); op 1: scale * delta + base (one fma).
+let diff_esrgan_elem = SpatialHelpers{
+    workgroup_size: 256
+    op: 0
+    vec4: 0
+    a: shader.buffer(f32)
+    a4: shader.buffer(vec4f)
+    b: shader.buffer(f32)
+    b4: shader.buffer(vec4f)
+    output: shader.buffer_rw(f32)
+    output4: shader.buffer_rw(vec4f)
+    n: shader.uniform(u64)
+    k: shader.uniform(f32)
+    one: fn(x, d) {
+        if self.op == 0 {
+            return self.leaky(x, self.k)
+        }
+        return fma(self.k, d, x)
+    }
+    main: fn() {
+        let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if self.vec4 != 0 {
+            if i < (self.n >> u64(2)) {
+                let x = self.a4[i]
+                var d = vec4f(0.0, 0.0, 0.0, 0.0)
+                if self.op != 0 {
+                    d = self.b4[i]
+                }
+                self.output4[i] = vec4f(self.one(x.x, d.x), self.one(x.y, d.y), self.one(x.z, d.z), self.one(x.w, d.w))
+            }
+        } else {
+            if i < self.n {
+                var d = 0.0
+                if self.op != 0 {
+                    d = self.b[i]
+                }
+                self.output[i] = self.one(self.a[i], d)
+            }
+        }
+    }
+}
+
+// data = LeakyReLU(data + bias[c]) in place, f32 or (f16) RN-rounded halves.
+let diff_esrgan_bias_lrelu = SpatialHelpers{
+    workgroup_size: 256
+    f16: 0
+    vec4: 0
+    data: shader.buffer_rw(f32)
+    data4: shader.buffer_rw(vec4f)
+    data16: shader.buffer_rw(u16)
+    data64: shader.buffer_rw(vec2u)
+    bias: shader.buffer(f32)
+    plane: shader.uniform(u64)
+    n: shader.uniform(u64)
+    slope: shader.uniform(f32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let c = self.row_id()
+        if c >= self.rows {
+            return
+        }
+        let b = self.bias[c]
+        let first = u64(c) * self.plane
+        let p = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if self.vec4 != 0 {
+            let at = first + p * u64(4)
+            if p * u64(4) < self.plane && at < self.n {
+                let i = at >> u64(2)
+                if self.f16 != 0 {
+                    let w = self.data64[i]
+                    let lo = unpack_half2(w.x)
+                    let hi = unpack_half2(w.y)
+                    self.data64[i] = vec2u(pack_half2(vec2f(self.leaky(lo.x + b, self.slope), self.leaky(lo.y + b, self.slope))),
+                        pack_half2(vec2f(self.leaky(hi.x + b, self.slope), self.leaky(hi.y + b, self.slope))))
+                } else {
+                    let v = self.data4[i]
+                    self.data4[i] = vec4f(self.leaky(v.x + b, self.slope), self.leaky(v.y + b, self.slope),
+                        self.leaky(v.z + b, self.slope), self.leaky(v.w + b, self.slope))
+                }
+            }
+        } else {
+            let at = first + p
+            if p < self.plane && at < self.n {
+                if self.f16 != 0 {
+                    let v = unpack_half2(u32(self.data16[at])).x + b
+                    self.data16[at] = u16(self.f16_bits(self.leaky(v, self.slope)))
+                } else {
+                    self.data[at] = self.leaky(self.data[at] + b, self.slope)
+                }
+            }
+        }
+    }
+}
+
+// dst32 = base + scale * (delta + bias[c]) with delta f32 or f16 and the bias
+// optional, mirrored as f16 into dst16 when `has_dst16`.
+let diff_esrgan_spine_axpb = SpatialHelpers{
+    workgroup_size: 256
+    delta16: 0
+    has_bias: 0
+    has_dst16: 0
+    vec4: 0
+    base: shader.buffer(f32)
+    base4: shader.buffer(vec4f)
+    d32: shader.buffer(f32)
+    d32x4: shader.buffer(vec4f)
+    d16: shader.buffer(u16)
+    d16x4: shader.buffer(vec2u)
+    bias: shader.buffer(f32)
+    dst32: shader.buffer_rw(f32)
+    dst32x4: shader.buffer_rw(vec4f)
+    dst16: shader.buffer_rw(u16)
+    dst16x4: shader.buffer_rw(vec2u)
+    plane: shader.uniform(u64)
+    n: shader.uniform(u64)
+    scale: shader.uniform(f32)
+    rows: shader.uniform(u32)
+    main: fn() {
+        let c = self.row_id()
+        if c >= self.rows {
+            return
+        }
+        var b = 0.0
+        if self.has_bias != 0 {
+            b = self.bias[c]
+        }
+        let first = u64(c) * self.plane
+        let p = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if self.vec4 != 0 {
+            let at = first + p * u64(4)
+            if p * u64(4) < self.plane && at < self.n {
+                let i = at >> u64(2)
+                var d = vec4f(0.0, 0.0, 0.0, 0.0)
+                if self.delta16 != 0 {
+                    let w = self.d16x4[i]
+                    let lo = unpack_half2(w.x)
+                    let hi = unpack_half2(w.y)
+                    d = vec4f(lo.x, lo.y, hi.x, hi.y)
+                } else {
+                    d = self.d32x4[i]
+                }
+                if self.has_bias != 0 {
+                    d = vec4f(d.x + b, d.y + b, d.z + b, d.w + b)
+                }
+                let x = self.base4[i]
+                let v = vec4f(fma(self.scale, d.x, x.x), fma(self.scale, d.y, x.y), fma(self.scale, d.z, x.z), fma(self.scale, d.w, x.w))
+                self.dst32x4[i] = v
+                if self.has_dst16 != 0 {
+                    self.dst16x4[i] = vec2u(pack_half2(vec2f(v.x, v.y)), pack_half2(vec2f(v.z, v.w)))
+                }
+            }
+        } else {
+            let at = first + p
+            if p < self.plane && at < self.n {
+                var d = 0.0
+                if self.delta16 != 0 {
+                    d = unpack_half2(u32(self.d16[at])).x
+                } else {
+                    d = self.d32[at]
+                }
+                if self.has_bias != 0 {
+                    d += b
+                }
+                let v = fma(self.scale, d, self.base[at])
+                self.dst32[at] = v
+                if self.has_dst16 != 0 {
+                    self.dst16[at] = u16(self.f16_bits(v))
+                }
+            }
+        }
+    }
+}
+
+// RGB8 bytes from planar [3][plane] values: round(clamp(v, 0, 1) * 255),
+// halfway away from zero (CUDA roundf). The product is rounded on its own
+// (precise_math) and 0.49999997 added: trunc then rounds as roundf does on
+// [0, 255]. With `vec4`, four pixels per thread: three 16-byte loads and
+// three 32-bit stores.
+let diff_esrgan_quantize_rgb8 = SpatialHelpers{
+    workgroup_size: 256
+    precise_math: true
+    vec4: 0
+    input: shader.buffer(f32)
+    input4: shader.buffer(vec4f)
+    output: shader.buffer_rw(u8)
+    output32: shader.buffer_rw(u32)
+    plane: shader.uniform(u64)
+    to_byte: fn(v) {
+        return u32(trunc(min(max(v, 0.0), 1.0) * 255.0 + asfloat(1056964607u)))
+    }
+    main: fn() {
+        let i = u64(group_id().x) * u64(256) + u64(local_id().x)
+        if self.vec4 != 0 {
+            let q = self.plane >> u64(2)
+            if i < q {
+                let r = self.input4[i]
+                let g = self.input4[q + i]
+                let b = self.input4[q * u64(2) + i]
+                let w = i * u64(3)
+                self.output32[w] = self.to_byte(r.x) | (self.to_byte(g.x) << 8) | (self.to_byte(b.x) << 16) | (self.to_byte(r.y) << 24)
+                self.output32[w + u64(1)] = self.to_byte(g.y) | (self.to_byte(b.y) << 8) | (self.to_byte(r.z) << 16) | (self.to_byte(g.z) << 24)
+                self.output32[w + u64(2)] = self.to_byte(b.z) | (self.to_byte(r.w) << 8) | (self.to_byte(g.w) << 16) | (self.to_byte(b.w) << 24)
+            }
+        } else {
+            if i < self.plane {
+                self.output[i * u64(3)] = u8(self.to_byte(self.input[i]))
+                self.output[i * u64(3) + u64(1)] = u8(self.to_byte(self.input[self.plane + i]))
+                self.output[i * u64(3) + u64(2)] = u8(self.to_byte(self.input[self.plane * u64(2) + i]))
+            }
+        }
+    }
+}
+
+{
+    diff_conv3x3_s1: diff_conv3x3_s1{}
+    diff_conv3x3_s2: diff_conv3x3_s2{}
+    diff_conv2d_direct: diff_conv2d_direct{}
+    diff_im2col_f16: diff_im2col_f16{}
+    diff_gn_stats: diff_gn_stats{}
+    diff_gn_partials: diff_gn_partials{}
+    diff_gn_combine: diff_gn_combine{}
+    diff_gn_apply: diff_gn_apply{}
+    diff_upsample2x: diff_upsample2x{}
+    diff_pixel_shuffle: diff_pixel_shuffle{}
+    diff_gather_rows_colblock: diff_gather_rows_colblock{}
+    diff_gather_cols: diff_gather_cols{}
+    diff_gather27_f16: diff_gather27_f16{}
+    diff_beam_reorder_append: diff_beam_reorder_append{}
+    diff_esrgan_elem: diff_esrgan_elem{}
+    diff_esrgan_bias_lrelu: diff_esrgan_bias_lrelu{}
+    diff_esrgan_spine_axpb: diff_esrgan_spine_axpb{}
+    diff_esrgan_quantize_rgb8: diff_esrgan_quantize_rgb8{}
+}

@@ -18,8 +18,8 @@
 //! | anything else                                 | CPU |
 //!
 //! "CUDA kernels compiled" is `makepad-ai-cuda`'s own build-time verdict: its
-//! build.rs emits `cargo:kernels=1` only after nvcc actually produced and
-//! archived the objects, this crate's build.rs turns that into
+//! build.rs emits `cargo:kernels=1` only after it found cuBLAS to link,
+//! this crate's build.rs turns that into
 //! `makepad_ai_cuda_kernels`, and `src/cuda/backend.rs` is a stub without it.
 //! On top of that, `cuda::is_available()` asks the driver for a device count at
 //! runtime. So a Windows box with no NVIDIA card, or with the card removed
@@ -133,8 +133,9 @@ pub(crate) fn try_matmul_nt_f32_weight(
     if vulkan_selected() {
         return crate::whisper::vulkan_backend::try_matmul_nt_f32(a, w.as_slice(), m, k, n);
     }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if crate::whisper::metal_backend::is_requested() {
-        if let Some(out) = makepad_ai_common::backend::metal::try_matmul_nt_f32_weight(a, w, m, k, n) {
+        if let Some(out) = makepad_ai_metal::try_matmul_nt_f32_weight(a, w, m, k, n) {
             return Some(out);
         }
     }

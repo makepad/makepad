@@ -23,6 +23,7 @@ pub const BIREFNET_MODEL_SHA256: &str =
     "a5a4de698739ea5e0e8bbab28e1b293dde95092b87a442d566cbc585c53cef55";
 
 pub const BIREFNET_INPUT_SIZE: usize = 1024;
+pub const BIREFNET_LIVE_INPUT_SIZE: usize = 512;
 pub const BIREFNET_WINDOW_SIZE: usize = 12;
 pub const BIREFNET_EMBED_DIM: usize = 192;
 pub const BIREFNET_DEPTHS: [usize; 4] = [2, 2, 18, 2];
@@ -373,6 +374,19 @@ impl BiRefNet {
     ) -> Result<BiRefNetMatte> {
         check_cancel(cancel)?;
         self.model.matte(image, cancel, progress)
+    }
+
+    /// Runs both backbone scales at a square input size and half that size.
+    /// The size must be at least 256 and divisible by 64. Soft alpha is
+    /// returned at the original image dimensions.
+    pub fn matte_at_size(
+        &self,
+        image: BiRefNetImage<'_>,
+        input_size: usize,
+        cancel: Option<BiRefNetCancel<'_>>,
+        progress: Option<ProgressHook>,
+    ) -> Result<BiRefNetMatte> {
+        self.model.matte_at_size(image, input_size, cancel, progress)
     }
 }
 

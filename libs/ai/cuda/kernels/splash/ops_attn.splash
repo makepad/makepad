@@ -1,0 +1,903 @@
+// Attention logits, softmax rows, probability-weighted value sums, fused
+// sequence attention and packed flash attention for the CUDA backend (the
+// former ops.cu). Results match the CUDA kernels bit for bit: per-token dot
+// products run on one warp each but add in exactly the order the CUDA
+// kernel's block reduction used (the per-warp shuffle trees, then warp 0 over
+// the zero-padded per-warp partials); softmax keeps the CUDA block
+// reductions and per-thread striding; the value sums keep their serial order.
+let Attn = {
+    workgroup_size: 256
+    red_sum: shader.workgroup(f32, 32)
+    red_max: shader.workgroup(f32, 32)
+    bf16r: fn(x: f32) -> f32 { return asfloat(asuint(x) & 4294901760u) }
+    from_bf16: fn(h: u32) -> f32 { return asfloat(h << 16u) }
+    // One predicated select, as nvcc emits for `a > b ? a : b`.
+    pick_max: fn(a: f32, b: f32) -> f32 {
+        var r = b
+        if a > b { r = a }
+        return r
+    }
+    warp_sum: fn(v: f32) -> f32 {
+        var s = v + subgroup_shuffle_down(v, 16)
+        s = s + subgroup_shuffle_down(s, 8)
+        s = s + subgroup_shuffle_down(s, 4)
+        s = s + subgroup_shuffle_down(s, 2)
+        return s + subgroup_shuffle_down(s, 1)
+    }
+    warp_max: fn(v: f32) -> f32 {
+        var s = self.pick_max(v, subgroup_shuffle_down(v, 16))
+        s = self.pick_max(s, subgroup_shuffle_down(s, 8))
+        s = self.pick_max(s, subgroup_shuffle_down(s, 4))
+        s = self.pick_max(s, subgroup_shuffle_down(s, 2))
+        return self.pick_max(s, subgroup_shuffle_down(s, 1))
+    }
+    // The CUDA block reductions; the result is valid in thread 0.
+    block_sum: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let s = self.warp_sum(v)
+        if lane == 0u { self.red_sum[local_id().x >> 5u] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if local_id().x * 32u < u32(self.workgroup_size) { t = self.red_sum[lane] }
+        if local_id().x < 32u { t = self.warp_sum(t) }
+        return t
+    }
+    block_max: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let s = self.warp_max(v)
+        if lane == 0u { self.red_max[local_id().x >> 5u] = s }
+        workgroup_barrier()
+        var t = asfloat(4286578688u)
+        if local_id().x * 32u < u32(self.workgroup_size) { t = self.red_max[lane] }
+        if local_id().x < 32u { t = self.warp_max(t) }
+        return t
+    }
+    // The block max / sum for every thread behind one barrier: each warp
+    // runs warp 0's second-level tree over the same partials and takes its
+    // lane 0. Once per CTA only (a second call could overwrite the partials
+    // a slower warp still reads).
+    all_max: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let s = self.warp_max(v)
+        if lane == 0u { self.red_max[local_id().x >> 5u] = s }
+        workgroup_barrier()
+        var t = asfloat(4286578688u)
+        if lane * 32u < u32(self.workgroup_size) { t = self.red_max[lane] }
+        return subgroup_first(self.warp_max(t))
+    }
+    all_sum: fn(v: f32) -> f32 {
+        let lane = local_id().x & 31u
+        let s = self.warp_sum(v)
+        if lane == 0u { self.red_sum[local_id().x >> 5u] = s }
+        workgroup_barrier()
+        var t = 0.0
+        if lane * 32u < u32(self.workgroup_size) { t = self.red_sum[lane] }
+        return subgroup_first(self.warp_sum(t))
+    }
+    // nvcc's expf split as (2^f, 2^(k-126)): the softmax sums fuse the final
+    // product into their add, the normalisations multiply it out first.
+    exp_parts: fn(x: f32) -> vec2f {
+        let t = clamp(fma(x, asfloat(1002150045u), 0.5), 0.0, 1.0)
+        let p = t * 252.0
+        var k = floor(p)
+        if k == p && fma(t, 252.0, -p) < 0.0 { k = k - 1.0 }
+        var f = fma(x, asfloat(1069066811u), 126.0 - k)
+        f = fma(x, asfloat(849703008u), f)
+        return vec2f(exp2(f), asfloat(u32(k + 1.0) << 23u))
+    }
+    // The 256-thread block sum of one dot product computed by one warp:
+    // lane l holds the partials of threads l + 32w in a (w 0..3) and b
+    // (w 4..7). A reduce-scatter runs the eight shuffle-down trees at once
+    // (pairing the same operands), leaving warp w's sum in lane 4w; then the
+    // CUDA second level: + 0 twice, (s0+s4)+(s2+s6), + (s1+s5)+(s3+s7).
+    // The total is valid in lane 0.
+    tree8: fn(a: vec4f, b: vec4f) -> f32 {
+        let l = local_id().x & 31u
+        var keep = a
+        var send = b
+        if (l & 16u) != 0u {
+            keep = b
+            send = a
+        }
+        let u = keep + vec4f(subgroup_shuffle_xor(send.x, 16), subgroup_shuffle_xor(send.y, 16),
+                             subgroup_shuffle_xor(send.z, 16), subgroup_shuffle_xor(send.w, 16))
+        var k2 = u.xy
+        var s2 = u.zw
+        if (l & 8u) != 0u {
+            k2 = u.zw
+            s2 = u.xy
+        }
+        let t = k2 + vec2f(subgroup_shuffle_xor(s2.x, 8), subgroup_shuffle_xor(s2.y, 8))
+        var k1 = t.x
+        var s1 = t.y
+        if (l & 4u) != 0u {
+            k1 = t.y
+            s1 = t.x
+        }
+        var s = k1 + subgroup_shuffle_xor(s1, 4)
+        s = s + subgroup_shuffle_xor(s, 2)
+        s = s + subgroup_shuffle_xor(s, 1)
+        var z = fma(s, 1.0, 0.0)
+        z = z + subgroup_shuffle_xor(z, 16)
+        z = z + subgroup_shuffle_xor(z, 8)
+        return z + subgroup_shuffle_xor(z, 4)
+    }
+    // The same for a 128-thread block (warps 0..3 in a): warp w's sum lands
+    // in lane 8w; second level + 0 three times, then (s0+s2)+(s1+s3).
+    tree4: fn(a: vec4f) -> f32 {
+        let l = local_id().x & 31u
+        var k2 = a.xy
+        var s2 = a.zw
+        if (l & 16u) != 0u {
+            k2 = a.zw
+            s2 = a.xy
+        }
+        let t = k2 + vec2f(subgroup_shuffle_xor(s2.x, 16), subgroup_shuffle_xor(s2.y, 16))
+        var k1 = t.x
+        var s1 = t.y
+        if (l & 8u) != 0u {
+            k1 = t.y
+            s1 = t.x
+        }
+        var s = k1 + subgroup_shuffle_xor(s1, 8)
+        s = s + subgroup_shuffle_xor(s, 4)
+        s = s + subgroup_shuffle_xor(s, 2)
+        s = s + subgroup_shuffle_xor(s, 1)
+        var z = fma(s, 1.0, 0.0)
+        z = z + subgroup_shuffle_xor(z, 16)
+        return z + subgroup_shuffle_xor(z, 8)
+    }
+}
+
+// One warp per (q head, token) dot product q . bf16 key over the CUDA
+// kernel's 256-thread layout; tokens are slots of a ring of capacity.
+let DotRows = Attn{
+    q: shader.buffer(f32)
+    key_cache: shader.buffer(u16)
+    head_dim: shader.uniform(u32)
+    // q . k over thread layout l + 32w (+ 256m): mul_form uses the cached-q
+    // form (one plain product per thread, head_dim <= 256); otherwise each
+    // thread fuses its products into a running sum.
+    dot256: fn(qb: u32, kb: u32, mul_form: u32) -> f32 {
+        let l = local_id().x & 31u
+        let hd = self.head_dim
+        var a = vec4f(0.0)
+        var b = vec4f(0.0)
+        for w in 0..8 {
+            var v = 0.0
+            var d = u32(w) * 32u + l
+            if mul_form != 0u {
+                if d < hd { v = self.q[qb + d] * self.from_bf16(u32(self.key_cache[kb + d])) }
+            } else {
+                while d < hd {
+                    v = fma(self.q[qb + d], self.from_bf16(u32(self.key_cache[kb + d])), v)
+                    d += 256u
+                }
+            }
+            if w == 0 { a.x = v }
+            if w == 1 { a.y = v }
+            if w == 2 { a.z = v }
+            if w == 3 { a.w = v }
+            if w == 4 { b.x = v }
+            if w == 5 { b.y = v }
+            if w == 6 { b.z = v }
+            if w == 7 { b.w = v }
+        }
+        return self.tree8(a, b)
+    }
+}
+
+// Rows of softmax over the first seq_len logits: probs = bf16(e / sum).
+let SoftmaxRows = Attn{
+    from_device: 0
+    logits: shader.buffer(f32)
+    probs: shader.buffer_rw(f32)
+    seq_len_ptr: shader.buffer(u32)
+    row_count: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    seq_len: shader.uniform(u32)
+    main: fn() {
+        var seq = self.seq_len
+        if self.from_device == 1 { seq = self.seq_len_ptr[0] }
+        let row = group_id().x
+        if row >= self.row_count { return }
+        let rb = row * self.row_stride
+        let t = local_id().x
+        var m = asfloat(4286578688u)
+        var i = t
+        while i < seq {
+            m = self.pick_max(self.logits[rb + i], m)
+            i += 256u
+        }
+        let mx = self.all_max(m)
+        var sum = 0.0
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.logits[rb + i] - mx)
+            sum = fma(e.x, e.y, sum)
+            i += 256u
+        }
+        let total = self.all_sum(sum)
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.logits[rb + i] - mx)
+            self.probs[rb + i] = self.bf16r((e.x * e.y) / total)
+            i += 256u
+        }
+    }
+}
+
+// Causal softmax rows (query row % query_count sees base + q + 1 tokens,
+// capped at max_seq_len; zeros past it). mode 0: f32 in place with the
+// logits rounded to bf16 first; 1: bf16 probabilities (truncated);
+// 2: as 1, plus a vision span every vision query sees in full.
+let SoftmaxCausal = Attn{
+    mode: 0
+    from_device: 0
+    logits: shader.buffer_rw(f32)
+    probs: shader.buffer_rw(u16)
+    base_ptr: shader.buffer(u32)
+    query_count: shader.uniform(u32)
+    row_count: shader.uniform(u32)
+    row_stride: shader.uniform(u32)
+    base_seq_len: shader.uniform(u32)
+    max_seq_len: shader.uniform(u32)
+    chunk_start: shader.uniform(u32)
+    vision_start: shader.uniform(u32)
+    vision_end: shader.uniform(u32)
+    // Inside the row: below the causal length, or (vision) in the query's
+    // vision span. Modes 0 and 1 compile to i < seq.
+    active: fn(i: u32, seq: u32, q_vision: bool) -> bool {
+        if self.mode == 2 {
+            return i < self.max_seq_len && (i < seq || (q_vision && i >= self.vision_start && i <= self.vision_end))
+        }
+        return i < seq
+    }
+    store_prob: fn(at: u32, p: f32) {
+        if self.mode == 0 { self.logits[at] = self.bf16r(p) } else { self.probs[at] = u16(asuint(p) >> 16u) }
+    }
+    main: fn() {
+        var base = self.base_seq_len
+        if self.from_device == 1 { base = self.base_ptr[0] }
+        let row = group_id().x
+        if row >= self.row_count { return }
+        let qi = row % self.query_count
+        let seq = min(base + qi + 1u, self.max_seq_len)
+        let qpos = self.chunk_start + qi
+        let q_vision = self.mode == 2 && qpos >= self.vision_start && qpos <= self.vision_end
+        let rb = row * self.row_stride
+        let t = local_id().x
+        if self.max_seq_len <= 1024u {
+            // The row in registers: one read, one exp per element. The f32
+            // row needs no rounded write-back: pass 3 rewrites all of it.
+            let i0 = t
+            let i1 = t + 256u
+            let i2 = t + 512u
+            let i3 = t + 768u
+            let a0 = self.active(i0, seq, q_vision)
+            let a1 = self.active(i1, seq, q_vision)
+            let a2 = self.active(i2, seq, q_vision)
+            let a3 = self.active(i3, seq, q_vision)
+            var v0 = 0.0
+            var v1 = 0.0
+            var v2 = 0.0
+            var v3 = 0.0
+            var m = asfloat(4286578688u)
+            if a0 { v0 = self.bf16r(self.logits[rb + i0]) }
+            if a1 { v1 = self.bf16r(self.logits[rb + i1]) }
+            if a2 { v2 = self.bf16r(self.logits[rb + i2]) }
+            if a3 { v3 = self.bf16r(self.logits[rb + i3]) }
+            if a0 { m = self.pick_max(v0, m) }
+            if a1 { m = self.pick_max(v1, m) }
+            if a2 { m = self.pick_max(v2, m) }
+            if a3 { m = self.pick_max(v3, m) }
+            let mx = self.all_max(m)
+            var sum = 0.0
+            if a0 {
+                let e = self.exp_parts(v0 - mx)
+                sum = fma(e.x, e.y, sum)
+                v0 = e.x * e.y
+            }
+            if a1 {
+                let e = self.exp_parts(v1 - mx)
+                sum = fma(e.x, e.y, sum)
+                v1 = e.x * e.y
+            }
+            if a2 {
+                let e = self.exp_parts(v2 - mx)
+                sum = fma(e.x, e.y, sum)
+                v2 = e.x * e.y
+            }
+            if a3 {
+                let e = self.exp_parts(v3 - mx)
+                sum = fma(e.x, e.y, sum)
+                v3 = e.x * e.y
+            }
+            let total = self.all_sum(sum)
+            if i0 < self.max_seq_len {
+                var p = 0.0
+                if a0 { p = v0 / total }
+                self.store_prob(rb + i0, p)
+            }
+            if i1 < self.max_seq_len {
+                var p = 0.0
+                if a1 { p = v1 / total }
+                self.store_prob(rb + i1, p)
+            }
+            if i2 < self.max_seq_len {
+                var p = 0.0
+                if a2 { p = v2 / total }
+                self.store_prob(rb + i2, p)
+            }
+            if i3 < self.max_seq_len {
+                var p = 0.0
+                if a3 { p = v3 / total }
+                self.store_prob(rb + i3, p)
+            }
+        } else {
+            var span = seq
+            if self.mode == 2 { span = self.max_seq_len }
+            var m = asfloat(4286578688u)
+            var i = t
+            while i < span {
+                if self.mode != 2 || self.active(i, seq, q_vision) {
+                    m = self.pick_max(self.bf16r(self.logits[rb + i]), m)
+                }
+                i += 256u
+            }
+            let mx = self.all_max(m)
+            var sum = 0.0
+            i = t
+            while i < span {
+                if self.mode != 2 || self.active(i, seq, q_vision) {
+                    let e = self.exp_parts(self.bf16r(self.logits[rb + i]) - mx)
+                    sum = fma(e.x, e.y, sum)
+                }
+                i += 256u
+            }
+            let total = self.all_sum(sum)
+            i = t
+            while i < self.max_seq_len {
+                var p = 0.0
+                if self.active(i, seq, q_vision) {
+                    let e = self.exp_parts(self.bf16r(self.logits[rb + i]) - mx)
+                    p = (e.x * e.y) / total
+                }
+                self.store_prob(rb + i, p)
+                i += 256u
+            }
+        }
+    }
+}
+
+// out[q_head, dim] = sum over tokens of p * bf16 value, one thread per dim
+// in token order. probs: logits rows already softmaxed (weighted sum), or
+// softmaxed here into shared memory (softmax == 1). ring: the value slot is
+// (start + token) % capacity; otherwise the token itself.
+let WeightedSum = Attn{
+    softmax: 0
+    ring: 1
+    from_device: 0
+    probs: shader.buffer(f32)
+    value_cache: shader.buffer(u16)
+    // The same cache as 8 bf16 per 16 bytes.
+    vc4: shader.buffer(vec4u)
+    out: shader.buffer_rw(f32)
+    seq_len_ptr: shader.buffer(u32)
+    start_ptr: shader.buffer(u32)
+    q_heads: shader.uniform(u32)
+    q_heads_per_kv: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    kv_row_stride: shader.uniform(u32)
+    seq_len: shader.uniform(u32)
+    start_slot: shader.uniform(u32)
+    capacity: shader.uniform(u32)
+    probs_row_stride: shader.uniform(u32)
+    out_row_stride: shader.uniform(u32)
+    vc_aligned16: shader.uniform(u32)
+    prob: fn(pb: u32, token: u32) -> f32 {
+        if self.softmax == 1 { return self.shared_probs[token] }
+        return self.probs[pb + token]
+    }
+    // Two tokens from one packed word (the lower address in the low half),
+    // then four words: tokens tok..tok+7 in order.
+    acc_pair: fn(acc: f32, pb: u32, tok: u32, u: u32) -> f32 {
+        let a = fma(self.prob(pb, tok), asfloat(u << 16u), acc)
+        return fma(self.prob(pb, tok + 1u), asfloat(u & 4294901760u), a)
+    }
+    acc_vec4: fn(acc: f32, pb: u32, tok: u32, w: vec4u) -> f32 {
+        var a = self.acc_pair(acc, pb, tok, w.x)
+        a = self.acc_pair(a, pb, tok + 2u, w.y)
+        a = self.acc_pair(a, pb, tok + 4u, w.z)
+        return self.acc_pair(a, pb, tok + 6u, w.w)
+    }
+    main: fn() {
+        var seq = self.seq_len
+        var start = self.start_slot
+        if self.from_device == 1 {
+            seq = subgroup_first(self.seq_len_ptr[0])
+            if self.ring == 1 { start = self.start_ptr[0] }
+        }
+        let qh = group_id().y
+        if qh >= self.q_heads { return }
+        let dim = group_id().x * u32(self.workgroup_size) + local_id().x
+        let pb = qh * self.probs_row_stride
+        if self.softmax == 1 {
+            let t = local_id().x
+            var m = asfloat(4286578688u)
+            var i = t
+            while i < seq {
+                m = self.pick_max(self.probs[pb + i], m)
+                i += 256u
+            }
+            let mx = self.all_max(m)
+            var sum = 0.0
+            i = t
+            while i < seq {
+                let e = self.exp_parts(self.probs[pb + i] - mx)
+                sum = fma(e.x, e.y, sum)
+                i += 256u
+            }
+            let total = self.all_sum(sum)
+            i = t
+            while i < seq {
+                let e = self.exp_parts(self.probs[pb + i] - mx)
+                self.shared_probs[i] = self.bf16r((e.x * e.y) / total)
+                i += 256u
+            }
+            workgroup_barrier()
+        }
+        // Guarded, not returned: a divergent return would end the warp's
+        // convergence for the whole kernel.
+        if dim < self.head_dim {
+            let cap = self.capacity
+            let vb = (qh / self.q_heads_per_kv) * self.kv_row_stride + dim * cap
+            var acc = 0.0
+            // Token order as in the CUDA loop; 16-byte loads of 8 or 16
+            // consecutive slots wherever the slot is 16-byte aligned and the
+            // run does not wrap, single tokens between.
+            var slot = start
+            if self.ring == 0 { slot = 0u }
+            var token = 0u
+            while token < seq {
+                if self.vc_aligned16 != 0u && ((vb + slot) & 7u) == 0u {
+                    while token + 16u <= seq && (self.ring == 0 || slot + 16u <= cap) {
+                        let base4 = (vb + slot) >> 3u
+                        let w0 = self.vc4[base4]
+                        let w1 = self.vc4[base4 + 1u]
+                        acc = self.acc_vec4(acc, pb, token, w0)
+                        acc = self.acc_vec4(acc, pb, token + 8u, w1)
+                        slot += 16u
+                        token += 16u
+                    }
+                    while token + 8u <= seq && (self.ring == 0 || slot + 8u <= cap) {
+                        let w0 = self.vc4[(vb + slot) >> 3u]
+                        acc = self.acc_vec4(acc, pb, token, w0)
+                        slot += 8u
+                        token += 8u
+                    }
+                    if self.ring == 1 && slot == cap { slot = 0u }
+                }
+                if token < seq {
+                    acc = fma(self.prob(pb, token), self.from_bf16(u32(self.value_cache[vb + slot])), acc)
+                    slot += 1u
+                    if self.ring == 1 && slot == cap { slot = 0u }
+                    token += 1u
+                }
+            }
+            self.out[qh * self.out_row_stride + dim] = self.bf16r(acc)
+        }
+    }
+}
+
+// Grouped-query value sums over already softmaxed rows: one 128-thread CTA
+// per (dim, kv head) for the 2 or 8 q heads of that kv head, threads
+// striding over tokens, then the CUDA block sum of each head's partial.
+let WeightedSumT = Attn{
+    workgroup_size: 128
+    group: 2
+    partials: shader.workgroup(f32, 32)
+    probs: shader.buffer(f32)
+    value_cache: shader.buffer(u16)
+    out: shader.buffer_rw(f32)
+    seq_len_ptr: shader.buffer(u32)
+    start_ptr: shader.buffer(u32)
+    kv_heads: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    kv_row_stride: shader.uniform(u32)
+    capacity: shader.uniform(u32)
+    probs_row_stride: shader.uniform(u32)
+    out_row_stride: shader.uniform(u32)
+    main: fn() {
+        let dim = group_id().x
+        let kvh = group_id().y
+        if dim >= self.head_dim || kvh >= self.kv_heads { return }
+        let seq = subgroup_first(self.seq_len_ptr[0])
+        let start = subgroup_first(self.start_ptr[0])
+        let qb = kvh * u32(self.group)
+        let ps = self.probs_row_stride
+        let p0 = qb * ps
+        let vb = kvh * self.kv_row_stride + dim * self.capacity
+        var a = vec4f(0.0)
+        var b = vec4f(0.0)
+        var token = local_id().x
+        while token < seq {
+            let v = self.from_bf16(u32(self.value_cache[vb + (start + token) % self.capacity]))
+            a.x = fma(self.probs[p0 + token], v, a.x)
+            a.y = fma(self.probs[p0 + ps + token], v, a.y)
+            if self.group == 8 {
+                a.z = fma(self.probs[p0 + 2u * ps + token], v, a.z)
+                a.w = fma(self.probs[p0 + 3u * ps + token], v, a.w)
+                b.x = fma(self.probs[p0 + 4u * ps + token], v, b.x)
+                b.y = fma(self.probs[p0 + 5u * ps + token], v, b.y)
+                b.z = fma(self.probs[p0 + 6u * ps + token], v, b.z)
+                b.w = fma(self.probs[p0 + 7u * ps + token], v, b.w)
+            }
+            token += 128u
+        }
+        let lane = local_id().x & 31u
+        let warp = local_id().x >> 5u
+        let sa = vec4f(self.warp_sum(a.x), self.warp_sum(a.y), self.warp_sum(a.z), self.warp_sum(a.w))
+        var sb = vec4f(0.0)
+        if self.group == 8 {
+            sb = vec4f(self.warp_sum(b.x), self.warp_sum(b.y), self.warp_sum(b.z), self.warp_sum(b.w))
+        }
+        if lane == 0u {
+            self.partials[warp] = sa.x
+            self.partials[4u + warp] = sa.y
+            self.partials[8u + warp] = sa.z
+            self.partials[12u + warp] = sa.w
+            self.partials[16u + warp] = sb.x
+            self.partials[20u + warp] = sb.y
+            self.partials[24u + warp] = sb.z
+            self.partials[28u + warp] = sb.w
+        }
+        workgroup_barrier()
+        let h = local_id().x
+        if h < u32(self.group) {
+            let z0 = fma(self.partials[h * 4u], 1.0, 0.0)
+            let z1 = fma(self.partials[h * 4u + 1u], 1.0, 0.0)
+            let z2 = fma(self.partials[h * 4u + 2u], 1.0, 0.0)
+            let z3 = fma(self.partials[h * 4u + 3u], 1.0, 0.0)
+            self.out[(qb + h) * self.out_row_stride + dim] = self.bf16r((z0 + z2) + (z1 + z3))
+        }
+    }
+}
+
+// q . k logits per (q head, token) into bf16, one warp per token.
+let Logits = DotRows{
+    out: shader.buffer_rw(f32)
+    q_heads: shader.uniform(u32)
+    q_heads_per_kv: shader.uniform(u32)
+    kv_row_stride: shader.uniform(u32)
+    seq_len: shader.uniform(u32)
+    start_slot: shader.uniform(u32)
+    capacity: shader.uniform(u32)
+    logits_row_stride: shader.uniform(u32)
+    main: fn() {
+        let qh = group_id().x
+        let token = group_id().y * 8u + (local_id().x >> 5u)
+        if qh >= self.q_heads || token >= self.seq_len { return }
+        let slot = (self.start_slot + token) % self.capacity
+        let kb = (qh / self.q_heads_per_kv) * self.kv_row_stride + slot * self.head_dim
+        let total = self.dot256(qh * self.head_dim, kb, 0u)
+        if (local_id().x & 31u) == 0u {
+            self.out[qh * self.logits_row_stride + token] = self.bf16r(total)
+        }
+    }
+}
+
+// The device-length logits: q and k read in pairs over the CUDA kernel's
+// 128-thread layout (sum += q.x * k0 + q.y * k1 per pair).
+let LogitsPairs = Attn{
+    q2: shader.buffer(vec2f)
+    k32: shader.buffer(u32)
+    out: shader.buffer_rw(f32)
+    seq_len_ptr: shader.buffer(u32)
+    start_ptr: shader.buffer(u32)
+    q_heads: shader.uniform(u32)
+    q_heads_per_kv: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    kv_row_stride: shader.uniform(u32)
+    capacity: shader.uniform(u32)
+    logits_row_stride: shader.uniform(u32)
+    main: fn() {
+        let qh = group_id().x
+        if qh >= self.q_heads { return }
+        let seq = subgroup_first(self.seq_len_ptr[0])
+        let token = group_id().y * 8u + (local_id().x >> 5u)
+        if token >= seq { return }
+        let slot = (self.start_ptr[0] + token) % self.capacity
+        let hd = self.head_dim
+        let pairs = hd >> 1u
+        let qb = (qh * hd) >> 1u
+        let kb = ((qh / self.q_heads_per_kv) * self.kv_row_stride + slot * hd) >> 1u
+        let l = local_id().x & 31u
+        var a = vec4f(0.0)
+        for w in 0..4 {
+            var v = 0.0
+            var p = u32(w) * 32u + l
+            while p < pairs {
+                let qv = self.q2[qb + p]
+                let packed = self.k32[kb + p]
+                v = v + fma(qv.x, asfloat(packed << 16u), qv.y * asfloat(packed & 4294901760u))
+                p += 128u
+            }
+            if w == 0 { a.x = v }
+            if w == 1 { a.y = v }
+            if w == 2 { a.z = v }
+            if w == 3 { a.w = v }
+        }
+        let total = self.tree4(a)
+        if l == 0u { self.out[qh * self.logits_row_stride + token] = self.bf16r(total) }
+    }
+}
+
+// Fused single-query attention per q head (and query row): bf16 logits per
+// token (one warp each), softmax in shared memory, then per dim the value
+// sum rounded to bf16 at every step, in token order.
+// rows: query rows with causal lengths base + query + 1 (capacity-capped
+// ring); from_device: device lengths; mul_form: the cached-q product form.
+let SeqAttn = DotRows{
+    rows_mode: 0
+    from_device: 0
+    mul_form: 1
+    value_cache: shader.buffer(u16)
+    out: shader.buffer_rw(f32)
+    len_ptr: shader.buffer(u32)
+    q_heads: shader.uniform(u32)
+    query_count: shader.uniform(u32)
+    q_heads_per_kv: shader.uniform(u32)
+    kv_row_stride: shader.uniform(u32)
+    q_row_stride: shader.uniform(u32)
+    out_row_stride: shader.uniform(u32)
+    seq_len: shader.uniform(u32)
+    start_slot: shader.uniform(u32)
+    capacity: shader.uniform(u32)
+    main: fn() {
+        let qh = group_id().x
+        let qi = group_id().y
+        if qh >= self.q_heads || qi >= self.query_count { return }
+        let cap = self.capacity
+        var seq = self.seq_len
+        if self.from_device == 1 { seq = subgroup_first(self.len_ptr[0]) }
+        var start = self.start_slot
+        var ring = 1u
+        if self.from_device == 1 && self.rows_mode == 0 {
+            start = 0u
+            ring = 0u
+        }
+        var qb = qh * self.head_dim
+        var ob = qh * self.out_row_stride
+        if self.rows_mode == 1 {
+            let qsl = seq + qi + 1u
+            seq = min(qsl, cap)
+            start = 0u
+            ring = 0u
+            if qsl > cap {
+                start = (qsl - seq) % cap
+                ring = 1u
+            }
+            qb = qi * self.q_row_stride + qh * self.head_dim
+            ob = qi * self.out_row_stride + qh * self.head_dim
+        }
+        let hd = self.head_dim
+        let kvb = (qh / self.q_heads_per_kv) * self.kv_row_stride
+        var mf = 0u
+        if self.mul_form == 1 && hd <= 256u { mf = 1u }
+        var token = local_id().x >> 5u
+        while token < seq {
+            var slot = token
+            if ring == 1u { slot = (start + token) % cap }
+            let total = self.dot256(qb, kvb + slot * hd, mf)
+            if (local_id().x & 31u) == 0u { self.shared_logits[token] = self.bf16r(total) }
+            token += 8u
+        }
+        workgroup_barrier()
+        let t = local_id().x
+        var m = asfloat(4286578688u)
+        var i = t
+        while i < seq {
+            m = self.pick_max(self.shared_logits[i], m)
+            i += 256u
+        }
+        let mx = self.all_max(m)
+        var sum = 0.0
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.shared_logits[i] - mx)
+            sum = fma(e.x, e.y, sum)
+            i += 256u
+        }
+        let total = self.all_sum(sum)
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.shared_logits[i] - mx)
+            self.shared_logits[i] = self.bf16r((e.x * e.y) / total)
+            i += 256u
+        }
+        workgroup_barrier()
+        var dim = t
+        while dim < hd {
+            let vb = kvb + dim * cap
+            var acc = 0.0
+            var slot = start
+            var tk = 0u
+            while tk + 4u <= seq {
+                var s1 = slot + 1u
+                if s1 == cap { s1 = 0u }
+                var s2 = s1 + 1u
+                if s2 == cap { s2 = 0u }
+                var s3 = s2 + 1u
+                if s3 == cap { s3 = 0u }
+                if ring == 0u {
+                    s1 = tk + 1u
+                    s2 = tk + 2u
+                    s3 = tk + 3u
+                }
+                let v0 = self.from_bf16(u32(self.value_cache[vb + slot]))
+                let v1 = self.from_bf16(u32(self.value_cache[vb + s1]))
+                let v2 = self.from_bf16(u32(self.value_cache[vb + s2]))
+                let v3 = self.from_bf16(u32(self.value_cache[vb + s3]))
+                acc = self.bf16r(acc + self.bf16r(self.shared_logits[tk] * v0))
+                acc = self.bf16r(acc + self.bf16r(self.shared_logits[tk + 1u] * v1))
+                acc = self.bf16r(acc + self.bf16r(self.shared_logits[tk + 2u] * v2))
+                acc = self.bf16r(acc + self.bf16r(self.shared_logits[tk + 3u] * v3))
+                slot = s3 + 1u
+                if slot == cap { slot = 0u }
+                if ring == 0u { slot = tk + 4u }
+                tk += 4u
+            }
+            while tk < seq {
+                let v = self.from_bf16(u32(self.value_cache[vb + slot]))
+                acc = self.bf16r(acc + self.bf16r(self.shared_logits[tk] * v))
+                slot += 1u
+                if slot == cap { slot = 0u }
+                if ring == 0u { slot = tk + 1u }
+                tk += 1u
+            }
+            self.out[ob + dim] = acc
+            dim += 256u
+        }
+    }
+}
+
+// Packed f32 attention per (head, query): logits q . k * scale (one warp
+// per key), softmax, then per dim sum of p * v in key order. The
+// probabilities are computed once into shared memory (same values the CUDA
+// kernel recomputed per dim).
+let Flash = Attn{
+    q: shader.buffer(f32)
+    k: shader.buffer(f32)
+    v: shader.buffer(f32)
+    out: shader.buffer_rw(f32)
+    seq_len: shader.uniform(u32)
+    heads: shader.uniform(u32)
+    head_dim: shader.uniform(u32)
+    scale: shader.uniform(f32)
+    main: fn() {
+        let head = group_id().x
+        let query = group_id().y
+        let seq = self.seq_len
+        if head >= self.heads || query >= seq { return }
+        let hd = self.head_dim
+        let rs = self.heads * hd
+        let qb = query * rs + head * hd
+        let l = local_id().x & 31u
+        var token = local_id().x >> 5u
+        while token < seq {
+            let kb = token * rs + head * hd
+            var a = vec4f(0.0)
+            var b = vec4f(0.0)
+            for w in 0..8 {
+                var x = 0.0
+                var d = u32(w) * 32u + l
+                while d < hd {
+                    x = fma(self.q[qb + d], self.k[kb + d], x)
+                    d += 256u
+                }
+                if w == 0 { a.x = x }
+                if w == 1 { a.y = x }
+                if w == 2 { a.z = x }
+                if w == 3 { a.w = x }
+                if w == 4 { b.x = x }
+                if w == 5 { b.y = x }
+                if w == 6 { b.z = x }
+                if w == 7 { b.w = x }
+            }
+            let total = self.tree8(a, b)
+            if l == 0u { self.shared_logits[token] = total * self.scale }
+            token += 8u
+        }
+        workgroup_barrier()
+        let t = local_id().x
+        var m = asfloat(4286578688u)
+        var i = t
+        while i < seq {
+            m = self.pick_max(self.shared_logits[i], m)
+            i += 256u
+        }
+        let mx = self.all_max(m)
+        var sum = 0.0
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.shared_logits[i] - mx)
+            sum = fma(e.x, e.y, sum)
+            i += 256u
+        }
+        let total = self.all_sum(sum)
+        i = t
+        while i < seq {
+            let e = self.exp_parts(self.shared_logits[i] - mx)
+            self.shared_logits[i] = (e.x * e.y) / total
+            i += 256u
+        }
+        workgroup_barrier()
+        let ob = query * rs + head * hd
+        var dim = t
+        while dim < hd {
+            var acc = 0.0
+            var tk = 0u
+            var vb = head * hd + dim
+            while tk + 4u <= seq {
+                let v0 = self.v[vb]
+                let v1 = self.v[vb + rs]
+                let v2 = self.v[vb + 2u * rs]
+                let v3 = self.v[vb + 3u * rs]
+                acc = fma(self.shared_logits[tk], v0, acc)
+                acc = fma(self.shared_logits[tk + 1u], v1, acc)
+                acc = fma(self.shared_logits[tk + 2u], v2, acc)
+                acc = fma(self.shared_logits[tk + 3u], v3, acc)
+                vb += 4u * rs
+                tk += 4u
+            }
+            while tk < seq {
+                acc = fma(self.shared_logits[tk], self.v[vb], acc)
+                vb += rs
+                tk += 1u
+            }
+            self.out[ob + dim] = acc
+            dim += 256u
+        }
+    }
+}
+
+{
+    ops_logits: Logits{}
+    ops_logits_device: LogitsPairs{}
+    ops_softmax_rows: SoftmaxRows{}
+    ops_softmax_rows_device: SoftmaxRows{from_device: 1}
+    ops_softmax_causal_f32: SoftmaxCausal{mode: 0}
+    ops_softmax_causal_f32_device: SoftmaxCausal{mode: 0 from_device: 1}
+    ops_softmax_causal_bf16: SoftmaxCausal{mode: 1}
+    ops_softmax_causal_bf16_device: SoftmaxCausal{mode: 1 from_device: 1}
+    ops_softmax_causal_vision_bf16: SoftmaxCausal{mode: 2}
+    ops_weighted_sum: WeightedSum{shared_probs: shader.workgroup(f32, 1)}
+    ops_weighted_sum_device: WeightedSum{ring: 0 from_device: 1 shared_probs: shader.workgroup(f32, 1)}
+    // head_dim <= 128: no idle half CTA.
+    ops_weighted_sum_128: WeightedSum{workgroup_size: 128 shared_probs: shader.workgroup(f32, 1)}
+    ops_weighted_sum_device_128: WeightedSum{workgroup_size: 128 ring: 0 from_device: 1 shared_probs: shader.workgroup(f32, 1)}
+    ops_softmax_wsum_1024: WeightedSum{softmax: 1 shared_probs: shader.workgroup(f32, 1024)}
+    ops_softmax_wsum_4096: WeightedSum{softmax: 1 shared_probs: shader.workgroup(f32, 4096)}
+    ops_softmax_wsum_12220: WeightedSum{softmax: 1 shared_probs: shader.workgroup(f32, 12220)}
+    ops_softmax_wsum_device_1024: WeightedSum{softmax: 1 from_device: 1 shared_probs: shader.workgroup(f32, 1024)}
+    ops_softmax_wsum_device_4096: WeightedSum{softmax: 1 from_device: 1 shared_probs: shader.workgroup(f32, 4096)}
+    ops_softmax_wsum_device_12220: WeightedSum{softmax: 1 from_device: 1 shared_probs: shader.workgroup(f32, 12220)}
+    ops_wsum_pair: WeightedSumT{group: 2}
+    ops_wsum_group8: WeightedSumT{group: 8}
+    ops_seq_1024: SeqAttn{mul_form: 0 shared_logits: shader.workgroup(f32, 1024)}
+    ops_seq_4096: SeqAttn{mul_form: 0 shared_logits: shader.workgroup(f32, 4096)}
+    ops_seq_12220: SeqAttn{mul_form: 0 shared_logits: shader.workgroup(f32, 12220)}
+    ops_seq_device_1024: SeqAttn{from_device: 1 shared_logits: shader.workgroup(f32, 1024)}
+    ops_seq_device_4096: SeqAttn{from_device: 1 shared_logits: shader.workgroup(f32, 4096)}
+    ops_seq_device_12220: SeqAttn{from_device: 1 shared_logits: shader.workgroup(f32, 12220)}
+    ops_seq_rows_1024: SeqAttn{rows_mode: 1 shared_logits: shader.workgroup(f32, 1024)}
+    ops_seq_rows_4096: SeqAttn{rows_mode: 1 shared_logits: shader.workgroup(f32, 4096)}
+    ops_seq_rows_12220: SeqAttn{rows_mode: 1 shared_logits: shader.workgroup(f32, 12220)}
+    ops_seq_rows_device_1024: SeqAttn{rows_mode: 1 from_device: 1 shared_logits: shader.workgroup(f32, 1024)}
+    ops_seq_rows_device_4096: SeqAttn{rows_mode: 1 from_device: 1 shared_logits: shader.workgroup(f32, 4096)}
+    ops_seq_rows_device_12220: SeqAttn{rows_mode: 1 from_device: 1 shared_logits: shader.workgroup(f32, 12220)}
+    ops_flash_1024: Flash{shared_logits: shader.workgroup(f32, 1024)}
+    ops_flash_4096: Flash{shared_logits: shader.workgroup(f32, 4096)}
+    ops_flash_12220: Flash{shared_logits: shader.workgroup(f32, 12220)}
+}
