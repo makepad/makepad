@@ -505,7 +505,7 @@ impl Core {
         let w = size[0] / tiles;
         let specs = (0..tiles)
             .map(|t| TileSpec {
-                options: VideoStreamEncoderOptions { codec, width: w, height: size[1], fps, bitrate_kbps: kbps / tiles, keyint: 0, low_latency: true, full_chroma: false },
+                options: VideoStreamEncoderOptions { codec, width: w, height: size[1], fps, bitrate_kbps: kbps / tiles, keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false },
                 // a picture per tile: each tile's whole surface
                 tile: StreamTile { engine: t, x0: if super::nv12_planes() { 0 } else { t * w }, y0: 0, source_height: size[1] },
                 tuning: StreamTuning { quality: 0, constant_rate: true, buffer_pictures: 1, sharp },
