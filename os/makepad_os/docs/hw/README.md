@@ -5,7 +5,7 @@ last_verified: 2026-12-06
 revision: 1
 confidence: COMMUNITY-RE
 upstream_baseline: "MakepadOS hardware library, 2026-12-06"
-applies_to: "Apple Silicon, Rigol DHO900, and AMD GPUs / Embedded APUs"
+applies_to: "Apple Silicon, Rigol DHO900, AMD GPUs / Embedded APUs, and Intel GPUs / SoCs"
 ---
 
 # MakepadOS hardware library
@@ -17,6 +17,7 @@ Start with the board identity, follow its bus to the device, then select the pro
 | Apple Silicon Macs and transition kit | [Driver index](apple/README.md) | [SoCs and boards](apple/soc-matrix.md) · [Device Tree address maps](apple/mmio-bases.md) |
 | Rigol DHO924S | [Boot and instrument safety](dho900/README.md) | [Rockchip host](dho900/rk3399-soc-io-map.md) · [Acquisition and panel](dho900/dho900-fpga-instrument-map.md) |
 | AMD GPUs and Ryzen Embedded APUs | [Driver index](amd/README.md) | [PCI IDs](amd/catalog/pci_ids.toml) · [SoC catalog](amd/catalog/socs.toml) · [IP versions](amd/catalog/ip_versions.toml) |
+| Intel GPUs and Core / Arc platforms | [Driver index](intel/README.md) | [PCI IDs](intel/catalog/pci_ids.toml) · [SoC catalog](intel/catalog/socs.toml) · [IP versions](intel/catalog/ip_versions.toml) |
 | Maintenance | [Update workflow](UPDATE-WORKFLOW.md) | [Apple RE questions](apple/open-gaps.md) |
 
 ## Evidence and licensing
@@ -44,3 +45,4 @@ Every Markdown file starts with a delimited frontmatter block containing `doc_id
 ## Revision Log
 
 - 2026-12-06 · r1 · Established the licensing, citation and evidence contract.
+- 2026-12-06 · r2 · Linked the Intel Gen12 / Xe-HPG / Xe-LPG / Xe2 GPU and SoC hardware library.

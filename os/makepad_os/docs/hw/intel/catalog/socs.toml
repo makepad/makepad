@@ -1,0 +1,114 @@
+# Clean-room catalog of Intel x86_64 SoCs and integrated GPU platforms (MIT OR Apache-2.0)
+# Evidence: Public Intel PRMs (Gen12 / Xe-LP / Xe-LPG / Xe2) and Linux i915/xe platform baselines, 2026-12-06.
+
+[[soc]]
+id = "tiger_lake"
+name = "Intel 11th Gen Core (Tiger Lake)"
+codename = "TGL"
+cpu_arch = "Willow Cove"
+gpu_gen = "Gen12XeLp"
+graphics_ip = "12.0"
+display_ip = "12.0"
+media_ip = "12.0"
+pch = "Tiger Point LP / H (500-series)"
+memory = "Unified LPDDR4X / DDR4"
+uses_gmd_id = false
+has_ccs = false
+confidence = "COMMUNITY-RE"
+notes = "First Gen12 Xe-LP iGPU (up to 96 EUs). Execlists native on RCS0/BCS0; GGTT in upper half of 16 MiB BAR0."
+
+[[soc]]
+id = "alder_lake"
+name = "Intel 12th Gen Core (Alder Lake S/P/N)"
+codename = "ADL"
+cpu_arch = "Golden Cove + Gracemont"
+gpu_gen = "Gen12XeLp"
+graphics_ip = "12.0"
+display_ip = "13.0"
+media_ip = "12.0"
+pch = "Alder Point (600-series) / ADL-P/N integrated PCH"
+memory = "Unified DDR4 / DDR5 / LPDDR5"
+uses_gmd_id = false
+has_ccs = false
+confidence = "COMMUNITY-RE"
+notes = "Gen12 Xe-LP graphics paired with Xe_LPD (display 13.0) supporting up to 4 pipes (A..D)."
+
+[[soc]]
+id = "raptor_lake"
+name = "Intel 13th/14th Gen Core (Raptor Lake S/P/U)"
+codename = "RPL"
+cpu_arch = "Raptor Cove + Gracemont"
+gpu_gen = "Gen12XeLp"
+graphics_ip = "12.0"
+display_ip = "13.0"
+media_ip = "12.0"
+pch = "Raptor Point (700-series) / RPL-P integrated PCH"
+memory = "Unified DDR4 / DDR5 / LPDDR5"
+uses_gmd_id = false
+has_ccs = false
+confidence = "COMMUNITY-RE"
+notes = "Register-compatible with Alder Lake Gen12 Xe-LP and Xe_LPD display engine."
+
+[[soc]]
+id = "meteor_lake"
+name = "Intel Core Ultra Series 1 (Meteor Lake)"
+codename = "MTL"
+cpu_arch = "Redwood Cove + Crestmont"
+gpu_gen = "XeLpg"
+graphics_ip = "12.70"
+display_ip = "14.0"
+media_ip = "13.0"
+pch = "Meteor Lake SoC Tile (disaggregated 4-tile package)"
+memory = "Unified LPDDR5X / DDR5 (non-coherent / PAT-controlled)"
+uses_gmd_id = true
+has_ccs = true
+confidence = "COMMUNITY-RE"
+notes = "First Intel iGPU with hardware GMD_ID (0xD8C), discrete media tile, CCS0 compute streamer, and LSC load/store cache."
+
+[[soc]]
+id = "arrow_lake"
+name = "Intel Core Ultra Series 2 (Arrow Lake S/H)"
+codename = "ARL"
+cpu_arch = "Lion Cove + Skymont"
+gpu_gen = "XeLpg"
+graphics_ip = "12.71"
+display_ip = "14.0"
+media_ip = "13.0"
+pch = "Arrow Lake SoC Tile / 800-series PCH"
+memory = "Unified DDR5 / LPDDR5X"
+uses_gmd_id = true
+has_ccs = true
+confidence = "COMMUNITY-RE"
+notes = "Xe-LPG (ARL-S 12.71) and Xe-LPG+ (ARL-H 12.74 with XMX matrix extensions); shares MTL GMD_ID/LSC/CCS0 contract."
+
+[[soc]]
+id = "lunar_lake"
+name = "Intel Core Ultra Series 2 Mobile (Lunar Lake)"
+codename = "LNL"
+cpu_arch = "Lion Cove + Skymont"
+gpu_gen = "Xe2Lpg"
+graphics_ip = "20.04"
+display_ip = "20.0"
+media_ip = "20.0"
+pch = "Lunar Lake Compute + Platform Controller Tile"
+memory = "On-package LPDDR5X (unified coherent/PAT)"
+uses_gmd_id = true
+has_ccs = true
+confidence = "COMMUNITY-RE"
+notes = "Xe2-LPG (Arc 130V/140V, up to 8 Xe2-cores). Native SIMD16/32 XVEs, 256 x 64B GRF file, Xe2_LPD display 20.0."
+
+[[soc]]
+id = "panther_lake"
+name = "Intel Core Ultra Series 3 (Panther Lake)"
+codename = "PTL"
+cpu_arch = "Cougar Cove + Darkmont"
+gpu_gen = "Xe2Lpg"
+graphics_ip = "30.00"
+display_ip = "30.0"
+media_ip = "30.0"
+pch = "Panther Lake Platform Controller Tile"
+memory = "Unified LPDDR5X / DDR5"
+uses_gmd_id = true
+has_ccs = true
+confidence = "PROVISIONAL"
+notes = "Xe3-LPG graphics (IP 30.00) preserves Xe2 SIMD16/32 XVE ISA, GMD_ID discovery, 4-level PPGTT, and GuC CTB submission."

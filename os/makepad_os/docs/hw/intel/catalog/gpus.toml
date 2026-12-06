@@ -1,0 +1,102 @@
+# Clean-room catalog of Intel GPU architectures (MIT OR Apache-2.0)
+# Evidence: Public Intel Graphics PRMs (Gen12/Xe-LP, Xe-HPG, Xe-LPG, Xe2) and Mesa Intel compiler baseline, 2026-12-06.
+
+[[gpu]]
+id = "gen12_xe_lp"
+gen = "Gen12XeLp"
+isa = "Xe-LP (Gen12)"
+gmd_id = "12.00"
+native_simd = 8
+max_simd = 16
+grf_count = 128
+grf_width_bytes = 32
+swsb_bits = 8
+sbid_count = 16
+has_lsc = false
+has_ccs = false
+has_lmem = false
+ppgtt_levels = 4
+va_bits = 48
+submission = "execlists_or_guc"
+confidence = "COMMUNITY-RE"
+notes = "Tiger Lake, Rocket Lake, Alder Lake, Raptor Lake iGPUs and DG1. 128-bit EU instructions, 8-bit SWSB, legacy HDC dataport."
+
+[[gpu]]
+id = "xe_hpg"
+gen = "XeHpg"
+isa = "Xe-HPG (DG2 / Alchemist)"
+gmd_id = "12.55"
+native_simd = 8
+max_simd = 16
+grf_count = 128
+grf_width_bytes = 32
+swsb_bits = 8
+sbid_count = 16
+has_lsc = true
+has_ccs = true
+has_lmem = true
+ppgtt_levels = 4
+va_bits = 48
+submission = "guc_or_execlists"
+confidence = "COMMUNITY-RE"
+notes = "Intel Arc Alchemist discrete GPUs (A310/A380/A580/A750/A770). Introduces LSC untyped/typed dataport, CCS0 compute engines, and BAR2 LMEM."
+
+[[gpu]]
+id = "xe_lpg"
+gen = "XeLpg"
+isa = "Xe-LPG / Xe-LPG+ (MTL / ARL)"
+gmd_id = "12.70"
+native_simd = 8
+max_simd = 16
+grf_count = 128
+grf_width_bytes = 32
+swsb_bits = 8
+sbid_count = 16
+has_lsc = true
+has_ccs = true
+has_lmem = false
+ppgtt_levels = 4
+va_bits = 48
+submission = "guc_or_execlists"
+confidence = "COMMUNITY-RE"
+notes = "Meteor Lake (12.70) and Arrow Lake (12.71/12.74) integrated Xe-HPG derivative with GMD_ID discovery, LSC, and CCS0."
+
+[[gpu]]
+id = "xe2_lpg"
+gen = "Xe2Lpg"
+isa = "Xe2-LPG (Lunar Lake / Panther Lake)"
+gmd_id = "20.04"
+native_simd = 16
+max_simd = 32
+grf_count = 256
+grf_width_bytes = 64
+swsb_bits = 10
+sbid_count = 32
+has_lsc = true
+has_ccs = true
+has_lmem = false
+ppgtt_levels = 4
+va_bits = 48
+submission = "guc_or_execlists"
+confidence = "COMMUNITY-RE"
+notes = "Lunar Lake (20.04) and Panther Lake (30.00 compat). Native SIMD16/32 XVEs, 64-byte GRFs (256 regs = 16 KiB/thread), 10-bit SWSB, unified LSC."
+
+[[gpu]]
+id = "xe2_hpg"
+gen = "Xe2Hpg"
+isa = "Xe2-HPG (Battlemage / BMG)"
+gmd_id = "20.01"
+native_simd = 16
+max_simd = 32
+grf_count = 256
+grf_width_bytes = 64
+swsb_bits = 10
+sbid_count = 32
+has_lsc = true
+has_ccs = true
+has_lmem = true
+ppgtt_levels = 4
+va_bits = 48
+submission = "guc_or_execlists"
+confidence = "COMMUNITY-RE"
+notes = "Intel Arc Battlemage discrete GPUs (B570/B580). Native SIMD16/32 XVEs, 64-byte GRFs, 10-bit SWSB, BAR2 LMEM, and Xe2_HPD display."

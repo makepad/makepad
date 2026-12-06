@@ -30,6 +30,9 @@ makepad-os-nv-sass = { path = "../nv_sass" }
 # Clean-room AMD GCN5 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware GPU driver and shader compiler.
 makepad-os-amd = { path = "../amd" }
 makepad-os-amd-isa = { path = "../amd_isa" }
+# Clean-room Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 hardware GPU driver and EU/XVE shader compiler.
+makepad-os-intel = { path = "../intel" }
+makepad-os-intel-isa = { path = "../intel_isa" }
 # ARM Mali-T860 MP4 hardware GPU driver, Midgard VLIW compiler, and Rigol DHO924S drivers.
 makepad-os-mali = { path = "../mali" }
 makepad-os-mali-midgard = { path = "../mali_midgard" }

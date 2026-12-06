@@ -7,6 +7,7 @@
 pub const PCI_VENDOR_NVIDIA: u16 = 0x10DE;
 pub const PCI_VENDOR_AMD: u16 = 0x1002;
 pub const PCI_VENDOR_AMD_FCH: u16 = 0x1022;
+pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 pub const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 pub const PCI_CMD_BUS_MASTER: u16 = 1 << 2;

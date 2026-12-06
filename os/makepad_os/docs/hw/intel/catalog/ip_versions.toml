@@ -1,0 +1,117 @@
+# Clean-room Intel GMD_ID IP Version and EU/XVE Capabilities Matrix (MIT OR Apache-2.0)
+# Evidence: Public Intel Graphics PRMs and Linux xe/i915 GMD_ID headers, 2026-12-06.
+#
+# GMD_ID 32-bit register encoding (MMIO 0x0D8C graphics, 0x1C0D8C media, 0x510A0 display):
+#   bits [31:22] = arch_id (major version, 10 bits)
+#   bits [21:14] = release_id (minor version, 8 bits)
+#   bits [5:0]   = revision_step (6 bits)
+
+[gmd_id_regs]
+graphics_mmio = "0x0000_0D8C"
+media_mmio = "0x001C_0D8C"
+display_mmio = "0x0005_10A0"
+
+[[ip]]
+version = "12.0"
+arch = 12
+release = 0
+gen = "Gen12XeLp"
+platforms = "Tiger Lake, Rocket Lake, Alder Lake, Raptor Lake"
+simd_widths = [8, 16]
+grf_count = 128
+grf_bytes = 32
+grf_total_bytes = 4096
+media_ip = "12.0"
+display_ip = "12.0 / 13.0"
+lsc = false
+ccs_engines = 0
+
+[[ip]]
+version = "12.55"
+arch = 12
+release = 55
+gen = "XeHpg"
+platforms = "Intel Arc Alchemist (DG2-G10/G11/G12: A310/A380/A580/A750/A770)"
+simd_widths = [8, 16]
+grf_count = 128
+grf_bytes = 32
+grf_total_bytes = 4096
+media_ip = "12.55"
+display_ip = "13.0"
+lsc = true
+ccs_engines = 4
+
+[[ip]]
+version = "12.70"
+arch = 12
+release = 70
+gen = "XeLpg"
+platforms = "Meteor Lake (Core Ultra Series 1)"
+simd_widths = [8, 16]
+grf_count = 128
+grf_bytes = 32
+grf_total_bytes = 4096
+media_ip = "13.0"
+display_ip = "14.0"
+lsc = true
+ccs_engines = 1
+
+[[ip]]
+version = "12.71"
+arch = 12
+release = 71
+gen = "XeLpg"
+platforms = "Arrow Lake-S / Arrow Lake-H (Xe-LPG / Xe-LPG+ 12.74)"
+simd_widths = [8, 16]
+grf_count = 128
+grf_bytes = 32
+grf_total_bytes = 4096
+media_ip = "13.0"
+display_ip = "14.0"
+lsc = true
+ccs_engines = 1
+
+[[ip]]
+version = "20.01"
+arch = 20
+release = 1
+gen = "Xe2Hpg"
+platforms = "Intel Arc Battlemage (BMG-G21: B570 / B580)"
+simd_widths = [16, 32]
+grf_count = 256
+grf_bytes = 64
+grf_total_bytes = 16384
+media_ip = "13.01"
+display_ip = "14.1"
+lsc = true
+ccs_engines = 4
+
+[[ip]]
+version = "20.04"
+arch = 20
+release = 4
+gen = "Xe2Lpg"
+platforms = "Lunar Lake (Core Ultra 200V: Arc 130V / 140V)"
+simd_widths = [16, 32]
+grf_count = 256
+grf_bytes = 64
+grf_total_bytes = 16384
+media_ip = "20.00"
+display_ip = "20.0"
+lsc = true
+ccs_engines = 1
+
+[[ip]]
+version = "30.00"
+arch = 30
+release = 0
+gen = "Xe2Lpg"
+platforms = "Panther Lake (Xe3-LPG, Xe2 ISA forward-compatible)"
+simd_widths = [16, 32]
+grf_count = 256
+grf_bytes = 64
+grf_total_bytes = 16384
+media_ip = "30.00"
+display_ip = "30.0"
+lsc = true
+ccs_engines = 1

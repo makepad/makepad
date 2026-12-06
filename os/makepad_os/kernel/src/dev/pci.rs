@@ -109,6 +109,14 @@ fn record(found: &mut Vec<Function>, segment: u16, addr: PciAddr, cfg: &Ecam, pa
             desc.bars[5].phys, desc.bars[5].size,
         );
     }
+    if desc.vendor_id == PCI_VENDOR_INTEL && desc.class == PCI_CLASS_DISPLAY {
+        kprintln!(
+            "[pci]   Intel GPU {:04x}:{:04x} rev {:02x}: BAR0(GTTMMADR) {:#x}+{:#x} BAR2(GMADR/LMEM) {:#x}+{:#x}",
+            desc.vendor_id, desc.device_id, desc.rev_id,
+            desc.bars[0].phys, desc.bars[0].size,
+            desc.bars[2].phys, desc.bars[2].size,
+        );
+    }
     if let Some(b) = bridge {
         kprintln!("[pci]   bridge to buses {:02x}..={:02x}, memory {:#x}..{:#x} and {:#x}..{:#x}", b.secondary, b.subordinate, b.mem.base, b.mem.end, b.pref.base, b.pref.end);
     }
