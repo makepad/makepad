@@ -726,6 +726,21 @@ impl Hal {
         });
         let make = |id: u32| -> Option<Box<dyn Backend>> {
             match id {
+                #[cfg(makepad_os)]
+                backend_id::AUTO => {
+                    let registered = lock(&self.registered);
+                    let ctx = BackendCtx { flags: req.flags, wake: wake.clone(), notify: notify.clone(), sessions: sessions.clone() };
+                    for (reg_id, factory) in registered.iter() {
+                        match factory(&ctx) {
+                            Ok(b) => return Some(b),
+                            Err(e) => eprintln!("[hal] backend {reg_id}: {e}"),
+                        }
+                    }
+                    drop(registered);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { *backend::shell::snapshot() = backend::shell::Snapshot::new("headless", "no registered backend available".into()); }
+                    Some(Box::new(Headless::default()))
+                }
                 #[cfg(all(target_os = "linux", not(makepad_os)))]
                 backend_id::AUTO => match backend::linux::open(req.flags, wake.clone(), sessions.clone(), notify.clone()) {
                     Ok(b) => Some(b),

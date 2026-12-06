@@ -143,3 +143,36 @@ fn registered_backend_is_opened_by_id() {
     assert_eq!(submits.load(Ordering::Relaxed), 1, "a session's batch reaches the registered backend");
     assert!(hal.close(first.session) && hal.close(second.session));
 }
+
+#[test]
+fn mali_backend_and_midgard_dialect_ids() {
+    assert_eq!(backend_id::MALI, 6);
+    assert_eq!(dialect::MIDGARD, 6);
+}
+
+#[cfg(makepad_os)]
+#[test]
+fn makepad_os_auto_prefers_registered_backend_then_headless() {
+    struct MockMali;
+    impl Backend for MockMali {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::MALI, dialect: dialect::MIDGARD, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 4096, ..Default::default() }
+        }
+        fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {}
+        fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
+        fn next_due(&self, _world: &crate::session::World, _session: u32) -> Option<u64> { None }
+    }
+
+    // Without a registered backend, AUTO on MakepadOS falls back to HEADLESS.
+    let hal_empty = Hal::new();
+    let fallback = hal_empty.open(&OpenReq { backend: backend_id::AUTO, app_key: 1, flags: 0, dpi_hint: 1.0, parent: 0 });
+    assert_ne!(fallback.session, 0);
+    assert_eq!(fallback.backend, backend_id::HEADLESS);
+
+    // With MALI registered, AUTO picks MALI and dialect MIDGARD.
+    let hal_mali = Hal::new();
+    hal_mali.register_backend(backend_id::MALI, Box::new(|_ctx: &BackendCtx| Ok(Box::new(MockMali) as Box<dyn Backend>)));
+    let opened = hal_mali.open(&OpenReq { backend: backend_id::AUTO, app_key: 2, flags: 0, dpi_hint: 1.0, parent: 0 });
+    assert_ne!(opened.session, 0);
+    assert_eq!((opened.backend, opened.dialect), (backend_id::MALI, dialect::MIDGARD));
+}

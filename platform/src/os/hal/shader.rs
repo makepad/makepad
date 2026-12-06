@@ -82,7 +82,7 @@ impl DrawVars {
         };
         let mut opts = crate::makepad_script::shader_compile::ShaderCompileOptions::new(
             backend,
-            vm.host.cx().shader_const_table_mode(),
+            vm.host.cx().shader_const_table_mode() && dialect != makepad_hal::dialect::MIDGARD,
             vulkan,
             false,
             true,
@@ -250,9 +250,14 @@ impl crate::cx::Cx {
         }
     }
 
-    /// The registered compiler slot for `dialect`, if any.
+    /// The registered compiler slot for `dialect`, if any (per-`Cx` registration first, then
+    /// process-wide registration from `register_global_draw_dialect`).
     pub(crate) fn draw_dialect_slot(&self, dialect: u32) -> Option<u64> {
-        self.hal.draw_dialects.iter().find(|(d, _)| *d == dialect).map(|(_, slot)| *slot)
+        if let Some((_, slot)) = self.hal.draw_dialects.iter().find(|(d, _)| *d == dialect) {
+            return Some(*slot);
+        }
+        let global = crate::makepad_script::shader_compile::global_draw_dialect_slot(dialect);
+        (global != 0).then_some(global)
     }
 
     /// Rebuild in the VM that owns each source. A draw can outlive that VM.
