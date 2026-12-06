@@ -156,6 +156,12 @@ fn amd_backend_and_amdgpu_dialect_ids() {
     assert_eq!(dialect::AMDGPU, 7);
 }
 
+#[test]
+fn intel_backend_and_intel_xe_dialect_ids() {
+    assert_eq!(backend_id::INTEL, 8);
+    assert_eq!(dialect::INTEL_XE, 8);
+}
+
 #[cfg(makepad_os)]
 #[test]
 fn makepad_os_auto_prefers_registered_backend_then_headless() {
@@ -172,6 +178,15 @@ fn makepad_os_auto_prefers_registered_backend_then_headless() {
     impl Backend for MockAmd {
         fn info(&self) -> HalInfo {
             HalInfo { backend: backend_id::AMD, dialect: dialect::AMDGPU, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 16384, ..Default::default() }
+        }
+        fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {}
+        fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
+        fn next_due(&self, _world: &crate::session::World, _session: u32) -> Option<u64> { None }
+    }
+    struct MockIntel;
+    impl Backend for MockIntel {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::INTEL, dialect: dialect::INTEL_XE, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 16384, ..Default::default() }
         }
         fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {}
         fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
@@ -197,4 +212,11 @@ fn makepad_os_auto_prefers_registered_backend_then_headless() {
     let opened_amd = hal_amd.open(&OpenReq { backend: backend_id::AUTO, app_key: 3, flags: 0, dpi_hint: 1.0, parent: 0 });
     assert_ne!(opened_amd.session, 0);
     assert_eq!((opened_amd.backend, opened_amd.dialect), (backend_id::AMD, dialect::AMDGPU));
+
+    // With INTEL registered, AUTO picks INTEL and dialect INTEL_XE.
+    let hal_intel = Hal::new();
+    hal_intel.register_backend(backend_id::INTEL, Box::new(|_ctx: &BackendCtx| Ok(Box::new(MockIntel) as Box<dyn Backend>)));
+    let opened_intel = hal_intel.open(&OpenReq { backend: backend_id::AUTO, app_key: 4, flags: 0, dpi_hint: 1.0, parent: 0 });
+    assert_ne!(opened_intel.session, 0);
+    assert_eq!((opened_intel.backend, opened_intel.dialect), (backend_id::INTEL, dialect::INTEL_XE));
 }
