@@ -5,8 +5,8 @@ use {
         //midi::{MidiData},
         event::{
             KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-            MouseUpEvent, ScrollEvent, TextInputEvent, TouchPoint, TouchState, TouchUpdateEvent,
-            WindowGeom,
+            MouseUpEvent, SafeAreaInsets, ScrollEvent, TextInputEvent, TouchPoint, TouchState,
+            TouchUpdateEvent, WindowGeom,
         },
         makepad_live_id::*,
         makepad_math::{dvec2, Vec2d},
@@ -37,6 +37,8 @@ pub struct WBrowserInfo {
     pub hash: String,
     pub has_thread_support: bool,
     pub is_phone: bool,
+    /// A touch-first browser: the in-app soft keyboard is the only one (`WebParams`).
+    pub use_renderstack_keyboard: bool,
 }
 
 impl Into<OsType> for WBrowserInfo {
@@ -49,6 +51,7 @@ impl Into<OsType> for WBrowserInfo {
             search: self.search,
             hash: self.hash,
             is_phone: self.is_phone,
+            use_renderstack_keyboard: self.use_renderstack_keyboard,
         })
     }
 }
@@ -63,6 +66,11 @@ pub struct WWindowInfo {
     pub dpi_factor: f64,
     pub inner_width: f64,
     pub inner_height: f64,
+    /// The page's `env(safe-area-inset-*)` in CSS pixels (a notch, a home indicator).
+    pub safe_top: f64,
+    pub safe_right: f64,
+    pub safe_bottom: f64,
+    pub safe_left: f64,
 }
 
 impl Into<WindowGeom> for WWindowInfo {
@@ -79,6 +87,12 @@ impl Into<WindowGeom> for WWindowInfo {
             position: Vec2d { x: 0., y: 0. },
             xr_is_presenting: self.xr_is_presenting,
             can_fullscreen: self.can_fullscreen,
+            safe_area_insets: SafeAreaInsets {
+                top: self.safe_top,
+                right: self.safe_right,
+                bottom: self.safe_bottom,
+                left: self.safe_left,
+            },
             ..Default::default()
         }
     }
@@ -119,6 +133,30 @@ pub struct ToWasmA11yState {
 pub struct ToWasmA11yAction {
     pub window: u32,
     pub bytes: WasmDataU8,
+}
+
+/// Bytes the page that hosts this app sent it on `channel` (its `hostBridge`):
+/// `Event::WebHostBytes`.
+#[derive(ToWasm)]
+pub struct ToWasmHostBytes {
+    pub channel: u32,
+    pub bytes: WasmDataU8,
+}
+
+/// A resource file the page ships in hand (a peer-shipped app's fonts and icons),
+/// under its dependency path (`makepad_widgets/resources/IBMPlexSans-Text.ttf`):
+/// `Cx::provide_dependency`, so loading it never fetches.
+#[derive(ToWasm)]
+pub struct ToWasmProvideDependency {
+    pub path: String,
+    pub bytes: WasmDataU8,
+}
+
+/// `offline_only`: a resource the page did not provide fails at once instead of
+/// being fetched (a peer sandbox with `connect-src 'none'`).
+#[derive(ToWasm)]
+pub struct ToWasmPeerResourceMode {
+    pub offline_only: bool,
 }
 
 #[derive(ToWasm)]
@@ -594,8 +632,18 @@ impl Into<TextInputEvent> for ToWasmTextInput {
     }
 }
 
+/// A hardware key reached the canvas while the in-app soft keyboard is the input path
+/// (`connected`), so the soft one steps aside.
+#[derive(ToWasm)]
+pub struct ToWasmPhysicalKeyboard {
+    pub connected: bool,
+}
+
 #[derive(ToWasm)]
 pub struct ToWasmTextCopy {}
+
+#[derive(ToWasm)]
+pub struct ToWasmTextCut {}
 
 /// What a paste event's clipboard holds (empty: a flavour it lacks), sent ahead
 /// of the paste's text: the page reads the clipboard only there.

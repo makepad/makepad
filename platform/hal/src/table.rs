@@ -7,6 +7,7 @@ pub(crate) const DENSE_MAX: u32 = 65_536;
 /// Objects indexed by handle within a single session.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 #[derive(Debug)]
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) struct DenseMap<T> {
     dense: Vec<Option<T>>,
     overflow: FastMap<u32, T>,
@@ -21,6 +22,7 @@ impl<T> Default for DenseMap<T> {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg_attr(makepad_os, allow(dead_code))]
 impl<T> DenseMap<T> {
     #[inline]
     pub(crate) fn get(&self, index: u32) -> Option<&T> {
@@ -94,7 +96,7 @@ impl<T> DenseMap<T> {
             .chain(self.overflow.iter().map(|(&index, val)| (index, val)))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", windows, test))]
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut T)> + '_ {
         self.dense.iter_mut().enumerate()
             .filter_map(|(i, slot)| slot.as_mut().map(|val| (i as u32, val)))
@@ -114,6 +116,7 @@ impl<T> DenseMap<T> {
 /// Per-session maps for backends that serve several sessions.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 #[derive(Debug)]
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) struct SessionTable<T> {
     sessions: Vec<(u32, DenseMap<T>)>,
 }
@@ -126,6 +129,7 @@ impl<T> Default for SessionTable<T> {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg_attr(makepad_os, allow(dead_code))]
 impl<T> SessionTable<T> {
     #[inline]
     pub(crate) fn session(&self, sid: u32) -> Option<&DenseMap<T>> {
@@ -196,7 +200,7 @@ impl<T> SessionTable<T> {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+    #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android", windows, test))]
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = ((u32, u32), &mut T)> + '_ {
         self.sessions.iter_mut().flat_map(|(sid, map)| {
             let sid = *sid;

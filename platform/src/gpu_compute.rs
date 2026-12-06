@@ -99,7 +99,7 @@ impl ComputeKernel {
         let l = self.layout();
         let code = match &self.0.compiled.code {
             compiler::KernelCode::Spirv(words) => words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
-            compiler::KernelCode::Msl(text) | compiler::KernelCode::Hlsl(text) => text.as_bytes().to_vec(),
+            compiler::KernelCode::Msl(text) | compiler::KernelCode::Hlsl(text) | compiler::KernelCode::Ptx(text) => text.as_bytes().to_vec(),
         };
         let buffers: Vec<_> = l.buffers.iter().map(|b| StorageBinding { index: b.index, offset: b.offset, writable: b.writable as u32 }).collect();
         let textures: Vec<_> = l.storage_textures.iter().map(|t| StorageImageBinding { index: t.index, format: storage_format(t.format) }).collect();

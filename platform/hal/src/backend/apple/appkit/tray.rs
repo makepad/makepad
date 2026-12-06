@@ -64,7 +64,7 @@ static TOOLTIP_SETS: AtomicUsize = AtomicUsize::new(0);
 static MENU_SETS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static TRAYS: RefCell<Vec<Tray>> = const { RefCell::new(Vec::new()) };
+    static TRAYS: RefCell<Vec<Tray>> = RefCell::new(Vec::new());
 }
 
 /// `NSVariableStatusItemLength`

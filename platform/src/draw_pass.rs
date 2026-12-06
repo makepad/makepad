@@ -979,7 +979,6 @@ pub struct CxDrawPass {
     /// that paint: a frame the backend completes with draws left out (`FramePartial`: a
     /// pipeline variant for this target layout still compiling) takes the paint back.
     pub(crate) painted_frame: u64,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) painted_before: u64,
     /// Its latest whole paints, newest first, as (`painted_serial`, frame serial): a paint
     /// that went to the GPU stays known when the pass paints again before it completes
@@ -1015,7 +1014,6 @@ impl CxDrawPass {
     /// out or sampled an unfinished picture leaves it, and the passes that
     /// sample this one are not whole either until it paints whole. `drew_all`:
     /// no draw of its own was left out (whatever it sampled).
-    #[allow(dead_code)]
     pub(crate) fn painted(&mut self, whole: bool, drew_all: bool, repaint: u64) {
         self.incomplete = !whole;
         self.left_out = !drew_all;
@@ -1026,7 +1024,6 @@ impl CxDrawPass {
     }
 
     /// Its whole paint went to the GPU in frame `frame`; `painted_serial` was `before`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn painted_whole_in(&mut self, frame: u64, before: u64) {
         self.painted_frame = frame;
         self.painted_before = before;

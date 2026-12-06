@@ -96,7 +96,7 @@ unsafe fn source(event: ObjcId) -> String {
     }
     let data = CGEventGetIntegerValueField(cg, kCGEventSourceUserData);
     let own = if pid == std::process::id() as i64 { "this app itself, " } else { "" };
-    format!("from {own}{} (source state {state}, user data {data})", makepad_remote::procs::said(pid as u32))
+    format!("from {own}{} (source state {state}, user data {data})", makepad_remote_core::procs::said(pid as u32))
 }
 
 /// `, Apple Event 'aevtquit' from pid N (name)` while AppKit answers one (the Dock's Quit, a

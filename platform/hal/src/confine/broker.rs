@@ -23,7 +23,7 @@ mod abi {
     pub fn errno() -> i32 { unsafe { *__error() } }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 mod abi {
     pub type ControlLen = usize;
     pub type IovLen = usize;
@@ -51,7 +51,7 @@ struct Rights { len: ControlLen, level: c_int, kind: c_int, fd: c_int }
 struct PollFd { fd: c_int, events: i16, revents: i16 }
 #[cfg(target_os = "macos")]
 type PollCount = u32;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 type PollCount = core::ffi::c_ulong;
 
 extern "C" {
@@ -976,7 +976,7 @@ pub(super) fn run(socket: i32, config: Dialog<'_>, restart: Restart<'_>, childre
                         _ => handle(socket, &config, header, body).map(|()| DONE),
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", not(makepad_os)))]
                 { let _ = &config; Err(Failed(b"The Linux broker picker is not built yet.")) }
             }
         };

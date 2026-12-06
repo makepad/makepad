@@ -203,6 +203,9 @@ pub struct AppleStreamEncoder {
 
 impl AppleStreamEncoder {
     fn new(options: &VideoStreamEncoderOptions, tuning: StreamTuning) -> Result<Self, VideoFileError> {
+        if options.constrained_baseline && (options.codec != StreamVideoCodec::H264 || options.full_chroma) {
+            return Err(VideoFileError::new("the constrained baseline profile is H.264 4:2:0 only"));
+        }
         let codec_type = match options.codec {
             StreamVideoCodec::H264 if options.full_chroma => return Err(VideoFileError::new("Apple 4:4:4 encoding requires HEVC")),
             StreamVideoCodec::H264 => kCMVideoCodecType_H264,
@@ -280,11 +283,23 @@ impl AppleStreamEncoder {
                 VTSessionSetProperty(session as *mut c_void, key, value as *const c_void);
             }
             if matches!(options.codec, StreamVideoCodec::H264) {
-                VTSessionSetProperty(
-                    session as *mut c_void,
-                    kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_H264_Main_AutoLevel as *const c_void,
-                );
+                // Constrained baseline by the value of `kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel`
+                // (macOS 12), not its symbol, so nothing here needs that system to start: an older
+                // one refuses the value below. VideoToolbox's plain baseline level declares
+                // profile 66 without constraint_set1, which is not what a decoder was promised.
+                // Frame reordering is off above for every stream: no profile has B-frames.
+                let profile = if options.constrained_baseline {
+                    str_to_nsstring("H264_ConstrainedBaseline_AutoLevel") as *const c_void
+                } else {
+                    kVTProfileLevel_H264_Main_AutoLevel as *const c_void
+                };
+                let status = VTSessionSetProperty(session as *mut c_void, kVTCompressionPropertyKey_ProfileLevel, profile);
+                // A decoder that takes baseline alone must never get another profile.
+                if options.constrained_baseline && status != 0 {
+                    VTCompressionSessionInvalidate(session);
+                    CFRelease(session as *const c_void);
+                    return Err(VideoFileError::with_code("VTSessionSetProperty(ProfileLevel: H.264 constrained baseline)", status));
+                }
             }
             let prep_status = VTCompressionSessionPrepareToEncodeFrames(session);
             if prep_status != 0 {
@@ -644,6 +659,25 @@ mod tests {
                 assert_eq!(packets[0].is_key, request_key, "{codec:?} key after setting QP {qp} at {i}");
             }
         }
+    }
+
+    /// A decoder that takes constrained baseline alone gets it: the keyframe's sequence
+    /// parameter set says profile 66 with constraint_set1, where the default says Main (77).
+    #[test]
+    fn constrained_baseline_is_what_the_stream_declares() {
+        use crate::{VideoStreamEncoder, VideoStreamEncoderOptions};
+
+        let frame = vec![128; crate::nv12::nv12_frame_size(128, 128)];
+        for (constrained_baseline, profile) in [(true, 66), (false, 77)] {
+            let options = VideoStreamEncoderOptions { width: 128, height: 128, keyint: 0, constrained_baseline, ..Default::default() };
+            let mut encoder = VideoStreamEncoder::new(options).expect("open live encoder");
+            let packets = encoder.push_frame_nv12(&frame, 0).expect("encode the first picture");
+            let sps = crate::annex_b::split_annex_b(&packets[0].data).into_iter().find(|nal| crate::annex_b::nal_unit_type(nal) == 7).expect("a keyframe carries its SPS");
+            assert_eq!(sps[1], profile, "profile_idc, constrained_baseline={constrained_baseline}");
+            assert_eq!(sps[2] & 0x40 != 0, constrained_baseline, "constraint_set1_flag ({:#04x}), constrained_baseline={constrained_baseline}", sps[2]);
+        }
+        let hevc = VideoStreamEncoderOptions { codec: StreamVideoCodec::Hevc, width: 128, height: 128, constrained_baseline: true, ..Default::default() };
+        assert!(VideoStreamEncoder::new(hevc).is_err(), "baseline is an H.264 profile");
     }
 
     #[test]

@@ -14,6 +14,8 @@ const STANDARD_UNIFORMS = [
   "pass_uniforms", "draw_list_uniforms", "draw_call_uniforms", "user_uniforms", "live_uniforms",
 ];
 
+const STANDARD_UNIFORM_BINDINGS = STANDARD_UNIFORMS.map(name => name + "_binding");
+
 const MAKEPAD_WEBGL_FALLBACK_DIMENSION = 2048;
 const MAKEPAD_WEBGL_FALLBACK_VERTEX_ATTRIBS = 16;
 // WebGL's largest vertex attribute stride, in bytes.
@@ -217,8 +219,8 @@ export function makepad_render_target_size(width, height, limits) {
 }
 
 export class WasmWebGL extends WasmWebBrowser {
-  constructor(wasm, dispatch, canvas) {
-    super(wasm, dispatch, canvas);
+  constructor(wasm, dispatch, canvas, options) {
+    super(wasm, dispatch, canvas, options);
     if (wasm === undefined) {
       return;
     }
@@ -320,6 +322,7 @@ export class WasmWebGL extends WasmWebBrowser {
       return;
     }
 
+    this.flush_coalesced_input();
     let ref_space = this.xr.ref_space;
     let xr = this.xr;
 
@@ -475,8 +478,7 @@ export class WasmWebGL extends WasmWebBrowser {
       this.report_vertex_submission_once("uniform-stream:allocation", "uniform stream buffer allocation failed", {});
       return;
     }
-    gl.bindBuffer(gl.UNIFORM_BUFFER, this.uniform_stream_buf);
-    gl.bufferData(gl.UNIFORM_BUFFER, checked.array, gl.STREAM_DRAW);
+    this.upload_uniform_buffer_data(gl, this.uniform_stream_buf, checked.array, gl.STREAM_DRAW);
     if (this.bound_ubo) this.bound_ubo.length = 0;
     // where the stream sits in wasm memory: a view is made at use, as memory may grow meanwhile
     this.uniform_stream_ptr = data.ptr;
@@ -484,23 +486,16 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   upload_uniform_buffer_data(gl, gl_buf, data, usage = gl.DYNAMIC_DRAW) {
-    if (!gl_buf || !data || data.length == 0) {
-      return;
-    }
+    if (!gl_buf || !data) return;
     gl.bindBuffer(gl.UNIFORM_BUFFER, gl_buf);
-    this.upload_buffer_data(gl, gl.UNIFORM_BUFFER, gl_buf, data, usage);
-    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-  }
-
-  upload_buffer_data(gl, target, gl_buf, data, usage) {
-    const byte_length = data.byteLength || data.length * 4;
-    if (gl_buf._buffer_byte_length !== byte_length) {
-      gl.bufferData(target, data, usage);
-      if (target === gl.UNIFORM_BUFFER) this.invalidate_ubo_buffer(gl_buf);
-      gl_buf._buffer_byte_length = byte_length;
+    if (data.byteLength <= gl_buf._capacity) {
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, data);
     } else {
-      gl.bufferSubData(target, 0, data);
+      gl.bufferData(gl.UNIFORM_BUFFER, data, usage);
+      gl_buf._capacity = data.byteLength;
+      this.invalidate_ubo_buffer(gl_buf);
     }
+    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
   }
 
   bind_uniform_block(gl, binding, buf, off = 0, len = -1) {
@@ -1317,6 +1312,10 @@ export class WasmWebGL extends WasmWebBrowser {
       if (!buffer.gl_buf) {
         return { ok: false, reason: "WebGL buffer allocation returned null" };
       }
+      // ELEMENT_ARRAY_BUFFER belongs to the currently bound VAO.
+      if (target === gl.ELEMENT_ARRAY_BUFFER) {
+        this.bind_webgl_vao(null);
+      }
       gl.bindBuffer(target, buffer.gl_buf);
       bound = true;
       // Storage grows to the next power of two and shrinks below a quarter
@@ -1580,13 +1579,26 @@ export class WasmWebGL extends WasmWebBrowser {
 
   // WColorTarget codes: 1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F.
   add_blend_error(format) {
-    if (format >= 1 && format <= 4 && !this.ext_color_buffer_float) {
-      return "blend_op: @Add on a float target requires EXT_color_buffer_float";
+    if (format >= 1 && format <= 4 && !this.float_target_renderable(format)) {
+      return format <= 2
+        ? "blend_op: @Add on a 32-bit float target requires EXT_color_buffer_float"
+        : "blend_op: @Add on a half-float target requires EXT_color_buffer_float or EXT_color_buffer_half_float";
     }
     if ((format === 1 || format === 2) && !this.ext_float_blend) {
       return "blend_op: @Add on a 32-bit float target requires EXT_float_blend";
     }
     return null;
+  }
+
+  // Whether a float WColorTarget (1=R32F, 2=RGBA32F, 3=RGBA16F, 4=R16F) is
+  // colour-renderable: every one with EXT_color_buffer_float; the half-float
+  // ones (RGBA16F, R16F) also with EXT_color_buffer_half_float alone (older
+  // Safari / iOS WebGL2).
+  float_target_renderable(format) {
+    if (this.ext_color_buffer_float) {
+      return true;
+    }
+    return (format === 3 || format === 4) && !!this.ext_color_buffer_half_float;
   }
 
   make_webgl_sampler(address, compare, min_filter, mag_filter, anisotropy) {
@@ -1699,6 +1711,7 @@ export class WasmWebGL extends WasmWebBrowser {
 
     shader.texture_locs = texture_locs;
     gl.useProgram(shader.program);
+    this.bound_program = shader.program;
     for (const b of texture_locs) {
       b.target = this.sampler_target(b.ty);
       b.nearest = this.nearest_samplers[b.address * 2 + Number(b.compare)];
@@ -1800,9 +1813,10 @@ export class WasmWebGL extends WasmWebBrowser {
       !this.parallel_shader_compile ||
       this.pending_webgl_shader_count == 0
     ) {
-      return 0;
+      return { ready: 0, done: 0 };
     }
-    let ready_count = 0;
+    let ready = 0;
+    let done = 0;
     for (let shader of this.draw_shaders) {
       if (!shader || !shader.pending) {
         continue;
@@ -1813,11 +1827,12 @@ export class WasmWebGL extends WasmWebBrowser {
         this.parallel_shader_compile.COMPLETION_STATUS_KHR,
       );
       shader.status_ms += performance.now() - status_started;
-      if (complete && this.finish_webgl_shader(shader)) {
-        ready_count++;
+      if (complete) {
+        done++;
+        if (this.finish_webgl_shader(shader)) ready++;
       }
     }
-    return ready_count;
+    return { ready, done };
   }
 
   schedule_webgl_shader_poll() {
@@ -1839,8 +1854,9 @@ export class WasmWebGL extends WasmWebBrowser {
         this.schedule_webgl_shader_poll();
         return;
       }
-      if (this.poll_pending_webgl_shaders() != 0) {
-        this.to_wasm.ToWasmRedrawAll();
+      const polled = this.poll_pending_webgl_shaders();
+      if (polled.ready !== 0) this.to_wasm.ToWasmRedrawAll();
+      if (polled.done !== 0) {
         this.FromWasmRequestAnimationFrame();
       }
       this.schedule_webgl_shader_poll();
@@ -1868,6 +1884,12 @@ export class WasmWebGL extends WasmWebBrowser {
     }
   }
 
+  schedule_sync_shader_delivery() {
+    if (this.wasm != null && !this.webgl_context_lost && typeof this.FromWasmRequestAnimationFrame === "function") {
+      this.FromWasmRequestAnimationFrame();
+    }
+  }
+
   FromWasmCompileWebGLShader(args) {
     let gl = this.gl;
     let started_at = performance.now();
@@ -1878,6 +1900,7 @@ export class WasmWebGL extends WasmWebBrowser {
     const blend_error = args.blend_add && this.add_blend_error(args.color_format);
     if (blend_error) {
       this.fail_webgl_shader(args, "blend", blend_error);
+      this.schedule_sync_shader_delivery();
       return;
     }
 
@@ -1928,6 +1951,7 @@ export class WasmWebGL extends WasmWebBrowser {
       this.schedule_webgl_shader_poll();
     } else {
       this.finish_webgl_shader(shader);
+      this.schedule_sync_shader_delivery();
     }
   }
 
@@ -2232,7 +2256,16 @@ export class WasmWebGL extends WasmWebBrowser {
     buffer.source_kind = compact ? "bytes" : "f32";
   }
 
-  preflight_webgl_draw(args, vao, shader) {
+  preflight_webgl_vao(vao, shader) {
+    // A free retires dependent VAOs. Each upload advances the buffer's version
+    // or replaces its region descriptor, and a delayed GL error clears valid.
+    const cached = vao._preflight;
+    if (vao.ready && vao.shader_version === shader.version && cached?.shader === shader &&
+        cached.geometry_buffer.valid && cached.geometry_version === cached.geometry_buffer.upload_version &&
+        cached.index_buffer.valid && cached.index_version === cached.index_buffer.upload_version &&
+        cached.instance_buffer.valid && vao._preflight_gen === cached.instance_buffer.regions.get(vao.region.index)) {
+      return cached;
+    }
     const geometry_buffer = this.array_buffers[vao.geom_vb_id];
     const instance_buffer = this.instance_slabs.get(vao.slab_slot);
     if (!instance_buffer?.valid || instance_buffer.backing_generation !== vao.backing_generation) {
@@ -2260,15 +2293,6 @@ export class WasmWebGL extends WasmWebBrowser {
     const layout = this.validate_webgl_attrib_layout(shader);
     if (!layout.ok) {
       return layout;
-    }
-    if (
-      (args.index_width !== 2 && args.index_width !== 4) ||
-      args.index_width !== index_buffer.index_width
-    ) {
-      return {
-        ok: false,
-        reason: `draw index width ${args.index_width} does not match uploaded width ${index_buffer.index_width}`,
-      };
     }
     if (
       !Number.isSafeInteger(index_buffer.length) ||
@@ -2326,6 +2350,28 @@ export class WasmWebGL extends WasmWebBrowser {
         return { ok: false, reason: "instance count is not a safe integer" };
       }
     }
+    vao._preflight_gen = written;
+    vao._preflight = {
+      ok: true, shader, layout, geometry_buffer, index_buffer, instance_buffer,
+      geometry_version: geometry_buffer.upload_version, index_version: index_buffer.upload_version,
+      indices: index_buffer.length, instance_stride, resident_rows,
+    };
+    return vao._preflight;
+  }
+
+  preflight_webgl_draw(args, vao, shader) {
+    const preflight = this.preflight_webgl_vao(vao, shader);
+    if (!preflight.ok) return preflight;
+    const { index_buffer, instance_buffer, resident_rows } = preflight;
+    if (
+      (args.index_width !== 2 && args.index_width !== 4) ||
+      args.index_width !== index_buffer.index_width
+    ) {
+      return {
+        ok: false,
+        reason: `draw index width ${args.index_width} does not match uploaded width ${index_buffer.index_width}`,
+      };
+    }
     const ranges = args.instance_ranges;
     if (!Array.isArray(ranges)) {
       return { ok: false, reason: "instance ranges must be an array" };
@@ -2352,34 +2398,46 @@ export class WasmWebGL extends WasmWebBrowser {
     const align = this.effective_uniform_align();
     const max_block = this.effective_max_uniform_block();
     const stream_len = this.uniform_stream_len || 0;
-    const standard_bindings = [
-      shader.pass_uniforms_binding,
-      shader.draw_list_uniforms_binding,
-      shader.draw_call_uniforms_binding,
-      shader.user_uniforms_binding,
-      shader.live_uniforms_binding,
-    ];
+    // Uniform ranges are draw arguments too. Reuse a checked range only
+    // while its values and declaration match and the stream still covers it.
+    let uniforms = shader.checked_uniform_ranges;
+    if (!uniforms || uniforms.align !== align || uniforms.max_block !== max_block) {
+      uniforms = { align, max_block, slots: [] };
+      shader.checked_uniform_ranges = uniforms;
+    }
     for (let i = 0; i < STANDARD_UNIFORMS.length; i++) {
       const name = STANDARD_UNIFORMS[i];
-      const binding = standard_bindings[i];
+      const binding = shader[STANDARD_UNIFORM_BINDINGS[i]];
+      const declared = binding != null ? (shader.block_sizes?.[binding] || 0) : 0;
       const r = args[name];
+      let checked = uniforms.slots[i];
+      if (checked && r && checked.off === r.off && checked.len === r.len &&
+          checked.declared === declared && checked.end <= stream_len) continue;
       if (!r || !makepad_is_u32(r.off) || !makepad_is_u32(r.len)) {
         return { ok: false, reason: name + " has an invalid uniform stream range" };
       }
-      const declared = binding != null ? (shader.block_sizes?.[binding] || 0) : 0;
       if (declared > max_block) {
         return { ok: false, reason: name + " uniform block exceeds device limit" };
       }
-      if (r.len === 0) continue;
-      if (r.off % align !== 0 || r.len > max_block || r.off + r.len > stream_len) {
-        return { ok: false, reason: name + " has an invalid uniform stream range" };
-      }
-      if (binding != null && declared > 0) {
-        const stride = Math.min(Math.ceil(Math.max(r.len, 16) / align) * align, max_block);
-        if (declared > stride || r.off + declared > stream_len) {
-          return { ok: false, reason: name + " uniform block is shorter than shader declaration" };
+      if (r.len !== 0) {
+        if (r.off % align !== 0 || r.len > max_block || r.off + r.len > stream_len) {
+          return { ok: false, reason: name + " has an invalid uniform stream range" };
+        }
+        if (declared > 0) {
+          const stride = Math.min(Math.ceil(Math.max(r.len, 16) / align) * align, max_block);
+          if (declared > stride || r.off + declared > stream_len) {
+            return { ok: false, reason: name + " uniform block is shorter than shader declaration" };
+          }
         }
       }
+      if (!checked) {
+        checked = {};
+        uniforms.slots[i] = checked;
+      }
+      checked.off = r.off;
+      checked.len = r.len;
+      checked.declared = declared;
+      checked.end = r.len === 0 ? 0 : r.off + Math.max(r.len, declared);
     }
     if (this.xr && this.xr.in_xr_pass && (args.pass_uniforms.len < 48 * 4 || args.pass_uniforms.len % 4 !== 0)) {
       return { ok: false, reason: "XR pass uniform range must contain at least 48 whole f32 values" };
@@ -2388,7 +2446,10 @@ export class WasmWebGL extends WasmWebBrowser {
     if (!Array.isArray(shader.texture_locs)) {
       return { ok: false, reason: "shader texture metadata is invalid" };
     }
-    const sampler_textures = [];
+    // Only the current draw needs these bindings. Do not retain retired
+    // textures or range lists on every cached VAO.
+    const sampler_textures = this.draw_sampler_textures || (this.draw_sampler_textures = []);
+    sampler_textures.length = 0;
     for (const texture_loc of shader.texture_locs) {
       const slot = texture_loc.slot;
       if (sampler_textures[slot]) continue;
@@ -2446,18 +2507,9 @@ export class WasmWebGL extends WasmWebBrowser {
       if (!instance_data_texture) return { ok: false, reason: "instance slab mirror is unavailable" };
     }
 
-    return {
-      ok: true,
-      geometry_buffer,
-      instance_buffer,
-      index_buffer,
-      layout,
-      sampler_textures,
-      instance_data_texture,
-      indices: index_buffer.length,
-      instance_ranges: ranges,
-      instance_stride,
-    };
+    preflight.sampler_textures = sampler_textures;
+    preflight.instance_data_texture = instance_data_texture;
+    return preflight;
   }
 
   // The slab's words as an R32UI array texture of MAKEPAD_INSTANCE_WORD_ROW-word
@@ -2523,17 +2575,32 @@ export class WasmWebGL extends WasmWebBrowser {
     }
   }
 
-  configure_webgl_vao(vao, shader, preflight) {
+  bind_webgl_vao(vao) {
+    if (this.bound_vao !== vao) {
+      this.gl.bindVertexArray(vao);
+      this.bound_vao = vao;
+    }
+  }
+
+  reset_draw_state() {
+    this.bound_program = undefined;
+    this.bound_depth_mask = undefined;
+    this.bound_depth_func = undefined;
+    this.bound_front_face = undefined;
+    this.bound_vao = undefined;
+  }
+
+  configure_webgl_vao(vao, shader, preflight, first) {
     const gl = this.gl;
     const layout = preflight.layout;
-    const instance_byte_offset = vao.instance_start + preflight.instance_ranges[0].first * preflight.instance_stride;
+    const instance_byte_offset = vao.instance_start + first * preflight.instance_stride;
     let new_vao = null;
     try {
       new_vao = gl.createVertexArray();
       if (!new_vao) {
         return false;
       }
-      gl.bindVertexArray(new_vao);
+      this.bind_webgl_vao(new_vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, preflight.geometry_buffer.gl_buf);
       for (const attr of layout.geometry.active) {
         makepad_webgl_attrib_pointer(gl, attr, 0);
@@ -2548,10 +2615,9 @@ export class WasmWebGL extends WasmWebBrowser {
         gl.vertexAttribDivisor(attr.loc, 1);
       }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, preflight.index_buffer.gl_buf);
-      gl.bindVertexArray(null);
     } catch (error) {
       try {
-        gl.bindVertexArray(null);
+        this.bind_webgl_vao(null);
       } catch (_bind_error) {
       }
       if (new_vao && typeof gl.deleteVertexArray === "function") {
@@ -2580,7 +2646,6 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   FromWasmAllocVao(args) {
-    let gl = this.gl;
     if (
       !args ||
       !Number.isSafeInteger(args.vao_id) ||
@@ -2615,15 +2680,14 @@ export class WasmWebGL extends WasmWebBrowser {
       // The rows moved inside the same backing (a rewritten recording, an evacuation):
       // the GL VAO stays, and the draw re-points the instance
       // attributes at the new offset. A replaced GL buffer is still caught at the draw.
+      old_vao._preflight_gen = null;
       old_vao.region = args.region;
       old_vao.byte_off = args.byte_off;
       old_vao.byte_len = args.byte_len;
       old_vao.instance_start = args.instance_byte_offset;
       return;
     }
-    if (old_vao && old_vao.gl_vao) {
-      gl.deleteVertexArray(old_vao.gl_vao);
-    }
+    if (old_vao && old_vao.gl_vao) this.free_webgl_vao(args.vao_id);
     this.vaos[args.vao_id] = {
       gl_vao: null,
       shader_id: args.shader_id,
@@ -2656,7 +2720,10 @@ export class WasmWebGL extends WasmWebBrowser {
     const vao = this.vaos[id];
     if (!vao) return;
     const gl = this.gl;
-    if (vao.gl_vao) gl.deleteVertexArray(vao.gl_vao);
+    if (vao.gl_vao) {
+      gl.deleteVertexArray(vao.gl_vao);
+      if (this.bound_vao === vao.gl_vao) this.bound_vao = null;
+    }
     this.vaos[id] = undefined;
   }
 
@@ -2734,10 +2801,10 @@ export class WasmWebGL extends WasmWebBrowser {
     }
   }
 
-  draw_webgl_instance_ranges(vao, shader, preflight) {
+  draw_webgl_instance_ranges(vao, shader, preflight, ranges) {
     const gl = this.gl;
     const attributes = preflight.layout.instance.active;
-    for (const { first, count } of preflight.instance_ranges) {
+    for (const { first, count } of ranges) {
       const byte_offset = vao.instance_start + first * preflight.instance_stride;
       if (attributes.length && vao.instance_byte_offset !== byte_offset) {
         gl.bindBuffer(gl.ARRAY_BUFFER, preflight.instance_buffer.gl_buf);
@@ -2852,7 +2919,7 @@ export class WasmWebGL extends WasmWebBrowser {
       vao.index_gl_buf !== preflight.index_buffer.gl_buf;
     if (
       needs_configuration &&
-      !this.configure_webgl_vao(vao, shader, preflight)
+      !this.configure_webgl_vao(vao, shader, preflight, args.instance_ranges[0].first)
     ) {
       this.report_vertex_submission_once(
         `draw:${args.vao_id}:vao-allocation`,
@@ -2876,11 +2943,21 @@ export class WasmWebGL extends WasmWebBrowser {
       this.to_wasm.ToWasmWebGLShadersDone({ count: 1, waited: 1 });
     }
 
-    let vao_bound = false;
     try {
-      gl.useProgram(shader.program);
-      gl.depthMask(!!args.depth_write);
-      gl.depthFunc(args.depth_test_greater ? gl.GREATER : gl.LEQUAL);
+      if (this.bound_program !== shader.program) {
+        gl.useProgram(shader.program);
+        this.bound_program = shader.program;
+      }
+      const depth_mask = !!args.depth_write;
+      if (this.bound_depth_mask !== depth_mask) {
+        gl.depthMask(depth_mask);
+        this.bound_depth_mask = depth_mask;
+      }
+      const depth_func = args.depth_test_greater ? gl.GREATER : gl.LEQUAL;
+      if (this.bound_depth_func !== depth_func) {
+        gl.depthFunc(depth_func);
+        this.bound_depth_func = depth_func;
+      }
       // Blending is the pass default (FromWasmSetDefaultDepthAndBlendMode);
       // Add/Max override that state, and alpha_blend=false turns it off.
       // The finally block restores Over; its default path needs no extra calls.
@@ -2931,9 +3008,12 @@ export class WasmWebGL extends WasmWebBrowser {
           shader._frag_y1 = frag_y1;
         }
       }
-      gl.frontFace(this.texture_pass_front_face_cw ? gl.CW : gl.CCW);
-      gl.bindVertexArray(vao.gl_vao);
-      vao_bound = true;
+      const front_face = this.texture_pass_front_face_cw ? gl.CW : gl.CCW;
+      if (this.bound_front_face !== front_face) {
+        gl.frontFace(front_face);
+        this.bound_front_face = front_face;
+      }
+      this.bind_webgl_vao(vao.gl_vao);
 
       if (!shader.custom_uniform_buffers) shader.custom_uniform_buffers = [];
       for (let slot = 0; slot < (args.custom_uniforms || []).length; slot++) {
@@ -2946,11 +3026,16 @@ export class WasmWebGL extends WasmWebBrowser {
         const checked = this.make_validated_wasm_view(input.data, 1, true, "custom uniforms", Uint8Array);
         if (!checked.ok || !entry.buffer) continue;
         if (entry.lo !== input.generation_lo || entry.hi !== input.generation_hi) {
-          this.upload_uniform_buffer_data(gl, entry.buffer, checked.array, gl.DYNAMIC_DRAW);
+          if (checked.byte_length !== 0) {
+            this.upload_uniform_buffer_data(gl, entry.buffer, checked.array, gl.DYNAMIC_DRAW);
+            entry.byte_length = checked.byte_length;
+          }
           entry.lo = input.generation_lo;
           entry.hi = input.generation_hi;
         }
-        this.bind_uniform_block(gl, entry.binding, entry.buffer);
+        // A shorter update exposes only the new payload to the shader.
+        const len = entry.byte_length < entry.buffer._capacity ? entry.byte_length : -1;
+        this.bind_uniform_block(gl, entry.binding, entry.buffer, 0, len);
       }
       this.bind_stream_uniform(gl, shader, shader.draw_list_uniforms_binding, args.draw_list_uniforms);
       this.bind_stream_uniform(gl, shader, shader.draw_call_uniforms_binding, args.draw_call_uniforms);
@@ -2995,7 +3080,7 @@ export class WasmWebGL extends WasmWebBrowser {
             this.upload_uniform_buffer_data(gl, this.xr_pass_uniform_buf, this.xr_pass_words);
             this.bind_uniform_block(gl, shader.pass_uniforms_binding, this.xr_pass_uniform_buf);
           }
-          this.draw_webgl_instance_ranges(vao, shader, preflight);
+          this.draw_webgl_instance_ranges(vao, shader, preflight, args.instance_ranges);
         };
         draw_eye(xr.left_eye);
         draw_eye(xr.right_eye);
@@ -3006,7 +3091,7 @@ export class WasmWebGL extends WasmWebBrowser {
           this.set_draw_scissor(args.scissor, 0, 0, width, height);
         }
         this.bind_stream_uniform(gl, shader, shader.pass_uniforms_binding, args.pass_uniforms);
-        this.draw_webgl_instance_ranges(vao, shader, preflight);
+        this.draw_webgl_instance_ranges(vao, shader, preflight, args.instance_ranges);
       }
     } catch (error) {
       this.report_vertex_submission_once(
@@ -3017,16 +3102,6 @@ export class WasmWebGL extends WasmWebBrowser {
     } finally {
       // The next pass can clear before it makes its first draw.
       if (args.scissor) gl.disable(gl.SCISSOR_TEST);
-      if (vao_bound) {
-        try {
-          gl.bindVertexArray(null);
-        } catch (_error) {
-        }
-      }
-      try {
-        gl.depthMask(true);
-      } catch (_error) {
-      }
       if (!args.alpha_blend) {
         try {
           gl.enable(gl.BLEND);
@@ -3330,6 +3405,7 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   FromWasmBeginRenderTexture(args) {
+    this.reset_draw_state();
     if (this.xr !== undefined) {
       this.xr.in_xr_pass = false;
     }
@@ -3366,9 +3442,15 @@ export class WasmWebGL extends WasmWebBrowser {
     const has_r32f_target = args.color_targets.some(
       (target) => target && target.format >= 1 && target.format <= 4,
     );
-    if (has_r32f_target && !this.ext_color_buffer_float) {
+    const unrenderable_float_target = args.color_targets.find(
+      (target) => target && target.format >= 1 && target.format <= 4
+        && !this.float_target_renderable(target.format),
+    );
+    if (unrenderable_float_target) {
       this.reject_render_target(
-        "Float target requires EXT_color_buffer_float",
+        unrenderable_float_target.format <= 2
+          ? "Float target requires EXT_color_buffer_float"
+          : "Half-float target requires EXT_color_buffer_float or EXT_color_buffer_half_float",
         args,
       );
       return;
@@ -3642,6 +3724,7 @@ export class WasmWebGL extends WasmWebBrowser {
       // glClear honours the depth mask; the previous draw call may have
       // left it off.
       gl.depthMask(true);
+      this.bound_depth_mask = true;
       gl.clearDepth(clear_depth);
       if (args.color_targets.length > 1) {
         for (const i of color_clears) {
@@ -3840,6 +3923,7 @@ export class WasmWebGL extends WasmWebBrowser {
   }
 
   FromWasmBeginRenderCanvas(args) {
+    this.reset_draw_state();
     this.render_color_targets = undefined;
     this.reset_active_render_target_textures();
     this.render_target_rejected = false;
@@ -3857,6 +3941,7 @@ export class WasmWebGL extends WasmWebBrowser {
     }
     let c = args.clear_color;
     gl.depthMask(true);
+    this.bound_depth_mask = true;
     gl.clearColor(c.r, c.g, c.b, c.a);
     gl.clearDepth(args.clear_depth);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -3866,6 +3951,7 @@ export class WasmWebGL extends WasmWebBrowser {
     let gl = this.gl;
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
+    this.bound_depth_func = gl.LEQUAL;
     gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
     gl.blendFuncSeparate(
       gl.ONE,
@@ -3880,9 +3966,30 @@ export class WasmWebGL extends WasmWebBrowser {
 
   // @section video-playback
   FromWasmPrepareVideoPlayback(args) {
+    this.prepare_video_player(args, args.source_url, null);
+  }
+
+  // A video in the app's memory (`VideoSource::InMemory`): played from a blob: URL of a
+  // copy of its bytes, made in this page's own origin (no CORS taint on the texture
+  // upload) and revoked when the player is disposed.
+  FromWasmPrepareVideoBytes(args) {
+    const bytes = this.clone_data_u8(args.bytes);
+    this.free_data_u8(args.bytes);
+    const blob = new Blob([bytes], args.mime ? { type: args.mime } : {});
+    const object_url = URL.createObjectURL(blob);
+    this.prepare_video_player(args, object_url, object_url);
+  }
+
+  // `object_url`: a blob: URL the player owns and revokes on dispose, or null.
+  prepare_video_player(args, source_url, object_url) {
     let key = args.video_id_lo + "_" + args.video_id_hi;
+    // A player prepared again under the same id lets go of the one before.
+    this.dispose_video_player(this.video_players[key]);
     let video = document.createElement("video");
-    video.crossOrigin = "anonymous";
+    if (!object_url) {
+      // A blob: URL of this page is same-origin already.
+      video.crossOrigin = "anonymous";
+    }
     video.playsInline = true;
     video.preload = "auto";
     video.loop = args.should_loop;
@@ -3896,6 +4003,7 @@ export class WasmWebGL extends WasmWebBrowser {
       playing: false,
       texture_initialized: false,
       disposed: false,
+      object_url: object_url,
       handlers: {},
     };
 
@@ -3947,7 +4055,7 @@ export class WasmWebGL extends WasmWebBrowser {
       video.addEventListener(name, handler);
     }
 
-    video.src = args.source_url;
+    video.src = source_url;
 
     if (args.autoplay) {
       video.play().catch(e => {
@@ -3973,6 +4081,10 @@ export class WasmWebGL extends WasmWebBrowser {
       player.video.removeAttribute("src");
       player.video.load();
     } catch (_error) {
+    }
+    if (player.object_url) {
+      URL.revokeObjectURL(player.object_url);
+      player.object_url = null;
     }
   }
 
@@ -4286,6 +4398,155 @@ export class WasmWebGL extends WasmWebBrowser {
   }
   // @end video-playback
 
+  // @begin external-video
+  // Pictures the page that hosts this app decoded itself (a camera or a screen it captures, a
+  // stream it receives): a `VideoFrame` or an `ImageBitmap` per slot, which the app shows by
+  // binding it to a texture (`Cx::bind_external_video_frame`), so no pixel passes through the
+  // wasm memory. The page gives a picture with `set_external_video_frame` and tells the app of
+  // it on its host bridge. A slot holds one picture: a newer one closes the one not shown yet.
+  // Every picture is closed exactly once and acknowledged exactly once (the bridge's
+  // `send_frame_ack(slot, seq)`), shown or not, so the page can hold its decoder to one
+  // picture in flight per slot.
+  set_external_video_frame(slot, picture) {
+    const frames = this.external_video_frames || (this.external_video_frames = new Map());
+    const waiting = frames.get(slot);
+    if (waiting) {
+      frames.delete(slot);
+      this.finish_external_video_frame(slot, waiting);
+    }
+    const entry = {
+      frame: picture ? picture.frame : undefined,
+      seq: picture ? picture.seq >>> 0 : 0,
+      width: picture ? picture.width : 0,
+      height: picture ? picture.height : 0,
+    };
+    const usable = entry.frame && Number.isInteger(slot) && slot >= 0 &&
+      Number.isInteger(entry.width) && Number.isInteger(entry.height) && entry.width > 0 && entry.height > 0;
+    if (!usable) {
+      this.finish_external_video_frame(slot, entry);
+      return false;
+    }
+    frames.set(slot, entry);
+    return true;
+  }
+
+  // Lets go of the picture held for `slot`, unshown: its stream ended.
+  release_external_video_slot(slot) {
+    const frames = this.external_video_frames;
+    const entry = frames && frames.get(slot);
+    if (entry) {
+      frames.delete(slot);
+      this.finish_external_video_frame(slot, entry);
+    }
+  }
+
+  // The page goes away, or the app does: every picture still held is let go.
+  release_external_video_frames() {
+    for (const slot of [...(this.external_video_frames || new Map()).keys()]) {
+      this.release_external_video_slot(slot);
+    }
+  }
+
+  finish_external_video_frame(slot, entry) {
+    try {
+      if (entry.frame && typeof entry.frame.close === "function") {
+        entry.frame.close();
+      }
+    } catch (_error) {
+    }
+    const bridge = this.host_bridge;
+    if (bridge && typeof bridge.send_frame_ack === "function") {
+      try {
+        bridge.send_frame_ack(slot, entry.seq);
+      } catch (_error) {
+      }
+    }
+  }
+
+  FromWasmBindExternalVideoFrame(args) {
+    const frames = this.external_video_frames;
+    const entry = frames && frames.get(args.slot);
+    if (!entry) {
+      return;
+    }
+    frames.delete(args.slot);
+    const gl = this.gl;
+    let gl_tex = this.textures[args.texture_id];
+    try {
+      // While the context is lost the picture is not shown, and still closed below.
+      if (!gl || this.webgl_context_lost) {
+        return;
+      }
+      if (gl_tex && gl_tex._texture_target !== undefined && gl_tex._texture_target !== gl.TEXTURE_2D) {
+        this.report_texture_upload_once(
+          "external-video-texture-target",
+          "an external video frame cannot replace a non-2D texture",
+          { texture_id: args.texture_id },
+        );
+        return;
+      }
+      const created = !gl_tex;
+      if (created) {
+        gl_tex = gl.createTexture();
+        if (!gl_tex) {
+          return;
+        }
+        this.textures[args.texture_id] = gl_tex;
+      }
+      // texSubImage2D into the storage the last picture made, when this one has its size.
+      const same_size = !created &&
+        gl_tex._texture_upload_format === MAKEPAD_WEBGL_VIDEO_UPLOAD_FORMAT &&
+        gl_tex._texture_upload_width === entry.width &&
+        gl_tex._texture_upload_height === entry.height &&
+        gl_tex._render_target_valid !== false;
+      if (!same_size && !created) {
+        this.invalidate_texture_dependencies(gl_tex);
+      }
+      gl_tex._texture_target = gl.TEXTURE_2D;
+      gl.bindTexture(gl.TEXTURE_2D, gl_tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      if (same_size) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, entry.frame);
+      } else {
+        // Its storage is gone until the upload below has made it again.
+        this.clear_texture_upload_allocation(gl_tex);
+        this.set_texture_storage_info(gl.TEXTURE_2D, gl_tex, true);
+        this.configure_texture_parameters(gl, gl.TEXTURE_2D, false, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, entry.frame);
+        gl_tex._texture_upload_width = entry.width;
+        gl_tex._texture_upload_height = entry.height;
+        gl_tex._texture_upload_format = MAKEPAD_WEBGL_VIDEO_UPLOAD_FORMAT;
+        this.clear_render_target_allocation(gl_tex);
+      }
+      gl_tex._render_target_valid = true;
+      if (this._invalid_texture_upload_ids) {
+        this._invalid_texture_upload_ids.delete(args.texture_id);
+      }
+    } catch (error) {
+      // The texture keeps what it showed, and its next picture makes its storage again.
+      if (gl_tex) {
+        this.clear_texture_upload_allocation(gl_tex);
+      }
+      if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) {
+        this.handle_webgl_context_lost();
+      } else {
+        this.report_texture_upload_once(
+          "external-video-upload",
+          `WebGL external video frame upload failed: ${error && error.message ? error.message : String(error)}`,
+          { texture_id: args.texture_id, slot: args.slot },
+        );
+      }
+    } finally {
+      // Always: an unclosed frame stalls the page's decoder and keeps its memory.
+      this.finish_external_video_frame(args.slot, entry);
+    }
+  }
+
+  FromWasmReleaseExternalVideoSlot(args) {
+    this.release_external_video_slot(args.slot);
+  }
+  // @end external-video
+
   handle_device_pixel_ratio_change() {
     const next = makepad_device_pixel_ratio(window.devicePixelRatio);
     if (next === this.physical_device_dpi) {
@@ -4411,6 +4672,7 @@ export class WasmWebGL extends WasmWebBrowser {
       return;
     }
     this.webgl_context_lost = true;
+    const had_anim_frame = !!this.req_anim_frame_id;
     for (const field of [
       "req_anim_frame_id",
       "webgl_shader_poll_frame_id",
@@ -4422,6 +4684,11 @@ export class WasmWebGL extends WasmWebBrowser {
       }
     }
     this.clear_frame_timer();
+    if (this._pending_mouse_move || this._pending_wheel) {
+      this.request_animation_frame();
+    } else if (had_anim_frame && this.wasm != null && typeof this.js_wake_ui === "function") {
+      this.js_wake_ui();
+    }
     // Readbacks in flight read objects of the lost context: they end here
     // (their objects went with it) and every ticket fails as device lost.
     for (const capture of this.pending_render_texture_captures || []) {
@@ -4464,6 +4731,9 @@ export class WasmWebGL extends WasmWebBrowser {
 
   // Forgets every object of a lost context: the restored one starts empty.
   reset_webgl_objects() {
+    this.reset_draw_state();
+    this.draw_sampler_textures = [];
+    this.bound_vao = null;
     this.bound_cull_enabled = undefined;
     this.bound_cull_face = undefined;
     this.render_color_targets = undefined;
@@ -4592,6 +4862,12 @@ export class WasmWebGL extends WasmWebBrowser {
     // blending 32-bit floats also needs EXT_float_blend. Enable both once
     // per context; Add reports missing support through its shader failure path.
     this.ext_color_buffer_float = gl.getExtension("EXT_color_buffer_float");
+    // Without it, older Safari / iOS WebGL2 may still render to RGBA16F and
+    // R16F through EXT_color_buffer_half_float (float_target_renderable).
+    // gpu_info.float_color_targets keeps meaning the full set (RGBA32F too).
+    this.ext_color_buffer_half_float = this.ext_color_buffer_float
+      ? null
+      : gl.getExtension("EXT_color_buffer_half_float");
     this.ext_float_blend = gl.getExtension("EXT_float_blend");
     this.float_linear = !!gl.getExtension("OES_texture_float_linear");
     this.anisotropy_ext = gl.getExtension("EXT_texture_filter_anisotropic");
@@ -4601,7 +4877,9 @@ export class WasmWebGL extends WasmWebBrowser {
       this.make_webgl_sampler(i >> 1, !!(i & 1), gl.NEAREST_MIPMAP_NEAREST, gl.NEAREST, 1));
     if (!this.ext_color_buffer_float) {
       console.error(
-        "makepad: EXT_color_buffer_float unavailable — float render targets (GPU lightmap bake) will not work on this device",
+        this.ext_color_buffer_half_float
+          ? "makepad: EXT_color_buffer_float unavailable — only half-float (RGBA16F, R16F) render targets work on this device"
+          : "makepad: EXT_color_buffer_float unavailable — float render targets (GPU lightmap bake) will not work on this device",
       );
     }
 

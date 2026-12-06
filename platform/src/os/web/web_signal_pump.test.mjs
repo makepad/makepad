@@ -16,6 +16,7 @@ const web_window = {
   },
   cancelAnimationFrame() {},
 };
+const web_document = { body: {}, addEventListener() {} };
 class MockWasmBridge {
   static is_phone() {
     return false;
@@ -37,7 +38,7 @@ const load = new Function(
 const { WasmWebBrowser } = load(
   MockWasmBridge,
   web_window,
-  {},
+  web_document,
   web_window.navigator,
   { width: 0, height: 0 },
   { now: () => 0 },
@@ -50,6 +51,7 @@ const { WasmWebBrowser } = load(
 function browser() {
   const b = Object.create(WasmWebBrowser.prototype);
   b.wasm = {};
+  b.workers = new Map();
   b.webgl_context_lost = false;
   b.req_anim_frame_id = 0;
   b.signal_flags = 0;
@@ -141,6 +143,12 @@ test("the signal poll defers to a requested frame too", () => {
   };
   try {
     b.start_signal_poll();
+    assert.equal(poll, null, "single-threaded pages do not poll");
+    b.wasm._has_thread_support = true;
+    b.start_signal_poll();
+    assert.equal(poll, null, "thread support alone does not start a timer");
+    b.workers.set(1, {});
+    b.start_signal_poll();
   } finally {
     web_window.setInterval = saved;
   }
@@ -155,4 +163,57 @@ test("the signal poll defers to a requested frame too", () => {
   b.req_anim_frame_id = 0;
   poll();
   assert.deepEqual(b.pumps[1], [["Signal", 1]]);
+  b.workers.clear();
+  const saved_clear = web_window.clearInterval;
+  const cleared = [];
+  web_window.clearInterval = id => cleared.push(id);
+  try { poll(); } finally { web_window.clearInterval = saved_clear; }
+  assert.deepEqual(cleared, [1], "the fallback stops after the last worker exits");
+});
+
+test("wheel_and_mousemove_coalesce_within_frame_and_flush_before_mousedown", () => {
+  frames.length = 0;
+  const b = browser();
+  const handlers = b.handlers = {};
+  b.canvas = { addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  b.detect = { is_firefox: true };
+  b.resume_audio_from_gesture = () => {};
+  b.focus_keyboard_input = () => {};
+  let scroll_writes = 0;
+  const body = web_document.body;
+  web_document.body = {
+    get scrollLeft() { return 0; }, set scrollLeft(_) { scroll_writes++; },
+    get scrollTop() { return 0; }, set scrollTop(_) { scroll_writes++; },
+  };
+  Object.assign(b.to_wasm, {
+    ToWasmScroll: w => b.batch.push(["wheel", w.x, w.y, w.scroll_x, w.scroll_y, w.modifiers, w.is_touch]),
+    ToWasmMouseMove: ({ mouse }) => b.batch.push(["move", mouse.x, mouse.y]),
+    ToWasmMouseDown: ({ mouse }) => b.batch.push(["down", mouse.x, mouse.y]),
+  });
+  const event = x => ({ pageX: x, pageY: x + 1, timeStamp: 42, preventDefault() {} });
+  const move = x => handlers.on_mouse_move(event(x));
+  const wheel = (x, shiftKey = false, deltaMode = 0) => handlers.on_mouse_wheel({
+    ...event(x), deltaX: x, deltaY: -x, deltaMode, shiftKey,
+  });
+  try {
+    b.bind_mouse_and_touch();
+    wheel(1); move(2); move(3); wheel(4);
+    assert.equal(frames.length, 1, "an interleaved burst schedules one frame");
+    assert.deepEqual(b.pumps, []);
+    run_frame();
+    assert.deepEqual(b.pumps[0], [["move", 3, 4], ["wheel", 4, 5, 5, -5, 0, true], ["AnimationFrame"]]);
+    wheel(1); move(2); wheel(3, true); wheel(4, true, 1); move(5);
+    assert.equal(b.pumps.length, 1, "modifier and device changes queue their batches");
+    handlers.on_mouse_down(event(6));
+    assert.deepEqual(b.pumps[1], [
+      ["wheel", 1, 2, 1, -1, 0, true], ["move", 2, 3], ["wheel", 3, 4, 3, -3, 1, true],
+      ["wheel", 4, 5, 160, -160, 1, false], ["move", 5, 6], ["down", 6, 7],
+    ]);
+    run_frame();
+    assert.deepEqual(b.pumps[2], [["AnimationFrame"]], "the click already delivered all pending input");
+    assert.equal(scroll_writes, 0);
+  } finally {
+    web_document.body = body;
+    frames.length = 0;
+  }
 });

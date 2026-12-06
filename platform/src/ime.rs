@@ -498,6 +498,33 @@ impl TextInputConfig {
     }
 }
 
+/// The focused text widget's text as it last synced it (`Cx::sync_ime_state`), for an
+/// in-app soft keyboard that predicts and corrects from the text around the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImeTextState {
+    pub text: String,
+    pub selection: std::ops::Range<crate::event::CharOffset>,
+    pub composition: Option<std::ops::Range<crate::event::CharOffset>>,
+    /// Goes up by one each time a sync changes the state (or its widget).
+    pub revision: u64,
+}
+
+// By hand: `CharOffset` has no `Default`, so `Range<CharOffset>` has none to derive from.
+impl Default for ImeTextState {
+    fn default() -> Self {
+        let zero = crate::event::CharOffset(0);
+        Self { text: String::new(), selection: zero..zero, composition: None, revision: 0 }
+    }
+}
+
+/// Optional app-provided domain words for virtual keyboard prediction & gravity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImeVocabulary {
+    pub mentions: Vec<String>,
+    pub channels: Vec<String>,
+    pub recent_words: Vec<String>,
+}
+
 #[cfg(test)]
 mod compact_tests {
     use super::*;

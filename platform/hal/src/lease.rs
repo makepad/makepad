@@ -2,7 +2,7 @@
 use std::{collections::HashMap, sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
 use relax_api::relax_api;
 
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 use std::sync::Arc;
 
 pub const BLOCK_BYTES: u64 = 64 << 20;
@@ -126,17 +126,17 @@ pub fn readback_copy_count() -> u64 { COPIES.load(Ordering::Relaxed) }
 pub fn count_readback_copy() { COPIES.fetch_add(1, Ordering::Relaxed); }
 
 /// A free block nothing leased for this long is released (`Pool::trim`).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 const BLOCK_IDLE_NS: u64 = 5_000_000_000;
 
 /// A backend owns its pool on the encode thread. A block resets only after *all* GPU and
 /// application references are gone. Dropping the pool leaves old-device blocks readable.
 /// Blocks: (block, cursor, capacity, last leased at in HAL clock ns).
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) struct Pool<T> { blocks: Vec<(Arc<T>, u64, u64, u64)> }
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 impl<T> Default for Pool<T> { fn default() -> Self { Self { blocks: Vec::new() } } }
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 impl<T> Pool<T> {
     pub fn alloc(&mut self, len: u64, align: u64, mut create: impl FnMut(u64) -> Result<Arc<T>, String>) -> Result<(Arc<T>, u64), String> {
         let round = |n: u64| n.checked_add(align - 1).map(|n| n / align * align).ok_or_else(|| "lease size overflow".to_string());

@@ -425,6 +425,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn strict_tls_prefers_256_bit_suite_and_pq_group_if_supported() {
+        let server_id = identity();
+        #[cfg(target_os = "linux")]
+        {
+            use crate::backend::linux::socket_stream::{ERR_clear_error, ERR_peek_error};
+            // start() drives the handshake, which clears errors before each SSL call.
+            unsafe { ERR_clear_error() };
+            let _client = NativeEngine::strict_client().unwrap();
+            assert_eq!(unsafe { ERR_peek_error() }, 0, "client context left an OpenSSL error");
+            let _server = NativeEngine::strict_server(&server_id).unwrap();
+            assert_eq!(unsafe { ERR_peek_error() }, 0, "server context left an OpenSSL error");
+        }
+        let mut client = TlsEngine::client(identity(), None).unwrap();
+        let mut server = TlsEngine::server(server_id).unwrap();
+        deliver(&mut client, &mut server, 1024).unwrap();
+        let mut flight = Vec::new();
+        server.take_ciphertext(&mut flight).unwrap();
+        client.feed_ciphertext(&flight).unwrap();
+        handshake(&mut client, &mut server);
+        #[cfg(target_os = "linux")]
+        assert_eq!(unsafe { crate::backend::linux::socket_stream::ERR_peek_error() }, 0);
+
+        fn word(bytes: &[u8]) -> u16 { u16::from_be_bytes([bytes[0], bytes[1]]) }
+        // A handshake message may span records or share one with other messages.
+        let mut messages = Vec::new();
+        let mut records = flight.as_slice();
+        while records.first() == Some(&22) {
+            let (record, rest) = records[5..].split_at(usize::from(word(&records[3..])));
+            messages.extend_from_slice(record);
+            records = rest;
+        }
+        assert_eq!(messages[0], 2, "expected ServerHello");
+        let len = u32::from_be_bytes([0, messages[1], messages[2], messages[3]]) as usize;
+        let hello = &messages[4..4+len];
+        let suite_pos = 35 + usize::from(hello[34]);
+        let suite = word(&hello[suite_pos..]);
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        assert_eq!(suite, 0xC02C);
+        #[cfg(target_os = "windows")]
+        assert!(matches!(suite, 0x1301..=0x1303 | 0xC02B | 0xC02C | 0xCCA9));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(suite, 0x1302);
+            let mut extensions = &hello[suite_pos+5..];
+            assert_eq!(usize::from(word(&hello[suite_pos+3..])), extensions.len());
+            let mut selected_group = None;
+            while !extensions.is_empty() {
+                let kind = word(extensions);
+                let (data, rest) = extensions[4..].split_at(usize::from(word(&extensions[2..])));
+                if kind == 0x0033 { selected_group = Some(word(data)); }
+                extensions = rest;
+            }
+            let expected = if NativeEngine::pq_group_supported() { 0x11EC } else { 0x001D };
+            assert_eq!(selected_group, Some(expected), "negotiated key share");
+        }
+    }
+
+    #[test]
     fn tls12_refuses_post_handshake_records_on_both_peers() {
         let id = identity();
         let mut server = TlsEngine::start(NativeEngine::tls12_server(&id).unwrap(), Some(id.cert_der), false, None).unwrap();

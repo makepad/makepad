@@ -42,11 +42,11 @@ pub fn image_cache_use_mipmaps() -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Texture(Rc<PoolId>);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 #[derive(Debug)]
 pub(crate) struct WeakTexture(std::rc::Weak<PoolId>);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 impl WeakTexture {
     pub(crate) fn upgrade(&self) -> Option<Texture> {
         self.0.upgrade().map(Texture)
@@ -334,7 +334,7 @@ impl Default for TextureId {
 }
 
 impl Texture {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     pub(crate) fn downgrade(&self) -> WeakTexture {
         WeakTexture(Rc::downgrade(&self.0))
     }

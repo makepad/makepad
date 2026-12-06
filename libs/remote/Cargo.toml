@@ -11,9 +11,13 @@ makepad-thread-local = { path = "../thread_local", version = "1.0.0" }
 makepad-base64 = { path = "../base64" }
 makepad-core-util = { path = "../core_util", version = "0.1.0" }
 makepad-network = { path = "../../platform/network" }
+makepad-remote-core = { path = "../remote_core", version = "0.1.0" }
 makepad-toml-parser = { path = "../toml_parser", version = "1.0.0" }
 makepad-strict-json = { path = "../strict_json", version = "0.1.0" }
 
+[features]
+# MakepadOS's resident JIT image (see makepad-network's feature of the same name).
+makepados = ["makepad-network/makepados"]
 
 [lib]
 name = "makepad_remote"

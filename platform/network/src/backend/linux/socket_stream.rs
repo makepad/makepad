@@ -45,8 +45,8 @@ const SSL_ERROR_ZERO_RETURN: c_int = 6;
 /// EOF; many CDNs and proxies close this way after a complete response.
 const SSL_R_UNEXPECTED_EOF_WHILE_READING: c_ulong = 0x0A00_0126;
 
-#[link(name = "ssl")]
-#[link(name = "crypto")]
+#[cfg_attr(not(feature = "makepados"), link(name = "ssl"))]
+#[cfg_attr(not(feature = "makepados"), link(name = "crypto"))]
 unsafe extern "C" {
     pub(crate) fn OPENSSL_init_ssl(opts: u64, settings: *const c_void) -> c_int;
     pub(crate) fn TLS_client_method() -> *const SSL_METHOD;
@@ -66,6 +66,8 @@ unsafe extern "C" {
     pub(crate) fn SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int;
     fn SSL_set_hostflags(ssl: *mut SSL, flags: u32);
     fn SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int;
+    fn SSL_set_alpn_protos(ssl: *mut SSL, protocols: *const u8, len: u32) -> c_int;
+    fn SSL_get0_alpn_selected(ssl: *const SSL, protocol: *mut *const u8, len: *mut u32);
     fn SSL_get0_param(ssl: *mut SSL) -> *mut c_void;
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut c_void, ipasc: *const c_char) -> c_int;
     pub(crate) fn SSL_new(ctx: *mut SSL_CTX) -> *mut SSL;
@@ -161,7 +163,63 @@ impl Drop for ClientContext {
     fn drop(&mut self) { unsafe { SSL_CTX_free(self.0) }; }
 }
 
+const SET_GROUPS_LIST: c_int = 92;
+pub(crate) const ECDSA_SUITES: &CStr = c"ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256";
+
+/// Keep the ordinary client's TLS 1.2 authentication options. Strict endpoints
+/// and embedded servers constrain TLS 1.2 to suites for their certificate type.
+pub(crate) fn configure_groups_and_suites(ctx: *mut SSL_CTX, strict: bool, tls12_suites: Option<&CStr>) -> io::Result<()> {
+    unsafe {
+        if SSL_CTX_ctrl(ctx, SET_GROUPS_LIST, 0, c"X25519MLKEM768:X25519:P-256:P-384".as_ptr() as *mut c_void) != 1 {
+            ERR_clear_error();
+            if SSL_CTX_ctrl(ctx, SET_GROUPS_LIST, 0, c"X25519:P-256:P-384".as_ptr() as *mut c_void) != 1 {
+                if strict { return Err(io_other(format!("TLS groups: {}", last_ssl_error()))); }
+                ERR_clear_error();
+            }
+        }
+        let suites = c"TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+        if SSL_CTX_set_ciphersuites(ctx, suites.as_ptr()) != 1 {
+            return Err(io_other(format!("TLS 1.3 ciphersuites: {}", last_ssl_error())));
+        }
+        if let Some(suites) = tls12_suites {
+            if SSL_CTX_set_cipher_list(ctx, suites.as_ptr()) != 1 {
+                return Err(io_other(format!("TLS 1.2 cipher list: {}", last_ssl_error())));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl NativeEngine {
+    fn offer_alpn(&mut self, protocols: &[&[u8]]) -> io::Result<()> {
+        if protocols.is_empty() {
+            return Ok(());
+        }
+        // The public connector has checked each length and their sum.
+        let mut wire = Vec::new();
+        for protocol in protocols {
+            wire.push(protocol.len() as u8);
+            wire.extend_from_slice(protocol);
+        }
+        // OpenSSL copies the offer and returns zero on success.
+        if unsafe { SSL_set_alpn_protos(self.ssl, wire.as_ptr(), wire.len() as u32) } != 0 {
+            return Err(io_other(format!("setting TLS ALPN: {}", last_ssl_error())));
+        }
+        Ok(())
+    }
+
+    fn negotiated_alpn(&self) -> Option<&[u8]> {
+        let mut selected = ptr::null();
+        let mut len = 0;
+        unsafe {
+            SSL_get0_alpn_selected(self.ssl, &mut selected, &mut len);
+            // SSL owns this result. The borrowed session cannot advance its
+            // handshake or be dropped while the caller holds this slice.
+            if selected.is_null() || len == 0 { None }
+            else { Some(std::slice::from_raw_parts(selected, len as usize)) }
+        }
+    }
+
     pub(crate) fn strict_client() -> io::Result<Self> {
         Self::client(None, false, None, true)
     }
@@ -175,7 +233,6 @@ impl NativeEngine {
         const NO_TICKET: u64 = 1 << 14;
         const NO_RENEGOTIATION: u64 = 1 << 30;
         const SET_CACHE_MODE: c_int = 44;
-        const SET_GROUPS_LIST: c_int = 92;
         const SET_MIN_VERSION: c_int = 123;
         unsafe {
             let options = NO_TICKET | NO_RENEGOTIATION;
@@ -183,14 +240,36 @@ impl NativeEngine {
             if SSL_CTX_set_options(ctx, options) & options != options
                 || SSL_CTX_set_num_tickets(ctx, 0) != 1
                 || SSL_CTX_ctrl(ctx, SET_MIN_VERSION, 0x0303, ptr::null_mut()) != 1
-                || SSL_CTX_ctrl(ctx, SET_GROUPS_LIST, 0, c"X25519:P-256:P-384".as_ptr() as *mut c_void) != 1
-                || SSL_CTX_set_cipher_list(ctx, c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305".as_ptr()) != 1
-                || SSL_CTX_set_ciphersuites(ctx, c"TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256".as_ptr()) != 1
             {
                 return Err(io_other(format!("strict TLS settings: {}", last_ssl_error())));
             }
         }
-        Ok(())
+        configure_groups_and_suites(ctx, true, Some(ECDSA_SUITES))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn negotiated_cipher_suite(&self) -> u16 {
+        unsafe extern "C" {
+            fn SSL_get_current_cipher(ssl: *const SSL) -> *const c_void;
+            fn SSL_CIPHER_get_protocol_id(cipher: *const c_void) -> u16;
+        }
+        unsafe {
+            let cipher = SSL_get_current_cipher(self.ssl);
+            assert!(!cipher.is_null(), "no negotiated cipher suite");
+            SSL_CIPHER_get_protocol_id(cipher)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pq_group_supported() -> bool {
+        init_openssl().unwrap();
+        unsafe {
+            let ctx = ClientContext(SSL_CTX_new(TLS_client_method()));
+            assert!(!ctx.0.is_null());
+            let ok = SSL_CTX_ctrl(ctx.0, SET_GROUPS_LIST, 0, c"X25519MLKEM768".as_ptr() as *mut c_void);
+            ERR_clear_error();
+            ok == 1
+        }
     }
 
     pub(crate) fn from_context(ctx: *mut SSL_CTX, server: bool, strict: bool) -> io::Result<Self> {
@@ -242,6 +321,7 @@ impl NativeEngine {
             } else {
                 let ctx = ClientContext(SSL_CTX_new(TLS_client_method()));
                 if ctx.0.is_null() { return Err(io_other(last_ssl_error())); }
+                if !strict { configure_groups_and_suites(ctx.0, false, None)?; }
                 SSL_CTX_set_verify(ctx.0, if verify { SSL_VERIFY_PEER } else { SSL_VERIFY_NONE }, ptr::null_mut());
                 if verify && load_roots(ctx.0) != 1 { return Err(io_other(last_ssl_error())); }
                 Self::from_context(ctx.0, false, strict)?
@@ -370,8 +450,10 @@ impl SocketPump {
         host: &str,
         verify: bool,
         deadline: Option<Instant>,
+        protocols: &[&[u8]],
     ) -> io::Result<Self> {
-        let native = NativeEngine::client(Some(host), verify, None, false)?;
+        let mut native = NativeEngine::client(Some(host), verify, None, false)?;
+        native.offer_alpn(protocols)?;
         Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)
     }
 }
@@ -388,6 +470,7 @@ impl SocketStream {
         use_tls: bool,
         ignore_ssl_cert: bool,
         timeout: Option<Duration>,
+        protocols: &[&[u8]],
     ) -> io::Result<Self> {
         let port_number: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let deadline = SocketPump::handshake_deadline(timeout.filter(|_| use_tls))?;
@@ -400,9 +483,17 @@ impl SocketStream {
                 host,
                 !ignore_ssl_cert,
                 deadline,
+                protocols,
             )?))
         } else {
             Ok(SocketStream::Plain(tcp_stream))
+        }
+    }
+
+    pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(stream) => stream.engine.native.negotiated_alpn(),
         }
     }
 
@@ -489,6 +580,7 @@ impl SocketStream {
                 host,
                 !ignore_ssl_cert,
                 SocketPump::handshake_deadline(timeout)?,
+                &[],
             )?)),
         }
     }
@@ -589,6 +681,24 @@ mod tests {
         fn SSL_CTX_get_cert_store(ctx: *const SSL_CTX) -> *mut c_void;
         fn X509_STORE_add_cert(store: *mut c_void, cert: *mut c_void) -> c_int;
         fn SSL_get_verify_result(ssl: *const SSL) -> c_long;
+        fn SSL_CTX_set_alpn_select_cb(ctx: *mut SSL_CTX, cb: unsafe extern "C" fn(
+            *mut SSL, *mut *const u8, *mut u8, *const u8, u32, *mut c_void,
+        ) -> c_int, arg: *mut c_void);
+    }
+
+    unsafe extern "C" fn select_h2(
+        _ssl: *mut SSL, selected: *mut *const u8, selected_len: *mut u8,
+        offer: *const u8, offer_len: u32, _arg: *mut c_void,
+    ) -> c_int {
+        let wire = unsafe { std::slice::from_raw_parts(offer, offer_len as usize) };
+        if wire != b"\x02h2\x08http/1.1" {
+            return 2; // SSL_TLSEXT_ERR_ALERT_FATAL
+        }
+        unsafe {
+            *selected = offer.add(1);
+            *selected_len = 2;
+        }
+        0 // SSL_TLSEXT_ERR_OK
     }
 
     #[test]
@@ -605,15 +715,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         let config = ServerConfig::new(&id.cert_der, &crate::tls::ServerKey::P256(id.key)).unwrap();
 
-        let connect = |host: &str, verify: bool, previous: Option<&TlsEngine>, expected_error: Option<c_long>| {
+        let connect = |host: &str, verify: bool, previous: Option<&TlsEngine>, expected_error: Option<c_long>, offer: &[&[u8]]| {
             let server = config.engine(false).unwrap();
-            let native = NativeEngine::client_with_roots(Some(host), verify, previous.map(|p| &p.native), false, |ctx| unsafe {
+            let mut native = NativeEngine::client_with_roots(Some(host), verify, previous.map(|p| &p.native), false, |ctx| unsafe {
                 // The new context's only trust anchor is this server's certificate.
                 let cert = SSL_get_certificate(server.ssl);
                 let store = SSL_CTX_get_cert_store(ctx);
                 assert!(!cert.is_null() && !store.is_null());
                 X509_STORE_add_cert(store, cert)
             }).unwrap();
+            native.offer_alpn(offer).unwrap();
             // TLS 1.2 gives the same-name control a ticket during the handshake.
             assert_eq!(unsafe { SSL_ctrl(native.ssl, 124, 0x0303, ptr::null_mut()) }, 1);
             let mut client = TlsEngine::start(native, None, false, None).unwrap();
@@ -636,16 +747,24 @@ mod tests {
             client
         };
 
-        let verified = connect(DNS, true, None, None);
-        connect(IP, true, None, None);
-        connect("other.example", true, None, Some(HOSTNAME_MISMATCH));
-        connect("192.0.2.8", true, None, Some(IP_ADDRESS_MISMATCH));
-        connect("2001:db8::1", true, None, Some(IP_ADDRESS_MISMATCH));
-        let resumed = connect(DNS, true, Some(&verified), None);
+        let offer: &[&[u8]] = &[b"h2", b"http/1.1"];
+        let verified = connect(DNS, true, None, None, &[]);
+        assert_eq!(verified.native.negotiated_alpn(), None);
+        connect(IP, true, None, None, &[]);
+        connect("other.example", true, None, Some(HOSTNAME_MISMATCH), &[]);
+        connect("192.0.2.8", true, None, Some(IP_ADDRESS_MISMATCH), &[]);
+        connect("2001:db8::1", true, None, Some(IP_ADDRESS_MISMATCH), &[]);
+        let resumed = connect(DNS, true, Some(&verified), None, &[]);
         assert_eq!(unsafe { SSL_session_reused(resumed.native.ssl) }, 1);
-        connect("other.example", true, Some(&verified), Some(HOSTNAME_MISMATCH));
-        let unchecked = connect("other.example", false, None, None);
-        connect("other.example", true, Some(&unchecked), Some(HOSTNAME_MISMATCH));
+        connect("other.example", true, Some(&verified), Some(HOSTNAME_MISMATCH), &[]);
+        let unchecked = connect("other.example", false, None, None, &[]);
+        connect("other.example", true, Some(&unchecked), Some(HOSTNAME_MISMATCH), &[]);
+
+        assert_eq!(connect(DNS, true, None, None, offer).native.negotiated_alpn(), None);
+        let server = config.engine(false).unwrap();
+        unsafe { SSL_CTX_set_alpn_select_cb(SSL_get_SSL_CTX(server.ssl), select_h2, ptr::null_mut()) };
+        assert_eq!(connect(DNS, true, None, None, offer).native.negotiated_alpn(), Some(&b"h2"[..]));
+        connect("other.example", true, None, Some(HOSTNAME_MISMATCH), offer);
     }
 
     #[test]

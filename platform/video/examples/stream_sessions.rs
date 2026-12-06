@@ -21,7 +21,7 @@ fn main() {
     let mut open = Vec::new();
     let mut failure = String::new();
     while (open.len() as u32) < max {
-        let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps: 90, bitrate_kbps: 0, keyint: 0, low_latency: true, full_chroma: false };
+        let options = VideoStreamEncoderOptions { codec, width: w, height: h, fps: 90, bitrate_kbps: 0, keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false };
         match VideoStreamEncoder::new_tuned(options, StreamTile { engine: (open.len() % 2) as u32, x0: 0, y0: 0, source_height: h }, tuning) {
             Ok(mut encoder) => match encoder.push_frame_nv12(&picture, 0) {
                 Ok(_) => open.push(encoder),

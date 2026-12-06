@@ -190,10 +190,10 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     let path = std::env::temp_dir().join(format!("framecap-test-{}.mkcap", std::process::id()));
     std::fs::write(&path, file::encode(&cap)).unwrap();
     let ask = |q: &str| {
-        fn d(req: &makepad_remote::Req, out: &mut makepad_remote::Out) {
+        fn d(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) {
             framecap::dispatch(req, out);
         }
-        let bytes = makepad_remote::cmd::answer(d, &format!("{q} file={}", path.display()));
+        let bytes = makepad_remote_core::cmd::answer(d, &format!("{q} file={}", path.display()));
         String::from_utf8(bytes).unwrap()
     };
     let frame = ask("cap frame");
@@ -259,7 +259,7 @@ fn a_captured_frame_replays_to_the_same_pixels() {
         _ => false,
     });
     let mut cap2 = (*framecap::wait(seq, Duration::from_secs(10)).expect("the two-packet capture")).clone();
-    let reply = makepad_remote::cmd::answer(|req, out| { framecap::dispatch(req, out); }, "cap frame");
+    let reply = makepad_remote_core::cmd::answer(|req, out| { framecap::dispatch(req, out); }, "cap frame");
     let reply = std::str::from_utf8(&reply).unwrap();
     let age = reply.lines().nth(1) // first answer line after the measurement header
         .and_then(|line| line.strip_prefix(&format!("F{} was recorded ", cap2.frame)))

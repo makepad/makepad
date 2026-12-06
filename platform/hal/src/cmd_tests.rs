@@ -92,3 +92,54 @@ fn the_four_ops_work_through_the_global_hal() {
     hal_submit(&bad);
     assert_eq!(Hal::global().with_world(|w| w.session(info.session).unwrap().stats.bad_bufs), 1);
 }
+
+/// A backend made outside the crate: an open that names its id makes it once, with the open's
+/// flags, and the session runs on it; an id nobody registered, or a factory that fails, is refused.
+#[test]
+fn registered_backend_is_opened_by_id() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    struct Outside { opened: Arc<AtomicU32>, submits: Arc<AtomicU32> }
+    impl Backend for Outside {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::NVCHANNEL, dialect: dialect::SASS, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 4096, ..Default::default() }
+        }
+        fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {
+            self.submits.fetch_add(1, Ordering::Relaxed);
+        }
+        fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
+        fn next_due(&self, _world: &crate::session::World, _session: u32) -> Option<u64> { None }
+        fn session_opened(&mut self, _world: &mut crate::session::World, _session: u32) {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (made, opened, submits, flags) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let hal = Hal::new();
+    let req = OpenReq { backend: backend_id::NVCHANNEL, app_key: 1, flags: open_flags::OFFSCREEN_WINDOWS, dpi_hint: 1.0, parent: 0 };
+    assert_eq!(hal.open(&req).session, 0, "an id nobody registered is refused");
+    hal.register_backend(backend_id::NVCHANNEL, Box::new(|_ctx: &BackendCtx| Err("no device".to_string())));
+    assert_eq!(hal.open(&req).session, 0, "a factory that fails is a refused open");
+    assert_eq!(hal.backend_inits(), 0);
+    let (m, o, s, f) = (made.clone(), opened.clone(), submits.clone(), flags.clone());
+    hal.register_backend(backend_id::NVCHANNEL, Box::new(move |ctx: &BackendCtx| {
+        m.fetch_add(1, Ordering::Relaxed);
+        f.store(ctx.flags, Ordering::Relaxed);
+        // the signals are the HAL's own: calling them from the factory must not deadlock an open
+        (ctx.notify)();
+        (ctx.sessions)(0, false);
+        Ok(Box::new(Outside { opened: o.clone(), submits: s.clone() }) as Box<dyn Backend>)
+    }));
+    let first = hal.open(&req);
+    assert_ne!(first.session, 0, "the registered id opens");
+    assert_eq!((first.backend, first.dialect), (backend_id::NVCHANNEL, dialect::SASS), "the answer names the backend");
+    assert_eq!(flags.load(Ordering::Relaxed), open_flags::OFFSCREEN_WINDOWS, "the factory gets the open's flags");
+    let second = hal.open(&OpenReq { app_key: 2, ..req });
+    assert_ne!(second.session, 0);
+    assert_ne!(second.session, first.session);
+    assert_eq!((made.load(Ordering::Relaxed), hal.backend_inits()), (1, 1), "one backend for every session");
+    assert_eq!(opened.load(Ordering::Relaxed), 2, "each session is announced to the backend");
+    assert_eq!(hal.open(&OpenReq { backend: backend_id::HEADLESS, app_key: 3, ..req }).session, 0, "the Hal keeps the backend it made");
+    hal.submit(&CmdWriter::new(first.session).buf());
+    assert_eq!(submits.load(Ordering::Relaxed), 1, "a session's batch reaches the registered backend");
+    assert!(hal.close(first.session) && hal.close(second.session));
+}

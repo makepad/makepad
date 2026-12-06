@@ -46,6 +46,7 @@ function makeMockGl() {
     deleteVertexArray: (object) => remove("vao", object),
     deleteTexture: (object) => remove("texture", object),
     deleteFramebuffer: (object) => remove("framebuffer", object),
+    bindVertexArray() {},
     bindBuffer() {},
     bufferData() {},
     bufferSubData() {},
@@ -116,6 +117,37 @@ function freeResourceSet(harness, id) {
     framebuffer_ids: [id],
   });
 }
+
+test("uniform_stream_reuses_capacity_via_bufferSubData_without_getParameter", () => {
+  const web_source = read_text(new URL("./web.js", import.meta.url))
+    .replace(/^import .*\n/gm, "").replace(/^export /gm, "");
+  const install_ledger = new Function("WasmBridge", "window", "console", web_source +
+    "\nreturn gl => makepad_install_gpu_ledger(gl, makepad_create_gpu_ledger());"
+  )(class {}, { addEventListener() {} }, { log() {}, warn() {}, error() {} });
+  const s = makeHarness();
+  const gl = s.gl;
+  const calls = [];
+  let bound;
+  Object.assign(gl, {
+    UNIFORM_BUFFER: 22, UNIFORM_BUFFER_BINDING: 23, STREAM_DRAW: 24,
+    bindBuffer(target, buffer) { bound = buffer; },
+    getParameter(key) { calls.push(["query", key]); return bound; },
+    bufferData(target, data, usage) { calls.push(["allocate", data.byteLength, usage]); },
+    bufferSubData(target, off, data) { calls.push(["update", off, data.byteLength]); },
+  });
+  install_ledger(gl);
+  const upload = len => s.FromWasmUploadUniformStream({ data: { ptr: 4, len } });
+  for (const len of [32, 32, 8, 48, 16]) upload(len);
+  assert.deepEqual(calls.splice(0), [
+    ["query", 23], ["allocate", 32, gl.STREAM_DRAW], ["update", 0, 32], ["update", 0, 8],
+    ["query", 23], ["allocate", 48, gl.STREAM_DRAW], ["update", 0, 16],
+  ]);
+  assert.equal(s.uniform_stream_len, 16, "only the latest upload is addressable");
+  s.forget_lost_gpu_state = () => {};
+  s.reset_webgl_objects();
+  upload(8);
+  assert.deepEqual(calls, [["query", 23], ["allocate", 8, gl.STREAM_DRAW]], "a restored buffer has no old capacity");
+});
 
 test("WebGL retirement is idempotent, dependency-safe, and bounded across slot reuse", () => {
   const harness = makeHarness();
@@ -241,4 +273,174 @@ test("completion reports only a signalled GPU fence and retires it", async () =>
   harness.FromWasmPollGpuCompletion({ serial_lo: 18, serial_hi: 2 });
   assert.deepEqual(reports.at(-1), { serial_lo: 18, serial_hi: 2, success: false });
   assert.equal(deleted, 2);
+});
+
+// VideoSource::InMemory: the bytes leave the wasm memory as a blob: URL the
+// player owns, the <video> plays it, and cleanup (or a player prepared again
+// under the same id) revokes exactly that URL.
+test("web_gl_video_bytes_blob_lifecycle_test", () => {
+  const harness = makeHarness();
+  harness.video_players = {};
+  const released = [];
+  harness.to_wasm = { ToWasmVideoPlaybackResourcesReleased: (args) => released.push(args) };
+  let pumps = 0;
+  harness.do_wasm_pump = () => { pumps += 1; };
+  // An MP4's first bytes: a box size and "ftypisom".
+  new Uint8Array(harness.memory.buffer, 8, 12).set([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109]);
+  const freed = [];
+  harness.clone_data_u8 = (obj) => new Uint8Array(harness.memory.buffer, obj.ptr, obj.len).slice();
+  harness.free_data_u8 = (obj) => freed.push(obj);
+  const created = [];
+  const revoked = [];
+  const real_create = URL.createObjectURL;
+  const real_revoke = URL.revokeObjectURL;
+  URL.createObjectURL = (blob) => {
+    const url = real_create.call(URL, blob);
+    created.push({ url, blob });
+    return url;
+  };
+  URL.revokeObjectURL = (url) => {
+    revoked.push(url);
+    real_revoke.call(URL, url);
+  };
+  const prepare = () => {
+    const bytes = { ptr: 8, len: 12, capacity: 12 };
+    harness.FromWasmPrepareVideoBytes({
+      video_id_lo: 3, video_id_hi: 0, texture_id: 5, mime: "video/mp4",
+      bytes, autoplay: false, should_loop: true,
+    });
+    return bytes;
+  };
+  try {
+    const first_bytes = prepare();
+    assert.equal(created.length, 1);
+    const first = created[0].url;
+    assert.ok(first.startsWith("blob:"), first);
+    assert.equal(created[0].blob.size, 12);
+    assert.equal(created[0].blob.type, "video/mp4");
+    assert.deepEqual(freed, [first_bytes], "the wasm's copy is freed once the blob has its own");
+    const first_player = harness.video_players["3_0"];
+    assert.equal(first_player.video.src, first);
+    assert.equal(first_player.object_url, first);
+    assert.equal(first_player.video.loop, true);
+    assert.equal(first_player.video.muted, false);
+    assert.deepEqual(revoked, []);
+
+    // Prepared again under the same id: the first player lets go of its URL.
+    prepare();
+    assert.equal(created.length, 2);
+    const second = created[1].url;
+    assert.notEqual(second, first);
+    assert.deepEqual(revoked, [first]);
+    assert.equal(first_player.disposed, true);
+    const player = harness.video_players["3_0"];
+    assert.equal(player.video.src, second);
+
+    harness.FromWasmCleanupVideoPlaybackResources({ video_id_lo: 3, video_id_hi: 0 });
+    assert.deepEqual(revoked, [first, second]);
+    assert.equal(player.object_url, null);
+    assert.equal(player.video.getAttribute("src"), null);
+    assert.equal(harness.video_players["3_0"], undefined);
+    assert.deepEqual(released, [{ video_id_lo: 3, video_id_hi: 0 }]);
+    assert.equal(pumps, 1);
+
+    // Nothing is left to revoke twice.
+    harness.FromWasmCleanupVideoPlaybackResources({ video_id_lo: 3, video_id_hi: 0 });
+    harness.dispose_video_player(player);
+    assert.deepEqual(revoked, [first, second]);
+    assert.equal(released.length, 1);
+  } finally {
+    URL.createObjectURL = real_create;
+    URL.revokeObjectURL = real_revoke;
+    for (const key of Object.keys(harness.video_players)) {
+      harness.dispose_video_player(harness.video_players[key]);
+    }
+  }
+});
+
+// Pictures the hosting page decoded (VideoFrame, ImageBitmap) go into a texture without passing
+// through the wasm memory, and every one is closed once and acknowledged once: shown, replaced
+// unshown (the page's one-in-flight backpressure), failed, released, or met by a lost context.
+test("webgl_external_video_frame_uploads_and_always_closes", () => {
+  const harness = makeHarness();
+  const uploads = [];
+  let refuse = false;
+  Object.assign(harness.gl, {
+    UNPACK_FLIP_Y_WEBGL: 30,
+    TEXTURE_MAX_LEVEL: 31,
+    pixelStorei() {},
+    isContextLost: () => false,
+    texImage2D: (...args) => uploads.push(["texImage2D", args.at(-1).seq]),
+    texSubImage2D: (...args) => {
+      if (refuse) throw new Error("upload refused");
+      uploads.push(["texSubImage2D", args.at(-1).seq]);
+    },
+  });
+  const acks = [];
+  harness.host_bridge = { send_frame_ack: (slot, seq) => acks.push([slot, seq]) };
+  const reports = [];
+  harness.report_texture_upload_once = (fault) => reports.push(fault);
+  const frames = [];
+  const give = (slot, seq, width, height) => {
+    const frame = { seq, closed: 0, close() { this.closed += 1; } };
+    frames.push(frame);
+    return harness.set_external_video_frame(slot, { frame, seq, width, height });
+  };
+  const bind = (slot) => harness.FromWasmBindExternalVideoFrame({ slot, texture_id: 7 });
+
+  bind(0);
+  assert.deepEqual([uploads, acks, harness.textures[7]], [[], [], undefined], "nothing held: nothing happens");
+
+  // The first picture makes the texture's storage, the next of its size is written into it,
+  // and a new size makes it again.
+  for (const [seq, width, height] of [[1, 1280, 720], [2, 1280, 720], [3, 1920, 1080]]) {
+    assert.ok(give(0, seq, width, height));
+    assert.equal(frames.at(-1).closed, 0, "a picture is held until it is bound");
+    bind(0);
+  }
+  assert.deepEqual(uploads, [["texImage2D", 1], ["texSubImage2D", 2], ["texImage2D", 3]]);
+  assert.deepEqual(acks, [[0, 1], [0, 2], [0, 3]]);
+  const texture = harness.textures[7];
+  assert.ok(harness.gl.live.has(texture) && texture._texture_upload_width === 1920 && texture._texture_upload_height === 1080);
+
+  // One picture in flight per slot: a newer one closes and acknowledges the one not shown.
+  assert.ok(give(0, 4, 1920, 1080) && give(0, 5, 1920, 1080));
+  assert.deepEqual([frames[3].closed, frames[4].closed, acks.at(-1)], [1, 0, [0, 4]], "the unshown picture is dropped, the newer one held");
+  bind(0);
+  bind(0);
+  assert.deepEqual([uploads.at(-1), acks.at(-1), uploads.length], [["texSubImage2D", 5], [0, 5], 4], "a picture is bound once");
+
+  // An upload that throws still closes and acknowledges its picture, takes nothing else down,
+  // and the next picture makes the storage again.
+  refuse = true;
+  give(0, 6, 1920, 1080);
+  bind(0);
+  refuse = false;
+  assert.deepEqual([frames[5].closed, acks.at(-1), reports, uploads.length], [1, [0, 6], ["external-video-upload"], 4]);
+  give(0, 7, 1920, 1080);
+  bind(0);
+  assert.deepEqual([uploads.at(-1), harness.textures[7] === texture], [["texImage2D", 7], true]);
+
+  // Another slot is its own; released unshown, or of no size, a picture is closed all the same.
+  give(1, 1, 640, 360);
+  harness.FromWasmReleaseExternalVideoSlot({ slot: 1 });
+  harness.FromWasmReleaseExternalVideoSlot({ slot: 1 });
+  assert.equal(give(1, 2, 0, 360), false, "a picture without a size is not held");
+  assert.deepEqual(acks.slice(-2), [[1, 1], [1, 2]]);
+  // A lost context shows nothing and keeps nothing.
+  harness.webgl_context_lost = true;
+  give(0, 8, 1920, 1080);
+  bind(0);
+  harness.webgl_context_lost = false;
+  assert.deepEqual([acks.at(-1), uploads.length], [[0, 8], 5]);
+  // The page going away lets go of everything still held.
+  give(0, 9, 1920, 1080);
+  give(3, 1, 320, 180);
+  harness.release_external_video_frames();
+  assert.deepEqual(acks.slice(-2), [[0, 9], [3, 1]]);
+
+  assert.deepEqual(frames.map((frame) => frame.closed), frames.map(() => 1), "every picture is closed exactly once");
+  assert.equal(acks.length, frames.length, "and acknowledged exactly once");
+  assert.equal(harness.external_video_frames.size, 0);
+  assert.equal(harness.gl.live.has(texture), true, "the texture stays the app's");
 });

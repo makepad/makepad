@@ -1,4 +1,4 @@
-//! The seal uses AES-128-CTR with HMAC-SHA256-128 in encrypt-then-MAC order. It
+//! The seal uses AES-CTR with HMAC-SHA256-128 in encrypt-then-MAC order. It
 //! authenticates opaque associated data, the sequence and the ciphertext. One sealer
 //! per key and stream owns the outgoing counter. Each opener owns its replay window.
 //!
@@ -6,19 +6,40 @@
 //! must be unambiguous, for example through a fixed header length.
 
 pub use crate::tls::Aes128Ecb;
+use crate::tls::Aes256Ecb;
 use crate::digest::{sha256_hash, Sha256};
 use std::io;
+
+mod block {
+    use super::*;
+    pub trait BlockEncrypt {
+        fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()>;
+    }
+
+    impl BlockEncrypt for Aes128Ecb {
+        fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            Aes128Ecb::encrypt_blocks(self, blocks)
+        }
+    }
+
+    impl BlockEncrypt for Aes256Ecb {
+        fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            Aes256Ecb::encrypt_blocks(self, blocks)
+        }
+    }
+}
+pub(super) use block::BlockEncrypt;
 
 /// XORs data in place with AES-CTR starting at `counter`. Only the low 32 bits
 /// count up, in big-endian order. If they would wrap, returns `InvalidInput`
 /// before modifying data. Each counter block used for encryption must be unique per key.
-pub fn ctr_xor(aes: &mut Aes128Ecb, counter: [u8; 16], data: &mut [u8]) -> io::Result<()> {
+pub fn ctr_xor(aes: &mut impl BlockEncrypt, counter: [u8; 16], data: &mut [u8]) -> io::Result<()> {
     let mut number = u32::from_be_bytes(counter[12..].try_into().unwrap());
     let available = u64::from(u32::MAX - number) + 1;
     if data.len().div_ceil(16) as u64 > available {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut stream = [0u8; 64 * 16];
+    let mut stream = crate::sha3::Zeroizing([0u8; 64 * 16]);
     for chunk in data.chunks_mut(stream.len()) {
         let batch = &mut stream[..chunk.len().div_ceil(16) * 16];
         for block in batch.chunks_exact_mut(16) {
@@ -44,18 +65,26 @@ pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 fn hmac_sha256_with(key: &[u8], message: impl FnOnce(&mut Sha256)) -> [u8; 32] {
-    let mut block = [0u8; 64];
+    let mut block = crate::sha3::Zeroizing([0u8; 64]);
     if key.len() > block.len() {
         block[..32].copy_from_slice(&sha256_hash(key));
     } else {
         block[..key.len()].copy_from_slice(key);
     }
+    let mut pad = crate::sha3::Zeroizing([0u8; 64]);
+    for (p, &b) in pad.iter_mut().zip(block.iter()) {
+        *p = b ^ 0x36;
+    }
     let mut inner = Sha256::new();
-    inner.update(&block.map(|b| b ^ 0x36));
+    inner.update(&pad[..]);
     message(&mut inner);
+    for (p, &b) in pad.iter_mut().zip(block.iter()) {
+        *p = b ^ 0x5c;
+    }
     let mut outer = Sha256::new();
-    outer.update(&block.map(|b| b ^ 0x5c));
-    outer.update(&inner.finalise());
+    outer.update(&pad[..]);
+    let inner_digest = crate::sha3::Zeroizing(inner.finalise());
+    outer.update(&inner_digest[..]);
     outer.finalise()
 }
 
@@ -64,7 +93,7 @@ fn hmac_sha256_with(key: &[u8], message: impl FnOnce(&mut Sha256)) -> [u8; 32] {
 /// # Panics
 /// Panics if `out` exceeds 255 × 32 bytes.
 pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
-    let prk = hmac_sha256_parts(salt, &[ikm]);
+    let prk = crate::sha3::Zeroizing(hmac_sha256_parts(salt, &[ikm]));
     hkdf_sha256_expand(&prk, &[info], out);
 }
 
@@ -74,45 +103,69 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) {
 /// Panics if `out` exceeds 255 × 32 bytes.
 pub fn hkdf_sha256_expand(prk: &[u8; 32], info_parts: &[&[u8]], out: &mut [u8]) {
     assert!(out.len() <= 255 * 32, "HKDF-SHA256 output exceeds 255 blocks");
-    let mut previous = [0u8; 32];
+    let mut previous = crate::sha3::Zeroizing([0u8; 32]);
     for (index, chunk) in out.chunks_mut(32).enumerate() {
-        previous = hmac_sha256_with(prk, |hash| {
+        let next = hmac_sha256_with(prk, |hash| {
             if index != 0 {
-                hash.update(&previous);
+                hash.update(&previous[..]);
             }
             for part in info_parts {
                 hash.update(part);
             }
             hash.update(&[(index + 1) as u8]);
         });
+        previous.copy_from_slice(&next);
         chunk.copy_from_slice(&previous[..chunk.len()]);
     }
 }
 
-/// AES-128 key, HMAC-SHA256 key and CTR salt for one stream, derived by HKDF-SHA256.
-pub struct SealKeys {
-    aes: Aes128Ecb,
-    mac: [u8; 32],
-    salt: [u8; 8],
-}
-
-impl SealKeys {
-    /// Expands 56 bytes under the concatenated info parts: 16 bytes for AES,
-    /// 32 for HMAC and 8 for the CTR salt.
-    pub fn derive(ikm: &[u8], salt: &[u8], info: &[&[u8]]) -> io::Result<Self> {
-        let mut prk = hmac_sha256_parts(salt, &[ikm]);
-        let mut material = [0u8; 56];
-        hkdf_sha256_expand(&prk, info, &mut material);
-        wipe(&mut prk);
-        let keys = Aes128Ecb::new(material[..16].try_into().unwrap()).map(|aes| Self {
-            aes,
-            mac: material[16..48].try_into().unwrap(),
-            salt: material[48..].try_into().unwrap(),
-        });
-        wipe(&mut material);
-        keys
+mod keyed {
+    use super::ReplayWindow;
+    pub struct Keys<A> {
+        pub(super) aes: A,
+        pub(super) mac: [u8; 32],
+        pub(super) salt: [u8; 8],
     }
 
+    pub struct Sealer<A> {
+        pub(super) keys: Keys<A>,
+        pub(super) next: u64,
+    }
+
+    pub struct Opener<A> {
+        pub(super) keys: Keys<A>,
+        pub(super) window: ReplayWindow,
+    }
+}
+
+/// AES-128, HMAC-SHA256 and CTR salt for one stream.
+pub type SealKeys = keyed::Keys<Aes128Ecb>;
+/// AES-256, HMAC-SHA256 and CTR salt for one stream.
+pub type SealKeys256 = keyed::Keys<Aes256Ecb>;
+
+macro_rules! derive_keys {
+    ($aes:ident, $len:literal) => {
+        impl keyed::Keys<$aes> {
+            /// Derives the AES key, 32-byte MAC key and 8-byte counter salt, in order.
+            pub fn derive(ikm: &[u8], salt: &[u8], info: &[&[u8]]) -> io::Result<Self> {
+                let prk = crate::sha3::Zeroizing(hmac_sha256_parts(salt, &[ikm]));
+                let mut material = crate::sha3::Zeroizing([0u8; $len + 32 + 8]);
+                hkdf_sha256_expand(&prk, info, &mut material[..]);
+                drop(prk);
+                Ok(Self {
+                    aes: $aes::new(material[..$len].try_into().unwrap())?,
+                    mac: material[$len..$len+32].try_into().unwrap(),
+                    salt: material[$len+32..].try_into().unwrap(),
+                })
+            }
+        }
+    };
+}
+
+derive_keys!(Aes128Ecb, 16);
+derive_keys!(Aes256Ecb, 32);
+
+impl<A: BlockEncrypt> keyed::Keys<A> {
     fn crypt(&mut self, seq: u64, data: &mut [u8]) -> io::Result<()> {
         let mut counter = [0u8; 16];
         counter[..8].copy_from_slice(&self.salt);
@@ -127,11 +180,10 @@ impl SealKeys {
 }
 
 fn wipe<const N: usize>(secret: &mut [u8; N]) {
-    // SAFETY: this array is live and exclusively borrowed. A volatile store keeps the erase.
-    unsafe { std::ptr::write_volatile(secret, [0; N]) };
+    crate::sha3::wipe_words(secret);
 }
 
-impl Drop for SealKeys {
+impl<A> Drop for keyed::Keys<A> {
     fn drop(&mut self) {
         wipe(&mut self.mac);
         wipe(&mut self.salt);
@@ -144,14 +196,12 @@ const SEQ_LIMIT: u64 = 1 << 48;
 const MAX_PLAINTEXT: usize = (1 << 16) * 16;
 
 /// Owns the outgoing sequence for one stream. Use fresh keys when starting a new sealer.
-pub struct Sealer {
-    keys: SealKeys,
-    next: u64,
-}
+pub type Sealer = keyed::Sealer<Aes128Ecb>;
+pub type Sealer256 = keyed::Sealer<Aes256Ecb>;
 
-impl Sealer {
+impl<A: BlockEncrypt> keyed::Sealer<A> {
     /// Starts the stream at sequence zero.
-    pub fn new(keys: SealKeys) -> Self {
+    pub fn new(keys: keyed::Keys<A>) -> Self {
         Self { keys, next: 0 }
     }
 
@@ -192,13 +242,11 @@ pub enum OpenError {
 }
 
 /// Authenticates incoming data for one stream and remembers the sequences it opens.
-pub struct Opener {
-    keys: SealKeys,
-    window: ReplayWindow,
-}
+pub type Opener = keyed::Opener<Aes128Ecb>;
+pub type Opener256 = keyed::Opener<Aes256Ecb>;
 
-impl Opener {
-    pub fn new(keys: SealKeys, window: usize) -> Self {
+impl<A: BlockEncrypt> keyed::Opener<A> {
+    pub fn new(keys: keyed::Keys<A>, window: usize) -> Self {
         Self { keys, window: ReplayWindow::new(window) }
     }
 
@@ -289,6 +337,39 @@ impl ReplayWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn seal256_roundtrip_replay_and_tamper() {
+        let keys = || SealKeys256::derive(b"secret", b"stream", &[b"sender", b"/voice"]).unwrap();
+        let mut material = [0; 72];
+        hkdf_sha256(b"stream", b"secret", b"sender/voice", &mut material);
+        let mut sender = Sealer256::new(keys());
+        let mut receiver = Opener256::new(keys(), 64);
+        let mut packet = vec![];
+        assert_eq!(sender.seal(b"aad", &[0; 16], &mut packet).unwrap(), 0);
+        let mut counter = [0; 16];
+        counter[..8].copy_from_slice(&material[64..]);
+        Aes256Ecb::new(material[..32].try_into().unwrap()).unwrap().encrypt_blocks(&mut counter).unwrap();
+        assert_eq!(&packet[..6], &[0; 6]);
+        assert_eq!(&packet[6..22], &counter);
+        assert_eq!(&packet[22..], &hmac_sha256_parts(&material[32..64], &[b"aad", &packet[..22]])[..16]);
+        let old_keys = SealKeys::derive(b"secret", b"stream", &[b"sender", b"/voice"]).unwrap();
+        let mut old_packet = Vec::new();
+        Sealer::new(old_keys).seal(b"aad", &[0; 16], &mut old_packet).unwrap();
+        assert_ne!(&packet[6..22], &old_packet[6..22]);
+        assert_eq!(receiver.verify(b"aad", &old_packet), Err(OpenError::BadTag));
+        assert_eq!(receiver.verify(b"wrong", &packet), Err(OpenError::BadTag));
+        for i in [0,6,22] {
+            packet[i] ^= 1;
+            assert_eq!(receiver.verify(b"aad", &packet), Err(OpenError::BadTag));
+            packet[i] ^= 1;
+        }
+        let mut plain = Vec::new();
+        assert_eq!(receiver.open(b"aad", &packet, &mut plain), Ok(0));
+        assert_eq!(plain, [0;16]);
+        assert_eq!(receiver.open(b"aad", &packet, &mut plain), Err(OpenError::Replayed));
+    }
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux"))]
     #[test]

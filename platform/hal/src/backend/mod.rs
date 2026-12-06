@@ -8,7 +8,7 @@ pub(crate) mod screen;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn end_run() {
     shell::end_run();
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     {
         linux::end_run();
         vulkan::share::copy::end_run();
@@ -20,14 +20,14 @@ pub(crate) fn end_run() {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod shell;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", not(makepad_os))))]
 pub mod main_lag;
 pub mod headless;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod linux;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub mod gl;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub mod vulkan;
 #[cfg(target_vendor = "apple")]
 pub mod apple;
@@ -52,7 +52,7 @@ pub type SessionNotify = std::sync::Arc<dyn Fn(u32, bool) + Send + Sync>;
 
 /// A frame of `kind` that is a window's (not a texture, pick, capture or snapshot pass): its
 /// completion is news for the window's compositor.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub fn window_frame(kind: u32) -> bool {
     kind & !(crate::types::target::CAPTURE | crate::types::target::SNAPSHOT) == crate::types::target::WINDOW
 }
@@ -60,7 +60,7 @@ use crate::session::World;
 use crate::types::{HalInfo, Id};
 
 /// Startup/WSI diagnostics, cached so frame paths never read the environment.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 pub(crate) fn log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| relax_api::env::var_os("MAKEPAD_HAL_LOG").is_some())
@@ -70,7 +70,7 @@ pub(crate) fn log_enabled() -> bool {
 /// now (the backend is being made). With `MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_APP` only the
 /// process whose executable has that name simulates it: one hosted app under a host that
 /// passes its environment on (the host's own device stays).
-#[cfg(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(any(windows, all(target_os = "linux", not(makepad_os)), target_os = "android", target_vendor = "apple"))]
 pub(crate) fn simulated_loss_at() -> Option<u64> {
     let ms = relax_api::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_MS").ok()?.parse::<u64>().ok()?;
     if let Ok(app) = relax_api::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_APP") {
@@ -90,7 +90,7 @@ pub struct Pixels {
 /// Every backend reports completed frames through `World::frame_done`, including asynchronous
 /// GPU completions, so presenters and parent compositors receive the same notifications.
 pub trait Backend: Send {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     fn dmabuf(&mut self) -> Option<&mut dyn crate::dmabuf::Api> { None }
     /// The completion of everything `session` submitted so far, for a reader outside this
     /// backend (an encoder, another process): [`crate::completion`]. `notify` when it answers.

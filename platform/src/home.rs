@@ -1,5 +1,16 @@
 use std::path::PathBuf;
 
+fn platform_temp_dir() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/tmp")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 /// Returns Makepad's shared per-user state directory.
 ///
 /// A non-empty `MAKEPAD_HOME` overrides the default. Otherwise the default is `.makepad`
@@ -16,7 +27,7 @@ pub fn makepad_home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(platform_temp_dir)
         .join(".makepad")
 }
 

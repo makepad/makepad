@@ -61,6 +61,26 @@ pub struct CxKeyboard {
     pub(crate) has_physical_keyboard: bool,
     /// The soft keyboard's height from the latest `VirtualKeyboard` event, or 0 once it's hiding.
     pub(crate) virtual_keyboard_height: f64,
+    /// Whether a text widget asks for the soft keyboard now: set by `show_text_ime_with_config`
+    /// (an editable field), cleared when a hide goes out or the user dismisses it.
+    pub(crate) ime_visible: bool,
+    /// The config of the latest `show_text_ime_with_config`.
+    pub(crate) ime_config: crate::ime::TextInputConfig,
+    /// The caret rect of the latest `show_text_ime_with_config`, relative to its area.
+    pub(crate) ime_cursor_rect: crate::makepad_math::Rect,
+    /// The text the focused widget last synced with `sync_ime_state`.
+    pub(crate) ime_text_state: crate::ime::ImeTextState,
+    /// The `ime_area` that synced `ime_text_state`: the state belongs to the focused field only
+    /// while this equals the current `ime_area`.
+    pub(crate) ime_text_synced_area: Area,
+    pub(crate) ime_vocabulary: crate::ime::ImeVocabulary,
+    /// Goes up by one each time `set_ime_vocabulary` changes the vocabulary.
+    pub(crate) ime_vocabulary_revision: u64,
+    /// Whether the platform says text comes from the in-app (renderstack) soft keyboard rather
+    /// than the OS's: a touch browser on the web, `MAKEPAD_VIRTUAL_KEYBOARD=1` on a desktop.
+    pub(crate) use_renderstack_keyboard: bool,
+    /// An app's or test's override of `use_renderstack_keyboard` (`Cx::set_virtual_keyboard_override`).
+    pub(crate) renderstack_keyboard_override: Option<bool>,
 }
 
 impl CxKeyboard {
@@ -70,6 +90,48 @@ impl CxKeyboard {
 
     pub fn virtual_keyboard_height(&self) -> f64 {
         self.virtual_keyboard_height
+    }
+
+    /// Whether a text widget asks for the soft keyboard now.
+    pub fn ime_visible(&self) -> bool {
+        self.ime_visible
+    }
+
+    pub fn ime_config(&self) -> crate::ime::TextInputConfig {
+        self.ime_config
+    }
+
+    /// The caret rect the focused widget last showed the IME with, relative to its area.
+    pub fn ime_cursor_rect(&self) -> crate::makepad_math::Rect {
+        self.ime_cursor_rect
+    }
+
+    pub fn ime_text_state(&self) -> &crate::ime::ImeTextState {
+        &self.ime_text_state
+    }
+
+    pub fn ime_text_synced_area(&self) -> Area {
+        self.ime_text_synced_area
+    }
+
+    /// The app's vocabulary and its revision.
+    pub fn ime_vocabulary(&self) -> (&crate::ime::ImeVocabulary, u64) {
+        (&self.ime_vocabulary, self.ime_vocabulary_revision)
+    }
+
+    /// Whether text comes from the in-app (renderstack) soft keyboard: the override if one is
+    /// set, else what the platform said.
+    pub fn uses_renderstack_keyboard(&self) -> bool {
+        self.renderstack_keyboard_override.unwrap_or(self.use_renderstack_keyboard)
+    }
+
+    /// Whether the in-app soft keyboard should be up now: it is the input path, a text widget
+    /// asks for it, the user did not dismiss it and no hardware keyboard types instead.
+    pub fn should_show_renderstack_keyboard(&self) -> bool {
+        self.uses_renderstack_keyboard()
+            && self.ime_visible
+            && !self.text_ime_dismissed
+            && !self.has_physical_keyboard
     }
 
     /// Keeps a `VirtualKeyboard` event's height. Anything that hands one straight to a `KeyboardView`
@@ -205,6 +267,9 @@ impl CxKeyboard {
         if self.next_key_focus == old_area {
             self.next_key_focus = new_area
         }
+        if self.ime_text_synced_area == old_area {
+            self.ime_text_synced_area = new_area
+        }
     }
 
     pub(crate) fn cycle_key_focus_changed(&mut self) -> Option<(Area, Area)> {
@@ -247,8 +312,9 @@ impl CxKeyboard {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn set_physical_keyboard_state(&mut self, connected: bool) {
+    /// Sets whether a hardware keyboard is currently connected/active (suppresses the renderstack
+    /// soft keyboard while `true`). Called by platform backends and tests.
+    pub fn set_physical_keyboard_state(&mut self, connected: bool) {
         self.has_physical_keyboard = connected;
     }
 

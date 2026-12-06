@@ -634,6 +634,7 @@ pub(crate) static WATCH_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn shared() -> &'static (Endpoint, crate::watch::WatchSink) {
     static S: OnceLock<(Endpoint, crate::watch::WatchSink)> = OnceLock::new();
+    crate::carrier::unix::use_test_root();
     S.get_or_init(|| {
         let ep = Endpoint::new("makepad-remote-test");
         ep.register_cmd(app_dispatch);
@@ -1285,6 +1286,7 @@ fn req_wire_round_trip() {
 #[test]
 fn a_run_with_a_deep_tmpdir_is_reached() {
     use std::io::BufRead;
+    crate::carrier::unix::use_test_root();
     if std::env::var_os("MAKEPAD_REMOTE_DEEP_CHILD").is_some() {
         let ep = Endpoint::new("makepad-remote-deep");
         ep.register_cmd(dispatch);

@@ -400,6 +400,10 @@ test("web_uniform_stream_single_upload_and_bind_cache", () => {
   assert.notEqual(bufA, bufB);
   assert.deepEqual(bases, [[5, bufA], [5, bufB], [5, bufA]],
     "custom_block_cache_switches_by_buffer_and_dedups_repeats");
+  args.custom_uniforms[0].data.len = 8;
+  args.custom_uniforms[0].generation_lo++;
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(bindings(5), [[5, bufA, 0, 8]], "a shorter custom payload cannot expose the old buffer tail");
 });
 
 test("web_uniform_stream_short_block_empty_range_and_align_sanitization", () => {
@@ -935,6 +939,41 @@ test("invalid updates block stale data, valid recovery resumes, and shader chang
   assert.equal(s.gl.calls.deleted_vaos.length, 1);
 });
 
+test("webgl_state_cache_skips_redundant_program_and_depth_calls", () => {
+  const s = subject();
+  const gl = s.gl;
+  const shader = prepare_triangle(s, [attr(gl, 0, 2, 8, 0)], [attr(gl, 1, 2, 8, 0)]);
+  const state = {};
+  gl.LEQUAL = 0x0203;
+  gl.GREATER = 0x0204;
+  for (const name of ["useProgram", "depthMask", "depthFunc", "frontFace", "bindVertexArray"]) {
+    state[name] = [];
+    gl[name] = value => state[name].push(value);
+  }
+  const args = { ...draw_args(), depth_write: false };
+  s.FromWasmDrawCall(args);
+  s.FromWasmDrawCall(args);
+  const vao = s.vaos[1].gl_vao;
+  assert.equal(gl.calls.draws.length, 2);
+  assert.deepEqual(state, {
+    useProgram: [shader.program], depthMask: [false], depthFunc: [gl.LEQUAL],
+    frontFace: [gl.CCW], bindVertexArray: [vao],
+  });
+  s.FromWasmDrawCall({ ...args, depth_write: true, depth_test_greater: true });
+  assert.deepEqual(state.depthFunc, [gl.LEQUAL, gl.GREATER]);
+  assert.deepEqual(state.depthMask, [false, true]);
+  s.FromWasmBeginRenderCanvas({ clear_color: { r: 0, g: 0, b: 0, a: 1 }, clear_depth: 1 });
+  s.FromWasmAllocIndexBuffer(u32_indices(2, 256, 3));
+  assert.deepEqual(state.bindVertexArray, [vao, null], "an index upload after a pass switch cannot mutate the last draw's VAO");
+  s.FromWasmDrawCall(args);
+  assert.deepEqual(state.bindVertexArray, [vao, null, vao]);
+  assert.deepEqual(state.useProgram, [shader.program, shader.program]);
+  assert.deepEqual(state.frontFace, [gl.CCW, gl.CCW]);
+  assert.deepEqual(state.depthFunc, [gl.LEQUAL, gl.GREATER, gl.LEQUAL]);
+  assert.deepEqual(state.depthMask, [false, true, true, false], "the pass clears with depth writes enabled");
+  assert.equal(gl.calls.draws.length, 4);
+});
+
 test("repeated draws reuse cached index/layout validation and configured VAO", (t) => {
   const s = subject();
   const make_view = s.make_validated_wasm_view;
@@ -974,6 +1013,14 @@ test("repeated draws reuse cached index/layout validation and configured VAO", (
   draw_shader.inst_attribs = new Proxy([], {
     get() { throw new Error("cached instance layout was rescanned"); },
   });
+  cached_layout.geometry.active = new Proxy(cached_layout.geometry.active, {
+    get() { throw new Error("steady draw rechecked the static attribute bounds"); },
+  });
+  for (const invalid of [
+    { ...args, index_width: 2 }, { ...args, instance_ranges: [{ first: 1, count: 1 }] },
+    { ...args, pass_uniforms: { off: 0, len: 16 } },
+  ]) s.FromWasmDrawCall(invalid);
+  assert.equal(s.gl.calls.draws.length, 1, "warm VAO checks each draw's index width, instance ranges and stream bounds");
   new Uint32Array(s.memory.buffer, 256, 3).fill(0xffffffff);
 
   const iterations = 2000;

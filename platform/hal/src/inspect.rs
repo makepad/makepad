@@ -1,7 +1,7 @@
 //! Native GPU inspection. Reports come from the HAL ledger, without a Cx mailbox or callback.
 
 use crate::ledger::{Group, Report, ReportItem};
-use makepad_remote::{json_str, Out, Req};
+use makepad_remote_core::{json_str, Out, Req};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -149,7 +149,7 @@ pub fn dispatch(req: &Req, out: &mut Out) -> bool {
     }
     if matches!(req.cmd.as_str(), "gpu" | "hal") && req.pos.first().map(String::as_str) != Some("prof") {
         let words = std::iter::once(req.cmd.as_str()).chain(req.pos.first().map(String::as_str)).collect::<Vec<_>>().join(" ");
-        if let Some(params) = makepad_remote::params::inspect(&words) {
+        if let Some(params) = makepad_remote_core::params::inspect(&words) {
             if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
         }
     }
@@ -333,7 +333,7 @@ fn diff(req: &Req, out: &mut Out) {
 static PUMP_LAST: Mutex<Option<(std::time::Instant, Vec<(u32, crate::PumpCounts)>)>> = Mutex::new(None);
 
 fn pace(out: &mut Out) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     {
         let lines = crate::backend::linux::wm::pace_lines();
         if !lines.is_empty() {

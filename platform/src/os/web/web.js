@@ -18,6 +18,23 @@ export function makepad_device_pixel_ratio(value) {
     return makepad_positive_number(value, 1.0);
 }
 
+// Whether the in-app (renderstack) soft keyboard is the only text input path: a touch-first
+// device (a phone, a tablet, an iPad that reports itself as a Mac), unless the page says
+// otherwise with `?vkbd=1|0` or `window.makepadVirtualKeyboard = true|false`. A touch laptop
+// with a mouse or trackpad keeps its hardware keyboard path.
+export function makepad_use_renderstack_keyboard(win, nav, search) {
+    const media = query => typeof win.matchMedia === "function" && win.matchMedia(query).matches;
+    const touch_points = nav.maxTouchPoints || 0;
+    const coarse = media("(pointer: coarse)");
+    const any_fine = media("(any-pointer: fine)");
+    const mobile_platform = /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || "")
+        || (nav.platform === "MacIntel" && touch_points > 1);
+    const query_vkbd = new URLSearchParams(search || "").get("vkbd");
+    if (query_vkbd === "1" || win.makepadVirtualKeyboard === true) return true;
+    if (query_vkbd === "0" || win.makepadVirtualKeyboard === false) return false;
+    return (coarse && !any_fine) || (mobile_platform && touch_points > 0);
+}
+
 // One uniform scale for both axes, lowered only to fit a page's pixel budget and
 // the device's limits. At the full scale the drawable is the canvas's own
 // device-pixel box: the browser snaps both CSS edges of the canvas to device
@@ -1022,21 +1039,53 @@ export class MakepadAudioFifoOutput {
 }
 
 export class WasmWebBrowser extends WasmBridge {
-    constructor(wasm, dispatch, canvas) {
+    // `options` (all optional): `msg_class`, `msg_code` and `wasm_app`, a message bridge
+    // `WasmBridge.load_js_message_bridge` resolved for an app already made (a runtime
+    // without the Function constructor); `host_bridge`, the MessagePort to the page that
+    // hosts a peer-shipped app (`Event::WebHostBytes` / `Cx::send_web_host_bytes`).
+    // A peer-shipped app's page also passes `resources` (a Map or plain object of
+    // dependency path -> Uint8Array: its fonts and icons, provided before `ToWasmInit`),
+    // `offlineResourcesOnly` (nothing is ever fetched; a resource left out fails at once),
+    // `onPhase(name)` (startup steps) and `onFirstFrame()` (the loader came off).
+    constructor(wasm, dispatch, canvas, options) {
         super(wasm, dispatch);
         if (wasm === undefined) {
             return
         }
         makepad_crash_reporter.set_wasm(wasm);
-        this.wasm_app = this.wasm_create_app();
-
-        this.create_js_message_bridge(this.wasm_app);
+        if (options && options.msg_class) {
+            this.wasm_app = options.wasm_app;
+            this.use_js_message_bridge(options.msg_class, options.msg_code || "");
+        } else {
+            this.wasm_app = this.wasm_create_app();
+            this.create_js_message_bridge(this.wasm_app);
+        }
+        this.host_bridge = (options && (options.host_bridge || options.hostBridge)) || null;
+        this.host_bridge_warned = false;
+        this.peer_resources = (options && options.resources) || null;
+        this.preloaded_resources = new Map();
+        this.offline_resources_only = !!(options && options.offlineResourcesOnly);
+        this.on_phase = (options && typeof options.onPhase === "function") ? options.onPhase : null;
+        this.on_first_frame = (options && typeof options.onFirstFrame === "function") ? options.onFirstFrame : null;
 
         this.dispatch = dispatch;
         this.canvas = canvas;
+        this.key_focus_takes_text = false;
+        this.ime_input = null;
+        this.ime_composing = false;
+        this.mouse_down_on_canvas = false;
+        this.mouse_buttons_down = new Map();
+        this.last_mouse_state = null;
+        this.mouse_press_gen = 0;
+        this.active_mouse_pointer_id = null;
+        this.defer_focus_sync = false;
+        this.touch_active = false;
+        this.touch_moved = false;
+        this.touch_starts = new Map();
         // The app owns all gestures over its drawable, including pinch and
         // two-finger pan; never hand them to page zoom/scroll.
         this.canvas.style.touchAction = 'none';
+        this.canvas.style.outline = 'none';
         const browser = this;
         this.handlers = new Proxy({}, {
             set(target, property, value) {
@@ -1052,6 +1101,8 @@ export class WasmWebBrowser extends WasmBridge {
         });
         this.timers = [];
         // @section clipboard
+        this.programmatic_copy = null;
+        this.has_copy_response = false;
         this.text_copy_response = "";
         this.text_copy_html = "";
         this.text_copy_markdown = "";
@@ -1112,6 +1163,112 @@ export class WasmWebBrowser extends WasmBridge {
         this.audio_startup_cancel = null;
 
         this.dispatch_first_msg();
+    }
+
+    web_glyph_context() {
+        if (this.glyph_context !== undefined) return this.glyph_context;
+        const options = { willReadFrequently: true };
+        let ctx;
+        if (typeof OffscreenCanvas !== "undefined") {
+            try { ctx = new OffscreenCanvas(1, 1).getContext("2d", options); } catch {}
+        }
+        if (!ctx && typeof document !== "undefined") {
+            ctx = document.createElement("canvas").getContext("2d", options);
+        }
+        this.glyph_context = ctx || null;
+        return this.glyph_context;
+    }
+
+    web_glyph_text(ptr, len) {
+        const buffer = this.memory.buffer;
+        const bytes = new Uint8Array(buffer, ptr >>> 0, len >>> 0);
+        const shared = typeof SharedArrayBuffer !== "undefined" && buffer instanceof SharedArrayBuffer;
+        this.glyph_decoder ??= new TextDecoder("utf-8", { fatal: true });
+        return this.glyph_decoder.decode(shared ? bytes.slice() : bytes);
+    }
+
+    web_glyph_font(em, flags) {
+        const weight = Math.max(100, Math.min(900, (flags & 0xffff) || 400));
+        const italic = flags & (1 << 16) ? "italic " : "";
+        const stack = flags & (1 << 17)
+            ? '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", system-ui, sans-serif'
+            : 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"';
+        return italic + weight + " " + em + "px " + stack;
+    }
+
+    js_web_glyph_measure(ptr, len, flags, out) {
+        try {
+            const ctx = this.web_glyph_context();
+            if (!ctx || !len) return 0;
+            const text = this.web_glyph_text(ptr, len);
+            ctx.font = this.web_glyph_font(64, flags);
+            new DataView(this.memory.buffer).setFloat32(out >>> 0, ctx.measureText(text).width / 64, true);
+            return 1;
+        } catch { return 0; }
+    }
+
+    web_glyph_bitmap(ctx, text, em, flags) {
+        const font = this.web_glyph_font(em, flags);
+        ctx.font = font;
+        const metrics = ctx.measureText(text);
+        const pen = Math.ceil(em * 0.5), baseline = Math.ceil(em * 1.35);
+        const width = Math.min(512, pen * 2 + Math.ceil(Math.max(metrics.width, metrics.actualBoundingBoxRight || 0)));
+        const height = Math.min(384, baseline + Math.ceil(Math.max(em, metrics.actualBoundingBoxDescent || 0)));
+        // Growing a canvas resets its context state. Keep the high-water size and read only this glyph.
+        if (ctx.canvas.width < width) ctx.canvas.width = width;
+        if (ctx.canvas.height < height) ctx.canvas.height = height;
+        ctx.font = font;
+        ctx.textBaseline = "alphabetic";
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#ffffff";
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillText(text, pen, baseline);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        let left = width, top = height, right = -1, bottom = -1;
+        for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+                if (pixels[(y * width + x) * 4 + 3] === 0) continue;
+                left = Math.min(left, x);
+                right = Math.max(right, x);
+                top = Math.min(top, y);
+                bottom = y;
+            }
+        }
+        if (right < left) return null;
+        const w = right - left + 1, h = bottom - top + 1;
+        const rgba = new Uint8Array(w * h * 4);
+        for (let y = 0; y < h; y++) {
+            const start = ((top + y) * width + left) * 4;
+            rgba.set(pixels.subarray(start, start + w * 4), y * w * 4);
+        }
+        return { text, em, flags, w, h, x: left - pen, y: baseline - bottom - 1, rgba };
+    }
+
+    js_web_glyph_rasterize(ptr, len, dpxs_per_em, flags, meta_ptr, rgba_ptr, cap) {
+        try {
+            const ctx = this.web_glyph_context();
+            if (!ctx || !len || !Number.isFinite(dpxs_per_em) || dpxs_per_em <= 0) return 0;
+            const text = this.web_glyph_text(ptr, len);
+            const em = Math.min(128, dpxs_per_em);
+            const meta = new DataView(this.memory.buffer, meta_ptr >>> 0, 20);
+            let bitmap = this.glyph_retry;
+            this.glyph_retry = null;
+            if (!bitmap || bitmap.text !== text || bitmap.em !== em || bitmap.flags !== flags) {
+                bitmap = this.web_glyph_bitmap(ctx, text, em, flags);
+            }
+            meta.setUint32(0, bitmap?.w ?? 0, true);
+            meta.setUint32(4, bitmap?.h ?? 0, true);
+            meta.setFloat32(8, bitmap?.x ?? 0, true);
+            meta.setFloat32(12, bitmap?.y ?? 0, true);
+            meta.setUint32(16, 0, true);
+            if (!bitmap) return 2;
+            if ((cap >>> 0) < bitmap.rgba.length) {
+                this.glyph_retry = bitmap;
+                return 3;
+            }
+            new Uint8Array(this.memory.buffer, rgba_ptr >>> 0, bitmap.rgba.length).set(bitmap.rgba);
+            return 1;
+        } catch { return 0; }
     }
 
     js_monotonic_now() {
@@ -1298,6 +1455,9 @@ export class WasmWebBrowser extends WasmBridge {
         const hardware_concurrency = Number.isFinite(navigator.hardwareConcurrency)
             ? Math.max(1, Math.floor(navigator.hardwareConcurrency))
             : 1;
+        // A peer-shipped app's resources go in before the app starts, so its first
+        // loads find them in the dependency table and never fetch.
+        this.provide_peer_resources();
         this.to_wasm.ToWasmInit({
             a11y_enabled: this.a11y.enabled,
             gpu_info: this.gpu_info,
@@ -1312,7 +1472,8 @@ export class WasmWebBrowser extends WasmBridge {
                 search: location.search + "",
                 hash: location.hash + "",
                 has_thread_support: this.wasm._has_thread_support,
-                is_phone: WasmBridge.is_phone()
+                is_phone: WasmBridge.is_phone(),
+                use_renderstack_keyboard: !!this.use_renderstack_keyboard,
             },
             window_info: this.window_info,
         });
@@ -1325,8 +1486,15 @@ export class WasmWebBrowser extends WasmBridge {
         this.bind_file_drop();
         // @end file-dialog
         this.bind_keyboard();
+        // @section text-input
+        if (this.a11y?.enabled) this.ensure_ime_input();
+        // @end text-input
+        // @section clipboard
+        this.bind_clipboard();
+        // @end clipboard
         this.bind_screen_resize();
         this.bind_app_lifecycle();
+        this.bind_host_bridge();
         // @section history
         window.addEventListener("popstate", () => {
             this.emit_location_change();
@@ -1339,9 +1507,102 @@ export class WasmWebBrowser extends WasmBridge {
         // @end history
         this.focus_keyboard_input();
         this.to_wasm.ToWasmRedrawAll();
-        this.start_signal_poll();
         this.do_wasm_pump();
         this.schedule_loader_fallback();
+    }
+
+    // The page's resources in hand (`resources`, `offlineResourcesOnly`), ahead of
+    // `ToWasmInit`: the mode first, then each file as `ToWasmProvideDependency`, pumped
+    // in batches of at most 512 KiB so the bridge never holds the whole bundle at once
+    // (one file over that goes alone). The last batch travels with `ToWasmInit`.
+    provide_peer_resources() {
+        if (this.offline_resources_only) {
+            this.to_wasm.ToWasmPeerResourceMode({ offline_only: true });
+        }
+        const resources = this.peer_resources;
+        if (!resources) {
+            return;
+        }
+        this.on_phase?.("resources");
+        const entries = resources instanceof Map ? resources.entries() : Object.entries(resources);
+        const batch_limit = 512 * 1024;
+        let batch_bytes = 0;
+        for (const [path, value] of entries) {
+            const bytes = ArrayBuffer.isView(value)
+                ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+                : new Uint8Array(value);
+            this.preloaded_resources.set(String(path), bytes);
+            if (batch_bytes > 0 && batch_bytes + bytes.byteLength > batch_limit) {
+                this.do_wasm_pump();
+                batch_bytes = 0;
+            }
+            this.to_wasm.ToWasmProvideDependency({ path: String(path), bytes });
+            batch_bytes += bytes.byteLength;
+        }
+    }
+
+    // A request's file among the page's resources, by the dependency path its URL
+    // ends in (`/makepad_widgets/resources/x.ttf`, maybe under a base path).
+    preloaded_resource_for(url) {
+        let path = String(url).split(/[?#]/)[0];
+        try {
+            path = decodeURIComponent(path);
+        } catch (_) {
+        }
+        path = path.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "").replace(/^\/+/, "");
+        const direct = this.preloaded_resources.get(path);
+        if (direct) {
+            return direct;
+        }
+        for (const [key, bytes] of this.preloaded_resources) {
+            if (path.endsWith("/" + key)) {
+                return bytes;
+            }
+        }
+        return null;
+    }
+
+    // Offline peer sandbox (`offlineResourcesOnly`): a request never reaches fetch.
+    // A GET or HEAD of a provided file answers from memory; anything else fails, on a
+    // microtask as a fetch would.
+    network_http_dispatch_offline(entry) {
+        entry.state = "active";
+        const bytes = (entry.method === "GET" || entry.method === "HEAD")
+            ? this.preloaded_resource_for(entry.fetch_url)
+            : null;
+        queueMicrotask(() => {
+            if (this.network_http_requests.get(entry.request_key) !== entry) {
+                return;
+            }
+            if (bytes) {
+                const body = entry.method === "HEAD" ? new Uint8Array(0) : bytes;
+                const headers_u8 = this.string_to_u8(`content-length: ${bytes.byteLength}\r\n`);
+                const body_u8 = this.array_to_u8(body);
+                entry.response_bytes = body.byteLength;
+                this.exports.wasm_network_http_response(
+                    entry.request_id_lo,
+                    entry.request_id_hi,
+                    entry.metadata_id_lo,
+                    entry.metadata_id_hi,
+                    200,
+                    headers_u8.ptr,
+                    headers_u8.len,
+                    body_u8.ptr,
+                    body_u8.len
+                );
+            } else {
+                const message_u8 = this.string_to_u8("offline peer sandbox");
+                this.exports.wasm_network_http_error(
+                    entry.request_id_lo,
+                    entry.request_id_hi,
+                    entry.metadata_id_lo,
+                    entry.metadata_id_hi,
+                    message_u8.ptr,
+                    message_u8.len
+                );
+            }
+            this.network_http_finish(entry);
+        });
     }
 
     remove_canvas_loader() {
@@ -1365,6 +1626,14 @@ export class WasmWebBrowser extends WasmBridge {
             }
             else {
                 break;
+            }
+        }
+        // The page that hosts a peer-shipped app fades its own loader now.
+        if (this.on_first_frame) {
+            try {
+                this.on_first_frame();
+            } catch (error) {
+                console.error("[makepad] onFirstFrame failed", error);
             }
         }
     }
@@ -1603,20 +1872,42 @@ export class WasmWebBrowser extends WasmBridge {
         }
     }
 
+    flush_coalesced_input() {
+        const move = this._pending_mouse_move;
+        const wheel = this._pending_wheel;
+        if (!move && !wheel) return;
+        // Order the two retained samples by their last arrival, even when
+        // the browser gives them the same timestamp.
+        if (wheel && this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
+        if (move) this.to_wasm.ToWasmMouseMove({ was_out: false, mouse: move });
+        if (wheel && !this._mouse_move_last) this.to_wasm.ToWasmScroll(wheel);
+        this._pending_mouse_move = null;
+        this._pending_wheel = null;
+    }
+
     FromWasmRequestAnimationFrame() {
-        if (this.webgl_context_lost || this.xr !== undefined || this.req_anim_frame_id) {
+        this.request_animation_frame();
+    }
+
+    request_animation_frame() {
+        if (this.req_anim_frame_id || (this.webgl_context_lost
+            ? !this._pending_mouse_move && !this._pending_wheel : this.xr !== undefined)) {
             return;
         }
         // A frame asked for during an animation frame comes a display frame after it.
         const in_a_row = this.in_animation_frame;
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
             this.req_anim_frame_id = 0;
-            if (this.wasm == null || this.webgl_context_lost) {
-                return
+            if (this.wasm == null) return;
+            if (this.webgl_context_lost) {
+                // Input can still reach the app while rendering is paused.
+                this.flush_coalesced_input();
+                const flags = this.exports.wasm_check_signal();
+                if (flags !== 0) this.to_wasm.ToWasmSignal({ flags });
+                this.do_wasm_pump();
+                return;
             }
-            if (this.xr !== undefined) {
-                return
-            }
+            if (this.xr !== undefined) return;
             // Without threads the audio FIFO is topped up first: the frame's work may take long.
             this.pump_audio();
             this.first_draw_this_frame = false;
@@ -1626,11 +1917,12 @@ export class WasmWebBrowser extends WasmBridge {
                 this.FromWasmRequestAnimationFrame();
                 return
             }
+            this.flush_coalesced_input();
             // Programs whose compile finished are taken up before this
             // frame's GL work is queued: reading their status and locations
             // waits for the GPU process, which has least to do now (later in
             // the frame it was a 15-60 ms stall behind the frame's own work).
-            if (this.pending_webgl_shader_count > 0 && this.poll_pending_webgl_shaders() != 0) {
+            if (this.pending_webgl_shader_count > 0 && this.poll_pending_webgl_shaders().ready != 0) {
                 this.to_wasm.ToWasmRedrawAll();
             }
             // The signals that waited for this frame (deliver_signals),
@@ -1645,6 +1937,7 @@ export class WasmWebBrowser extends WasmBridge {
             this.in_animation_frame = true;
             this.do_wasm_pump();
             this.in_animation_frame = false;
+            this.a11y?.afterFrame();
             this.gpu_timer_end(gpu_query);
             this.gpu_watchdog_submit();
             // Draws of programs waiting for their first draw were left out
@@ -1870,6 +2163,7 @@ export class WasmWebBrowser extends WasmBridge {
 
     // @section clipboard
     FromWasmTextCopyResponse(args) {
+        this.has_copy_response = true;
         this.text_copy_response = args.response
         this.text_copy_html = args.html
         this.text_copy_markdown = args.markdown
@@ -1893,12 +2187,90 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     clear_copy_flavours() {
+        this.has_copy_response = false;
         this.text_copy_response = "";
         this.text_copy_html = "";
         this.text_copy_markdown = "";
     }
 
+    bind_clipboard() {
+        const should_handle = e => (this.a11y?.enabled || this.use_renderstack_keyboard) && !this.programmatic_copy
+            && this.a11y.ownsDomFocus() && !this.a11y.isSemanticTextElement(document.activeElement)
+            && !this.a11y.isSemanticTextElement(e.target);
+        document.addEventListener("beforecopy", e => {
+            if (should_handle(e)) e.preventDefault();
+        });
+        document.addEventListener("beforecut", e => {
+            if (should_handle(e) && this.key_focus_takes_text) e.preventDefault();
+        });
+        for (const type of ["copy", "cut"]) {
+            document.addEventListener(type, e => {
+                if (!e.clipboardData) return;
+                if (type === "copy" && this.programmatic_copy) {
+                    const {text, html} = this.programmatic_copy;
+                    e.clipboardData.setData("text/plain", text);
+                    if (html) e.clipboardData.setData("text/html", html);
+                } else {
+                    if (!should_handle(e)) return;
+                    this.clear_copy_flavours();
+                    if (type === "cut") this.to_wasm.ToWasmTextCut();
+                    else this.to_wasm.ToWasmTextCopy();
+                    this.do_wasm_pump();
+                    // The app wrote nothing (a collapsed caret): the clipboard stays as it was.
+                    if (!this.has_copy_response) return;
+                    e.clipboardData.setData("text/plain", this.text_copy_response);
+                    if (this.text_copy_html) e.clipboardData.setData("text/html", this.text_copy_html);
+                    if (this.text_copy_markdown) e.clipboardData.setData("text/markdown", this.text_copy_markdown);
+                }
+                e.preventDefault();
+            });
+        }
+        document.addEventListener("paste", e => {
+            if (!should_handle(e) || !e.clipboardData) return;
+            e.preventDefault();
+            const text = e.clipboardData.getData("text/plain");
+            this.to_wasm.ToWasmPasteFlavours({text, html: e.clipboardData.getData("text/html"),
+                markdown: e.clipboardData.getData("text/markdown")});
+            if (text) this.to_wasm.ToWasmTextInput({was_paste: true, replace_last: false, input: text});
+            this.do_wasm_pump();
+        });
+    }
+
+    copy_via_exec_command(text, html) {
+        const previous = document.activeElement;
+        // Set until focus is back where it was: the copy listener writes these flavours,
+        // and the legacy textarea's blur handler leaves the temporary textarea its focus.
+        this.programmatic_copy = {text, html};
+        const copy = () => {
+            try { return !!document.execCommand?.("copy"); }
+            catch { return false; }
+        };
+        let ta;
+        try {
+            if (copy()) return true;
+            ta = document.createElement("textarea");
+            ta.style.cssText = "position:fixed;left:-100px;top:-100px;opacity:0";
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            return copy();
+        } finally {
+            try {
+                if (ta) {
+                    ta.remove();
+                    // This runs inside a wasm pump. Focus going back is not the user's: a semantic
+                    // node must not answer it with a focus action, a pump inside this one.
+                    if (this.a11y?.enabled) this.a11y.focusElement(previous);
+                    else previous?.focus?.({preventScroll: true});
+                }
+            } finally { this.programmatic_copy = null; }
+        }
+    }
+
     async FromWasmCopyToClipboard(args) {
+        if (window.origin === "null" || !navigator.clipboard?.writeText) {
+            return this.copy_via_exec_command(args.text, args.html);
+        }
         try {
             if (args.html) {
                 await navigator.clipboard.write([new ClipboardItem({
@@ -1908,8 +2280,8 @@ export class WasmWebBrowser extends WasmBridge {
             } else {
                 await navigator.clipboard.writeText(args.text);
             }
-        } catch (error) {
-            console.warn('Clipboard write failed', error);
+        } catch {
+            return this.copy_via_exec_command(args.text, args.html);
         }
     }
     // @end clipboard
@@ -1977,6 +2349,67 @@ export class WasmWebBrowser extends WasmBridge {
         });
     }
     // @end storage
+
+    // The page that hosts a peer-shipped app (its `host_bridge`, a MessagePort or anything
+    // with postMessage and addEventListener/onmessage) and the app trade `{ channel, bytes }`
+    // messages: `bytes` an ArrayBuffer (or a typed array), `channel` a u32 whose meaning is
+    // theirs. Bound with the other input once the app is initialised, so nothing reaches it
+    // early; a MessagePort holds what arrives before then.
+    bind_host_bridge() {
+        const bridge = this.host_bridge;
+        if (!bridge) {
+            return;
+        }
+        const receive = (event) => {
+            const data = event ? event.data : undefined;
+            if (!data || !Number.isInteger(data.channel) || data.channel < 0 || data.channel > 0xFFFFFFFF) {
+                console.warn("makepad: host bridge message without a u32 channel; ignored");
+                return;
+            }
+            const bytes = data.bytes;
+            if (!(bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(bytes)) {
+                console.warn("makepad: host bridge message without bytes; ignored");
+                return;
+            }
+            this.host_bytes_to_wasm(data.channel, ArrayBuffer.isView(bytes)
+                ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                : bytes);
+        };
+        if (typeof bridge.addEventListener === "function") {
+            bridge.addEventListener("message", receive);
+            if (typeof bridge.start === "function") {
+                bridge.start();
+            }
+        } else {
+            bridge.onmessage = receive;
+        }
+    }
+
+    // Bytes from the host page to the app: `Event::WebHostBytes`.
+    host_bytes_to_wasm(channel, bytes) {
+        if (makepad_crash_reporter.is_wasm_dead()) {
+            makepad_crash_reporter.suppress_followup();
+            return;
+        }
+        this.to_wasm.ToWasmHostBytes({ channel, bytes });
+        this.do_wasm_pump();
+    }
+
+    // Bytes from the app to the host page (`Cx::send_web_host_bytes`): copied out of the
+    // wasm memory and transferred.
+    FromWasmHostBytes(args) {
+        const bytes = this.clone_data_u8(args.bytes);
+        this.free_data_u8(args.bytes);
+        const bridge = this.host_bridge;
+        if (!bridge || typeof bridge.postMessage !== "function") {
+            if (!this.host_bridge_warned) {
+                this.host_bridge_warned = true;
+                console.warn("makepad: the app sent host bytes, but this page has no host bridge; dropped");
+            }
+            return;
+        }
+        bridge.postMessage({ channel: args.channel, bytes: bytes.buffer }, [bytes.buffer]);
+    }
 
     // Runtime-generated modules (wasm_link.rs): instantiated against our
     // memory, their exports placed in our function table and called from
@@ -2159,8 +2592,101 @@ export class WasmWebBrowser extends WasmBridge {
     // @end storage
 
     // @section text-input
+    FromWasmKeyFocusTakesText(args) {
+        this.key_focus_takes_text = args.takes_text;
+        this.a11y?.onKeyFocusTakesText(args.takes_text);
+    }
+
+    should_prevent_ime_keydown(e) {
+        // A synthetic keydown (autofill) can come without `key`.
+        const key = e.key || "", k = key.toLowerCase();
+        if (e.getModifierState?.("AltGraph")) return false;
+        if (e.ctrlKey && e.altKey && !e.metaKey && key.length === 1 && !/^[0-6]$/.test(key)) return false;
+        if (key === "F5" || key === "F12") return false;
+        if (e.ctrlKey || e.metaKey) {
+            if (!e.altKey && !e.shiftKey && ["c", "x", "v", "r", "w", "t", "n", "q", "l"].includes(k)) return false;
+            if (e.altKey && !e.shiftKey && k === "i") return false;
+            if (e.shiftKey && !e.altKey && (k === "i" || k === "j")) return false;
+            return true;
+        }
+        if (e.keyCode === 121 && e.shiftKey && !e.altKey) return true;
+        return ["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft",
+            "ArrowRight", "Home", "End", "PageUp", "PageDown", "Insert"].includes(key);
+    }
+
+    ensure_ime_input() {
+        // With the in-app keyboard no DOM text input exists: focusing one opens the browser's.
+        if (this.ime_input || !this.a11y?.enabled || this.use_renderstack_keyboard) return;
+        const ta = this.ime_input = document.createElement("textarea");
+        ta.tabIndex = -1;
+        ta.spellcheck = false;
+        ta.setAttribute("aria-hidden", "true");
+        for (const attr of ["autocomplete", "autocorrect", "autocapitalize"]) ta.setAttribute(attr, "off");
+        ta.style.cssText = "position:fixed;left:-100px;top:-100px;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;outline:none;overflow:hidden;pointer-events:none;z-index:1000";
+        const send_text = input => {
+            if (!input) return;
+            this.to_wasm.ToWasmTextInput({was_paste: false, replace_last: false, input});
+            this.do_wasm_pump();
+        };
+        const key_message = (e, key_code) => ({key: {
+            key_code, char_code: e.charCode || 0, is_repeat: !!e.repeat,
+            time: e.timeStamp / 1000, modifiers: pack_key_modifier(e),
+        }});
+        ta.addEventListener("compositionstart", () => { this.ime_composing = true; });
+        ta.addEventListener("compositionend", e => {
+            this.ime_composing = false;
+            const text = ta.value || e.data || "";
+            ta.value = "";
+            send_text(text);
+        });
+        ta.addEventListener("input", e => {
+            if (this.ime_composing || e.isComposing) return;
+            const text = ta.value;
+            ta.value = "";
+            if (text === "\n") {
+                // A soft keyboard can commit Enter without an identifiable keydown.
+                const message = key_message(e, 13);
+                this.flush_coalesced_input();
+                this.to_wasm.ToWasmKeyDown(message);
+                this.to_wasm.ToWasmKeyUp(message);
+                this.do_wasm_pump();
+            } else send_text(text);
+        });
+        for (const [type, down] of [["keydown", true], ["keyup", false]]) {
+            ta.addEventListener(type, e => {
+                e.stopPropagation();
+                if (down) this.resume_audio_from_gesture();
+                if (e.isComposing || this.ime_composing || e.keyCode === 229) return;
+                if (down && this.should_prevent_ime_keydown(e)) e.preventDefault();
+                this.to_wasm[down ? "ToWasmKeyDown" : "ToWasmKeyUp"](key_message(e, e.keyCode));
+                this.do_wasm_pump();
+            });
+        }
+        ta.addEventListener("blur", () => {
+            this.ime_composing = false;
+            ta.value = "";
+        });
+        document.body.appendChild(ta);
+    }
+
+    remove_ime_input() {
+        this.ime_input?.remove();
+        this.ime_input = null;
+        this.ime_composing = false;
+    }
+
+    update_ime_input_pos(pos) {
+        if (!this.ime_input) return;
+        const r = pos && this.canvas.getBoundingClientRect();
+        this.ime_input.style.left = (pos ? r.left + pos.x : -100) + "px";
+        this.ime_input.style.top = (pos ? r.top + pos.y : -100) + "px";
+    }
+
     FromWasmShowTextIME(args) {
-        this.update_text_area_pos(args);
+        if (this.use_renderstack_keyboard) return;
+        if (this.a11y?.enabled) {
+            if (!this.a11y.isSemanticEditableFocus()) this.update_ime_input_pos(args);
+        } else this.update_text_area_pos(args);
     }
 
     FromWasmA11yUpdate(args) {
@@ -2171,14 +2697,17 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     FromWasmA11yActionDone(args) {
-        // Automation can listen without an ever-growing pending-request table in the adapter.
+        const req = (BigInt(args.req_hi) << 32n) | BigInt(args.req_lo);
+        this.a11y?.actionDone(req, args.result);
         window.dispatchEvent(new CustomEvent("makepad-a11y-action-done", {detail: {
-            req: (BigInt(args.req_hi) << 32n) | BigInt(args.req_lo), result: args.result,
+            req, result: args.result,
         }}));
     }
 
     FromWasmHideTextIME() {
-        this.update_text_area_pos({ x: -3000, y: -3000 });
+        if (this.use_renderstack_keyboard) return;
+        if (this.a11y?.enabled) this.update_ime_input_pos(null);
+        else this.update_text_area_pos({ x: -3000, y: -3000 });
     }
     // @end text-input
 
@@ -2441,10 +2970,12 @@ export class WasmWebBrowser extends WasmBridge {
             if (this.audio_context !== audio_context) {
                 throw new Error("audio startup cancelled");
             }
-            // Shared memory: the wasm renders on the audio thread (audio_worklet.js). Else the
-            // UI thread renders ahead into a FIFO the worklet plays (makepad_audio_fifo_worklet).
+            // Shared memory: the wasm renders on the audio thread (the threads' worklet). Else
+            // the UI thread renders ahead into a FIFO the worklet plays (makepad_audio_fifo_worklet).
             const threaded = this.wasm._has_thread_support;
             let thread_info = null;
+            let module_url = null;
+            // @section threads
             if (threaded) {
                 // alloc_thread_stack(request_id, context_ptr, stack_size): the audio thread has no
                 // spawn request, and its context pointer is the wasm audio access — passing it as
@@ -2453,10 +2984,12 @@ export class WasmWebBrowser extends WasmBridge {
                 if (!thread_info) {
                     throw new Error("thread stack allocation prerequisites are unavailable");
                 }
+                module_url = globalThis.makepad_audio_worklet_url || "./makepad_platform/audio_worklet.js";
             }
-            const module_url = threaded
-                ? (globalThis.makepad_audio_worklet_url || "./makepad_platform/audio_worklet.js")
-                : makepad_audio_fifo_worklet_url();
+            // @end threads
+            if (module_url === null) {
+                module_url = makepad_audio_fifo_worklet_url();
+            }
 
             // A stalled module load (seen: it never settles until a second context exists)
             // is not waited on forever — the deadline fails this attempt, and the retry below
@@ -2525,7 +3058,7 @@ export class WasmWebBrowser extends WasmBridge {
 
                     case "wake_ui":
                         // the audio thread raised the UI signal (meters, transport state): pump like a wake
-                        this.do_wasm_pump();
+                        this.js_wake_ui();
                         break;
 
                     case "audio_callback_started":
@@ -2898,6 +3431,7 @@ export class WasmWebBrowser extends WasmBridge {
                 release();
             });
             worker.postMessage(thread_info);
+            this.start_signal_poll();
         })().catch(err => {
             console.error(err);
             report_browser_issue("worker.error", {
@@ -2926,12 +3460,17 @@ export class WasmWebBrowser extends WasmBridge {
     // @end threads
 
     start_signal_poll() {
-        this.poll_timer = window.setInterval(e => {
-            if (makepad_crash_reporter.is_wasm_dead()) {
-                return;
+        // Workers post wake_ui for immediate delivery. Keep a fallback only
+        // while a worker exists, including its final outstanding signals.
+        if (this.poll_timer || !this.wasm?._has_thread_support || !this.workers.size) return;
+        this.poll_timer = window.setInterval(() => {
+            const dead = makepad_crash_reporter.is_wasm_dead();
+            if (dead || !this.workers.size) {
+                window.clearInterval(this.poll_timer);
+                this.poll_timer = 0;
             }
-            this.deliver_signals();
-        }, 0.016 * 1000.0);
+            if (!dead) this.deliver_signals();
+        }, 250);
     }
 
     // @section legacy-http
@@ -3091,6 +3630,10 @@ export class WasmWebBrowser extends WasmBridge {
     }
 
     network_http_dispatch(entry) {
+        if (this.offline_resources_only) {
+            this.network_http_dispatch_offline(entry);
+            return;
+        }
         entry.state = "active";
         entry.controller = new AbortController();
         entry.started_at = performance.now();
@@ -3844,16 +4387,20 @@ export class WasmWebBrowser extends WasmBridge {
 
 
     init_detection() {
+        const nav = window.navigator;
         this.detect = {
-            user_agent: window.navigator.userAgent,
-            is_mobile_safari: window.navigator.platform.match(/iPhone|iPad/i),
+            user_agent: nav.userAgent,
+            // iPadOS reports itself as a Mac: its touch points tell it apart.
+            is_mobile_safari: /iPhone|iPad|iPod/i.test(nav.platform || "")
+                || (nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1),
             is_touch_device: ('ontouchstart' in window || navigator.maxTouchPoints),
             is_firefox: navigator.userAgent.toLowerCase().indexOf('firefox') > -1,
             use_touch_scroll_overlay: window.ontouchstart === null,
         };
 
         this.detect.is_android = this.detect.user_agent.match(/Android/i)
-        this.detect.is_add_to_homescreen_safari = this.is_mobile_safari && navigator.standalone
+        this.detect.is_add_to_homescreen_safari = this.detect.is_mobile_safari && navigator.standalone
+        this.use_renderstack_keyboard = makepad_use_renderstack_keyboard(window, nav, location.search);
     }
 
     ensure_render_quality() {
@@ -3927,6 +4474,33 @@ export class WasmWebBrowser extends WasmBridge {
         this.window_info.inner_height = size.logical_height;
         this.window_info.is_fullscreen = is_fullscreen();
         this.window_info.can_fullscreen = can_fullscreen();
+        // The page's safe area (a notch, a home indicator) where it overlaps the canvas.
+        const insets = this.measure_safe_area_insets();
+        const view_w = window.innerWidth || 0, view_h = window.innerHeight || 0;
+        this.window_info.safe_top = Math.max(0, insets.top - top);
+        this.window_info.safe_left = Math.max(0, insets.left - left);
+        this.window_info.safe_bottom = view_h > 0 ? Math.max(0, insets.bottom - (view_h - (top + h))) : insets.bottom;
+        this.window_info.safe_right = view_w > 0 ? Math.max(0, insets.right - (view_w - (left + w))) : insets.right;
+    }
+
+    // CSS `env(safe-area-inset-*)` in CSS pixels, read from one hidden probe whose padding is
+    // those insets. All zero where the page has no safe area or no DOM to probe.
+    measure_safe_area_insets() {
+        const none = {top: 0, right: 0, bottom: 0, left: 0};
+        if (typeof document.createElement !== "function" || typeof window.getComputedStyle !== "function"
+            || !document.body) return none;
+        let probe = this.safe_area_probe;
+        if (!probe) {
+            probe = this.safe_area_probe = document.createElement("div");
+            probe.setAttribute("aria-hidden", "true");
+            probe.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;"
+                + "padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+            document.body.appendChild(probe);
+        }
+        const style = window.getComputedStyle(probe);
+        const px = value => makepad_positive_number(parseFloat(value), 0);
+        return {top: px(style?.paddingTop), right: px(style?.paddingRight),
+            bottom: px(style?.paddingBottom), left: px(style?.paddingLeft)};
     }
 
     // @section xr
@@ -3966,7 +4540,23 @@ export class WasmWebBrowser extends WasmBridge {
         document.addEventListener('webkitfullscreenchange', _ => this.handlers.on_screen_resize())
     }
 
+    release_mouse_pointer_capture() {
+        const id = this.active_mouse_pointer_id;
+        this.active_mouse_pointer_id = null;
+        if (id === null || typeof this.canvas?.releasePointerCapture !== "function") return;
+        try {
+            if (typeof this.canvas.hasPointerCapture !== "function" || this.canvas.hasPointerCapture(id)) {
+                this.canvas.releasePointerCapture(id);
+            }
+        } catch (_) {} // The browser may already have retired the pointer.
+    }
+
     bind_mouse_and_touch() {
+        this.mouse_down_on_canvas = false;
+        this.mouse_buttons_down = new Map();
+        this.last_mouse_state = null;
+        this.mouse_press_gen = 0;
+        this.active_mouse_pointer_id = null;
 
         var canvas = this.canvas
         /*
@@ -4064,56 +4654,226 @@ export class WasmWebBrowser extends WasmBridge {
                 modifiers: pack_key_modifier(e)
             }
         }
-        //let current_mouse_down = null;
+        function normalize_mouse_button(e) {
+            return Number.isFinite(e?.button) ? e.button : 0;
+        }
+        function mouse_button_mask(button) {
+            if (button === 0) return 1;
+            if (button === 1) return 4;
+            if (button === 2) return 2;
+            if (Number.isInteger(button) && button >= 3 && button < 31) return 1 << button;
+            return 0;
+        }
+        const compute_expected_mask = (button, e) => {
+            const mask = mouse_button_mask(button);
+            if (typeof e.buttons !== "number" || (e.buttons & mask) !== 0) return mask;
+            // A synthetic mousedown can report no bits even while held.
+            if (e.buttons === 0) return 0;
+            // A macOS Ctrl+click can report the secondary button with the primary bit.
+            let held_mask = 0;
+            for (const [b, info] of this.mouse_buttons_down) {
+                if (b !== button) held_mask |= info.mask;
+            }
+            return (e.buttons & ~held_mask) || e.buttons;
+        };
+        const record_last_mouse = e => {
+            const last = this.last_mouse_state;
+            this.last_mouse_state = {
+                x: Number.isFinite(e.pageX) ? e.pageX : (last?.x ?? 0),
+                y: Number.isFinite(e.pageY) ? e.pageY : (last?.y ?? 0),
+                time: Number.isFinite(e.timeStamp) ? e.timeStamp / 1000 : (last?.time ?? 0),
+                modifiers: pack_key_modifier(e),
+            };
+        };
+        const synthetic_mouse_up_wmouse = (button, e, use_event_modifiers) => {
+            const last = this.last_mouse_state;
+            let time = last?.time ?? 0;
+            if (Number.isFinite(e?.timeStamp)) time = e.timeStamp / 1000;
+            else if (typeof performance !== "undefined" && typeof performance.now === "function") {
+                time = performance.now() / 1000;
+            }
+            return {
+                x: last?.x ?? (Number.isFinite(e?.pageX) ? e.pageX : 0),
+                y: last?.y ?? (Number.isFinite(e?.pageY) ? e.pageY : 0),
+                time, button, modifiers: use_event_modifiers && e ? pack_key_modifier(e) : 0,
+            };
+        };
+        const take_released_mouse_buttons = (e, ignore_button = null) => {
+            const released = [];
+            if (this.mouse_buttons_down.size && typeof e.buttons === "number") {
+                for (const [button, {mask}] of this.mouse_buttons_down) {
+                    if (button !== ignore_button && mask !== 0 && (e.buttons & mask) === 0) {
+                        this.mouse_buttons_down.delete(button);
+                        released.push(button);
+                    }
+                }
+            }
+            return released.reverse();
+        };
+        const end_canvas_press = () => {
+            this.mouse_down_on_canvas = false;
+            this.release_mouse_pointer_capture();
+        };
+        const emit_mouse_ups = (buttons, e, use_event_modifiers) => {
+            for (const button of buttons) {
+                this.to_wasm.ToWasmMouseUp({mouse: synthetic_mouse_up_wmouse(button, e, use_event_modifiers)});
+            }
+        };
+        const release_all_mouse_buttons = (e, use_event_modifiers = false) => {
+            end_canvas_press();
+            if (!this.mouse_buttons_down.size) return;
+            const buttons = Array.from(this.mouse_buttons_down.keys()).reverse();
+            this.mouse_buttons_down.clear();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            this.flush_coalesced_input();
+            emit_mouse_ups(buttons, e, use_event_modifiers);
+            this.do_wasm_pump();
+        };
+        const reset_touch_state = () => {
+            this.touch_active = false;
+            this.touch_moved = false;
+            this.touch_starts.clear();
+        };
+        this.handlers.on_window_blur = e => {
+            reset_touch_state();
+            release_all_mouse_buttons(e);
+        };
+        this.handlers.on_visibility_change = e => {
+            if (!document.hidden) return;
+            reset_touch_state();
+            release_all_mouse_buttons(e);
+        };
+        window.addEventListener('blur', e => this.handlers.on_window_blur(e));
+        document.addEventListener('visibilitychange', e => this.handlers.on_visibility_change(e));
+
+        const focus_mouse = e => {
+            const r = canvas.getBoundingClientRect();
+            this.focus_keyboard_input(true, {x: e.clientX - r.left, y: e.clientY - r.top});
+        };
         this.handlers.on_mouse_down = e => {
+            const button = normalize_mouse_button(e);
+            // A second down can be the first evidence that the previous up was lost.
+            const previous_order = this.mouse_buttons_down.has(button) ? Array.from(this.mouse_buttons_down.keys()).reverse() : null;
+            let stale = take_released_mouse_buttons(e, button);
+            if (previous_order) {
+                this.mouse_buttons_down.delete(button);
+                stale = previous_order.filter(b => !this.mouse_buttons_down.has(b));
+            }
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            const mask = compute_expected_mask(button, e);
+            this.mouse_down_on_canvas = true;
+            this.mouse_press_gen += 1;
+            this.mouse_buttons_down.set(button, {mask});
             this.resume_audio_from_gesture();
             e.preventDefault();
-            this.focus_keyboard_input();
-            //if (current_mouse_down === null || current_mouse_down === e.button){
-            //    current_mouse_down = e.button;
-            this.to_wasm.ToWasmMouseDown({ mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
-            // The gesture can synchronously cause the app to open its first
-            // output. Resume that newly-created context before returning to
-            // the browser and losing user activation.
+            this.defer_focus_sync = true;
+            try {
+                this.flush_coalesced_input();
+                emit_mouse_ups(stale, e, true);
+                record_last_mouse(e);
+                this.to_wasm.ToWasmMouseDown({mouse: mouse_to_wasm_wmouse(e)});
+                this.do_wasm_pump();
+            } finally { this.defer_focus_sync = false; }
+            focus_mouse(e);
             this.resume_audio_from_gesture();
-            //}
-        }
+        };
 
         this.handlers.on_mouse_up = e => {
+            const button = normalize_mouse_button(e);
+            const from_canvas = this.mouse_down_on_canvas;
+            this.mouse_buttons_down.delete(button);
+            const extra_released = take_released_mouse_buttons(e);
+            if (!this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
             e.preventDefault();
-            //if (current_mouse_down == e.button){
-            //    current_mouse_down = null;
-            this.to_wasm.ToWasmMouseUp({ mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
-            //}
-        }
+            this.defer_focus_sync = from_canvas;
+            try {
+                this.flush_coalesced_input();
+                emit_mouse_ups(extra_released, e, true);
+                record_last_mouse(e);
+                this.to_wasm.ToWasmMouseUp({mouse: mouse_to_wasm_wmouse(e)});
+                this.do_wasm_pump();
+            } finally { this.defer_focus_sync = false; }
+            if (from_canvas) focus_mouse(e);
+        };
 
         this.handlers.on_mouse_move = e => {
-            document.body.scrollTop = 0;
-            document.body.scrollLeft = 0;
-            this.to_wasm.ToWasmMouseMove({ was_out: false, mouse: mouse_to_wasm_wmouse(e) });
-            this.do_wasm_pump();
+            if (document.body.scrollTop) document.body.scrollTop = 0;
+            if (document.body.scrollLeft) document.body.scrollLeft = 0;
+            const released = take_released_mouse_buttons(e);
+            if (released.length && !this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            if (released.length) {
+                this.flush_coalesced_input();
+                emit_mouse_ups(released, e, true);
+                this.do_wasm_pump();
+            }
+            record_last_mouse(e);
+            this._pending_mouse_move = mouse_to_wasm_wmouse(e);
+            this._mouse_move_last = true;
+            this.request_animation_frame();
         }
 
         this.handlers.on_mouse_out = e => {
+            const released = take_released_mouse_buttons(e);
+            if (released.length && !this.mouse_buttons_down.size) end_canvas_press();
+            if (!this.to_wasm || makepad_crash_reporter.is_wasm_dead()) return;
+            this.flush_coalesced_input();
+            emit_mouse_ups(released, e, true);
+            record_last_mouse(e);
             this.to_wasm.ToWasmMouseMove({ was_out: true, mouse: mouse_to_wasm_wmouse(e) });
             this.do_wasm_pump();
         }
 
+        this.handlers.on_pointer_down = e => {
+            if (e.pointerType !== "mouse" || typeof canvas.setPointerCapture !== "function" || !Number.isInteger(e.pointerId)) return;
+            try {
+                canvas.setPointerCapture(e.pointerId);
+                this.active_mouse_pointer_id = e.pointerId;
+            } catch (_) {} // Fall back to the window's mouse events.
+        };
+        this.handlers.on_pointer_cancel = e => {
+            if (e.pointerType !== "mouse") return;
+            if (this.active_mouse_pointer_id === e.pointerId) this.active_mouse_pointer_id = null;
+            release_all_mouse_buttons(e);
+        };
+        this.handlers.on_lost_pointer_capture = e => {
+            if (e.pointerType !== "mouse") return;
+            if (this.active_mouse_pointer_id === e.pointerId) this.active_mouse_pointer_id = null;
+            if (!this.mouse_buttons_down.size) return;
+            // A real mouseup can follow capture loss in the same task.
+            const gen = this.mouse_press_gen;
+            Promise.resolve().then(() => {
+                if (this.mouse_press_gen !== gen || !this.mouse_buttons_down.size) return;
+                release_all_mouse_buttons(e);
+            });
+        };
+        canvas.addEventListener('pointerdown', e => this.handlers.on_pointer_down(e));
+        canvas.addEventListener('pointercancel', e => this.handlers.on_pointer_cancel(e));
+        canvas.addEventListener('lostpointercapture', e => this.handlers.on_lost_pointer_capture(e));
         canvas.addEventListener('mousedown', e => this.handlers.on_mouse_down(e))
+        // The mouseup of a canvas press can miss the window (a semantic text input keeps its
+        // own). A press anywhere else ends it, so that press's release takes no focus here.
+        window.addEventListener('mousedown', e => {
+            if (e.target !== canvas) this.mouse_down_on_canvas = false;
+        }, true);
         window.addEventListener('mouseup', e => this.handlers.on_mouse_up(e))
         window.addEventListener('mousemove', e => this.handlers.on_mouse_move(e));
         window.addEventListener('mouseout', e => this.handlers.on_mouse_out(e));
 
+        // Semantic inputs handle their own keys and may stop propagation.
+        for (const type of ["keydown", "keyup", "mouseleave"]) {
+            window.addEventListener(type, () => this.flush_coalesced_input(), true);
+        }
         this.handlers.on_contextmenu = e => {
+            this.flush_coalesced_input();
             e.preventDefault()
             return false
         }
 
         canvas.addEventListener('contextmenu', e => this.handlers.on_contextmenu(e))
 
-        function touch_to_wasm_wtouch(t, state, time) {
+        function touch_to_wasm_wtouch(t, state, time, i) {
             return {
                 time,
                 state,
@@ -4131,7 +4891,7 @@ export class WasmWebBrowser extends WasmBridge {
             let f = [];
 
             for (let i = 0; i < e.changedTouches.length; i++) {
-                f.push(touch_to_wasm_wtouch(e.changedTouches[i], state, e.timeStamp / 1000.0));
+                f.push(touch_to_wasm_wtouch(e.changedTouches[i], state, e.timeStamp / 1000.0, i));
             }
 
             touch_loop:
@@ -4142,7 +4902,7 @@ export class WasmWebBrowser extends WasmBridge {
                         continue touch_loop;
                     }
                 }
-                f.push(touch_to_wasm_wtouch(t, 0, e.timeStamp / 1000.0));
+                f.push(touch_to_wasm_wtouch(t, 0, e.timeStamp / 1000.0, i));
             }
             /*
             let dump = "";
@@ -4154,9 +4914,43 @@ export class WasmWebBrowser extends WasmBridge {
             return f
         }
 
+        const TOUCH_DRAG_SLOP = 5; // matches Makepad TAP_COUNT_DISTANCE
+        const touch_coords = t => ({
+            x: t.clientX ?? t.pageX ?? 0,
+            y: t.clientY ?? t.pageY ?? 0,
+        });
+        const touch_canvas_point = t => {
+            if (!t) return null;
+            const r = canvas.getBoundingClientRect();
+            if (t.clientX !== undefined && t.clientY !== undefined) {
+                return { x: t.clientX - r.left, y: t.clientY - r.top };
+            }
+            return {
+                x: (t.pageX ?? 0) - (r.left + (window.scrollX || 0)),
+                y: (t.pageY ?? 0) - (r.top + (window.scrollY || 0)),
+            };
+        };
+
         this.handlers.on_touchstart = e => {
             this.resume_audio_from_gesture();
-            e.preventDefault()
+            e.preventDefault();
+            // A finger on the screen: the next hardware key says again that a keyboard is there,
+            // after a tap on a field brought the in-app keyboard back.
+            this.physical_keyboard_seen = false;
+            if (!this.touch_active) {
+                this.touch_active = true;
+                this.touch_moved = false;
+                this.touch_starts.clear();
+            }
+            if (this.touch_starts.size > 0 || (e.touches?.length ?? 0) > 1 || (e.changedTouches?.length ?? 0) > 1) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                this.touch_starts.set(id, touch_coords(t));
+            }
+            this.flush_coalesced_input();
             this.to_wasm.ToWasmTouchUpdate({
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e),
@@ -4164,32 +4958,82 @@ export class WasmWebBrowser extends WasmBridge {
             });
             this.do_wasm_pump();
             this.resume_audio_from_gesture();
-            return false
-        }
+            return false;
+        };
 
         this.handlers.on_touchmove = e => {
             e.preventDefault();
+            if ((e.touches?.length ?? 0) > 1) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                const pos = touch_coords(t);
+                const start = this.touch_starts.get(id);
+                if (!start) {
+                    this.touch_starts.set(id, pos);
+                } else if (Math.hypot(pos.x - start.x, pos.y - start.y) >= TOUCH_DRAG_SLOP) {
+                    this.touch_moved = true;
+                }
+            }
+            this.flush_coalesced_input();
             this.to_wasm.ToWasmTouchUpdate({
                 time: e.timeStamp / 1000.0,
                 modifiers: pack_key_modifier(e),
                 touches: touches_to_wasm_wtouches(e, 2)
             });
             this.do_wasm_pump();
-            return false
-        }
+            return false;
+        };
 
         this.handlers.on_touch_end_cancel_leave = e => {
             // WebKit lets audio start in a touchend, not in a touchstart.
             this.resume_audio_from_gesture();
             e.preventDefault();
-            this.to_wasm.ToWasmTouchUpdate({
-                time: e.timeStamp / 1000.0,
-                modifiers: pack_key_modifier(e),
-                touches: touches_to_wasm_wtouches(e, e.type === "touchend" ? 3 : 4)
-            });
-            this.do_wasm_pump();
-            return false
-        }
+            const is_end = e.type === "touchend";
+            if (!is_end) {
+                this.touch_moved = true;
+            }
+            for (let i = 0; i < (e.changedTouches?.length ?? 0); i++) {
+                const t = e.changedTouches[i];
+                const id = t.identifier === undefined ? i : t.identifier;
+                const start = this.touch_starts.get(id);
+                if (start) {
+                    const pos = touch_coords(t);
+                    if (Math.hypot(pos.x - start.x, pos.y - start.y) >= TOUCH_DRAG_SLOP) {
+                        this.touch_moved = true;
+                    }
+                    this.touch_starts.delete(id);
+                }
+            }
+            const remaining = e.touches?.length ?? 0;
+            this.touch_active = true;
+            try {
+                this.flush_coalesced_input();
+                this.to_wasm.ToWasmTouchUpdate({
+                    time: e.timeStamp / 1000.0,
+                    modifiers: pack_key_modifier(e),
+                    touches: touches_to_wasm_wtouches(e, is_end ? 3 : 4)
+                });
+                this.do_wasm_pump();
+            } finally {
+                if (remaining === 0) {
+                    this.touch_active = false;
+                }
+            }
+            if (remaining === 0) {
+                const was_moved = this.touch_moved;
+                this.touch_moved = false;
+                this.touch_starts.clear();
+                if (is_end && !was_moved) {
+                    this.focus_keyboard_input(true, touch_canvas_point(e.changedTouches?.[0]));
+                } else {
+                    this.a11y?.onTouchDragOrCancel();
+                }
+            }
+            return false;
+        };
 
         canvas.addEventListener('touchstart', e => this.handlers.on_touchstart(e), { passive: false })
         canvas.addEventListener('touchmove', e => this.handlers.on_touchmove(e), { passive: false })
@@ -4229,16 +5073,24 @@ export class WasmWebBrowser extends WasmBridge {
             if (e.deltaMode === 1) fac = 40
             else if (e.deltaMode === 2) fac = window.offsetHeight
 
-            this.to_wasm.ToWasmScroll({
-                x: e.pageX,
-                y: e.pageY,
-                modifiers: pack_key_modifier(e),
-                is_touch: !last_was_wheel,
-                scroll_x: e.deltaX * fac,
-                scroll_y: e.deltaY * fac,
-                time: e.timeStamp / 1000.0,
-            });
-            this.do_wasm_pump();
+            const modifiers = pack_key_modifier(e);
+            const is_touch = !last_was_wheel;
+            let wheel = this._pending_wheel;
+            if (wheel && (wheel.modifiers !== modifiers || wheel.is_touch !== is_touch)) {
+                this.flush_coalesced_input();
+                wheel = null;
+            }
+            if (!wheel) {
+                wheel = { modifiers, is_touch, scroll_x: 0, scroll_y: 0 };
+                this._pending_wheel = wheel;
+            }
+            wheel.x = e.pageX;
+            wheel.y = e.pageY;
+            wheel.time = e.timeStamp / 1000.0;
+            wheel.scroll_x += e.deltaX * fac;
+            wheel.scroll_y += e.deltaY * fac;
+            this._mouse_move_last = false;
+            this.request_animation_frame();
         };
         canvas.addEventListener('wheel', e => this.handlers.on_mouse_wheel(e))
     }
@@ -4246,12 +5098,19 @@ export class WasmWebBrowser extends WasmBridge {
     // @section file-dialog
     bind_file_drop() {
         const canvas = this.canvas;
-        const file_count = event => {
-            if (event.dataTransfer.files && event.dataTransfer.files.length) {
-                return event.dataTransfer.files.length;
+        const file_count = transfer => {
+            if (!transfer) return 0;
+            if (transfer.files?.length) return transfer.files.length;
+            let count = 0;
+            for (const item of transfer.items || []) {
+                if (item.kind === 'file') count++;
             }
-            return Array.from(event.dataTransfer.items || [])
-                .filter(item => item.kind === 'file').length;
+            if (count) return count;
+            // Protected drag data can expose only a type until the drop.
+            for (const type of transfer.types || []) {
+                if (type === 'Files' || type === 'application/x-moz-file') return 1;
+            }
+            return 0;
         };
         const position = event => {
             const rect = canvas.getBoundingClientRect();
@@ -4260,39 +5119,53 @@ export class WasmWebBrowser extends WasmBridge {
                 y: event.clientY - rect.top,
             };
         };
-        const emit_drag = (event, left) => {
+        const emit_drag = (event, count, left) => {
             const pos = position(event);
             this.to_wasm.ToWasmFileDrag({
                 x: pos.x,
                 y: pos.y,
                 modifiers: pack_key_modifier(event),
-                file_count: file_count(event),
+                file_count: count,
                 left,
             });
             this.do_wasm_pump();
         };
 
-        canvas.addEventListener('dragenter', event => {
+        let active_file_count = 0;
+        const hover = event => {
+            active_file_count = file_count(event.dataTransfer);
+            if (!active_file_count) return;
             event.preventDefault();
-            emit_drag(event, false);
-        });
-        canvas.addEventListener('dragover', event => {
-            event.preventDefault();
-            if (event.dataTransfer) {
-                event.dataTransfer.dropEffect = 'copy';
-            }
-            emit_drag(event, false);
-        });
-        canvas.addEventListener('dragleave', event => {
-            event.preventDefault();
-            emit_drag(event, true);
-        });
-        canvas.addEventListener('drop', event => {
+            event.dataTransfer.dropEffect = 'copy';
+            emit_drag(event, active_file_count, false);
+        };
+        // A focused semantic input can receive the drag above the canvas.
+        window.addEventListener('dragenter', hover, true);
+        window.addEventListener('dragover', hover, true);
+        window.addEventListener('dragleave', event => {
+            if (event.relatedTarget !== null || !active_file_count) return;
+            const count = active_file_count;
+            active_file_count = 0;
+            emit_drag(event, count, true);
+        }, true);
+        window.addEventListener('drop', event => {
+            active_file_count = 0;
+            const transfer = event.dataTransfer;
+            if (!file_count(transfer)) return;
             event.preventDefault();
             const pos = position(event);
             const modifiers = pack_key_modifier(event);
+            let file_list = transfer.files;
+            if (!file_list?.length) {
+                file_list = [];
+                for (const item of transfer.items || []) {
+                    if (item.kind !== 'file') continue;
+                    const file = item.getAsFile();
+                    if (file) file_list.push(file);
+                }
+            }
             this.read_virtual_files(
-                event.dataTransfer.files,
+                file_list,
                 this.virtual_file_max_size,
                 this.virtual_file_max_total_size,
             ).then(files => {
@@ -4307,12 +5180,13 @@ export class WasmWebBrowser extends WasmBridge {
                 this.to_wasm.ToWasmFileDropError({error: "" + error});
                 this.do_wasm_pump();
             });
-        });
+        }, true);
     }
     // @end file-dialog
 
     bind_keyboard() {
-        if (this.a11y?.enabled) return;
+        // The in-app keyboard types for itself, and the canvas hears hardware keys (a11y.js).
+        if (this.a11y?.enabled || this.use_renderstack_keyboard) return;
         if (this.detect.is_mobile_safari || this.detect.is_android) { // mobile keyboards are unusable on a UI like this. Not happening.
             return
         }
@@ -4494,7 +5368,8 @@ export class WasmWebBrowser extends WasmBridge {
         ta.addEventListener('contextmenu', e => this.handlers.on_contextmenu(e));
 
         ta.addEventListener('blur', e => {
-            this.focus_keyboard_input();
+            // A programmatic copy focuses its own textarea and restores this one itself.
+            if (!this.programmatic_copy) this.focus_keyboard_input();
         })
 
         var ugly_ime_hack = false;
@@ -4513,7 +5388,8 @@ export class WasmWebBrowser extends WasmBridge {
             if ((code === 88 || code == 67) && (e.metaKey || e.ctrlKey)) { // copy or cut
                 // we need to request the clipboard
                 this.clear_copy_flavours();
-                this.to_wasm.ToWasmTextCopy();
+                if (code === 88) this.to_wasm.ToWasmTextCut();
+                else this.to_wasm.ToWasmTextCopy();
                 this.do_wasm_pump();
                 ta.value = this.text_copy_response;
                 ta.selectionStart = 0;
@@ -4603,13 +5479,21 @@ export class WasmWebBrowser extends WasmBridge {
     }
     // @end text-input
 
-    focus_keyboard_input() {
+    focus_keyboard_input(from_user = false, point = null) {
         if (this.a11y?.enabled) {
-            this.a11y.focusKeyboard();
+            this.a11y.focusKeyboard(from_user, point);
+            return;
+        }
+        if (this.use_renderstack_keyboard) {
+            // The canvas takes hardware keys; inside a sandboxed iframe this focus is also what
+            // brings the frame its keyboard.
+            if (!from_user && !document.hasFocus()) return;
+            if (document.activeElement !== this.canvas) this.canvas.focus({preventScroll: true});
             return;
         }
         if (!this.text_area) return;
-        this.text_area.focus();
+        if (!from_user && !document.hasFocus()) return;
+        this.text_area.focus({preventScroll: true});
     }
 }
 

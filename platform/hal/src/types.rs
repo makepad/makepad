@@ -418,21 +418,21 @@ impl OpenReq {
         let (backend, flags) = match std::env::var("MAKEPAD_HAL_BACKEND").as_deref() {
             Ok("headless") => (backend_id::HEADLESS, 0),
             Ok("offscreen") if cfg!(target_vendor = "apple") => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
-            Ok("offscreen") if cfg!(target_os = "linux") => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
+            Ok("offscreen") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
             Ok("offscreen") if cfg!(windows) => (backend_id::D3D11, open_flags::OFFSCREEN_WINDOWS),
             // An explicit native backend keeps OS windows for accessibility/automation.
             // MAKEPAD_HIDE_WINDOWS hides the Win32 HWNDs; "offscreen" creates none.
             Ok("d3d11") if cfg!(windows) => (backend_id::D3D11, window_flags),
             Ok("offscreen") => (backend_id::HEADLESS, 0),
             Ok("metal") => (backend_id::METAL, window_flags),
-            Ok("gl") if cfg!(target_os = "linux") => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
+            Ok("gl") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
             Ok("gl") if cfg!(target_os = "android") => (backend_id::GL, window_flags),
-            Ok("vulkan") if cfg!(target_os = "linux") && !hidden => (backend_id::VULKAN, window_flags),
+            Ok("vulkan") if cfg!(all(target_os = "linux", not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
             Ok("vulkan") if cfg!(target_os = "android") => (backend_id::VULKAN, window_flags),
             Ok("vulkan") => (backend_id::VULKAN, window_flags | open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") && hidden => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             _ if cfg!(target_vendor = "apple") => (backend_id::METAL, window_flags),
-            _ if cfg!(target_os = "linux") => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
+            _ if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
             // Vulkan where the device has 1.1, else GLES (`backend::android::open`)
             _ if cfg!(target_os = "android") => (backend_id::AUTO, window_flags),
             _ if cfg!(windows) => (backend_id::D3D11, if hidden { window_flags | open_flags::OFFSCREEN_WINDOWS } else { window_flags }),
@@ -585,6 +585,9 @@ pub mod backend_id {
     pub const D3D11: u32 = 3;
     /// OpenGL ES 3 through EGL (Linux X11, Wayland and offscreen).
     pub const GL: u32 = 4;
+    /// A GPU driven through its own command channels, with no graphics API between: a backend a
+    /// host registers (`Hal::register_backend`).
+    pub const NVCHANNEL: u32 = 5;
     /// Request Vulkan first, then GLES. HalInfo always returns the selected backend.
     pub const AUTO: u32 = u32::MAX - 1;
     pub const NONE: u32 = u32::MAX;
@@ -597,6 +600,8 @@ pub mod dialect {
     pub const SPIRV: u32 = 2;
     pub const HLSL: u32 = 3;
     pub const GLSL: u32 = 4;
+    /// A container of the GPU's own machine code (the channel backend's).
+    pub const SASS: u32 = 5;
 }
 
 /// Texture formats and their size.
@@ -709,6 +714,14 @@ pub mod usage {
     pub const STORAGE: u16 = 32;
     /// Spatial z slices of a sampled 3D image. Mutually exclusive with ARRAY.
     pub const VOLUME: u16 = 64;
+}
+
+/// What each entry of [`Draw::uniforms`] holds.
+pub mod uniform_slot {
+    pub const DRAW_CALL: usize = 0;
+    pub const DRAW_LIST: usize = 1;
+    pub const DYN: usize = 2;
+    pub const SCOPE: usize = 3;
 }
 
 /// Buffer kinds (`BufferCreate` flags).

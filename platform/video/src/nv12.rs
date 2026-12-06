@@ -25,7 +25,7 @@ pub(crate) fn even_size(width: u32, height: u32) -> Option<(u32, u32)> {
 }
 
 /// Pack two strided planes, discarding an odd final column or row.
-#[cfg(any(test, target_os = "linux", target_os = "windows", target_vendor = "apple"))]
+#[cfg(any(test, all(target_os = "linux", not(makepad_os)), target_os = "windows", target_vendor = "apple"))]
 pub(crate) fn tight_nv12_into(
     y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize,
     width: u32, height: u32, out: &mut Vec<u8>,

@@ -1907,6 +1907,38 @@ impl Cx {
         }
     }
 
+    /// How many queued synthetic events one dispatch turn sends out; the rest go next frame.
+    const MAX_SYNTHETIC_EVENTS_PER_TURN: usize = 32;
+
+    /// Dispatches the events queued with `Cx::push_synthetic_event`, as the platform dispatches
+    /// its own: a key goes into `keys_down`, a `VirtualKeyboard` event sets the keyboard's height,
+    /// and the key focus settles after each. Events the dispatched ones queue go out too, while
+    /// `budget` lasts; the rest wait for the next frame, never dropped.
+    pub(crate) fn handle_pending_synthetic_events(&mut self, budget: &mut usize) {
+        while *budget > 0 {
+            let Some(event) = self.pending_synthetic_events.pop_front() else {
+                return;
+            };
+            *budget -= 1;
+            match &event {
+                Event::VirtualKeyboard(e) => self.keyboard.note_virtual_keyboard_event(e),
+                Event::KeyDown(e) => self.keyboard.process_key_down(*e),
+                Event::KeyUp(e) => self.keyboard.process_key_up(*e),
+                _ => {}
+            }
+            self.inner_call_event_handler(&event);
+            self.inner_key_focus_change();
+        }
+        if !self.pending_synthetic_events.is_empty() {
+            crate::log!(
+                "{} synthetic events left after {} in one dispatch turn: the rest go out next frame",
+                self.pending_synthetic_events.len(),
+                Self::MAX_SYNTHETIC_EVENTS_PER_TURN
+            );
+            self.new_next_frame();
+        }
+    }
+
     /// Clears all widgets' hover/pressed visuals by dispatching one
     /// `Event::ClearHover` once the current event and its actions finish,
     /// for when an overlay kept the normal hover-outs from arriving.
@@ -2018,6 +2050,13 @@ impl Cx {
             return;
         }
         if matches!(event, Event::Startup) {
+            // Tries the in-app soft keyboard on a desktop: it becomes the input path and, as on a
+            // phone, shows for every text field (the desktop's keyboard counts as none).
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var("MAKEPAD_VIRTUAL_KEYBOARD").as_deref() == Ok("1") {
+                self.keyboard.use_renderstack_keyboard = true;
+                self.keyboard.set_physical_keyboard_state(false);
+            }
             self.initialize_memory_budget();
             // The workers boot now, before the app exists, so the first job
             // never waits for a thread (a Web Worker takes hundreds of ms).
@@ -2096,6 +2135,9 @@ impl Cx {
         if let Event::Scroll(e) = event {
             self.fingers.scroll_latch.end_event(e);
         }
+        // One budget for the whole turn, both drains below.
+        let mut synthetic_budget = Self::MAX_SYNTHETIC_EVENTS_PER_TURN;
+        self.handle_pending_synthetic_events(&mut synthetic_budget);
         // Dispatch any synthetic geom changes queued during the original
         // handler (e.g. runtime dpi_override updates) before triggers and
         // actions, so layout-dependent reactions see the new geometry.
@@ -2106,6 +2148,8 @@ impl Cx {
         // Drain script task queues after each event dispatch cycle so
         // widget->script calls run immediately instead of waiting for tick/timer paths.
         self.handle_script_tasks();
+        // Action handlers and script callbacks can queue synthetic events too.
+        self.handle_pending_synthetic_events(&mut synthetic_budget);
         // Script callbacks can enqueue actions/triggers; flush them in the same cycle.
         self.handle_pending_window_geom_changes();
         self.inner_key_focus_change();
@@ -2291,6 +2335,71 @@ pub(crate) fn samples_incomplete_target(
     repaint: u64,
 ) -> bool {
     sampled_picture(passes, textures, texture, consumer, repaint).to_paint
+}
+
+/// Completeness of one pass paint on backends without a separate FrameBuilder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct PassPaintOutcome {
+    pub(crate) whole: bool,
+    pub(crate) drew_all: bool,
+}
+
+impl Default for PassPaintOutcome {
+    fn default() -> Self {
+        Self { whole: true, drew_all: true }
+    }
+}
+
+impl PassPaintOutcome {
+    #[allow(dead_code)]
+    pub(crate) fn left_out(&mut self) {
+        self.whole = false;
+        self.drew_all = false;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sampled(&mut self, picture: SampledPicture, has_allocation: bool) {
+        if picture.unfinished || (picture.to_paint && !has_allocation) {
+            self.whole = false;
+        }
+    }
+}
+
+impl Cx {
+    /// Record the outcome of painting `pass_id` at submission `serial`.
+    #[allow(dead_code)]
+    pub(crate) fn finish_pass_paint(
+        &mut self,
+        pass_id: DrawPassId,
+        outcome: PassPaintOutcome,
+        serial: u64,
+    ) {
+        let before = self.passes[pass_id].painted_serial;
+        self.passes[pass_id].painted(outcome.whole, outcome.drew_all, self.repaint_id);
+        if outcome.whole {
+            self.passes[pass_id].painted_whole_in(serial, before);
+        }
+    }
+
+    /// Re-dirty live passes whose last paint was incomplete (e.g. draws dropped
+    /// while WebGL programs compiled, or sampled an incomplete producer).
+    /// `compute_pass_repaint_order` propagates dirtiness to parents and live readers.
+    #[allow(dead_code)]
+    pub(crate) fn repaint_incomplete_passes(&mut self) -> usize {
+        let mut dirtied = 0;
+        for id in self.passes.id_iter() {
+            if self.passes.0.is_free(id.0) {
+                continue;
+            }
+            let pass = &mut self.passes[id];
+            if pass.main_draw_list_id.is_some() && pass.incomplete {
+                pass.paint_dirty = true;
+                dirtied += 1;
+            }
+        }
+        dirtied
+    }
 }
 
 /// The picture a pass samples from other passes' colour target.
@@ -2754,6 +2863,136 @@ mod tests {
         assert!(!cx.passes[p].paint_dirty);
         assert!(cx.passes[p].incomplete);
         assert_eq!(cx.passes[p].painted_serial, 8);
+    }
+
+    #[test]
+    fn incomplete_pass_paint_waits_for_shader_completion_then_lands_whole_paint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (child, parent, cached) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (c, p, k) = (child.draw_pass_id(), parent.draw_pass_id(), cached.draw_pass_id());
+        let lists = [DrawList::new(&mut cx), DrawList::new(&mut cx), DrawList::new(&mut cx)];
+        for (pass, list) in [c, p, k].into_iter().zip(&lists) {
+            cx.passes[pass].main_draw_list_id = Some(list.id());
+            cx.passes[pass].paint_dirty = false;
+        }
+        cx.passes[c].parent = CxDrawPassParent::DrawPass(p);
+        let target = paint_test_target(&mut cx, &child);
+        let id = target.texture_id();
+        cx.textures[id].alloc_render(1, 1);
+        let sampled = |cx: &Cx| sampled_picture(&cx.passes, &cx.textures, id, p, cx.repaint_id);
+        let serials = cx.textures.1.serials.clone();
+
+        cx.repaint_id = 1;
+        let cached_frame = serials.submit();
+        cx.finish_pass_paint(k, PassPaintOutcome::default(), cached_frame);
+        serials.complete(cached_frame);
+
+        cx.repaint_id = 2;
+        let mut outcome = PassPaintOutcome::default();
+        outcome.left_out();
+        cx.finish_pass_paint(c, outcome, serials.submit());
+        let picture = sampled(&cx);
+        assert!(picture.unfinished);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        assert!(!outcome.whole && outcome.drew_all);
+        let partial_parent = serials.submit();
+        cx.finish_pass_paint(p, outcome, partial_parent);
+        serials.complete(partial_parent);
+        assert!(!c.painted_whole_once_since(&cx, 2) && !p.painted_whole_once_since(&cx, 2));
+        assert!(cx.passes[c].incomplete && cx.passes[c].left_out);
+        assert!(cx.passes[p].incomplete && !cx.passes[p].left_out);
+        assert_eq!(cx.repaint_incomplete_passes(), 2);
+        assert!(cx.passes[c].paint_dirty && cx.passes[p].paint_dirty);
+        assert!(!cx.passes[k].incomplete && !cx.passes[k].paint_dirty);
+        assert!(k.holds_whole_paint_since(&cx, 1, cached_frame));
+
+        cx.repaint_id = 3;
+        cx.passes[c].paint_dirty = false;
+        let whole_child = serials.submit();
+        cx.finish_pass_paint(c, PassPaintOutcome::default(), whole_child);
+        cx.passes[p].paint_dirty = false;
+        let picture = sampled(&cx);
+        assert!(!picture.unfinished && !picture.to_paint);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        let whole_parent = serials.submit();
+        cx.finish_pass_paint(p, outcome, whole_parent);
+
+        assert!(!c.painted_whole_once_since(&cx, 2), "submission alone cannot publish the picture");
+        serials.complete(whole_child);
+        assert!(c.painted_whole_once_since(&cx, 2));
+        assert!(!cx.passes[c].incomplete && !cx.passes[c].left_out);
+        assert!(!p.painted_whole_once_since(&cx, 2), "the parent waits for its own submission");
+        serials.complete(whole_parent);
+        assert!(p.painted_whole_once_since(&cx, 2) && c.holds_whole_paint_since(&cx, 2, whole_child));
+        assert_eq!(cx.repaint_incomplete_passes(), 0);
+    }
+
+    fn paint_test_target(cx: &mut Cx, pass: &DrawPass) -> crate::texture::Texture {
+        use crate::draw_pass::DrawPassClearColor;
+        use crate::texture::{Texture, TextureFormat, TextureSize};
+        let target = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Fixed { width: 1, height: 1 }, initial: true,
+        });
+        pass.add_color_texture(cx, &target, DrawPassClearColor::ClearWith(Default::default()));
+        target
+    }
+
+    #[test]
+    fn sampled_unallocated_target_still_to_paint_is_not_whole_until_producer_paints() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (producer, consumer) = (DrawPass::new(&mut cx), DrawPass::new(&mut cx));
+        let (p, c) = (producer.draw_pass_id(), consumer.draw_pass_id());
+        let target = paint_test_target(&mut cx, &producer);
+        let id = target.texture_id();
+        let serials = cx.textures.1.serials.clone();
+        cx.repaint_id = 1;
+        cx.passes[p].paint_dirty = true;
+        let picture = sampled_picture(&cx.passes, &cx.textures, id, c, cx.repaint_id);
+        assert!(picture.to_paint && !picture.unfinished && cx.textures[id].alloc.is_none());
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        assert!(!outcome.whole && outcome.drew_all);
+        cx.finish_pass_paint(c, outcome, serials.submit());
+        assert_eq!(cx.passes[c].painted_serial, 0);
+        assert_eq!(cx.passes[c].whole_paints, [(0, 0); 4]);
+
+        cx.repaint_id = 2;
+        cx.passes[p].paint_dirty = false;
+        cx.textures[id].alloc_render(1, 1);
+        cx.finish_pass_paint(p, PassPaintOutcome::default(), serials.submit());
+        let picture = sampled_picture(&cx.passes, &cx.textures, id, c, cx.repaint_id);
+        let mut outcome = PassPaintOutcome::default();
+        outcome.sampled(picture, cx.textures[id].alloc.is_some());
+        let frame = serials.submit();
+        cx.finish_pass_paint(c, outcome, frame);
+        serials.complete(frame);
+        assert!(c.painted_whole_once_since(&cx, 1), "the new sample lands after its producer paints");
+    }
+
+    #[test]
+    fn failed_shader_compile_terminates_incomplete_state_in_one_repaint() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let pass = DrawPass::new(&mut cx);
+        let p = pass.draw_pass_id();
+        let list = DrawList::new(&mut cx);
+        cx.passes[p].main_draw_list_id = Some(list.id());
+        let serials = cx.textures.1.serials.clone();
+        cx.repaint_id = 1;
+        let mut pending = PassPaintOutcome::default();
+        pending.left_out();
+        cx.finish_pass_paint(p, pending, serials.submit());
+        assert_eq!(cx.repaint_incomplete_passes(), 1);
+        assert!(cx.passes[p].paint_dirty);
+
+        // The failed program left the compile queue. Its draw is skipped permanently.
+        cx.repaint_id = 2;
+        cx.passes[p].paint_dirty = false;
+        cx.finish_pass_paint(p, PassPaintOutcome::default(), serials.submit());
+        assert!(!cx.passes[p].incomplete && !cx.passes[p].left_out);
+        assert_eq!(cx.repaint_incomplete_passes(), 0);
+        assert!(!cx.passes[p].paint_dirty);
     }
 
     #[test]
@@ -3857,5 +4096,213 @@ mod relax_retry {
         })
         .as_ref()
         .filter(|h| h.on.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod renderstack_keyboard_tests {
+    use super::*;
+    use crate::{
+        area::RectArea,
+        draw_list::DrawList,
+        event::{
+            CharOffset, KeyCode, KeyEvent, PhysicalKeyboardEvent, TextInputEvent, TouchPoint,
+            TouchState, VirtualKeyboardEvent,
+        },
+        ime::{ImeVocabulary, InputMode, ReturnKeyType, SoftKeyboardConfig, TextInputConfig},
+        makepad_math::{dvec2, Rect},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    fn field(cx: &mut Cx, rect_id: usize) -> Area {
+        let list = DrawList::new(cx);
+        Area::Rect(RectArea { draw_list_id: list.id(), rect_id, redraw_id: 0 })
+    }
+
+    fn text(input: &str) -> Event {
+        Event::TextInput(TextInputEvent { input: input.into(), ..Default::default() })
+    }
+
+    fn key(key_code: KeyCode) -> KeyEvent {
+        KeyEvent { key_code, ..Default::default() }
+    }
+
+    #[test]
+    fn ime_state_mirror_tracks_config_text_and_dismissal() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (a, b) = (field(&mut cx, 0), field(&mut cx, 1));
+        let caret = Rect { pos: dvec2(12.0, 3.0), size: dvec2(1.0, 18.0) };
+        let config = TextInputConfig {
+            soft_keyboard: SoftKeyboardConfig { return_key_type: ReturnKeyType::Send, ..Default::default() },
+            is_multiline: true,
+            ..Default::default()
+        };
+        assert!(!cx.keyboard.ime_visible(), "nothing asked for the keyboard yet");
+        cx.show_text_ime_with_config(a, caret, config);
+        assert!(cx.keyboard.ime_visible(), "an editable field shows it");
+        assert_eq!((cx.keyboard.ime_config(), cx.keyboard.ime_cursor_rect()), (config, caret), "its config and caret are kept");
+        let read_only = TextInputConfig { is_read_only: true, ..config };
+        cx.show_text_ime_with_config(a, caret, read_only);
+        assert!(!cx.keyboard.ime_visible(), "a read-only field shows the caret only");
+        let no_keyboard = TextInputConfig { soft_keyboard: SoftKeyboardConfig { input_mode: InputMode::None, ..Default::default() }, ..config };
+        cx.show_text_ime_with_config(a, caret, no_keyboard);
+        assert!(!cx.keyboard.ime_visible(), "InputMode::None asks for no keyboard");
+        cx.show_text_ime_with_config(a, caret, config);
+
+        let at = |n| CharOffset(n);
+        cx.sync_ime_state("hi".into(), at(2)..at(2), None);
+        let state = cx.keyboard.ime_text_state().clone();
+        assert_eq!((state.text.as_str(), state.selection.clone(), state.composition.clone(), state.revision), ("hi", at(2)..at(2), None, 1));
+        assert_eq!(cx.keyboard.ime_text_synced_area(), a, "the state belongs to the field that showed the IME");
+        cx.sync_ime_state("hi".into(), at(2)..at(2), None);
+        assert_eq!(cx.keyboard.ime_text_state().revision, 1, "a redraw's identical sync moves no revision");
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!(cx.keyboard.ime_text_state().revision, 2, "a new selection and composition do");
+        cx.show_text_ime_with_config(b, caret, config);
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!((cx.keyboard.ime_text_state().revision, cx.keyboard.ime_text_synced_area()), (3, b), "the same text from another field does too");
+
+        cx.hide_text_ime();
+        assert!(!cx.keyboard.ime_visible(), "a hide with no finger down goes out at once");
+        cx.show_text_ime_with_config(b, caret, config);
+        assert!(cx.keyboard.ime_visible());
+        cx.text_ime_was_dismissed();
+        assert!(!cx.keyboard.ime_visible(), "the user dismissed it");
+        cx.show_text_ime_with_config(b, caret, config);
+        assert!(!cx.keyboard.ime_visible(), "the focused field's next draw does not raise it again");
+
+        let words = ImeVocabulary { mentions: vec!["ada".into()], ..Default::default() };
+        cx.set_ime_vocabulary(words.clone());
+        cx.set_ime_vocabulary(words.clone());
+        assert_eq!(cx.keyboard.ime_vocabulary(), (&words, 1), "setting the same words again moves no revision");
+        let more = ImeVocabulary { channels: vec!["general".into()], ..words };
+        cx.set_ime_vocabulary(more.clone());
+        assert_eq!(cx.keyboard.ime_vocabulary(), (&more, 2));
+
+        // A field's redraw moves its area; the mirror stays the field's.
+        assert!(cx.is_ime_text_synced() && cx.ime_area() == b, "b showed the IME and synced its text");
+        let Area::Rect(rect) = b else { unreachable!() };
+        let b_redrawn = Area::Rect(RectArea { redraw_id: rect.redraw_id + 1, ..rect });
+        cx.update_area_refs(b, b_redrawn);
+        assert_eq!(cx.keyboard.ime_text_synced_area(), b_redrawn, "a redraw carries the synced area along with the IME area");
+        assert!(cx.is_ime_text_synced(), "so the field still owns the mirror");
+        cx.sync_ime_state("hi".into(), at(0)..at(2), Some(at(0)..at(2)));
+        assert_eq!(cx.keyboard.ime_text_state().revision, 3, "and its next identical sync moves no revision");
+
+        // A tap focuses a field and syncs it before its draw shows the IME.
+        cx.keyboard.set_key_focus(a);
+        cx.keyboard.cycle_key_focus_changed();
+        cx.sync_ime_state(String::new(), at(0)..at(0), None);
+        assert_eq!(
+            (cx.keyboard.ime_text_synced_area(), cx.keyboard.ime_text_state().revision),
+            (a, 4),
+            "the focus hit's sync is the newly focused field's, also for empty text"
+        );
+        assert!(!cx.is_ime_text_synced(), "until that field's draw shows the IME, the mirror is not the IME area's");
+        cx.show_text_ime_with_config(a, caret, config);
+        assert!(cx.is_ime_text_synced(), "its first draw makes it synced, before any edit");
+    }
+
+    #[test]
+    fn synthetic_event_queue_dispatches_and_updates_virtual_keyboard_height() {
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            let mut log = log.borrow_mut();
+            match event {
+                Event::TextInput(e) if e.input == "go" => {
+                    log.push("go".into());
+                    cx.push_synthetic_event(Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow { time: 0.0, height: 280.0 }));
+                    cx.push_synthetic_event(Event::KeyDown(key(KeyCode::Backspace)));
+                    cx.push_synthetic_event(Event::KeyUp(key(KeyCode::Backspace)));
+                    cx.push_synthetic_event(text("a"));
+                }
+                Event::TextInput(e) if e.input == "a" => {
+                    log.push("a".into());
+                    // a synthetic event's handler can queue more: they go out in the same turn
+                    cx.push_synthetic_event(text("b"));
+                }
+                Event::TextInput(e) if e.input == "flood" => {
+                    for i in 0..40 {
+                        cx.push_synthetic_event(text(&format!("f{i}")));
+                    }
+                }
+                Event::TextInput(e) => log.push(e.input.clone()),
+                Event::VirtualKeyboard(_) => log.push(format!("height {}", cx.keyboard.virtual_keyboard_height())),
+                Event::KeyDown(e) => log.push(format!("down {:?} held {}", e.key_code, cx.keyboard.is_key_down(e.key_code))),
+                Event::KeyUp(e) => log.push(format!("up {:?} held {}", e.key_code, cx.keyboard.is_key_down(e.key_code))),
+                _ => {}
+            }
+        }));
+        cx.call_event_handler(&text("go"));
+        assert_eq!(
+            *seen.borrow(),
+            ["go", "height 280", "down Backspace held true", "up Backspace held false", "a", "b"],
+            "queued events go out in order right after the one that queued them, each seen as the platform's"
+        );
+        assert_eq!(cx.keyboard.virtual_keyboard_height(), 280.0, "a VirtualKeyboard event sets the height KeyboardView follows");
+        assert!(cx.pending_synthetic_events.is_empty());
+
+        seen.borrow_mut().clear();
+        cx.new_next_frames.clear();
+        cx.call_event_handler(&text("flood"));
+        assert_eq!(seen.borrow().len(), Cx::MAX_SYNTHETIC_EVENTS_PER_TURN, "one turn sends out its budget");
+        assert_eq!(cx.pending_synthetic_events.len(), 40 - Cx::MAX_SYNTHETIC_EVENTS_PER_TURN, "the rest wait, none dropped");
+        assert!(!cx.new_next_frames.is_empty(), "and a next frame is asked for to send them");
+        cx.call_event_handler(&Event::Signal);
+        assert_eq!(seen.borrow().len(), 40, "the next turn sends the rest");
+        assert_eq!(seen.borrow().last().map(String::as_str), Some("f39"), "in order");
+    }
+
+    #[test]
+    fn renderstack_keyboard_policy_respects_override_and_physical_keyboard() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let a = field(&mut cx, 0);
+        let caret = Rect::default();
+        cx.keyboard.set_physical_keyboard_state(true);
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        assert!(!cx.keyboard.uses_renderstack_keyboard() && !cx.keyboard.should_show_renderstack_keyboard(), "a desktop types on its OS path");
+        cx.set_virtual_keyboard_override(Some(true));
+        assert!(cx.keyboard.uses_renderstack_keyboard());
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "a hardware keyboard keeps the soft one down");
+
+        // a touch browser: ToWasmInit says so and starts without a hardware keyboard
+        cx.set_virtual_keyboard_override(None);
+        cx.keyboard.use_renderstack_keyboard = true;
+        cx.keyboard.set_physical_keyboard_state(false);
+        assert!(cx.keyboard.should_show_renderstack_keyboard(), "a focused field raises it");
+        cx.set_virtual_keyboard_override(Some(false));
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "the override beats the platform");
+        cx.set_virtual_keyboard_override(None);
+        cx.take_platform_ops();
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        let shows = cx.take_platform_ops().iter().filter(|op| matches!(op, crate::cx_api::CxOsOp::ShowTextIME(..))).count();
+        assert_eq!(shows, if cfg!(target_arch = "wasm32") { 0 } else { 1 }, "only the web drops the OS show: the browser's keyboard never opens");
+
+        cx.update_physical_keyboard_state(true);
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "the first hardware key takes the soft keyboard down");
+        cx.set_key_focus_from_user(a);
+        assert!(cx.keyboard.has_physical_keyboard(), "a focus by key or code keeps the hardware keyboard");
+        assert!(cx.pending_synthetic_events.is_empty());
+
+        let finger = TouchPoint {
+            state: TouchState::Start, abs: dvec2(5.0, 5.0), time: 0.0, uid: 1, rotation_angle: 0.0, force: 0.0,
+            radius: dvec2(0.0, 0.0), handled: Default::default(), sweep_lock: Default::default(),
+        };
+        cx.fingers.process_touch_update_start(0.0, std::slice::from_ref(&finger));
+        cx.fingers.capture_digit(crate::makepad_live_id::live_id_num!(touch, 1).into(), a, Area::Empty, 0.0, finger.abs);
+        cx.set_key_focus_from_user(a);
+        assert!(!cx.keyboard.has_physical_keyboard(), "a finger's tap on a field brings the soft keyboard back");
+        assert!(cx.keyboard.should_show_renderstack_keyboard());
+        assert!(
+            matches!(cx.pending_synthetic_events.front(), Some(Event::PhysicalKeyboard(PhysicalKeyboardEvent { connected: false }))),
+            "and the app hears that the hardware keyboard is gone"
+        );
+
+        cx.text_ime_was_dismissed();
+        assert!(!cx.keyboard.should_show_renderstack_keyboard(), "dismissed by the user");
+        cx.set_key_focus_from_user(a);
+        cx.show_text_ime_with_config(a, caret, TextInputConfig::default());
+        assert!(cx.keyboard.should_show_renderstack_keyboard(), "a new user focus raises it again");
     }
 }

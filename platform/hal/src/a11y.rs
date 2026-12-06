@@ -58,12 +58,15 @@ fn os_selfcheck() -> &'static OnceLock<OsSelfCheck> {
     &CHECK
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn set_os_selfcheck(f: OsSelfCheck) {
     let _ = os_selfcheck().set(f);
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 type SelfCheckActions = HashMap<(u64, makepad_a11y::NodeId, makepad_a11y::Actions), usize>;
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 fn pending_self_checks() -> &'static Mutex<SelfCheckActions> {
     // Keep each announcement until delivery, even after a timeout. An undelivered check can only cause one later matching press to be refused.
     // A simultaneous screen-reader press on the same target and action can take the entry, leaving the check's press local.
@@ -71,10 +74,12 @@ fn pending_self_checks() -> &'static Mutex<SelfCheckActions> {
     PENDING.get_or_init(Default::default)
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn announce_self_check(window: u64, node: makepad_a11y::NodeId, action: makepad_a11y::Actions) {
     *lock(pending_self_checks()).entry((window, node, action)).or_default() += 1;
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn inject_os_action(window: u64, request: ActionRequest) -> u64 {
     let key = (window, request.node, request.action);
     let flags = {
@@ -139,16 +144,16 @@ pub fn window_key(session: u32, window: u32) -> u64 {
 /// Hosted shells supply desktop placement separately from their input coordinates.
 #[relax_api::relax_api(loader = "the HAL's hosted shells place a window's accessibility tree on the desktop: JIT code has no use for it")]
 pub fn set_screen_origin(key: u64, origin: Option<(f32, f32)>) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     crate::backend::linux::atspi::geometry(key, origin.filter(|(x,y)| x.is_finite() && y.is_finite()));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
     let _ = (key, origin);
 }
 #[relax_api::relax_api(loader = "the HAL's shells tell the accessibility backend which window is active: JIT code has no use for it")]
 pub fn set_window_active(key: u64, active: bool) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     crate::backend::linux::atspi::focus(key, active);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
     let _ = (key, active);
 }
 
@@ -195,7 +200,7 @@ pub(crate) fn lookup_done(session: u32, seq: u32) {
 pub(crate) fn drop_window(session: u32, window: u32) {
     lock(refusals_by_window()).remove(&window_key(session, window));
     lock(mirrors()).drop_window(window_key(session, window));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     crate::backend::linux::atspi::notify(window_key(session, window), &[]);
 }
 
@@ -205,7 +210,7 @@ fn drop_session(session: u32) {
     holds.drop_session(session);
     lock(mirrors()).trees.retain(|key, _| (key >> 32) as u32 != session);
     drop(holds);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     crate::backend::linux::atspi::session_closed(session);
 }
 
@@ -219,10 +224,12 @@ pub(crate) fn with_mirror<R>(f: impl FnOnce(&Mirror) -> R) -> R {
     f(&lock(mirrors()))
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn request_consumer(bit: u32, on: bool) {
     request_consumer_in(Hal::global(), bit, on);
 }
 
+#[cfg_attr(makepad_os, allow(dead_code))]
 pub(crate) fn request_consumer_in(hal: &Hal, bit: u32, on: bool) {
     // Serialize transitions with session creation so a newly opened session cannot miss one.
     let mut state = lock(&hal.state);
@@ -604,7 +611,7 @@ pub fn register_ui_router(router: UiRouter) {
 /// Writes to the reply `ctx` points at (an `Out` of the side that made this entry).
 #[cfg(not(target_arch = "wasm32"))]
 extern "C" fn relay_to_out(ctx: *mut u8, bytes: *const u8, len: usize) {
-    let out = unsafe { &mut *(ctx as *mut makepad_remote::Out) };
+    let out = unsafe { &mut *(ctx as *mut makepad_remote_core::Out) };
     out.relay(unsafe { std::slice::from_raw_parts(bytes, len) });
 }
 
@@ -632,10 +639,10 @@ impl std::io::Write for UiWriter {
 /// # Safety
 /// The arguments are what the HAL passes a [`UiRouter`].
 #[cfg(not(target_arch = "wasm32"))]
-pub unsafe fn serve_ui_route(route: fn(&makepad_remote::Req, &mut makepad_remote::Out) -> bool, req: *const u8, len: usize, ctx: *mut u8, write: UiWrite) -> bool {
-    let Some(req) = makepad_remote::Req::from_wire(unsafe { std::slice::from_raw_parts(req, len) }) else { return false };
+pub unsafe fn serve_ui_route(route: fn(&makepad_remote_core::Req, &mut makepad_remote_core::Out) -> bool, req: *const u8, len: usize, ctx: *mut u8, write: UiWrite) -> bool {
+    let Some(req) = makepad_remote_core::Req::from_wire(unsafe { std::slice::from_raw_parts(req, len) }) else { return false };
     let mut w = UiWriter { ctx, write };
-    let mut out = makepad_remote::Out::new(&mut w);
+    let mut out = makepad_remote_core::Out::new(&mut w);
     route(&req, &mut out)
 }
 
@@ -645,12 +652,12 @@ pub unsafe fn serve_ui_route(route: fn(&makepad_remote::Req, &mut makepad_remote
 #[cfg(not(target_arch = "wasm32"))]
 #[relax_api::relax_api]
 pub fn dispatch_ui(local: bool, req: *const u8, len: usize, ctx: *mut u8, write: UiWrite) -> bool {
-    let Some(req) = makepad_remote::Req::from_wire(unsafe { std::slice::from_raw_parts(req, len) }) else { return false };
+    let Some(req) = makepad_remote_core::Req::from_wire(unsafe { std::slice::from_raw_parts(req, len) }) else { return false };
     let mut w = UiWriter { ctx, write };
-    let mut out = makepad_remote::Out::new(&mut w);
+    let mut out = makepad_remote_core::Out::new(&mut w);
     // Validate before a host router can fan out or forward the request.
     if req.cmd == "ui" {
-        if let Some(params) = makepad_remote::params::ui(req.pos.first().map_or("", String::as_str)) {
+        if let Some(params) = makepad_remote_core::params::ui(req.pos.first().map_or("", String::as_str)) {
             if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
         }
     }
@@ -658,13 +665,13 @@ pub fn dispatch_ui(local: bool, req: *const u8, len: usize, ctx: *mut u8, write:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_routed(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+fn dispatch_routed(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     let routers = lock(&UI_ROUTERS).clone();
     if !routers.is_empty() {
         let wire = req.to_wire();
         for route in routers {
             let mut answered = false;
-            let reply = out as *mut makepad_remote::Out as *mut u8;
+            let reply = out as *mut makepad_remote_core::Out as *mut u8;
             if !relax_api::app_call(|| answered = route(wire.as_ptr(), wire.len(), reply, relay_to_out)) {
                 // its code's run has ended
                 lock(&UI_ROUTERS).retain(|existing| *existing as usize != route as usize);
@@ -684,26 +691,26 @@ fn dispatch_routed(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> 
 
 /// Calls [`dispatch_ui`] for a request and reply of this side.
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_across(local: bool, req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+fn dispatch_across(local: bool, req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     let wire = req.to_wire();
-    dispatch_ui(local, wire.as_ptr(), wire.len(), out as *mut makepad_remote::Out as *mut u8, relay_to_out)
+    dispatch_ui(local, wire.as_ptr(), wire.len(), out as *mut makepad_remote_core::Out as *mut u8, relay_to_out)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+pub fn dispatch(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     if req.cmd != "ui" { return false; }
     dispatch_across(false, req, out)
 }
 
 /// Local HAL sessions only; hosts use this to include their own shell without routing again.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn dispatch_local(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+pub fn dispatch_local(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     if req.cmd != "ui" { return false; }
     dispatch_across(true, req, out)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_mirrors(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+fn dispatch_mirrors(req: &makepad_remote_core::Req, out: &mut makepad_remote_core::Out) -> bool {
     if req.cmd != "ui" { return false; }
     remote::dispatch(req, out, &Native, SNAPSHOTS.get_or_init(Default::default));
     true

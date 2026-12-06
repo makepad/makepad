@@ -72,7 +72,7 @@ fn measure(rgb: &[u8]) -> (f64, f64, f64) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn round_trip(codec: StreamVideoCodec) {
-    let options = VideoStreamEncoderOptions { codec, width: W as u32, height: H as u32, fps: 30, bitrate_kbps: 15_000, keyint: 30, low_latency: true, full_chroma: false };
+    let options = VideoStreamEncoderOptions { codec, width: W as u32, height: H as u32, fps: 30, bitrate_kbps: 15_000, keyint: 30, low_latency: true, full_chroma: false, constrained_baseline: false };
     let Ok(mut encoder) = VideoStreamEncoder::new(options) else { return eprintln!("{codec:?}: no encoder here") };
     let Ok(mut decoder) = VideoStreamDecoder::new(codec) else { return eprintln!("{codec:?}: no decoder here") };
     let source = picture();

@@ -191,6 +191,17 @@ impl DrawVars {
         if gl {
             if let Err(e) = set_gl_payloads(&mut mapping, &output) { crate::error!("{e}"); return None; }
         }
+        // a dialect whose compiler a backend registered (`Cx::register_draw_dialect`): its payload
+        // from the shader's IR; the text compiled above stays the shader's dedup key
+        if let Some(slot) = vm.cx().draw_dialect_slot(dialect) {
+            output.build_dialect(vm, slot);
+            if let Some(code) = output.dialect_code() {
+                mapping.hal_code = Some(code.to_vec());
+            } else {
+                crate::error!("draw dialect {dialect} shader: {}", output.dialect_error());
+                return None;
+            }
+        }
         if let Some(previous) = previous {
             // A sampler change recompiles from source, which does not contain a
             // live patch's current value. Keep it when the literal is the same.
@@ -221,6 +232,29 @@ impl DrawVars {
 }
 
 impl crate::cx::Cx {
+    /// A backend registered with `Hal::register_backend` brings the compiler for its dialect: every
+    /// draw shader compiled while the HAL names `dialect` gets its pipeline payload from
+    /// `compiler`. A later registration for the same dialect replaces the earlier one. The
+    /// dialects the tree compiles itself (MSL, SPIR-V, HLSL, GLSL) take none.
+    #[cfg(not(relax))]
+    pub fn register_draw_dialect(&mut self, dialect: u32, compiler: crate::makepad_script::shader_compile::DrawDialectCompiler) {
+        use makepad_hal::dialect::{GLSL, HLSL, MSL, NONE, SPIRV};
+        if matches!(dialect, NONE | MSL | SPIRV | HLSL | GLSL) {
+            crate::error!("register_draw_dialect: dialect {dialect} is compiled by the tree's own backend");
+            return;
+        }
+        let slot = crate::makepad_script::shader_compile::register_draw_dialect_slot(compiler);
+        match self.hal.draw_dialects.iter_mut().find(|(d, _)| *d == dialect) {
+            Some(entry) => entry.1 = slot,
+            None => self.hal.draw_dialects.push((dialect, slot)),
+        }
+    }
+
+    /// The registered compiler slot for `dialect`, if any.
+    pub(crate) fn draw_dialect_slot(&self, dialect: u32) -> Option<u64> {
+        self.hal.draw_dialects.iter().find(|(d, _)| *d == dialect).map(|(_, slot)| *slot)
+    }
+
     /// Rebuild in the VM that owns each source. A draw can outlive that VM.
     pub(crate) fn rebuild_anisotropic_shaders(&mut self, clamp: u8) -> usize {
         let mut by_heap = std::collections::BTreeMap::<usize, Vec<usize>>::new();
@@ -355,4 +389,92 @@ fn gl_payload(mapping: &CxDrawShaderMapping, sources: &crate::makepad_script::sh
         vertex_stride: mapping.geometry_stride_bytes() as u32,
         instance_stride: mapping.instances.total_slots as u32 * 4,
         instance_texture: info.instance_fetch_from.is_some(), pick }.encode())
+}
+
+#[cfg(all(test, not(relax)))]
+mod tests {
+    use crate::{
+        cx::Cx,
+        draw_shader::CxDrawShaderCode,
+        makepad_live_id::*,
+        makepad_script::{
+            apply::Apply,
+            makepad_shader::{shader_ir::IrModule, shader_output::ShaderOutput, shader_types::ShaderTypes},
+            ScriptMod, ScriptNew,
+        },
+        DrawVars,
+    };
+
+    const QUAD: &str = r#"
+use mod.pod.*
+use mod.math.*
+use mod.shader
+{
+    geom: shader.vertex_buffer(vec2f, nil)
+    rect: shader.instance(vec4f)
+    tint: shader.instance(vec4f)
+    vertex_pos: shader.vertex_position(vec4f)
+    pixel: shader.fragment_output(0, vec4f)
+    vertex: fn() { self.vertex_pos = vec4(self.rect.xy + self.geom * self.rect.zw, 0.0, 1.0) }
+    fragment: fn() { self.pixel = self.tint }
+}
+"#;
+
+    /// What the hook saw, as its payload: a marker, the io count, the slots of the `tint`
+    /// instance (read through `types`) and whether `ir` holds the shader's functions.
+    fn reflect(output: &ShaderOutput, ir: &mut IrModule, types: &dyn ShaderTypes) -> Result<Vec<u8>, String> {
+        let tint = output.io.iter().find(|io| io.name == id!(tint)).ok_or("no tint io")?;
+        let functions = ir.functions.len();
+        // the IR is the compiler's own copy to extend
+        ir.functions.clear();
+        Ok(vec![b'S', output.io.len() as u8, types.type_data(tint.ty).ty.slots() as u8, (functions > 0) as u8])
+    }
+
+    fn refuse(_: &ShaderOutput, _: &mut IrModule, _: &dyn ShaderTypes) -> Result<Vec<u8>, String> {
+        Err("refused".to_owned())
+    }
+
+    /// The quad compiled by a new Cx whose HAL names `dialect`, after `setup`: its payload and
+    /// code, or None when no shader was made.
+    fn compile(dialect: u32, setup: impl FnOnce(&mut Cx)) -> Option<(Option<Vec<u8>>, CxDrawShaderCode)> {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.hal_take_info(makepad_hal::HalInfo { dialect, ..Default::default() });
+        setup(&mut cx);
+        let vars = cx.with_vm(|vm| {
+            vm.capture_errors();
+            let value = vm.eval(ScriptMod::new("", "", "dialect_quad", 0, 0, QUAD, &[]));
+            let mut vars = DrawVars::script_new(vm);
+            vars.compile_shader(vm, &Apply::New, value);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            vars
+        });
+        let mapping = &cx.draw_shaders[vars.draw_shader_id?.index].mapping;
+        Some((mapping.hal_code.clone(), mapping.code.clone()))
+    }
+
+    #[test]
+    fn registered_dialect_compiler_fills_hal_code() {
+        use makepad_hal::dialect::{NONE, SASS, SPIRV};
+        let (today_payload, today_code) = compile(NONE, |_| {}).expect("the quad compiles with no dialect");
+        assert!(today_payload.is_none(), "no dialect: no payload");
+        assert!(matches!(&today_code, CxDrawShaderCode::Combined { code } if !code.is_empty()), "no dialect: the text is the shader's code");
+
+        let (payload, code) = compile(SASS, |cx| cx.register_draw_dialect(SASS, reflect)).expect("a registered dialect compiles");
+        let bytes = payload.clone().expect("the hook's payload is the shader's HAL code");
+        assert_eq!((bytes[0], bytes[2], bytes[3]), (b'S', 4, 1), "the hook's payload: its marker, tint's 4 slots through `types`, the shader's IR");
+        assert!(bytes[1] >= 5, "the hook sees every io of the shader (geom, rect, tint, vertex_pos, pixel): {}", bytes[1]);
+        assert!(code == today_code, "the dedup key is the code an unregistered dialect makes");
+
+        let (unregistered, unregistered_code) = compile(SASS, |_| {}).expect("an unregistered dialect compiles as today");
+        assert!(unregistered.is_none() && unregistered_code == today_code, "an unregistered dialect behaves as today");
+
+        assert!(compile(SASS, |cx| cx.register_draw_dialect(SASS, refuse)).is_none(), "a refusing hook leaves the shader unmade");
+        let (replaced, _) = compile(SASS, |cx| { cx.register_draw_dialect(SASS, refuse); cx.register_draw_dialect(SASS, reflect); }).expect("a later registration replaces");
+        assert_eq!(replaced, payload, "the later registration's payload");
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.register_draw_dialect(SPIRV, reflect);
+        assert!(cx.draw_dialect_slot(SPIRV).is_none(), "a dialect the tree compiles takes no hook");
+    }
 }

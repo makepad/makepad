@@ -306,6 +306,9 @@ pub struct Cx {
 
     /// `WindowGeomChange` events queued up during an event dispatch.
     pub(crate) pending_window_geom_changes: Vec<WindowGeomChangeEvent>,
+    /// Events a widget queued with `Cx::push_synthetic_event` (an in-app soft keyboard's
+    /// typing), dispatched after the event that queued them.
+    pub(crate) pending_synthetic_events: VecDeque<Event>,
     pub(crate) clear_hover_queued: bool,
 
     pub debug: Debug,
@@ -476,6 +479,10 @@ pub struct WebParams {
     /// `PHONE_WEB_MEMORY_BUDGET_BYTES` and the wasm heap maximum is 512 MiB.
     #[live]
     pub is_phone: bool,
+    /// Touch-first browser (`WasmWebBrowser.use_renderstack_keyboard`, `?vkbd=1|0`): text comes
+    /// from the in-app soft keyboard and the browser's own one never opens.
+    #[live(false)]
+    pub use_renderstack_keyboard: bool,
 }
 
 #[derive(Clone, Debug, Default, Script, ScriptHook)]
@@ -998,7 +1005,7 @@ impl Cx {
         crate::thread::ui_hang::initialize();
         makepad_core_util::ui_thread::mark_ui_thread();
         crate::ui_progress::register_ui_thread();
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
         if !crate::restart::hosted() {
             crate::os::termination_signal::install();
         }
@@ -1215,6 +1222,7 @@ impl Cx {
             #[cfg(not(target_arch = "wasm32"))]
             live_patches: 0,
             pending_window_geom_changes: Default::default(),
+            pending_synthetic_events: Default::default(),
             clear_hover_queued: false,
 
             widget_query_invalidation_event: None,
@@ -1344,6 +1352,15 @@ mod memory_budget_tests {
         assert_eq!(cx.next_uniform_gen(), 1);
         assert_eq!(cx.next_uniform_gen(), 2);
         assert_eq!(cx.next_uniform_gen(), 3);
+    }
+
+    /// The first-present report to a launcher is the loader's when it answers that it wrote it;
+    /// in every other case the platform writes its own, as before the loader had the entry.
+    #[test]
+    fn platform_reports_present_unless_the_loader_did() {
+        assert!(platform_reports_present(None), "no loader symbol (a rustc build, an older loader)");
+        assert!(platform_reports_present(Some(0)), "the loader has no report file, or reported already");
+        assert!(!platform_reports_present(Some(1)), "the loader wrote the lines: no second present");
     }
 
     #[test]
@@ -1575,7 +1592,12 @@ pub fn startup_trace_first_present() {
         // The launcher is told first: the loader's hook below starts the post-present work, and the
         // owner thread serving it (a cache batch) made the first call of this report wait for it
         // (a lazily compiled fn: ~55 ms on a quiet machine) before the launcher saw the frame.
-        report_first_present();
+        // Under Relax the loader writes the report itself (`relax_report_present`): no code of the
+        // report is compiled at the present, and the launcher does not wait for the loader's
+        // monitor to forward the lines.
+        if platform_reports_present(relax_report_present()) {
+            report_first_present();
+        }
         relax_first_present();
         print_first_present(presented_at);
         startup_trace("FIRST PRESENT ON GLASS");
@@ -1665,6 +1687,30 @@ pub(crate) fn relax_host_symbol(name: &std::ffi::CStr) -> *mut std::ffi::c_void 
         }
         GetProcAddress(GetModuleHandleW(std::ptr::null()), name.as_ptr())
     }
+}
+
+/// Whether the platform writes the first-present report itself: unless the loader answered that
+/// it wrote it (`relax_report_present` gave 1). `None`: no such symbol (a rustc build, a loader
+/// from before it); 0: the loader has no report file of its own, or reported already.
+fn platform_reports_present(loader: Option<u32>) -> bool {
+    loader != Some(1)
+}
+
+/// The loader's own first-present report to the launcher (see `startup_trace_first_present`):
+/// what it answered, `None` without the symbol.
+#[cfg(any(unix, windows))]
+fn relax_report_present() -> Option<u32> {
+    let hook = relax_host_symbol(c"relax_report_present");
+    if hook.is_null() {
+        return None;
+    }
+    let hook = unsafe { std::mem::transmute::<*mut std::ffi::c_void, extern "C" fn() -> u32>(hook) };
+    Some(hook())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn relax_report_present() -> Option<u32> {
+    None
 }
 
 /// Optional loader notification, like alloc_epoch's allocator-swap hook.

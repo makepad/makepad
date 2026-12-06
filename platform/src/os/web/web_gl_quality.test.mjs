@@ -755,6 +755,21 @@ test("context loss pauses graphics, asks the browser to restore it and keeps the
   assert.equal(reloads, 1);
 });
 
+test("context loss wakes deferred signals when cancelling an animation frame without a signal poll timer", () => {
+  const { subject, canvas } = webgl_subject();
+  subject.init_webgl_context();
+  subject.wasm = {};
+  subject.poll_timer = 0;
+  subject.req_anim_frame_id = 41;
+  let wakes = 0;
+  subject.js_wake_ui = () => { wakes += 1; };
+
+  canvas.listeners.webglcontextlost({ preventDefault() {} });
+  assert.equal(subject.webgl_context_lost, true);
+  assert.equal(subject.req_anim_frame_id, 0);
+  assert.equal(wakes, 1);
+});
+
 test("a restored context starts empty, enables its extensions again and tells the app", () => {
   const { subject, canvas, gl, parent } = webgl_subject();
   const extensions = [];
@@ -1269,13 +1284,78 @@ function blend_subject() {
       return {
         ok: true, geometry_buffer: { gl_buf: buffer }, instance_buffer: { gl_buf: buffer },
         index_buffer: { gl_buf: buffer, index_type: 0 }, indices: 6,
-        instance_ranges: [{ first: 0, count: 1 }], instance_stride: 4, layout: { instance: { active: [] } },
+        instance_stride: 4, layout: { instance: { active: [] } },
       };
     },
   });
   subject.FromWasmSetDefaultDepthAndBlendMode();
   return { subject, gl, state, draws };
 }
+
+function compile_subject() {
+  const { subject, gl } = blend_subject();
+  const events = [];
+  Object.assign(gl, {
+    createShader: () => ({}), shaderSource() {}, compileShader() {},
+    createProgram: () => ({}), attachShader() {}, linkProgram() {},
+    getShaderParameter: () => true, getProgramParameter: () => true,
+    getShaderInfoLog: () => "compile failed", getUniformLocation: () => null,
+    INVALID_INDEX: 0xffffffff, getUniformBlockIndex: () => 0xffffffff,
+  });
+  Object.assign(subject, {
+    wasm: {}, webgl_limits: { max_vertex_texture_units: 8, max_fragment_texture_units: 8, max_combined_texture_units: 16 },
+    to_wasm: {
+      ToWasmWebGLShadersDone: args => events.push(args),
+      ToWasmRedrawAll: () => events.push("redraw"),
+    },
+    FromWasmRequestAnimationFrame: () => events.push("frame"),
+  });
+  const compile = (args = {}) => subject.FromWasmCompileWebGLShader({
+    shader_id: 0, textures: [], geometry_slots: 0, instance_slots: 0, ...args,
+  });
+  return { subject, gl, events, compile };
+}
+
+test("poll_pending_webgl_shaders_pumps_failed_async_shader_completion", () => {
+  const { subject, gl, events, compile } = compile_subject();
+  subject.parallel_shader_compile = { COMPLETION_STATUS_KHR: 1 };
+  gl.getShaderParameter = () => false;
+  const results = [];
+  const poll = subject.poll_pending_webgl_shaders.bind(subject);
+  subject.poll_pending_webgl_shaders = () => {
+    const result = poll();
+    results.push(result);
+    return result;
+  };
+  const saved = gl_window.requestAnimationFrame;
+  const frames = [];
+  gl_window.requestAnimationFrame = callback => frames.push(callback);
+  try {
+    compile();
+    assert.deepEqual(events, []);
+    frames.shift()();
+    assert.deepEqual(results, [{ ready: 0, done: 1 }]);
+    assert.deepEqual(events, [{ count: 1, waited: 0 }, "frame"]);
+    assert.deepEqual(poll(), { ready: 0, done: 0 });
+    assert.equal(frames.length, 0);
+  } finally {
+    gl_window.requestAnimationFrame = saved;
+  }
+});
+
+test("sync_shader_compile_schedules_animation_frame_to_deliver_done_when_wasm_live", () => {
+  const { subject, events, compile } = compile_subject();
+  subject.parallel_shader_compile = null;
+  subject.ext_float_blend = null;
+  for (const live of [true, false]) {
+    subject.wasm = live ? {} : null;
+    for (const blend_add of [false, true]) {
+      compile({ blend_add, color_format: 2 });
+      assert.deepEqual(events.splice(0), live ? [{ count: 1, waited: 0 }, "frame"] : [{ count: 1, waited: 0 }]);
+      assert.equal(!!subject.draw_shaders[0].compile_failed, blend_add);
+    }
+  }
+});
 
 test("cull_mode caches enable/cullFace and switches Front/Back/None", () => {
   const { subject, gl, draws } = blend_subject();
@@ -1288,7 +1368,7 @@ test("cull_mode caches enable/cullFace and switches Front/Back/None", () => {
   });
   function draw(cull_mode, expected) {
     const before = draws.length;
-    subject.FromWasmDrawCall({ shader_id: 1, vao_id: 1, alpha_blend: true, cull_mode });
+    subject.FromWasmDrawCall({ shader_id: 1, vao_id: 1, alpha_blend: true, cull_mode, instance_ranges: [{ first: 0, count: 1 }] });
     assert.equal(draws.length, before + 1);
     assert.deepEqual(calls.splice(0), expected);
   }
@@ -1405,7 +1485,7 @@ test("cull_mode Front culls CCW on both canvas and texture passes", () => {
 
 test("Add blends color and alpha with ONE/ONE and restores Over after the draw", () => {
   const { subject, gl, state, draws } = blend_subject();
-  const args = { shader_id: 1, vao_id: 1, alpha_blend: true };
+  const args = { shader_id: 1, vao_id: 1, alpha_blend: true, instance_ranges: [{ first: 0, count: 1 }] };
   subject.FromWasmDrawCall({ ...args, blend_add: true });
   assert.deepEqual(draws[0], { enabled: true, factors: [gl.ONE, gl.ONE, gl.ONE, gl.ONE], equation: [gl.FUNC_ADD, gl.FUNC_ADD] });
   const over = [gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA];

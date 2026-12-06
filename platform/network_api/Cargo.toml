@@ -1,0 +1,15 @@
+[package]
+name = "makepad-network-api"
+version = "1.0.0"
+edition = "2021"
+description = "Core networking types, UI signals, MPSC channels, and cross-compiler runtime handle ABI"
+license = "MIT OR Apache-2.0"
+
+[lints.rust]
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate (ui_signal's real-time mark)
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+
+[dependencies]
+makepad-error-log = { path = "../../libs/error_log", version = "1.0.0" }
+makepad-live-id = { path = "../../libs/live_id", version = "1.0.0" }
+makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }

@@ -3,7 +3,7 @@
 use super::*;
 use makepad_a11y::{query::Query, render, ActionArg, Actions, Node, NodeId, States};
 use crate::input;
-use makepad_remote::{json_str, Out, Req};
+use makepad_remote_core::{json_str, Out, Req};
 
 pub type Trees = Vec<(u64, Tree)>;
 pub type Snapshots = Mutex<HashMap<String, Trees>>;
@@ -245,7 +245,7 @@ fn paced_drag(req: &Req, backend: &dyn Backend, key: u64, node: &Node) -> Result
 /// consumer thread, never in a widget draw or event handler.
 pub fn dispatch(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) {
     let verb = req.pos.first().map_or("", String::as_str);
-    let Some(params) = makepad_remote::params::ui(verb) else {
+    let Some(params) = makepad_remote_core::params::ui(verb) else {
         return out.err("ui: find, act, type, wait, done, present, snap, diff, speak, lint, oscheck (help lists arguments)");
     };
     if let Err(e) = req.validate_params(params) { return out.err(&e); }

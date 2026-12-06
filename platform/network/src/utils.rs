@@ -240,6 +240,24 @@ fn set_remaining_read_timeout<S: HttpStream>(stream: &S, deadline: Instant) -> R
 }
 
 impl HttpServerHeaders {
+    #[inline]
+    pub fn view(&self) -> crate::runtime_handle::HttpServerHeadersView<'_> {
+        crate::runtime_handle::HttpServerHeadersView {
+            addr_text: &self.addr_text,
+            verb: &self.verb,
+            path: &self.path,
+            path_no_slash: &self.path_no_slash,
+            has_search: self.search.is_some(),
+            search: self.search.as_deref().unwrap_or_default(),
+            has_content_length: self.content_length.is_some(),
+            content_length: self.content_length.unwrap_or_default(),
+            has_accept_encoding: self.accept_encoding.is_some(),
+            accept_encoding: self.accept_encoding.as_deref().unwrap_or_default(),
+            has_sec_websocket_key: self.sec_websocket_key.is_some(),
+            sec_websocket_key: self.sec_websocket_key.as_deref().unwrap_or_default(),
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.lines
             .iter()

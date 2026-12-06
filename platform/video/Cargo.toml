@@ -31,3 +31,6 @@ makepad-hal = { path = "../hal", version = "1.0.0" }
 package = "makepad-windows-sys"
 path = "../../libs/windows/sys"
 version = "0.1.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

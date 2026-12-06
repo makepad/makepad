@@ -98,7 +98,7 @@ pub fn pace_lines() -> Vec<String> {
     let number = |at| age(at).map(|n| n.to_string()).unwrap_or_else(|| "null".into());
     let mut lines = vec![format!(
         "{{\"verdict\":\"{}\",\"why\":{},\"asked_ms_ago\":{},\"tick_open_ms\":{},\"last_tick_ms_ago\":{},\"last_tick_done_ms_ago\":{},\"last_raf_ms_ago\":{},\"ticks\":{},\"tick_dones\":{},\"rafs\":{},\"rafs_in_tick\":{},\"hidden\":{}}}",
-        if owed { "OWED" } else { "OK" }, makepad_remote::json_str(&why), number(p.asked_since_ns),
+        if owed { "OWED" } else { "OK" }, makepad_remote_core::json_str(&why), number(p.asked_since_ns),
         number(p.tick_open_since_ns), number(p.last_tick_ns), number(p.last_tick_done_ns), number(p.last_raf_ns),
         p.ticks, p.tick_dones, p.rafs, p.rafs_in_tick, p.hidden)];
     for (id, requested, awaiting, ahead, in_flight) in p.windows {

@@ -466,6 +466,7 @@ pub fn capture_wants_surface(window_id: Option<usize>) -> bool {
 /// Hand a captured surface to every surface sink that wants it. Called from
 /// the backend's frame-completion path; `surface.time_ns` is set here.
 #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
+#[cfg_attr(makepad_os, allow(dead_code))] // No surface-producing backend on MakepadOS.
 pub(crate) fn deliver_capture_surface(window_id: Option<usize>, mut surface: ScreenCaptureSurface) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;

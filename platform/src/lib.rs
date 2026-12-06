@@ -54,7 +54,7 @@ pub mod video;
 pub mod native_layer;
 pub use native_layer::{NativeContent, NativeLayer, NativeLayerId, NativeLayerStyle, NativeLayerMode, NativeLayerHandle, NativeLayerEvent, NativeLayerEventKind};
 pub mod gpu_texture;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub mod foreign_dmabuf;
 pub mod gpu_inventory;
 pub mod gpu_ledger;
@@ -93,7 +93,7 @@ pub mod linux_display;
 #[cfg(target_os = "linux")]
 #[path = "os/hal/input.rs"]
 pub mod linux_input;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use makepad_hal::wide_desktop as linux_wide_desktop;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -259,7 +259,7 @@ pub use makepad_hal::window_size;
 pub mod window_size;
 
 pub use makepad_futures;
-pub use makepad_script_std::makepad_network;
+pub use makepad_network;
 pub use makepad_script_std::makepad_script;
 pub use makepad_script_census;
 pub use makepad_studio_protocol as studio;
@@ -477,7 +477,7 @@ pub use {
     log::*,
     makepad_math::makepad_micro_serde,
     makepad_math::*,
-    makepad_script_std::makepad_network::{
+    makepad_network::{
         HttpError, HttpMethod, HttpProgress, HttpRequest, HttpResponse, NetworkResponse,
     },
     makepad_script_std::makepad_script::{

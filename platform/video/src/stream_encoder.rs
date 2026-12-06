@@ -53,6 +53,10 @@ pub struct VideoStreamEncoderOptions {
     pub low_latency: bool,
     /// Preserve full-resolution chroma for sharp colour edges. Codec support varies by backend.
     pub full_chroma: bool,
+    /// H.264 in the (constrained) baseline profile, for a decoder that takes no other: no
+    /// B-frames, no CABAC, no 8x8 transform. An encoder that cannot make it fails to open.
+    /// H.264 only, and not with `full_chroma`.
+    pub constrained_baseline: bool,
 }
 
 impl Default for VideoStreamEncoderOptions {
@@ -66,6 +70,7 @@ impl Default for VideoStreamEncoderOptions {
             keyint: 30,
             low_latency: true,
             full_chroma: false,
+            constrained_baseline: false,
         }
     }
 }
@@ -195,16 +200,16 @@ pub(crate) trait StreamEncoderOs: Sized + Send {
 use crate::apple_stream_encoder::AppleStreamEncoder as OsStreamEncoder;
 #[cfg(target_os = "windows")]
 use crate::windows_stream_encoder::WindowsStreamEncoder as OsStreamEncoder;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
 use crate::hal_stream_encoder::HalStreamEncoder as OsStreamEncoder;
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 use NoStreamEncoder as OsStreamEncoder;
 
 /// No stream encoder on this platform.
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 pub(crate) enum NoStreamEncoder {}
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", not(makepad_os)), target_os = "android")))]
 impl StreamEncoderOs for NoStreamEncoder {
     fn caps() -> EncoderCaps {
         EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }

@@ -12,7 +12,7 @@
 
 use super::replay::{Cut, Image, Opts, Replayer};
 use super::*;
-use makepad_remote::{Out, Req};
+use makepad_remote_core::{Out, Req};
 use std::time::Duration;
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
@@ -429,7 +429,7 @@ fn write_png(req: &Req, default: &str, img: &Image) -> Result<String, String> {
 // ------------------------------------------------------------------ the scanout
 
 /// `cap scanout`: what the display plane shows, against the desktop frame it came from.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 fn scanout(req: &Req) -> Result<String, String> {
     use crate::backend::linux::direct;
     if !direct::connected() {
@@ -488,7 +488,7 @@ fn scanout(req: &Req) -> Result<String, String> {
     Ok(std::iter::once(verdict).chain(lines).collect::<Vec<_>>().join("\n"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", not(makepad_os))))]
 fn scanout(_: &Req) -> Result<String, String> {
     Err("cap scanout reads the Linux direct display's swapchain".into())
 }
@@ -508,7 +508,7 @@ pub fn dispatch(req: &Req, out: &mut Out) -> bool {
         return false;
     }
     let what = format!("cap {sub}");
-    if let Some(params) = makepad_remote::params::inspect(&what) {
+    if let Some(params) = makepad_remote_core::params::inspect(&what) {
         if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
     }
     let mut newest = None;

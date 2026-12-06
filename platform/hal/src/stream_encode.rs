@@ -8,10 +8,10 @@
 
 #[cfg(target_os = "android")]
 use crate::backend::android::media::stream_encode::{Codec, StreamEncoder, Tuning};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 use crate::backend::vulkan::{share::copy, video_encode::{Codec, StreamEncoder, Tuning}};
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
@@ -67,7 +67,7 @@ pub fn hal_stream_encoder_error(out: &mut [u8]) -> u64 {
 /// lack the window system's extensions). False when no device could be made.
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_offscreen_device() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     return StreamEncoder::offscreen_device();
     // MediaCodec needs no GPU device
     #[cfg(target_os = "android")]
@@ -78,7 +78,7 @@ pub fn hal_stream_encoder_offscreen_device() -> bool {
 /// best split into. 0 when this machine has no hardware encoder.
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_engines() -> u32 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     return StreamEncoder::engines();
     // one codec a stream (MediaCodec does not split pictures)
     #[cfg(target_os = "android")]
@@ -90,7 +90,7 @@ pub fn hal_stream_encoder_engines() -> u32 {
 /// larger picture is split into tiles (columns and bands) of at most this size.
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_max_size(flags: u32) -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     return StreamEncoder::max_size(codec_of(flags), flags & FULL_CHROMA != 0).map_or(0, |[w, h]| (w as u64) << 32 | h as u64);
     // not asked of the codec
     #[cfg(target_os = "android")]
@@ -133,7 +133,7 @@ pub fn hal_stream_encoder_open(width: u32, height: u32, fps: u32, kbps: u32, eng
         #[cfg(not(target_os = "android"))]
         sharp: flags & SHARP != 0,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     let opened = StreamEncoder::open(width, height, fps, kbps, engine as usize, flags & FULL_CHROMA != 0, codec_of(flags), tuning);
     #[cfg(target_os = "android")]
     let opened = if flags & FULL_CHROMA != 0 || engine != 0 {
@@ -195,7 +195,7 @@ fn encode(encoder: u64, f: impl FnOnce(&mut StreamEncoder) -> Result<Vec<u8>, St
 /// one rectangle of texels,
 /// once the sync_file `sync_fd` has signalled (taken over; -1 when the picture's GPU work is
 /// complete). The bitstream's length, -1 when it failed.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(makepad_os)))]
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_texture(encoder: u64, handle: u64, source_height: u32, x0: u32, y0: u32, sync_fd: i32, flags: u32) -> i64 {
     let sync = (sync_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(sync_fd) });
@@ -256,11 +256,11 @@ pub fn hal_stream_encoder_bitrate(encoder: u64, kbps: u32) {
 /// undershooting it). Vulkan Video only.
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_max_qp(encoder: u64, qp: u32) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     if let Some(open) = get(encoder) {
         crate::lock(&open).encoder.set_max_qp(qp.min(51));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
     let _ = (encoder, qp);
 }
 
@@ -274,7 +274,7 @@ pub fn hal_stream_encoder_close(encoder: u64) {
 /// least and greatest delta): true when it takes one (Linux, VK_KHR_video_encode_quantization_map).
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_qp_grid(encoder: u64, out: &mut [i32]) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     {
         let Some(open) = get(encoder) else { return false };
         let grid = crate::lock(&open).encoder.qp_grid();
@@ -285,7 +285,7 @@ pub fn hal_stream_encoder_qp_grid(encoder: u64, out: &mut [i32]) -> bool {
         out[..6].copy_from_slice(&[cols as i32, rows as i32, tw as i32, th as i32, min, max]);
         true
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
     {
         let _ = (encoder, out);
         false
@@ -296,7 +296,7 @@ pub fn hal_stream_encoder_qp_grid(encoder: u64, out: &mut [i32]) -> bool {
 /// pictures from the next one on: negative spends more bits there, positive fewer.
 #[relax_api::relax_api]
 pub fn hal_stream_encoder_qp_map(encoder: u64, deltas: &[u8]) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(makepad_os)))]
     {
         let Some(open) = get(encoder) else { return false };
         // the bytes are the deltas as they lie (i8)
@@ -304,7 +304,7 @@ pub fn hal_stream_encoder_qp_map(encoder: u64, deltas: &[u8]) -> bool {
         let set = crate::lock(&open).encoder.set_qp_map(deltas);
         set
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(makepad_os))))]
     {
         let _ = (encoder, deltas);
         false

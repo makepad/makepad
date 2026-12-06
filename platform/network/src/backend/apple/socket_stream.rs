@@ -1,4 +1,5 @@
 use makepad_apple_sys::{
+    CFArrayRef, CFStringCreateWithBytes, CFTypeRef,
     errSSLClosedAbort, errSSLClosedGraceful, errSSLServerAuthCompleted, errSSLWouldBlock,
     kSSLClientSide, kSSLServerSide, kSSLSessionOptionBreakOnServerAuth, kSSLStreamType,
     kCFTypeArrayCallBacks, CFArrayCreate, CFArrayGetCount, CFArrayGetValueAtIndex, CFDataGetBytePtr, CFDataGetLength,
@@ -49,9 +50,91 @@ extern "C" {
 }
 
 const TLS_PROTOCOL_12: SSLProtocol = 8;
-const MODERN_SUITES: [CipherSuite; 6] = [0xC02B, 0xC02C, 0xCCA9, 0xC02F, 0xC030, 0xCCA8];
+const MODERN_SUITES: [CipherSuite; 6] = [0xC02C, 0xCCA9, 0xC02B, 0xC030, 0xCCA8, 0xC02F];
 const ALLOW_RENEGOTIATION: i32 = 8;
 const ENABLE_SESSION_TICKETS: i32 = 9;
+
+// Secure Transport's ALPN entry points were added in macOS 10.13 / iOS 11.
+// Resolve them as a pair: advertising protocols requires reading the result.
+type SetAlpn = unsafe extern "C" fn(SSLContextRef, CFArrayRef) -> OSStatus;
+type CopyAlpn = unsafe extern "C" fn(SSLContextRef, *mut CFArrayRef) -> OSStatus;
+struct AlpnApi { set: SetAlpn, copy: CopyAlpn }
+
+struct OwnedCf(CFTypeRef);
+impl Drop for OwnedCf {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { CFRelease(self.0) }; }
+    }
+}
+
+extern "C" {
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
+}
+
+impl AlpnApi {
+    fn available() -> Option<&'static Self> {
+        static API: std::sync::OnceLock<Option<AlpnApi>> = std::sync::OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let default = -2isize as *mut std::ffi::c_void; // Darwin RTLD_DEFAULT
+            let set = dlsym(default, c"SSLSetALPNProtocols".as_ptr());
+            let copy = dlsym(default, c"SSLCopyALPNProtocols".as_ptr());
+            if set.is_null() || copy.is_null() { return None; }
+            Some(AlpnApi {
+                set: std::mem::transmute::<*mut std::ffi::c_void, SetAlpn>(set),
+                copy: std::mem::transmute::<*mut std::ffi::c_void, CopyAlpn>(copy),
+            })
+        }).as_ref()
+    }
+
+    fn offer(&self, ctx: SSLContextRef, protocols: &[&[u8]]) -> io::Result<OwnedCf> {
+        const ASCII: u32 = 0x0600; // kCFStringEncodingASCII
+        // Secure Transport converts each name in a 32-byte C string buffer
+        // and accepts at most 255 bytes of length-prefixed protocols.
+        if protocols.iter().any(|p| p.is_empty() || p.len() > 31 || !p.is_ascii() || p.contains(&0))
+            || protocols.iter().map(|p| p.len() + 1).sum::<usize>() > 255
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ALPN list cannot be represented by Secure Transport"));
+        }
+        let mut strings = Vec::with_capacity(protocols.len());
+        for protocol in protocols {
+            let string = unsafe { CFStringCreateWithBytes(ptr::null(), protocol.as_ptr(), protocol.len() as isize, ASCII, 0) };
+            if string.is_null() { return Err(io_other("cannot create ALPN protocol string")); }
+            strings.push(OwnedCf(string.cast()));
+        }
+        let refs: Vec<_> = strings.iter().map(|string| string.0).collect();
+        let array = OwnedCf(unsafe {
+            CFArrayCreate(ptr::null(), refs.as_ptr(), refs.len() as isize, ptr::addr_of!(kCFTypeArrayCallBacks).cast())
+        });
+        if array.0.is_null() { return Err(io_other("cannot create ALPN protocols array")); }
+        check_ssl_status("SSLSetALPNProtocols", unsafe { (self.set)(ctx, array.0) })?;
+        Ok(array)
+    }
+
+    fn selected(&self, ctx: SSLContextRef, offered: &OwnedCf, names: &[&[u8]]) -> io::Result<Option<Vec<u8>>> {
+        let mut result = ptr::null();
+        let status = unsafe { (self.copy)(ctx, &mut result) };
+        let result = OwnedCf(result);
+        // Secure Transport returns errSecParam + NULL for a missing peer
+        // extension after a successful handshake. This API cannot distinguish
+        // that case from an extension with an invalid internal length.
+        if status == -50 && result.0.is_null() { return Ok(None); }
+        check_ssl_status("SSLCopyALPNProtocols", status)?;
+        if result.0.is_null() { return Ok(None); }
+        match unsafe { CFArrayGetCount(result.0) } {
+            0 => return Ok(None),
+            1 => (),
+            _ => return Err(io_other("multiple selected ALPN protocols")),
+        }
+        let selected = unsafe { CFArrayGetValueAtIndex(result.0, 0) };
+        for (i, &name) in names.iter().enumerate() {
+            if unsafe { CFEqual(selected, CFArrayGetValueAtIndex(offered.0, i as isize)) != 0 } {
+                return Ok(Some(name.to_vec()));
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, "server selected an unoffered ALPN protocol"))
+    }
+}
 
 #[derive(Default)]
 struct MemoryIo {
@@ -90,6 +173,7 @@ pub(crate) struct NativeEngine {
     // resumed legacy connection gets its leaf from the cached trust object.
     captured: Option<Vec<u8>>,
     require_auth_break: bool,
+    negotiated_alpn: Option<Vec<u8>>,
 }
 // A context and its callback storage move together to one owning worker.
 unsafe impl Send for NativeEngine {}
@@ -141,7 +225,7 @@ impl NativeEngine {
         if ctx.is_null() { return Err(io_other("SSLCreateContext returned null")); }
         let mut engine = Self {
             ssl_context: ctx, io: Box::default(), peer_id: None, captured: None,
-            require_auth_break: strict && !server,
+            require_auth_break: strict && !server, negotiated_alpn: None,
         };
         unsafe {
             check_ssl_status("SSLSetIOFuncs", SSLSetIOFuncs(ctx, Some(ssl_read_callback), Some(ssl_write_callback)))?;
@@ -284,9 +368,16 @@ impl SocketPump {
         host: &str,
         verify: bool,
         deadline: Option<Instant>,
+        protocols: &[&[u8]],
     ) -> io::Result<Self> {
         let native = NativeEngine::client(Some(host), verify, None, false)?;
-        Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)
+        let api = if protocols.is_empty() { None } else { AlpnApi::available() };
+        let offer = api.map(|api| api.offer(native.ssl_context, protocols).map(|offer| (api, offer))).transpose()?;
+        let mut stream = Self::handshake(tcp, TlsEngine::start(native, None, false, None)?, deadline)?;
+        if let Some((api, offer)) = offer {
+            stream.engine.native.negotiated_alpn = api.selected(stream.engine.native.ssl_context, &offer, protocols)?;
+        }
+        Ok(stream)
     }
 
     fn connect_capture(tcp: TcpStream, peer_id: [u8; 16]) -> io::Result<(Self, Vec<u8>)> {
@@ -311,6 +402,7 @@ impl SocketStream {
         use_tls: bool,
         ignore_ssl_cert: bool,
         timeout: Option<Duration>,
+        protocols: &[&[u8]],
     ) -> io::Result<Self> {
         let port_number: u16 = port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad port"))?;
         let deadline = SocketPump::handshake_deadline(timeout.filter(|_| use_tls))?;
@@ -323,9 +415,17 @@ impl SocketStream {
                 host,
                 !ignore_ssl_cert,
                 deadline,
+                protocols,
             )?))
         } else {
             Ok(SocketStream::Plain(tcp_stream))
+        }
+    }
+
+    pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(stream) => stream.engine.native.negotiated_alpn.as_deref(),
         }
     }
 
@@ -374,6 +474,7 @@ impl SocketStream {
                 host,
                 !ignore_ssl_cert,
                 SocketPump::handshake_deadline(timeout)?,
+                &[],
             )?)),
         }
     }
@@ -460,6 +561,30 @@ mod tests {
 
     extern "C" {
         fn SSLReHandshake(context: SSLContextRef) -> OSStatus;
+    }
+
+    #[test]
+    fn alpn_client_offers_protocols_in_order_and_accepts_no_selection() {
+        let Some(api) = AlpnApi::available() else {
+            // Older OS versions omit the extension.
+            return;
+        };
+        let client = NativeEngine::client(None, false, None, false).unwrap();
+        for names in [&[&[b'x'; 32][..]][..], &[&[0xff][..]], &[b"x\0"], &[&[b'x'; 31][..]; 8]] {
+            let error = api.offer(client.ssl_context, names).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let protocols: &[&[u8]] = &[b"h2", b"http/1.1"];
+        let offer = api.offer(client.ssl_context, protocols).unwrap();
+        let mut client = TlsEngine::start(client, None, false, None).unwrap();
+        let mut server = TlsEngine::server(identity()).unwrap();
+        let mut client_hello = Vec::new();
+        client.take_ciphertext(&mut client_hello).unwrap();
+        let extension = b"\x00\x10\x00\x0e\x00\x0c\x02h2\x08http/1.1";
+        assert!(client_hello.windows(extension.len()).any(|field| field == extension));
+        server.feed_ciphertext(&client_hello).unwrap();
+        handshake(&mut client, &mut server);
+        assert!(api.selected(client.native.ssl_context, &offer, protocols).unwrap().is_none());
     }
 
     // TLS 1.2 preserves the outer record content type even after encryption.
