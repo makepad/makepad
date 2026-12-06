@@ -220,8 +220,8 @@ impl Claimed {
 
 /// The gate's child's side of a press: the press the master holds under `nonce` (once).
 pub fn claim(nonce: &str) -> Result<Claimed, String> {
-    let c = crate::cli::control()?;
-    let lines = crate::cli::ask(&c, None, "ask", &format!("claim {}", obj(vec![("nonce", s(nonce))]).to_json()))?;
+    let c = makepad_devhub_client::ask::control()?;
+    let lines = makepad_devhub_client::ask::ask(&c, None, "ask", &format!("claim {}", obj(vec![("nonce", s(nonce))]).to_json()))?;
     let v = parse(lines.first().ok_or("no response")?.as_bytes()).map_err(|e| format!("invalid response: {e}"))?;
     if let Some(e) = field(&v, "err") { return Err(e.to_string()); }
     Claimed::from_value(&v).ok_or_else(|| "invalid claim response".to_string())
@@ -1134,7 +1134,7 @@ fn cli_request(a: &[&str]) -> Result<(String, bool), String> {
             Ok((format!("new {}", v.to_json()), false))
         }
         ["answer", rest @ ..] => {
-            crate::cli::user_at_terminal()?;
+            makepad_devhub_client::ask::user_at_terminal()?;
             if rest.contains(&"--item") { return Ok((decide_request(rest)?, false)); }
             Ok((answer_request(rest)?, false))
         }
@@ -1177,13 +1177,13 @@ fn cli_request(a: &[&str]) -> Result<(String, bool), String> {
 /// `ask clear`: the user's, at a terminal. It says what would go and what stays, and clears
 /// once they say yes.
 fn clear_cli() -> i32 {
-    if let Err(e) = crate::cli::user_at_terminal() {
+    if let Err(e) = makepad_devhub_client::ask::user_at_terminal() {
         eprintln!("makepad devhub ask clear: {e}");
         return 2;
     }
     let request = |line: &str| -> Result<(u64, u64, u64), String> {
-        let c = crate::cli::control()?;
-        let lines = crate::cli::ask(&c, None, "ask", line)?;
+        let c = makepad_devhub_client::ask::control()?;
+        let lines = makepad_devhub_client::ask::ask(&c, None, "ask", line)?;
         let v = parse(lines.first().ok_or("no response")?.as_bytes()).map_err(|e| format!("invalid response: {e}"))?;
         if let Some(e) = field(&v, "err") { return Err(e.to_string()); }
         let n = |key| v.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -1220,10 +1220,10 @@ pub fn cli(a: &[&str]) -> i32 {
         Err(e) => { eprintln!("makepad devhub ask: {e}"); return 2; }
     };
     let call = || {
-        let c = crate::cli::control()?;
-        crate::cli::ask(&c, None, "ask", &line)
+        let c = makepad_devhub_client::ask::control()?;
+        makepad_devhub_client::ask::ask(&c, None, "ask", &line)
     };
-    let result = if a.first() == Some(&"wait") { crate::cli::retry_master(call) } else { call() };
+    let result = if a.first() == Some(&"wait") { makepad_devhub_client::ask::retry_master(call) } else { call() };
     let lines = match result {
         Ok(lines) => lines,
         Err(e) => { eprintln!("makepad devhub ask: {e}"); return 2; }

@@ -3,13 +3,16 @@
 
 use crate::proto::{self, Record, Sev};
 use makepad_remote::hub;
-use makepad_remote::link::{Client, Target};
+use makepad_remote::link::Client;
 use makepad_strict_json::Value;
 use std::io::Write;
 use std::time::Duration;
 // one ask of a lines service and its answer: devhub's client crate, which a crate that only asks
 // devhub depends on instead of all of devhub
-pub use makepad_devhub_client::ask::{agent_seen, ask, box_link, has, link_cut, said_line, RAN_NOTHING};
+pub use makepad_devhub_client::ask::{
+    agent_seen, ask, box_link, control, has, link_cut, retry_master, retry_master_wait, said_line,
+    user_at, user_at_terminal, CONTROL_PING_LIMIT, RAN_NOTHING,
+};
 use makepad_devhub_client::ask::older;
 
 const HELP: &str = "makepad devhub (or observe): the local devhub (start it with `cargo run --release -p makepad-app-devhub`)
@@ -118,25 +121,6 @@ pub(crate) fn rule_line(rest: &[&str], user: impl FnOnce() -> Result<(), String>
     Ok(format!("rule {}", rest.join(" ")))
 }
 
-/// The user at a terminal, in no agent's environment: what approves protected files (the
-/// intake's `approve`) and switches the land rule off (`land rule off`). Err: why not.
-pub fn user_at_terminal() -> Result<(), String> {
-    use std::io::IsTerminal;
-    user_at(std::env::vars().map(|(k, _)| k), std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-}
-
-/// [`user_at_terminal`] over the environment's variable names and whether stdin and stdout are a
-/// terminal: an agent CLI's variable refuses it, and so does a run without a terminal.
-pub fn user_at(mut names: impl Iterator<Item = String>, terminal: bool) -> Result<(), String> {
-    if let Some(var) = names.find(|k| k == "DEVHUB_AGENT" || k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CODEX_") || k.starts_with("GROK_")) {
-        return Err(format!("refused in an agent's environment ({var} is set): it is the user's, typed at a terminal"));
-    }
-    if !terminal {
-        return Err("refused without a terminal: it is the user's, typed at one".into());
-    }
-    Ok(())
-}
-
 /// Who runs `devhub bucket stop` ([`crate::bucket::stop`]): main (`DEVHUB_AGENT=main`) or the user,
 /// by the environment's variables, the working directory and whether stdin and stdout are a
 /// terminal. Another agent, a lane (`DEVHUB_LANE`, an agent CLI's variable) or a lane's worktree
@@ -160,29 +144,6 @@ pub(crate) fn stop_caller(vars: &[(String, String)], cwd: &std::path::Path, term
         Some(lane) if !terminal => Err(format!("refused from lane worktree `{lane}` without a terminal: {WHO}")),
         _ => Ok("user"),
     }
-}
-
-pub(crate) fn control() -> Result<Client, String> {
-    let c = Client::new(Target::Unix(proto::control_socket()), "observe");
-    c.set_ping_limit(CONTROL_PING_LIMIT);
-    c.conn().map_err(|e| format!("no devhub master at {} (connect: {e}); `makepad devhub master start` starts one", proto::control_socket().display()))?;
-    agent_seen(&c);
-    Ok(c)
-}
-
-/// How long the master's connection may leave a ping unanswered before a command takes it for
-/// lost and asks again ([`retry_master`]): six of the link's keepalives. The master's reader
-/// answers pings whatever its services do, so only a process that holds the socket without
-/// serving it is silent so long: a run that inherited a command's connection kept it open past
-/// the master's exec into its next build, and a `live act` call waited on it for good (11-23).
-const CONTROL_PING_LIMIT: std::time::Duration = std::time::Duration::from_secs(6 * makepad_remote::conn::KEEPALIVE.as_secs());
-
-/// Submission waits out master restarts; application errors still stand.
-pub(crate) fn retry_master<T>(call: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    retry_master_wait(call, || {
-        std::thread::sleep(Duration::from_secs(2));
-        control().is_ok()
-    })
 }
 
 /// [`retry_master`] for a call with a timeout (`live wait`, `live look`): `call` gets when the first
@@ -210,32 +171,6 @@ pub(crate) fn asks_until<T>(timeout: Duration, since: u64, now: impl Fn() -> u64
         up.set(beat());
         up.get()
     })
-}
-
-/// `beat` waits a while and says whether the master answers now. Each change is said once, because
-/// a call that stays open (`job wait`, `test --live`) can run for long after the master is back:
-/// "waiting" as its last line read as a client stuck on a master that had been up for 18 min (11-05).
-/// A cut call whose master answers at once (its restart in place: the dial waited on the socket it
-/// kept open) is no "not reachable".
-pub(crate) fn retry_master_wait<T>(mut call: impl FnMut() -> Result<T, String>, mut beat: impl FnMut() -> bool) -> Result<T, String> {
-    let mut told = None;
-    loop {
-        match call() {
-            Ok(v) => return Ok(v),
-            Err(e) if e.starts_with("no devhub master at ") || link_cut(&e) => {
-                let up = beat();
-                if told != Some(up) {
-                    eprintln!("{}", match (told, up) {
-                        (_, false) => "master not reachable: waiting",
-                        (None, true) => "the link was cut: asking again",
-                        (Some(_), true) => "the master is back: asking again",
-                    });
-                    told = Some(up);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// Asks of one node's service, one at a time, on one routed channel ([`ask`] routes each one:

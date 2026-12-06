@@ -199,7 +199,7 @@ pub fn judge(pid: u32) -> Judged {
 /// A process's executable path (as it was exec'd) and environment variable names. None: not
 /// readable (another user's process).
 #[cfg(target_os = "macos")]
-pub(crate) fn args_of(pid: u32) -> Option<(String, Vec<String>)> {
+pub fn args_of(pid: u32) -> Option<(String, Vec<String>)> {
     extern "C" {
         fn sysctl(name: *const i32, namelen: u32, oldp: *mut u8, oldlenp: *mut usize, newp: *const u8, newlen: usize) -> i32;
     }

@@ -3,7 +3,7 @@
 //! `design-finals/`) and service (`design`) for Town's per-participant "own AI only"
 //! design iteration loop and owner-only final submission.
 //!
-//! Nothing here touches `crate::ask` or `crate::gate`. Each participant runs their own
+//! Nothing here touches `crate::ask` or devhub's land gate. Each participant runs their own
 //! external AI listener against their own local `devhub design` service; Town never spawns
 //! AI subprocesses. `submit-final` strictly verifies `owner_seat == local_seat` and records
 //! caller provenance via [`crate::askpeer`] (`aires`, `cli`, or `jit` when run from an
@@ -1440,11 +1440,11 @@ pub fn cli(a: &[&str]) -> i32 {
         }
     };
     let call = || {
-        let c = crate::cli::control()?;
-        crate::cli::ask(&c, None, "design", &line)
+        let c = makepad_devhub_client::ask::control()?;
+        makepad_devhub_client::ask::ask(&c, None, "design", &line)
     };
     let result = if a.first() == Some(&"wait") {
-        crate::cli::retry_master(call)
+        makepad_devhub_client::ask::retry_master(call)
     } else {
         call()
     };

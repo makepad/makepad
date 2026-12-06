@@ -1,0 +1,13 @@
+[package]
+name = "makepad-devhub-stores"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "devhub's question, preview and design stores and their service commands"
+
+[dependencies]
+makepad-devhub-client = { path = "../client" }
+makepad-network = { path = "../../../platform/network" }
+makepad-remote = { workspace = true }
+makepad-strict-json = { workspace = true }

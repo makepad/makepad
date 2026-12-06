@@ -3,9 +3,79 @@
 //! does not depend on all of devhub: every devhub landing changed an app's inputs through one ask,
 //! and its checks and tests ran again in the buckets after each (11-27).
 
+use crate::proto;
 use makepad_remote::hub;
-use makepad_remote::link::Client;
+use makepad_remote::link::{Client, Target};
 use std::time::Duration;
+
+/// The user at a terminal, in no agent's environment: what approves protected files (the
+/// intake's `approve`) and switches the land rule off (`land rule off`). Err: why not.
+pub fn user_at_terminal() -> Result<(), String> {
+    use std::io::IsTerminal;
+    user_at(std::env::vars().map(|(k, _)| k), std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+}
+
+/// [`user_at_terminal`] over the environment's variable names and whether stdin and stdout are a
+/// terminal: an agent CLI's variable refuses it, and so does a run without a terminal.
+pub fn user_at(mut names: impl Iterator<Item = String>, terminal: bool) -> Result<(), String> {
+    if let Some(var) = names.find(|k| k == "DEVHUB_AGENT" || k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CODEX_") || k.starts_with("GROK_")) {
+        return Err(format!("refused in an agent's environment ({var} is set): it is the user's, typed at a terminal"));
+    }
+    if !terminal {
+        return Err("refused without a terminal: it is the user's, typed at one".into());
+    }
+    Ok(())
+}
+
+pub fn control() -> Result<Client, String> {
+    let c = Client::new(Target::Unix(proto::control_socket()), "observe");
+    c.set_ping_limit(CONTROL_PING_LIMIT);
+    c.conn().map_err(|e| format!("no devhub master at {} (connect: {e}); `makepad devhub master start` starts one", proto::control_socket().display()))?;
+    agent_seen(&c);
+    Ok(c)
+}
+
+/// How long the master's connection may leave a ping unanswered before a command takes it for
+/// lost and asks again ([`retry_master`]): six of the link's keepalives. The master's reader
+/// answers pings whatever its services do, so only a process that holds the socket without
+/// serving it is silent so long: a run that inherited a command's connection kept it open past
+/// the master's exec into its next build, and a `live act` call waited on it for good (11-23).
+pub const CONTROL_PING_LIMIT: Duration = Duration::from_secs(6 * makepad_remote::conn::KEEPALIVE.as_secs());
+
+/// Submission waits out master restarts; application errors still stand.
+pub fn retry_master<T>(call: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    retry_master_wait(call, || {
+        std::thread::sleep(Duration::from_secs(2));
+        control().is_ok()
+    })
+}
+
+/// `beat` waits a while and says whether the master answers now. Each change is said once, because
+/// a call that stays open (`job wait`, `test --live`) can run for long after the master is back:
+/// "waiting" as its last line read as a client stuck on a master that had been up for 18 min (11-05).
+/// A cut call whose master answers at once (its restart in place: the dial waited on the socket it
+/// kept open) is no "not reachable".
+pub fn retry_master_wait<T>(mut call: impl FnMut() -> Result<T, String>, mut beat: impl FnMut() -> bool) -> Result<T, String> {
+    let mut told = None;
+    loop {
+        match call() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.starts_with("no devhub master at ") || link_cut(&e) => {
+                let up = beat();
+                if told != Some(up) {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "{}", match (told, up) {
+                        (_, false) => "master not reachable: waiting",
+                        (None, true) => "the link was cut: asking again",
+                        (Some(_), true) => "the master is back: asking again",
+                    });
+                    told = Some(up);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// At most once a minute per process, including while a request waits for its answer.
 /// Only the agent's own CLI has `DEVHUB_AGENT`; the master's runners do not speak for it.

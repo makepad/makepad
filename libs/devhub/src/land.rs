@@ -296,6 +296,22 @@ fn rev(dir: &Path, what: &str) -> Option<String> {
     crate::gitread::rev(dir, what)
 }
 
+/// Whether makepad commit `pin` holds the content of a previously landed makepad commit `landed`:
+/// directly as a git ancestor, or when `landed` lived on a pre-`promote` `work` chain (no longer
+/// an ancestor of `refs/heads/work`) whose squashed content is now in `origin/main` (or `main`)
+/// and `pin` descends from that promoted tip.
+fn holds_work(repo: &Path, landed: &str, pin: &str) -> bool {
+    if is_ancestor(repo, landed, pin) {
+        return true;
+    }
+    let Some(current_work) = rev(repo, "refs/heads/work") else { return false };
+    if is_ancestor(repo, landed, &current_work) {
+        return false;
+    }
+    let promoted = rev(repo, "refs/remotes/origin/main").or_else(|| rev(repo, "refs/heads/main"));
+    promoted.is_some_and(|m| is_ancestor(repo, &m, &current_work) && is_ancestor(repo, &m, pin))
+}
+
 /// Of `landed` (landings, any order), the newest two-repo landing a lane's pair holds one half of
 /// (`work` the makepad half's commit, `main` the commercial half's): it, and whether the makepad
 /// half is the one that holds it. A landing both halves hold ends the look: what landed before
@@ -314,7 +330,7 @@ pub fn half_landed<'a>(landed: &'a [Entry], repo: &Path, work: &str, main: &str)
     }).collect();
     both.sort_by_key(|(e, _)| std::cmp::Reverse((e.changed_ms, e.id)));
     for (e, (w, m)) in both {
-        match (is_ancestor(repo, &w, work), is_ancestor(&commercial, &m, main)) {
+        match (holds_work(repo, &w, work), is_ancestor(&commercial, &m, main)) {
             (true, true) => return None,
             (false, false) => {}
             (makepad, _) => return Some((e, makepad)),
@@ -352,7 +368,7 @@ pub fn beside_pin<'a>(landed: &'a [Entry], repo: &Path, dir: &Path, name: &str, 
         if !in_work && !in_main {
             continue;
         }
-        if (!in_work || is_ancestor(repo, &done.0, work)) && (!in_main || is_ancestor(&commercial, &done.1, main)) {
+        if (!in_work || holds_work(repo, &done.0, work)) && (!in_main || is_ancestor(&commercial, &done.1, main)) {
             return (at, true);
         }
         let now = at.as_ref().map_or(tip, |(c, _)| c.as_str());
@@ -378,7 +394,7 @@ pub fn nested_split<'a>(landed: &'a [Entry], repo: &Path, dir: &Path, name: &str
     }).collect();
     both.sort_by_key(|(e, ..)| std::cmp::Reverse((e.changed_ms, e.id)));
     for (e, merged, done) in both {
-        match (is_ancestor(repo, &done, work), is_ancestor(dir, merged, head)) {
+        match (holds_work(repo, &done, work), is_ancestor(dir, merged, head)) {
             (true, true) => return None,
             (false, false) => {}
             (makepad, _) => return Some((e, makepad)),
@@ -400,7 +416,7 @@ fn pair_sides(text: &str) -> Option<(String, String)> {
 pub fn landed_main(landed: &[Entry], repo: &Path, work: &str) -> Option<String> {
     let mut sides: Vec<(u64, (String, String))> = landed.iter().filter(|e| e.state == St::Landed).filter_map(|e| Some((e.id, pair_sides(&e.landed)?))).collect();
     sides.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-    sides.iter().find(|(_, (w, _))| w == work).or_else(|| sides.iter().find(|(_, (w, _))| is_ancestor(repo, w, work))).map(|(_, (_, m))| m.clone())
+    sides.iter().find(|(_, (w, _))| w == work).or_else(|| sides.iter().find(|(_, (w, _))| holds_work(repo, w, work))).map(|(_, (_, m))| m.clone())
 }
 
 /// Whether a run pins makepad commit `work` beside the checkout's commercial HEAD `head` (a `--rev`
@@ -3314,6 +3330,19 @@ mod tests {
         let at_alone = |work: &str, main: &str| { let (at, held) = beside_pin(std::slice::from_ref(&alone), &r, &x, "x", work, main, &x2); (at.map(|(c, e)| (c, e.id)), held) };
         assert_eq!(at_alone(&w0, &m0), (Some((x1.clone(), 3)), false), "a landing in x alone, beside a makepad tip the pin lacks");
         assert_eq!(at_alone(&work, &m0), (None, true), "beside a makepad tip the pin holds");
+        // After `promote --go` squashes `work` onto `main` and repoints `work` there, pre-promote
+        // two-repo landings are no longer git ancestors of `work`, yet any post-promote `work`
+        // commit holds their content (while stale commercial or pre-landing work is still caught).
+        g(&r, &["branch", "work-old-20261202", &work]);
+        g(&r, &["checkout", "-q", "-b", "main", &w0]);
+        let promoted = commit(&r, "lib", "fn tubes(curves, blend) {}\n", "squashed promote commit");
+        g(&r, &["checkout", "-q", "-B", "work", &promoted]);
+        let post = commit(&r, "after_promote", "after\n", "post-promote work commit");
+        assert!(half_landed(&landed, &r, &promoted, &main).is_none(), "promoted tip + commercial main is not torn");
+        assert!(half_landed(&landed, &r, &post, &main).is_none(), "post-promote work + commercial main is not torn");
+        assert_eq!(landed_main(&landed, &r, &post).as_deref(), Some(main.as_str()), "post-promote work resolves landed_main");
+        assert_eq!(half_landed(&landed, &r, &post, &m0).map(|(e, mk)| (e.id, mk)), Some((1, true)), "post-promote work + stale commercial is still torn");
+        assert_eq!(half_landed(&landed, &r, &w0, &main).map(|(e, mk)| (e.id, mk)), Some((1, false)), "pre-landing work + newer commercial is still torn");
         let _ = std::fs::remove_dir_all(&d);
     }
 

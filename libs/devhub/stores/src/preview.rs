@@ -1332,10 +1332,10 @@ pub fn cli(a: &[&str]) -> i32 {
         Err(e) => { eprintln!("makepad devhub preview: {e}"); return 2; }
     };
     let call = || {
-        let c = crate::cli::control()?;
-        crate::cli::ask(&c, None, "preview", &line)
+        let c = makepad_devhub_client::ask::control()?;
+        makepad_devhub_client::ask::ask(&c, None, "preview", &line)
     };
-    let result = if a.first() == Some(&"wait") { crate::cli::retry_master(call) } else { call() };
+    let result = if a.first() == Some(&"wait") { makepad_devhub_client::ask::retry_master(call) } else { call() };
     let lines = match result {
         Ok(lines) => lines,
         Err(e) => { eprintln!("makepad devhub preview: {e}"); return 2; }
@@ -1579,7 +1579,7 @@ mod tests {
         let c = Client::new(Target::Unix(socket.clone()), "preview-test");
         let source = format!("// {}\nView{{}}\n", "é\"\\x".repeat(60_000));
         assert!(source.len() > 256 * 1024);
-        let ask = |line: String| crate::cli::ask(&c, None, "preview", &line).unwrap();
+        let ask = |line: String| makepad_devhub_client::ask::ask(&c, None, "preview", &line).unwrap();
         assert!(ask(format!("add {}", obj(vec![("from", s("neon")), ("title", s("big")), ("source", s(&source))]).to_json()))[0].contains("P1"));
         let back = ask(r#"show {"id":"P1"}"#.to_string());
         assert_eq!(PreviewRecord::from_value(&parse(back[0].as_bytes()).unwrap()).map(|r| r.source), Some(source));

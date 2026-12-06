@@ -33,6 +33,7 @@ makepad-git = { path = "../git" }
 makepad-network = { path = "../../platform/network" }
 makepad-devhub-conf = { path = "../devhub_conf" }
 makepad-devhub-client = { path = "client" }
+makepad-devhub-stores = { path = "stores" }
 makepad-remote = { workspace = true }
 makepad-strict-json = { workspace = true }
 makepad-serial = { workspace = true }
