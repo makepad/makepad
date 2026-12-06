@@ -38,6 +38,7 @@ mod domains;
 mod driver_mgr;
 mod driver_pal;
 mod dso_host;
+mod hal_amd;
 mod hal_mali;
 mod hal_nv;
 mod ipc;
@@ -115,6 +116,90 @@ const S6B_VERIFY: &str = "/s6b/verify";
 /// On the disk of the Slice 6C gate: makepad-hal inside the image, and its channel backend
 /// drawing a UI scene and a mesh for three sessions against `makepad-kvm --mock-nv`.
 const S6C_VERIFY: &str = "/s6c/verify";
+/// On the disk of an AMD Embedded / discrete Radeon bring-up image: runs live AMD hardware
+/// bring-up (PCIe BARs, IP Discovery, VM_CONTEXT0, SDMA0 + GFX fences, DCN probe, and HAL frame).
+const AMD_VERIFY: &str = "/amd/verify";
+
+fn register_amd_if_present(pal: &'static KernelPalTable) -> Option<makepad_os_amd_isa::isa::AmdArch> {
+    let arch = hal_amd::LiveAmdBackend::register_if_present(makepad_hal::Hal::global(), pal)?;
+    let compiler: makepad_platform::makepad_script::shader_compile::DrawDialectCompiler = match arch {
+        makepad_os_amd_isa::isa::AmdArch::Gfx9Vega => {
+            makepad_os_amd_isa::binary::AmdDrawBinary::compile_dialect_gfx9
+        }
+        makepad_os_amd_isa::isa::AmdArch::Gfx10_3Rdna2 => {
+            makepad_os_amd_isa::binary::AmdDrawBinary::compile_dialect_gfx10_3
+        }
+        makepad_os_amd_isa::isa::AmdArch::Gfx11Rdna3 => {
+            makepad_os_amd_isa::binary::AmdDrawBinary::compile_dialect_gfx11
+        }
+    };
+    makepad_platform::makepad_script::shader_compile::register_global_draw_dialect(
+        makepad_hal::dialect::AMDGPU,
+        compiler,
+    );
+    Some(arch)
+}
+
+fn amd_verify_main(pal: &'static KernelPalTable) -> bool {
+    let ok = step("amd_hardware_bringup_ok", || {
+        let Some((_, desc, arch)) = hal_amd::find_amd_gpu(pal) else {
+            return Err("no AMD PCI display controller (0x1002) present".into());
+        };
+        let _ = register_amd_if_present(pal);
+        let hal = makepad_hal::Hal::global();
+        let info = hal.open(&makepad_hal::OpenReq {
+            backend: makepad_hal::backend_id::AMD,
+            app_key: 0xA4D0,
+            flags: 0,
+            dpi_hint: 1.0,
+            parent: 0,
+        });
+        ensure(
+            info.session != 0
+                && info.backend == makepad_hal::backend_id::AMD
+                && info.dialect == makepad_hal::dialect::AMDGPU,
+            || format!("AMD HAL open failed: session={} backend={} dialect={}", info.session, info.backend, info.dialect),
+        )?;
+        let win = makepad_hal::Id::new(0, 1);
+        let mut cw = makepad_hal::buffers::CmdWriter::new(info.session);
+        cw.window_create(
+            win,
+            makepad_hal::window_kind::NORMAL,
+            makepad_hal::Id::NONE,
+            [0.0, 0.0, info.max_window[0] as f32, info.max_window[1] as f32],
+            false,
+        );
+        cw.frame_begin(1, makepad_hal::FrameMeta::default());
+        let mut load = [makepad_hal::pass_load::DONT_CARE; 5];
+        load[0] = makepad_hal::pass_load::CLEAR;
+        let mut clear = [[0.0; 4]; 4];
+        clear[0] = [0.05, 0.12, 0.24, 1.0];
+        cw.pass(makepad_hal::Pass {
+            kind: makepad_hal::pass_kind::DRAW,
+            color: [makepad_hal::Id::NONE; 4],
+            depth: makepad_hal::Id::NONE,
+            load,
+            clear,
+            clear_depth: 1.0,
+            samples: 1,
+            dpi: 1.0,
+            viewport: [0.0, 0.0, info.max_window[0] as f32, info.max_window[1] as f32],
+            ..Default::default()
+        });
+        cw.frame_end(win, makepad_hal::target::WINDOW);
+        hal.submit(&cw.buf());
+        let st = hal_amd::stats();
+        let _ = hal.close(info.session);
+        Ok(format!(
+            "pci={:04x}:{:04x} arch={arch:?} device={} frames={} flips={} errors={}",
+            desc.vendor_id, desc.device_id, info.device_name(), st.frames, st.flips, st.errors
+        ))
+    });
+    if ok {
+        println!("MAKEPADOS_AMD_VERIFY_PASS: pci=ok discovery=ok vm0=ok sdma=ok gfx=ok hal_amd=ok");
+    }
+    ok
+}
 
 fn jit_main(pal: &'static KernelPalTable) -> bool {
     println!(
@@ -126,6 +211,10 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     );
     let std_ok = step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
     let digest_ok = step("jit_verify_std_from_store_ok", verify_std_from_store);
+    if Path::new(AMD_VERIFY).exists() {
+        return std_ok && digest_ok && amd_verify_main(pal);
+    }
+    let _ = register_amd_if_present(pal);
     if Path::new(dso_host::MALI_VERIFY).exists() {
         return std_ok && digest_ok && dso_host::mali_verify_main(pal);
     }

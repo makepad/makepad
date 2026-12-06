@@ -6,11 +6,19 @@
 //! transmitter that stops draining costs one bounded wait; from then on each byte costs one
 //! status read and is dropped (and counted) until the transmitter drains again.
 
-use crate::arch::x86_64::{inb, outb, KLock};
+use crate::arch::x86_64::{cpuid, inb, outb, KLock};
+use crate::mm::vmm;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use makepad_os_core::hal::PageFlags;
 
 const COM1: u16 = 0x3F8;
+/// AMD FCH (Ryzen Embedded / Zen) DesignWare 8250 MMIO UART physical bases (4 KiB, 32-bit stride 4).
+pub const AMD_FCH_UART0_PHYS: u64 = 0xFEDC_9000;
+pub const AMD_FCH_UART1_PHYS: u64 = 0xFEDC_A000;
+const DW_UART_CPR_OFF: u64 = 0xF4;
+/// 48 MHz FCH UART reference clock -> 48_000_000 / (16 * 115200) = 26.04 -> divisor 26.
+const AMD_FCH_DIVISOR_115200: u8 = 26;
 const REG_DATA: u16 = 0;
 const REG_IER: u16 = 1;
 const REG_FCR: u16 = 2;
@@ -137,16 +145,90 @@ impl Uart {
 }
 
 static UART: Uart = Uart::new(COM1);
+/// AMD FCH MMIO DesignWare 8250 fallback (used when LPC COM1 0x3F8 is absent on AMD boards).
+static FCH_UART: Uart = Uart::new(0);
+static FCH_UART_VA: AtomicU64 = AtomicU64::new(0);
 /// Serialises whole frames and runs of text between cores.
 static LINE: KLock<()> = KLock::new(());
+
+/// 32-bit stride-4 MMIO view of an AMD FCH DesignWare 8250 UART.
+struct FchMmioPorts {
+    base_va: u64,
+}
+
+impl PortIo for FchMmioPorts {
+    fn read(&self, reg: u16) -> u8 {
+        // SAFETY: `base_va` is a valid UC MMIO mapping of one 4 KiB AMD FCH UART window.
+        unsafe { ((self.base_va + u64::from(reg) * 4) as *const u32).read_volatile() as u8 }
+    }
+    fn write(&self, reg: u16, value: u8) {
+        // SAFETY: `base_va` is a valid UC MMIO mapping of one 4 KiB AMD FCH UART window.
+        unsafe { ((self.base_va + u64::from(reg) * 4) as *mut u32).write_volatile(u32::from(value)) }
+    }
+}
+
+fn is_amd_cpu() -> bool {
+    let (_, ebx, ecx, edx) = cpuid(0, 0);
+    ebx == u32::from_le_bytes(*b"Auth")
+        && edx == u32::from_le_bytes(*b"enti")
+        && ecx == u32::from_le_bytes(*b"cAMD")
+}
 
 pub fn init() {
     UART.init(&Ports);
 }
 
+/// Probes AMD FCH MMIO UART0 (`0xFEDC_9000`) and UART1 (`0xFEDC_A000`) after `vmm::init` when
+/// legacy LPC COM1 (`0x3F8`) is absent on an AMD CPU. Safe no-op on Intel/QEMU or when COM1 exists.
+pub fn init_fch_mmio() -> bool {
+    if UART.present() || !is_amd_cpu() {
+        return false;
+    }
+    for phys in [AMD_FCH_UART0_PHYS, AMD_FCH_UART1_PHYS] {
+        let Ok(va) = vmm::map_mmio(phys, 4096, PageFlags::CACHE_UC) else {
+            continue;
+        };
+        // DesignWare 8250 Component Parameter Register (`0xF4`) is non-zero and not 0xFFFF_FFFF
+        // only when firmware un-gated the FCH UART block.
+        let cpr = unsafe { ((va + DW_UART_CPR_OFF) as *const u32).read_volatile() };
+        if cpr == 0 || cpr == u32::MAX {
+            continue;
+        }
+        let io = FchMmioPorts { base_va: va };
+        let lsr = io.read(REG_LSR);
+        let scratch_ok = {
+            let saved = io.read(REG_SCRATCH);
+            io.write(REG_SCRATCH, 0x5A);
+            let a = io.read(REG_SCRATCH) == 0x5A;
+            io.write(REG_SCRATCH, 0xA5);
+            let b = io.read(REG_SCRATCH) == 0xA5;
+            io.write(REG_SCRATCH, saved);
+            a && b
+        };
+        if lsr == 0xFF || !scratch_ok {
+            continue;
+        }
+        io.write(REG_IER, 0x00); // polled: no interrupts
+        // Preserve firmware's baud divisor if 8N1 is already configured; otherwise program 115200 @ 48 MHz.
+        if (io.read(REG_LCR) & 0x03) != 0x03 {
+            io.write(REG_LCR, 0x80);
+            io.write(REG_DATA, AMD_FCH_DIVISOR_115200);
+            io.write(REG_IER, 0x00);
+        }
+        io.write(REG_LCR, 0x03); // 8N1
+        io.write(REG_FCR, 0xC7); // FIFOs on and cleared
+        io.write(REG_MCR, 0x0B); // DTR | RTS | OUT2
+        FCH_UART_VA.store(va, Ordering::Release);
+        FCH_UART.tx_stalled.store(false, Ordering::Relaxed);
+        FCH_UART.present.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
 /// The kernel's UART: whether it exists, and what it dropped.
 pub fn uart() -> &'static Uart {
-    &UART
+    if UART.present() { &UART } else if FCH_UART.present() { &FCH_UART } else { &UART }
 }
 
 /// Writes without taking the line lock: for the fatal paths, which must get their text out
@@ -155,7 +237,14 @@ pub struct RawWriter;
 
 impl fmt::Write for RawWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        UART.put_text(&Ports, s.as_bytes());
+        if UART.present() {
+            UART.put_text(&Ports, s.as_bytes());
+        } else {
+            let va = FCH_UART_VA.load(Ordering::Acquire);
+            if va != 0 {
+                FCH_UART.put_text(&FchMmioPorts { base_va: va }, s.as_bytes());
+            }
+        }
         Ok(())
     }
 }
@@ -163,21 +252,52 @@ impl fmt::Write for RawWriter {
 /// Sends text; the console calls this with its own lock held.
 pub fn write_text(text: &[u8]) {
     let _line = LINE.lock();
-    UART.put_text(&Ports, text);
+    if UART.present() {
+        UART.put_text(&Ports, text);
+    } else {
+        let va = FCH_UART_VA.load(Ordering::Acquire);
+        if va != 0 {
+            FCH_UART.put_text(&FchMmioPorts { base_va: va }, text);
+        }
+    }
 }
 
 /// Sends a binary frame as is.
 pub fn write_frame(bytes: &[u8]) {
     let _line = LINE.lock();
-    for &byte in bytes {
-        UART.put(&Ports, byte);
+    if UART.present() {
+        for &byte in bytes {
+            UART.put(&Ports, byte);
+        }
+    } else {
+        let va = FCH_UART_VA.load(Ordering::Acquire);
+        if va != 0 {
+            let io = FchMmioPorts { base_va: va };
+            for &byte in bytes {
+                FCH_UART.put(&io, byte);
+            }
+        }
     }
 }
 
 pub fn has_rx_byte() -> bool {
-    UART.has_rx_byte(&Ports)
+    if UART.present() {
+        UART.has_rx_byte(&Ports)
+    } else {
+        let va = FCH_UART_VA.load(Ordering::Acquire);
+        va != 0 && FCH_UART.has_rx_byte(&FchMmioPorts { base_va: va })
+    }
 }
 
 pub fn read_byte() -> u8 {
-    inb(COM1 + REG_DATA)
+    if UART.present() {
+        inb(COM1 + REG_DATA)
+    } else {
+        let va = FCH_UART_VA.load(Ordering::Acquire);
+        if va != 0 {
+            FchMmioPorts { base_va: va }.read(REG_DATA)
+        } else {
+            0
+        }
+    }
 }

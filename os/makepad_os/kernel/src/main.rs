@@ -203,6 +203,9 @@ mod x64 {
 
         mm::init(bi);
         mm::vmm::init(bi);
+        if serial::init_fch_mmio() {
+            kprintln!("[serial] AMD FCH MMIO DesignWare 8250 UART active");
+        }
         mm::heap::init();
         apic::init_legacy_pic();
         if let Err(e) = unsafe { apic::PlatformIrqController.init() } {

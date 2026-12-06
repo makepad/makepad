@@ -1,0 +1,127 @@
+# Clean-room AMD IP Discovery HWID and Version Matrix (MIT OR Apache-2.0)
+# Evidence: public AMD IP Discovery headers (discovery.h), 2026-12-06.
+
+[hwid]
+GC = 1
+SDMA0 = 2
+SDMA1 = 3
+SDMA2 = 4
+SDMA3 = 5
+HDP = 13
+NBIF = 15
+DF = 20
+MMHUB = 21
+MP0_PSP = 22
+MP1_SMU = 23
+ATHUB = 28
+DCE_DCN = 30
+OSSSYS = 32
+VCN = 34
+
+[[matrix]]
+asic = "Raven / Picasso"
+gc = "9.1.0"
+sdma = "4.1.0"
+mmhub = "9.1.0"
+dcn = "1.0.0"
+mp0 = "10.0.0"
+mp1 = "10.0.0"
+nbif = "7.0.0"
+hdp = "4.0.0"
+osssys = "4.1.0"
+
+[[matrix]]
+asic = "Renoir / Cezanne"
+gc = "9.3.0"
+sdma = "4.1.2"
+mmhub = "9.3.0"
+dcn = "2.1.0"
+mp0 = "12.0.0"
+mp1 = "12.0.0"
+nbif = "7.0.1"
+hdp = "4.0.0"
+osssys = "4.1.0"
+
+[[matrix]]
+asic = "Van Gogh"
+gc = "10.3.1"
+sdma = "5.2.1"
+mmhub = "2.3.0"
+dcn = "3.0.1"
+mp0 = "11.5.0"
+mp1 = "11.5.0"
+nbif = "7.2.0"
+hdp = "5.0.0"
+osssys = "5.2.0"
+
+[[matrix]]
+asic = "Rembrandt"
+gc = "10.3.3"
+sdma = "5.2.3"
+mmhub = "2.4.0"
+dcn = "3.1.2"
+mp0 = "13.0.1"
+mp1 = "13.0.1"
+nbif = "7.2.2"
+hdp = "5.0.0"
+osssys = "5.2.0"
+
+[[matrix]]
+asic = "Navi 21 / 22 / 23 / 24"
+gc = "10.3.0"
+sdma = "5.2.0"
+mmhub = "2.0.0"
+dcn = "3.0.0"
+mp0 = "11.0.7"
+mp1 = "11.0.7"
+nbif = "7.2.0"
+hdp = "5.0.0"
+osssys = "5.2.0"
+
+[[matrix]]
+asic = "Phoenix / Hawk Point"
+gc = "11.0.1"
+sdma = "6.0.1"
+mmhub = "3.0.1"
+dcn = "3.1.4"
+mp0 = "13.0.4"
+mp1 = "13.0.4"
+nbif = "7.7.0"
+hdp = "6.0.0"
+osssys = "6.0.0"
+
+[[matrix]]
+asic = "Navi 31 / 32 / 33"
+gc = "11.0.0"
+sdma = "6.0.0"
+mmhub = "3.0.0"
+dcn = "3.2.0"
+mp0 = "13.0.0"
+mp1 = "13.0.0"
+nbif = "4.3.0"
+hdp = "6.0.0"
+osssys = "6.0.0"
+
+[[matrix]]
+asic = "Strix Point / Strix Halo / Krackan"
+gc = "11.5.0"
+sdma = "6.1.0"
+mmhub = "3.3.0"
+dcn = "3.5.0"
+mp0 = "14.0.0"
+mp1 = "14.0.0"
+nbif = "7.11.0"
+hdp = "6.1.0"
+osssys = "6.1.0"
+
+[[matrix]]
+asic = "Navi 44 / 48"
+gc = "12.0.0"
+sdma = "7.0.0"
+mmhub = "4.1.0"
+dcn = "4.0.1"
+mp0 = "14.0.2"
+mp1 = "14.0.2"
+nbif = "6.3.1"
+hdp = "7.0.0"
+osssys = "7.0.0"

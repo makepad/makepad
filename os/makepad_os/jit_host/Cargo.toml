@@ -27,6 +27,9 @@ relax-compiler = { path = "../../../libs/relax/compiler", features = ["makepados
 # Slice 3B: the NVIDIA driver, and the SASS compiler and shader IR the gate compiles with.
 makepad-os-nv = { path = "../nv" }
 makepad-os-nv-sass = { path = "../nv_sass" }
+# Clean-room AMD GCN5 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware GPU driver and shader compiler.
+makepad-os-amd = { path = "../amd" }
+makepad-os-amd-isa = { path = "../amd_isa" }
 # ARM Mali-T860 MP4 hardware GPU driver, Midgard VLIW compiler, and Rigol DHO924S drivers.
 makepad-os-mali = { path = "../mali" }
 makepad-os-mali-midgard = { path = "../mali_midgard" }

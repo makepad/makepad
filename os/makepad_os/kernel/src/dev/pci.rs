@@ -100,6 +100,15 @@ fn record(found: &mut Vec<Function>, segment: u16, addr: PciAddr, cfg: &Ecam, pa
         segment, addr.bus, addr.dev, addr.func, desc.vendor_id, desc.device_id, desc.class, desc.subclass,
         desc.bars[0].phys, desc.bars[0].size, desc.bars[1].phys, desc.bars[1].size, desc.msix_table_size
     );
+    if desc.vendor_id == PCI_VENDOR_AMD && desc.class == PCI_CLASS_DISPLAY {
+        kprintln!(
+            "[pci]   AMD GPU {:04x}:{:04x} rev {:02x}: BAR0(VRAM) {:#x}+{:#x} BAR2(DB) {:#x}+{:#x} BAR5(MMIO) {:#x}+{:#x}",
+            desc.vendor_id, desc.device_id, desc.rev_id,
+            desc.bars[0].phys, desc.bars[0].size,
+            desc.bars[2].phys, desc.bars[2].size,
+            desc.bars[5].phys, desc.bars[5].size,
+        );
+    }
     if let Some(b) = bridge {
         kprintln!("[pci]   bridge to buses {:02x}..={:02x}, memory {:#x}..{:#x} and {:#x}..{:#x}", b.secondary, b.subordinate, b.mem.base, b.mem.end, b.pref.base, b.pref.end);
     }
