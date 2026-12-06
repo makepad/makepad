@@ -18,6 +18,7 @@ use crate::types::{Abi, FnHeader, Safety, TyId, TyKind};
 use crate::fxhash::HashMap;
 
 pub(crate) mod probe;
+pub(crate) mod method_index;
 mod closure;
 mod writeback;
 mod opaque_types;
@@ -290,6 +291,13 @@ impl Body {
         if let Some(env) = self.param_env {
             assert!(!env.is_scratch(), "relax: scratch ParamEnvId escaped into typeck::Body.param_env for {:?}", self.def);
         }
+        for u in self.user_provided_types.values() {
+            assert!(!u.var_kinds.is_scratch(), "relax: scratch var_kinds escaped into typeck::Body.user_provided_types for {:?}", self.def);
+        }
+        for s in self.user_provided_sigs.values() {
+            assert!(!s.var_kinds.is_scratch(), "relax: scratch var_kinds escaped into typeck::Body.user_provided_sigs for {:?}", self.def);
+            check_ty(s.value, "user_provided_sigs");
+        }
     }
 
     /// A body with nothing in it (compiler-generated functions lowered without source).
@@ -478,9 +486,10 @@ impl Body {
             row!(pat_discriminant_reads), row!(fmt_named), row!(closure_expected_kinds), row!(closure_sigs), row!(inline_const_types),
             ("adjustments", self.adjustments.len(), m(&self.adjustments) + self.adjustments.values().map(|a| a.heap_bytes()).sum::<usize>()),
             ("user_provided_types", self.user_provided_types.len(), m(&self.user_provided_types) + self.user_provided_types.values().map(|user| {
-                std::mem::size_of_val(&**user) + user.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()
+                // (the variable kinds are an interned list: no bytes of their own)
+                std::mem::size_of_val(&**user)
             }).sum::<usize>()),
-            ("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig) + sig.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()).sum::<usize>()),
+            ("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig)).sum::<usize>()),
             ("legacy_args", self.legacy_args.len(), m(&self.legacy_args) + self.legacy_args.values().map(v).sum::<usize>()),
             ("closure_locals", self.closure_locals.len(), m(&self.closure_locals) + self.closure_locals.values().map(v).sum::<usize>()),
             ("struct_defaults", self.struct_defaults.len(), m(&self.struct_defaults) + self.struct_defaults.values().map(v).sum::<usize>()),
@@ -796,23 +805,11 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
             return b;
         }
     };
-    let env = tcx.item_env(prog, def);
+    // (the body's own lifetimes: a lazily parsed body's are resolved with it, not its signature)
+    let env = tcx.item_env_for_body(prog, def);
     let sig = match tcx.fn_sig(prog, def) {
         Some(s) => s.clone(),
-        None => FnSigT { region_contract: Default::default(), generic_indices: Default::default(), bound_regions: 0,
-            params: Vec::new(),
-            ret: tcx.tys.unit,
-            self_kind: 0,
-            n_generics: 0,
-            n_parent_generics: 0,
-            is_const: false,
-            rustc_promotable: false,
-            rustc_intrinsic: false,
-            header: FnHeader::RUST,
-            track_caller: false,
-            target_features: Vec::new(),
-            safe_target_features: false,
-        },
+        None => FnSigT::empty(tcx.tys.unit),
     };
     let n_expr1 = ranges[1] - ranges[0];
     let n_pat1 = ranges[3] - ranges[2];
@@ -977,7 +974,7 @@ fn check_fn_body(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, def: De
         fcx.b.ret = ct;
         fcx.ret_stack.push(ct);
         fcx.in_const = true;
-        fcx.in_anon_const = !prog.repeat_expr_counts.contains(&def);
+        fcx.in_anon_const = !prog.is_repeat_expr_count(def);
         let t = fcx.check_expr(init, Some(ct));
         fcx.coerce_or_unify(t, ct, Some(init), ast.expr(init).lo);
         fcx.finish();
@@ -1203,10 +1200,11 @@ impl<'a> Fcx<'a> {
         self.infcx.rollback_to(snapshot.inference);
     }
     fn commit_from(&mut self, snapshot: FcxSnapshot) {
-        let obligations = self.fulfillment_cx.pending_obligations();
-        self.fulfillment_cx = self.suspended_fulfillment.pop().expect("open snapshot");
+        let local = std::mem::replace(&mut self.fulfillment_cx, self.suspended_fulfillment.pop().expect("open snapshot"));
         self.infcx.commit_from(snapshot.inference);
-        for obligation in obligations { self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation); }
+        for obligation in local.into_pending_obligations() {
+            self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation);
+        }
     }
 
     // Like rustc's commit_if_ok, keep inference changes and obligations only when the probe succeeds.
@@ -1269,10 +1267,15 @@ impl<'a> Fcx<'a> {
             // coercion.rs:164-211,1034-1055: only fn-item/pointer coercions
             // force the extra leak check; other relations keep their own checks.
             if force_leak_check { self.infcx.leak_check(outer_universe, Some(snapshot))?; }
-            Ok((ty, engine.pending_obligations()))
+            Ok((ty, engine))
         });
         match result {
-            Ok((ty, obligations)) => { for obligation in obligations { self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation); } Some(ty) },
+            Ok((ty, engine)) => {
+                for obligation in engine.into_pending_obligations() {
+                    self.fulfillment_cx.register_predicate_obligation(&self.infcx, self.prog, obligation);
+                }
+                Some(ty)
+            }
             Err(_) => None,
         }
     }
@@ -1360,10 +1363,10 @@ impl<'a> Fcx<'a> {
     fn type_var_is_sized(&mut self, var: TyId) -> bool {
         let Some(sized) = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
         let v = self.shallow(var);
-        std::iter::once(&self.fulfillment_cx).chain(self.suspended_fulfillment.iter()).any(|cx| cx.pending_obligations().iter().any(|o| {
-            matches!(&o.goal.predicate.kind, PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t))
-                if t.trait_ref.def_id == sized && matches!(t.trait_ref.args.first(), Some(crate::consts::GenericArg::Type(a)) if self.infcx.shallow_resolve(*a) == v))
-        }))
+        std::iter::once(&self.fulfillment_cx).chain(self.suspended_fulfillment.iter())
+            .flat_map(crate::next_solver::fulfill::FulfillmentCtxt::pending_obligations_iter)
+            .any(|o| matches!(&o.goal.predicate.kind, PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(t))
+                if t.trait_ref.def_id == sized && matches!(self.tcx.tys.list(t.trait_ref.args).first(), Some(crate::consts::GenericArg::Type(a)) if self.infcx.shallow_resolve(*a) == v)))
     }
 
     /// Is item `d` visible from this body's module (`pub`, or private and defined in this module
@@ -1444,14 +1447,14 @@ impl<'a> Fcx<'a> {
             TyKind::FnDef(d, args, regions) => {
                 let sig = self.tcx.fn_item_sig(self.prog, d).cloned()?;
                 // coercion.rs:1259-1264: intrinsics have no addressable body.
-                if sig.header.abi == Abi::RelaxIntrinsic || sig.rustc_intrinsic { return None; }
+                if sig.header.abi == Abi::RelaxIntrinsic || sig.rustc_intrinsic() { return None; }
                 // coercion.rs:1270-1282 sig_for_fn_def_coercion: a safe #[target_feature] fn is a safe
                 // signature where the body has its features
                 let mut header = sig.header;
-                if sig.safe_target_features && self.tcx.adjust_target_feature_sig(self.prog, d, self.b.def) {
+                if sig.safe_target_features() && self.tcx.adjust_target_feature_sig(self.prog, d, self.b.def) {
                     header.safety = Safety::Safe;
                 }
-                let poly = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&sig.params), sig.ret, header, sig.bound_regions));
+                let poly = self.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, header, sig.bound_regions));
                 let args = self.tcx.complete_args(self.prog, d, self.tcx.tys.list(args), regions);
                 Some(self.tcx.instantiate_ty(self.prog, d, &args, poly))
             }
@@ -1649,7 +1652,7 @@ impl<'a> Fcx<'a> {
         let mut out = Vec::new();
         for p in clauses {
             let PredicateKind::Clause(ClauseKind::Trait(c)) = &p.kind else { continue };
-            let Some(crate::consts::GenericArg::Type(self_ty)) = c.trait_ref.args.first() else { continue };
+            let Some(crate::consts::GenericArg::Type(self_ty)) = self.tcx.tys.list(c.trait_ref.args).first() else { continue };
             if !self.tcx.tys.eq_mod_regions(*self_ty, t) { continue; }
             // probe.rs WhereClauseCandidate: a higher-ranked bound's vars become fresh regions
             // (`T: for<'a> Trait<&'a ()>` then `T::f()`)
@@ -1660,7 +1663,7 @@ impl<'a> Fcx<'a> {
                 c
             };
             let mut args = Vec::new();
-            for a in &c.trait_ref.args[1..] {
+            for a in &self.tcx.tys.list(c.trait_ref.args)[1..] {
                 match a {
                     crate::consts::GenericArg::Type(t) => args.push(*t),
                     crate::consts::GenericArg::Const(c) => args.push(self.tcx.tys.intern(TyKind::Const(*c))),
@@ -1790,12 +1793,12 @@ impl<'a> Fcx<'a> {
         if !self.tcx.validates(self.prog, self.file) { return; }
         let mut e = a;
         loop {
-            match self.ast().expr(e).kind {
+            match self.ast().expr(e).kind() {
                 ExprKind::Paren(i) => e = i,
                 _ => break,
             }
         }
-        let ok = match &self.ast().expr(e).kind {
+        let ok = match &self.ast().expr(e).kind() {
             ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => true,
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) | Some(Res::Err) | None => true,
@@ -1917,7 +1920,7 @@ impl<'a> Fcx<'a> {
                     let TyKind::FnPtr(ps, ret, mut header, bound) = self.tcx.tys.kind(pointer).clone() else { unreachable!() };
                     // coercion.rs:1270-1282: a safe #[target_feature] fn is a safe pointer only
                     // where the body has its features (else TargetFeatureCast for a safe target)
-                    if self.tcx.fn_item_sig(self.prog, *d).is_some_and(|s| s.safe_target_features)
+                    if self.tcx.fn_item_sig(self.prog, *d).is_some_and(|s| s.safe_target_features())
                         && self.tcx.adjust_target_feature_sig(self.prog, *d, self.b.def) {
                         header.safety = Safety::Safe;
                     }
@@ -2293,7 +2296,7 @@ impl<'a> Fcx<'a> {
             // rustc_hir_typeck/src/writeback.rs:152-165: scalar operators use
             // builtin lowering after their trait obligations have been checked.
             let scalar = |t: TyId| matches!(self.tcx.tys.kind(t), TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..));
-            match self.ast().expr(e).kind {
+            match self.ast().expr(e).kind() {
                 ExprKind::Unary(UnOp::Neg | UnOp::Not, inner) => {
                     if scalar(self.b.ty(inner)) { self.b.binops.remove(&e.0); }
                 }
@@ -2389,7 +2392,7 @@ impl<'a> Fcx<'a> {
         // literals, which match `&str` / `&[u8]` themselves (rustc pat.rs calc_adjust_mode:
         // AdjustMode::Peel for PatKind::Expr unless the literal's type is a reference)
         let peel_lit = match ast.pat(p) {
-            Pat::Lit(e) => !matches!(ast.expr(*e).kind, ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) | ExprKind::Lit(LitKind::ByteStr) | ExprKind::Lit(LitKind::CStr)),
+            Pat::Lit(e) => !matches!(ast.expr(*e).kind(), ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) | ExprKind::Lit(LitKind::ByteStr) | ExprKind::Lit(LitKind::CStr)),
             Pat::Range(..) => true,
             _ => false,
         };
@@ -2594,9 +2597,9 @@ impl<'a> Fcx<'a> {
     /// (`Res::SelfCtor`), or a type-relative path (`QPath::TypeRelative`).
     fn is_assignee_expr(&self, a: ExprId) -> bool {
         let ast = self.ast();
-        match &ast.expr(a).kind {
+        match &ast.expr(a).kind() {
             ExprKind::Paren(x)
-                if matches!(ast.expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
+                if matches!(ast.expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)) => true,
             ExprKind::Paren(x) => self.is_assignee_expr(*x),
             ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(..) | ExprKind::Underscore => true,
             ExprKind::Call(f, _) => self.is_assignee_call(*f),
@@ -2605,7 +2608,7 @@ impl<'a> Fcx<'a> {
     }
 
     fn is_assignee_call(&self, f: ExprId) -> bool {
-        match &self.ast().expr(f).kind {
+        match &self.ast().expr(f).kind() {
             ExprKind::Path(path) => self.is_assignee_call_path(path),
             _ => false,
         }
@@ -3262,8 +3265,8 @@ impl<'a> Fcx<'a> {
     /// The assignee of a destructuring assignment against the assigned type `t`.
     fn check_assignee(&mut self, a: ExprId, t: TyId, lo: u32) {
         let ast = self.ast();
-        let is_rest = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
-        match ast.expr(a).kind.clone() {
+        let is_rest = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
+        match ast.expr(a).kind() {
             ExprKind::Paren(x) if is_rest(x) => {}
             ExprKind::Paren(x) => {
                 self.check_assignee(x, t, lo);
@@ -3323,7 +3326,7 @@ impl<'a> Fcx<'a> {
             }
             ExprKind::Call(f, args) if self.is_assignee_call(f) => {
                 // `TupleStruct(x, y) = v` / `Variant(x, ..) = v`: fields by position
-                let path = match &ast.expr(f).kind {
+                let path = match &ast.expr(f).kind() {
                     ExprKind::Path(p) => p.clone(),
                     _ => return,
                 };
@@ -3956,7 +3959,7 @@ impl<'a> Fcx<'a> {
                 if pattern && v.shape > 1 { return self.tcx.tys.error; }
                 let mut args = Vec::new();
                 let mut regions = Vec::new();
-                for _ in &adt.generic_indices.lifetimes { regions.push(self.fresh_region()); }
+                for _ in &adt.generic_indices().lifetimes { regions.push(self.fresh_region()); }
                 // the lifetimes written on the constructor path (`S::<'a>(..)`, `E::V::<'a>(..)`,
                 // `E::<'a>::V(..)`) instantiate the ADT's
                 let written = if !self.value_path_lifetimes.is_empty() { self.value_path_lifetimes.clone() }
@@ -4179,7 +4182,7 @@ impl<'a> Fcx<'a> {
         let Some(drop) = self.tcx.lang_items.get(crate::lang_items::LangItem::Drop) else { return };
         let trait_id = match self.prog.def(parent).kind {
             DefKind::Trait => parent,
-            DefKind::Impl => match self.tcx.impl_trait.get(&parent) { Some(t) => *t, None => return },
+            DefKind::Impl => match self.tcx.impl_trait(self.prog, parent) { Some(t) => t, None => return },
             _ => return,
         };
         if trait_id == drop {
@@ -4392,7 +4395,7 @@ impl<'a> Fcx<'a> {
                     // Res::SelfCtor of an enclosing impl, reached from a nested item (rustc never
                     // validates it in resolve; hir_typeck fn_ctxt/_impl.rs: an error when the
                     // impl's self type has parameters, else the self_constructor_from_outer_item lint)
-                    if let Some(&st) = self.tcx.impl_self.get(&imp) {
+                    if let Some(st) = self.tcx.impl_self(self.prog, imp) {
                         if self.tcx.has_param(st) {
                             self.err(path.lo, "E0401: can't reference `Self` constructor from outer item".to_string());
                             return (Res::Err, error, Resolved);
@@ -4794,7 +4797,7 @@ impl<'a> Fcx<'a> {
         let mut traits: Vec<DefId> = self.prog.traits_in_scope(self.module).iter().copied().collect();
         let parent = self.prog.def(self.b.def).parent;
         if parent != NO_DEF && self.prog.def(parent).kind == DefKind::Impl {
-            if let Some(&td) = self.tcx.impl_trait.get(&parent) { traits.push(td); }
+            if let Some(td) = self.tcx.impl_trait(self.prog, parent) { traits.push(td); }
         }
         traits
     }
@@ -4846,7 +4849,7 @@ impl<'a> Fcx<'a> {
     fn dyn_method(&mut self, td: DefId, name: Sym, lo: u32) -> Result<Option<DefId>, ()> {
         if td == NO_DEF { return Ok(None); }
         let args = self.tcx.generic_indices_of(self.prog, td).identity_args(&self.tcx.tys);
-        let p = crate::next_solver::collect::trait_predicate(td, args);
+        let p = crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &args);
         let mut candidates = Vec::new();
         for p in self.tcx.supertraits(self.prog, p) {
             let PredicateKind::Clause(ClauseKind::Trait(tr)) = p.kind else { continue; };
@@ -4924,7 +4927,7 @@ impl<'a> Fcx<'a> {
             return args;
         }
         let impl_args = self.match_impl_full_args(imp, t);
-        let targs = self.tcx.impl_trait_args.get(&imp).cloned().unwrap_or_default();
+        let targs = self.tcx.impl_trait_args(self.prog, imp).to_vec();
         let mut args = vec![t];
         for ta in targs {
             args.push(self.tcx.instantiate_ty(self.prog, imp, &impl_args, ta));
@@ -5015,7 +5018,7 @@ impl<'a> Fcx<'a> {
     /// learns `input` from `__input`.
     fn is_closure_arg(&self, mut e: ExprId) -> bool {
         loop {
-            match self.ast().expr(e).kind {
+            match self.ast().expr(e).kind() {
                 ExprKind::Paren(inner) => e = inner,
                 ExprKind::Closure { .. } => return true,
                 _ => return false,
@@ -5091,7 +5094,7 @@ impl<'a> Fcx<'a> {
                 for &imp in list {
                     for &it in &self.prog.impls[self.prog.def(imp).sub as usize].items {
                         let d = self.prog.def(it);
-                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind != 0) && !out.iter().any(|x| x.0 == d.name) {
+                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind() != 0) && !out.iter().any(|x| x.0 == d.name) {
                             out.push((d.name, None));
                         }
                     }
@@ -5099,10 +5102,10 @@ impl<'a> Fcx<'a> {
             }
             if let Some(list) = self.tcx.impls_by_key.get(&key) {
                 for &imp in list {
-                    let Some(&td) = self.tcx.impl_trait.get(&imp) else { continue };
+                    let Some(td) = self.tcx.impl_trait(self.prog, imp) else { continue };
                     for &it in &self.prog.traits[self.prog.def(td).sub as usize] {
                         let d = self.prog.def(it);
-                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind != 0) && !out.iter().any(|x| x.0 == d.name) {
+                        if d.kind == DefKind::AssocFn && self.tcx.fn_sig(self.prog, it).map_or(false, |sg| sg.self_kind() != 0) && !out.iter().any(|x| x.0 == d.name) {
                             out.push((d.name, Some(td)));
                         }
                     }
@@ -5183,37 +5186,42 @@ impl<'a> Fcx<'a> {
     fn assemble_inherent_impl_probe(&mut self, ty: TyId, name: Sym) -> Option<(DefId, DefId)> {
         self.cx.state.impl_read.set(true);
         let key = ty_key(&self.tcx.tys, ty);
-        let mut found = None;
-        for &imp in self.tcx.inherent.get(&key)? {
-            if !self.prog.impls[self.prog.def(imp).sub as usize].items.iter().any(|&item| self.prog.def(item).name == name && self.item_visible(item)) { continue; }
-            let applicable = self.infcx.probe(|snapshot| {
-                let universe = self.infcx.universe();
-                let full = self.infcx.fresh_args_for_item(self.prog, imp);
-                let self_ty = self.tcx.instantiate_ty(self.prog, imp, &full, self.tcx.impl_self[&imp]);
-                let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(&self.infcx, self.prog);
-                if ocx.eq(&self.param_env, self_ty, ty).is_err() { return false; }
-                for clause in self.tcx.clauses_of(self.prog, imp) {
-                    ocx.register_obligation(Goal { param_env: self.param_env.clone(), predicate: self.tcx.instantiate_predicate(self.prog, imp, &full, &clause) });
-                }
-                // probe.rs consider_probe: the leak check (`B::<for<'a> fn(&'a ())>::f` is no
-                // item of `impl B<fn(&'static ())>`: methods/receiver-equality)
-                ocx.engine.try_evaluate_obligations(&self.infcx, self.prog).is_empty() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
-            });
-            if !applicable { continue; }
-            for &item in &self.prog.impls[self.prog.def(imp).sub as usize].items {
-                if self.prog.def(item).name == name && self.item_visible(item) {
-                    if found.is_some() { self.err(self.last_lo, "E0034: multiple applicable items in scope".into()); return None; }
-                    found = Some((item, imp));
+        let tcx = self.tcx;
+        // the items called `name` of the key's inherent impls (method_index.rs), one run per impl
+        tcx.method_index.with_inherent(tcx, self.prog, key, name, |items| {
+            let mut found = None;
+            for group in items.chunk_by(|a, b| a.imp == b.imp) {
+                let imp = group[0].imp;
+                if !group.iter().any(|e| self.item_visible(e.item)) { continue; }
+                let applicable = self.infcx.probe(|snapshot| {
+                    let universe = self.infcx.universe();
+                    let full = self.infcx.fresh_args_for_item(self.prog, imp);
+                    let self_ty = self.tcx.instantiate_ty(self.prog, imp, &full, self.tcx.impl_self(self.prog, imp).expect("collected impl"));
+                    let mut ocx = crate::next_solver::fulfill::ObligationCtxt::new(&self.infcx, self.prog);
+                    if ocx.eq(&self.param_env, self_ty, ty).is_err() { return false; }
+                    for clause in self.tcx.clauses_of(self.prog, imp) {
+                        ocx.register_obligation(Goal { param_env: self.param_env.clone(), predicate: self.tcx.instantiate_predicate(self.prog, imp, &full, &clause) });
+                    }
+                    // probe.rs consider_probe: the leak check (`B::<for<'a> fn(&'a ())>::f` is no
+                    // item of `impl B<fn(&'static ())>`: methods/receiver-equality)
+                    ocx.engine.try_evaluate_obligations(&self.infcx, self.prog).is_empty() && self.infcx.leak_check(universe, Some(snapshot)).is_ok()
+                });
+                if !applicable { continue; }
+                for e in group {
+                    if self.item_visible(e.item) {
+                        if found.is_some() { self.err(self.last_lo, "E0034: multiple applicable items in scope".into()); return None; }
+                        found = Some((e.item, imp));
+                    }
                 }
             }
-        }
-        found
+            found
+        })
     }
 
     /// Full generic args of impl `imp` (lifetimes included) such that its self type equals `t`.
     fn match_impl_full_args(&mut self, imp: DefId, t: TyId) -> Vec<crate::consts::GenericArg> {
         let full = self.infcx.fresh_args_for_item(self.prog, imp);
-        if let Some(&st) = self.tcx.impl_self.get(&imp) {
+        if let Some(st) = self.tcx.impl_self(self.prog, imp) {
             let inst = self.tcx.instantiate_ty(self.prog, imp, &full, st);
             self.eq(inst, t);
         }
@@ -5795,7 +5803,7 @@ impl<'a> Fcx<'a> {
         let unit = self.tcx.tys.unit;
         let error = self.tcx.tys.error;
         let soft = std::mem::take(&mut self.soft);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Lit(k) => self.check_lit(e, *k, expected),
             ExprKind::Path(path) => {
                 let (r, t) = self.resolve_value_path(path, e.0, false, is_callee);
@@ -5913,19 +5921,19 @@ impl<'a> Fcx<'a> {
                 // type, `u8` for `char`, `usize` for pointers and fn pointers (check_lit)
                 let mut inner = *x;
                 loop {
-                    match self.ast().expr(inner).kind {
+                    match self.ast().expr(inner).kind() {
                         ExprKind::Paren(i) | ExprKind::Unary(UnOp::Neg, i) => inner = i,
                         _ => break,
                     }
                 }
-                let hint = if matches!(self.ast().expr(inner).kind, ExprKind::Lit(LitKind::Int)) {
+                let hint = if matches!(self.ast().expr(inner).kind(), ExprKind::Lit(LitKind::Int)) {
                     match self.tcx.tys.kind(st).clone() {
                         TyKind::Int(_) => Some(st),
                         TyKind::Char => Some(self.tcx.tys.u8_),
                         TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => Some(self.tcx.tys.usize_),
                         _ => None,
                     }
-                } else if matches!(self.ast().expr(inner).kind, ExprKind::Closure(_)) {
+                } else if matches!(self.ast().expr(inner).kind(), ExprKind::Closure(_)) {
                     // ExpectCastableToType reaches the closure's signature deduction (`to_option`):
                     // `(|_| {}) as for<'a> fn(&'a ())` is higher-ranked.
                     Some(st)
@@ -6097,7 +6105,7 @@ impl<'a> Fcx<'a> {
                             _ => Vec::new(),
                         };
                         // (the error is at the else branch's value: its block's tail, rustc if_cause)
-                        let at = match self.ast().expr(*x).kind {
+                        let at = match self.ast().expr(*x).kind() {
                             ExprKind::Block(b, _) => match self.ast().stmts(b).last() { Some(crate::ast::Stmt::Expr(false, t2)) => self.ast().expr(*t2).lo, _ => self.ast().expr(*x).lo },
                             _ => self.ast().expr(*x).lo,
                         };
@@ -6686,7 +6694,7 @@ impl<'a> Fcx<'a> {
                                     let wild = self.fresh(0);
                                     if let Ok(Some(selected)) = self.select_trait(td, dc, &[wild]) {
                                         let (imp, iargs) = match selected { ImplSource::UserDefined { impl_def_id, args, .. } => (impl_def_id, args), _ => (NO_DEF, Vec::new()) };
-                                        if let Some(&ia) = self.tcx.impl_trait_args.get(&imp).and_then(|v| v.first()) {
+                                        if let Some(&ia) = self.tcx.impl_trait_args(self.prog, imp).first() {
                                             let want = self.tcx.instantiate_ty(self.prog, imp, &iargs, ia);
                                             let snap = self.start_snapshot();
                                             if !self.tcx.has_param(want) && self.try_coerce(ti, want, Some(*i)) {
@@ -6746,7 +6754,7 @@ impl<'a> Fcx<'a> {
                     Some(i) => {
                         let si = self.shallow(i);
                         let unsized_ref = matches!(self.tcx.tys.kind(si), TyKind::Str | TyKind::Dyn(..) | TyKind::Slice(..));
-                        let operand = &self.ast().expr(*x).kind;
+                        let operand = &self.ast().expr(*x).kind();
                         let value_operand = !matches!(operand, ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Paren(_) | ExprKind::Array(..) | ExprKind::Repeat(..));
                         // a closure still deduces its signature from the hint (rustc closure.rs
                         // check_expr_closure: `expected.to_option()` includes RvalueLikeUnsized)
@@ -6765,11 +6773,11 @@ impl<'a> Fcx<'a> {
                 // expectation as a hint (relax hints binary operands, rustc does not), so the `&`
                 // demands the coercion here. A soft expectation demands nothing.
                 let mut operand = *x;
-                while let ExprKind::Paren(i) = self.ast().expr(operand).kind {
+                while let ExprKind::Paren(i) = self.ast().expr(operand).kind() {
                     operand = i;
                 }
                 let t = match exp_inner {
-                    Some(i) if !soft && matches!(self.ast().expr(operand).kind, ExprKind::Try(_)) => {
+                    Some(i) if !soft && matches!(self.ast().expr(operand).kind(), ExprKind::Try(_)) => {
                         let si = self.shallow(i);
                         if matches!(self.tcx.tys.kind(si), TyKind::Infer(_) | TyKind::Error) || si == unit || self.is_unsized_ty(si) {
                             t
@@ -7005,7 +7013,7 @@ impl<'a> Fcx<'a> {
 
     fn expr_has_break(&self, e: ExprId, depth: u32, label: Option<(Sym, u32)>) -> bool {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Break(l, x) => {
                 let target_ok = match &l.get() {
                     None => depth == 0,
@@ -7240,8 +7248,8 @@ impl<'a> Fcx<'a> {
 
     fn check_lit(&mut self, e: ExprId, k: LitKind, expected: Option<TyId>) -> TyId {
         let f = &self.prog.files[self.file as usize];
-        let ex = f.ast.expr(e);
-        let text = std::str::from_utf8(f.bytes(ex.lo, ex.hi)).unwrap_or("");
+        let (lo, hi) = f.ast.expr_span(e);
+        let text = std::str::from_utf8(f.bytes(lo, hi)).unwrap_or("");
         match k {
             LitKind::Int | LitKind::Float => {
                 if let Some(suf) = crate::const_fold::int_suffix(text) {
@@ -7297,7 +7305,7 @@ impl<'a> Fcx<'a> {
         let mut x = a;
         let mut negated = false;
         loop {
-            match self.ast().expr(x).kind {
+            match self.ast().expr(x).kind() {
                 ExprKind::Paren(i) => x = i,
                 // An unsuffixed numeric literal, negated or not, takes the hint's type in check_lit,
                 // where rustc gives it none (op.rs check_overloaded_binop checks the left operand
@@ -7624,7 +7632,7 @@ impl<'a> Fcx<'a> {
             return;
         }
         let what = match def.kind {
-            DefKind::AssocFn if self.tcx.fn_sig(self.prog, item).map_or(false, |s| s.self_kind != 0) => "method",
+            DefKind::AssocFn if self.tcx.fn_sig(self.prog, item).map_or(false, |s| s.self_kind() != 0) => "method",
             DefKind::AssocFn => "associated function",
             DefKind::AssocConst => "associated constant",
             _ => "associated item",
@@ -7745,7 +7753,7 @@ impl<'a> Fcx<'a> {
         let mut variadic = false;
         let (params, ret) = match self.tcx.tys.kind(fs).clone() {
             TyKind::FnDef(d, gargs, regions) => match self.tcx.fn_item_sig(self.prog, d).cloned() {
-                Some(sig) if sig.params.iter().any(|p| self.tcx.tys.has_error(*p)) || self.tcx.tys.has_error(sig.ret) => {
+                Some(sig) if sig.params(&self.tcx.tys).iter().any(|p| self.tcx.tys.has_error(*p)) || self.tcx.tys.has_error(sig.ret) => {
                     let n = self.prog.def_path(d);
                     self.err(lo, format!("`{}` has unresolved types in its signature -- fix its signature errors first", n));
                     for a in args {
@@ -7897,7 +7905,7 @@ impl<'a> Fcx<'a> {
         let mut is_move = is_move;
         if mode == crate::ast::ASYNC_CLOSURE_BODY {
             if let Some(&(parent, _)) = self.closure_depth.last() {
-                if let ExprKind::Closure(prow) = self.ast().expr(ExprId(parent)).kind {
+                if let ExprKind::Closure(prow) = self.ast().expr(ExprId(parent)).kind() {
                     let parent_move = self.ast().row(prow).is_move;
                     force_move_if_consumes = parent_move;
                     is_move |= parent_move && self.expected_closure_kinds.get(&parent) == Some(&crate::upvar::ClosureKind::FnOnce);
@@ -8062,7 +8070,7 @@ impl<'a> Fcx<'a> {
         self.diverges = false;
         self.b.closures.push(e.0);
         let sig = self.async_closure_bound_signature(e);
-        let is_move = matches!(self.ast().expr(e).kind, ExprKind::Closure(row) if self.ast().row(row).is_move);
+        let is_move = matches!(self.ast().expr(e).kind(), ExprKind::Closure(row) if self.ast().row(row).is_move);
         let up = self.fresh(0);
         let kind = match self.expected_closure_kinds.get(&e.0).copied() {
             Some(kind) => self.tcx.tys.from_closure_kind(kind),
@@ -8084,10 +8092,10 @@ impl<'a> Fcx<'a> {
         let mut todo = Vec::new();
         for (x, et, arr, written) in std::mem::take(&mut self.deferred_repeats) {
             let mut y = x;
-            while let ExprKind::Paren(i) = self.ast().expr(y).kind.clone() {
+            while let ExprKind::Paren(i) = self.ast().expr(y).kind() {
                 y = i;
             }
-            if matches!(self.ast().expr(y).kind, ExprKind::ConstBlock(..)) {
+            if matches!(self.ast().expr(y).kind(), ExprKind::ConstBlock(..)) {
                 continue;
             }
             if matches!(self.b.res.get(&y.0), Some(Res::Def(d)) if matches!(self.prog.def(*d).kind, DefKind::Const | DefKind::AssocConst)) {
@@ -8196,10 +8204,10 @@ impl<'a> Fcx<'a> {
             if let Some(&explicit) = tf.get(i) { self.eq(ty, explicit); }
             gargs.push(ty);
         }
-        let autoref = self.forced_autoref.take().unwrap_or(match sig.self_kind { 2 => 1, 3 => 2, _ => 0 });
+        let autoref = self.forced_autoref.take().unwrap_or(match sig.self_kind() { 2 => 1, 3 => 2, _ => 0 });
         self.b.dependencies.push(item);
         self.b.methods.insert(e.0, MethodRes { def: item, derefs: derefs as u32, autoref, args: self.tcx.tys.mk_list(&gargs) });
-        if sig.self_kind == 0 {
+        if sig.self_kind() == 0 {
             self.err(lo, format!("`{}` is an associated function, not a method", self.prog.syms.str(s)));
             return error;
         }
@@ -8556,7 +8564,7 @@ impl<'a> Fcx<'a> {
         let sig = self.tcx.fn_sig(self.prog, item).cloned().unwrap();
         let autoref = match self.forced_autoref.take() {
             Some(a) => a,
-            None => match sig.self_kind {
+            None => match sig.self_kind() {
                 2 => 1,
                 3 => 2,
                 _ => 0,
@@ -8627,7 +8635,7 @@ impl<'a> Fcx<'a> {
         if self.prog.def(td).kind != DefKind::Trait { return; }
         let indices = self.tcx.generic_indices_of(self.prog, td);
         let n = indices.types_consts.len() + indices.lifetimes.len();
-        let predicate = crate::next_solver::collect::trait_predicate(td, full[..n].to_vec());
+        let predicate = crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &full[..n]);
         self.register_goal(Goal { param_env: self.param_env.clone(), predicate }, self.last_lo);
     }
 
@@ -8676,7 +8684,7 @@ impl<'a> Fcx<'a> {
     fn trait_goal(&self, td: DefId, ty: TyId, args: &[TyId]) -> Goal {
         let mut compact = vec![ty]; compact.extend_from_slice(args);
         let args = self.infer_item_args(td, &compact);
-        Goal { param_env: self.param_env.clone(), predicate: crate::next_solver::collect::trait_predicate(td, args) }
+        Goal { param_env: self.param_env.clone(), predicate: crate::next_solver::collect::trait_predicate(&self.tcx.tys, td, &args) }
     }
 
     fn select_unspecified_trait(&mut self, td: DefId, ty: TyId) -> Result<Option<ImplSource>, crate::next_solver::NoSolution> {
@@ -8726,7 +8734,11 @@ impl<'a> Fcx<'a> {
             debug_assert!(!obligation.goal.param_env.is_scratch(), "relax: scratch ParamEnvId in stalled coroutine goal");
             goals.push((Goal { param_env: obligation.goal.param_env, predicate }, obligation.cause.span));
         }
-        self.tcx.coroutine_stalled_predicates.lock().unwrap_or_else(|e| e.into_inner()).insert(self.b.def, goals);
+        if goals.is_empty() {
+            self.tcx.coroutine_stalled_predicates.remove(&self.b.def);
+        } else {
+            self.tcx.coroutine_stalled_predicates.insert(self.b.def, goals);
+        }
     }
 
     /// writeback.rs visit_potentially_region_dependent_goals: the goals recorded while type-checking, resolved and
@@ -8745,7 +8757,11 @@ impl<'a> Fcx<'a> {
             let goal = Goal { param_env: obligation.goal.param_env, predicate };
             if seen.insert(goal.clone()) { goals.push((goal, obligation.cause.span)); }
         }
-        self.tcx.potentially_region_dependent_goals.lock().unwrap_or_else(|e| e.into_inner()).insert(self.b.def, goals);
+        if goals.is_empty() {
+            self.tcx.potentially_region_dependent_goals.remove(&self.b.def);
+        } else {
+            self.tcx.potentially_region_dependent_goals.insert(self.b.def, goals);
+        }
     }
 
     fn register_goal(&mut self, goal: Goal, lo: u32) {
@@ -8785,7 +8801,7 @@ impl<'a> Fcx<'a> {
             let failed: Vec<_> = errors.iter().filter_map(|e| match e {
                 NextSolverError::TrueError(o) => match resolved(o).kind {
                     PredicateKind::Clause(ClauseKind::Trait(p)) => Some((o.cause.span, o.goal.param_env, p.trait_ref.def_id,
-                        p.trait_ref.args.iter().filter_map(|a| match a { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect::<Vec<_>>())),
+                        tys.list(p.trait_ref.args).iter().filter_map(|a| match a { crate::consts::GenericArg::Type(t) => Some(*t), _ => None }).collect::<Vec<_>>())),
                     _ => None,
                 },
                 _ => None,
@@ -8935,7 +8951,7 @@ impl<'a> Fcx<'a> {
     /// rustc_hir `Expr::is_place_expr` with `check_named_place_expr`'s projection rule: a place based on a local or
     /// static, or containing a dereference.
     fn is_named_place(&self, e: ExprId) -> bool {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.is_named_place(x),
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) | Some(Res::Err) | None => true,
@@ -9125,8 +9141,8 @@ impl<'a> Fcx<'a> {
         let first = exprs[0];
         let f = &self.prog.files[self.file as usize];
         let fe = ast.expr(first);
-        if let ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) = fe.kind {
-            let text = std::str::from_utf8(f.bytes(fe.lo, fe.hi)).unwrap_or("");
+        if let ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr) = fe.kind() {
+            let text = std::str::from_utf8(f.bytes(fe.lo, ast.expr_hi(first))).unwrap_or("");
             let s = crate::lit::unescape_str(text);
             let pieces = crate::lit::parse_fmt(&s);
             for p in &pieces {
@@ -9182,14 +9198,16 @@ impl crate::types::fold::TypeFolder for EraseFreeRegions {
 fn normalize_clause_for_diagnostics(infcx: &crate::infer::InferCtxt<'_>, prog: &Program, env: &crate::next_solver::ParamEnvId, p: &crate::next_solver::TraitClause) -> crate::next_solver::TraitClause {
     use crate::types::TypeFlags;
     let tys = &infcx.tcx.tys;
-    let mut p = p.clone();
-    for arg in p.trait_ref.args.iter_mut() {
+    let mut p = *p;
+    let mut args = tys.list(p.trait_ref.args).to_vec();
+    for arg in args.iter_mut() {
         let crate::consts::GenericArg::Type(t) = arg else { continue };
         let resolved = infcx.deeply_resolve_ignoring_regions(*t);
         if !tys.flags(resolved).intersects(TypeFlags::HAS_ALIAS) { continue; }
         let normalized = infcx.probe(|_| crate::next_solver::fulfill::ObligationCtxt::new(infcx, prog).deeply_normalize_ty(env, resolved).ok());
         if let Some(n) = normalized.filter(|&n| !tys.flags(n).intersects(TypeFlags::HAS_NON_REGION_INFER)) { *t = n; }
     }
+    p.trait_ref.args = tys.mk_list(&args);
     p
 }
 
@@ -9219,10 +9237,10 @@ pub fn const_str(prog: &Program, tcx: &Tcx, c: crate::consts::Const) -> String {
 
 fn alias_const_str(prog: &Program, d: DefId) -> String {
     if prog.def(d).kind == DefKind::AnonConst {
-        if let Some((file, relax_front::def_collector::NodeId::AnonConst(e))) = prog.def_id_to_node_id.get(&d) {
-            let pf = &prog.files[*file as usize];
-            let ex = pf.ast.expr(*e);
-            if let Ok(text) = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)) { return text.to_string(); }
+        if let Some((file, relax_front::def_collector::NodeId::AnonConst(e))) = prog.def_node(d) {
+            let pf = &prog.files[file as usize];
+            let (lo, hi) = pf.ast.expr_span(e);
+            if let Ok(text) = std::str::from_utf8(pf.bytes(lo, hi)) { return text.to_string(); }
         }
     }
     prog.def_path(d)
@@ -9241,7 +9259,7 @@ fn term_str(prog: &Program, tcx: &Tcx, t: &Term, ty_str: &mut dyn FnMut(TyId) ->
 }
 
 fn alias_term_str(prog: &Program, a: &AliasTerm, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
-    match a { AliasTerm::Ty(t) => ty_str(*t), AliasTerm::Const(c) => alias_const_str(prog, c.kind.def_id()) }
+    match a { AliasTerm::Ty(t) => ty_str(*t), AliasTerm::Const { def_id, .. } => alias_const_str(prog, *def_id) }
 }
 
 /// A predicate as rustc's Display writes one (`T: Trait`, `<T as Trait>::A == U`, `a <: b`,
@@ -9249,7 +9267,7 @@ fn alias_term_str(prog: &Program, a: &AliasTerm, ty_str: &mut dyn FnMut(TyId) ->
 pub fn predicate_str(prog: &Program, tcx: &Tcx, p: &Predicate, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
     match &p.kind {
         PredicateKind::Clause(ClauseKind::Trait(t)) => {
-            let args: Vec<String> = t.trait_ref.args.iter().map(|a| generic_arg_str(prog, tcx, a, ty_str)).collect();
+            let args: Vec<String> = tcx.tys.list(t.trait_ref.args).iter().map(|a| generic_arg_str(prog, tcx, a, ty_str)).collect();
             let name = prog.name(t.trait_ref.def_id);
             let tr = if args.len() > 1 { format!("{}<{}>", name, args[1..].join(", ")) } else { name.to_string() };
             format!("{}: {}", args.first().cloned().unwrap_or_default(), tr)
@@ -9293,7 +9311,7 @@ pub(crate) fn obligation_message(prog: &Program, tcx: &Tcx, code: &str, predicat
 
 pub(crate) fn trait_error_message(prog: &Program, tcx: &Tcx, code: &str, p: &crate::next_solver::TraitClause, ty_str: &mut dyn FnMut(TyId) -> String) -> String {
     let mut args = Vec::new();
-    for arg in &p.trait_ref.args {
+    for arg in tcx.tys.list(p.trait_ref.args) {
         args.push(generic_arg_str(prog, tcx, arg, ty_str));
     }
     let td = p.trait_ref.def_id;
@@ -9312,7 +9330,7 @@ pub(crate) fn trait_error_message(prog: &Program, tcx: &Tcx, code: &str, p: &cra
         "E0277" if core && name == "Iterator" => format!("`{}` is not an iterator", self_ty),
         // core's FromIterator #[rustc_on_unimplemented] (library/core/src/iter/traits/collect.rs)
         "E0277" if core && name == "FromIterator" && args.len() == 2 => {
-            let self_kind = match p.trait_ref.args.first() { Some(crate::consts::GenericArg::Type(t)) => Some(tcx.tys.kind(*t)), _ => None };
+            let self_kind = match tcx.tys.list(p.trait_ref.args).first() { Some(crate::consts::GenericArg::Type(t)) => Some(tcx.tys.kind(*t)), _ => None };
             match self_kind {
                 Some(TyKind::Ref(_, inner, _)) if matches!(tcx.tys.kind(*inner), TyKind::Slice(_)) => format!("a slice of type `{}` cannot be built since we need to store the elements somewhere", self_ty),
                 Some(TyKind::Slice(_)) => format!("a slice of type `{}` cannot be built since `{}` has no definite size", self_ty, self_ty),
@@ -9444,15 +9462,17 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
             if *e & crate::tcx::ASYNC_FN_BODY == 0 {
                 if let (Some(d), Some(pf)) = (owner_def, prog.files.get(*file as usize)) {
                     let it = pf.ast.item(prog.def(d).item);
-                    let me = pf.ast.expr(crate::ast::ExprId(*e));
+                    let (me_lo, me_hi) = pf.ast.expr_span(crate::ast::ExprId(*e));
                     let _ = it;
                     for i in prog.item_expr_ranges(*file, prog.def(d).item).into_iter().flat_map(|(a, b)| a..b) {
                         if i == *e || !pf.ast.has_expr(crate::ast::ExprId(i)) {
                             continue;
                         }
-                        let x = pf.ast.expr(crate::ast::ExprId(i));
-                        if matches!(x.kind, crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..)) && x.lo <= me.lo && me.hi <= x.hi && (x.lo, x.hi) != (me.lo, me.hi) {
-                            depth += 1;
+                        let id = crate::ast::ExprId(i);
+                        let x = pf.ast.expr(id);
+                        if matches!(x.kind(), crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..)) && x.lo <= me_lo {
+                            let hi = pf.ast.expr_hi(id);
+                            if me_hi <= hi && (x.lo, hi) != (me_lo, me_hi) { depth += 1; }
                         }
                     }
                 }
@@ -9540,7 +9560,7 @@ pub fn item_path(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     }
     let parent = def.parent;
     if parent != crate::program::NO_DEF && prog.def(parent).kind == DefKind::Impl {
-        if let Some(&st) = tcx.impl_self.get(&parent) {
+        if let Some(st) = tcx.impl_self(prog, parent) {
             if let TyKind::Adt(sd, args, _) = tcx.tys.kind(st) {
                 let mut s = item_path(prog, tcx, *sd);
                 if !args.is_empty() {

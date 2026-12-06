@@ -38,7 +38,7 @@ pub(crate) unsafe fn compile_batch_off_lock(up: *mut Unit, ids: &[u32], threads:
                 }
                 let u = &mut *up;
                 for &x in &slots {
-                    if !u.fns[x as usize].inflight {
+                    if !u.fns[x as usize].inflight.load(Ordering::Acquire) {
                         begin_flight(up, id, owner::owner_tid(), &[x]);
                         flight.push(x);
                         BATCH_FLIGHT.with(|b| b.borrow_mut().push(x));
@@ -177,7 +177,7 @@ pub(super) unsafe fn split_upgrade(up: *mut Unit, id: u32) -> Option<Prep> {
     let u = &*up;
     let f = &u.fns[id as usize];
     let r = f.rir.as_ref()?;
-    if !upgradable(r) || f.building || f.inflight || f.build_err.is_some() {
+    if !upgradable(r) || f.building || f.inflight.load(Ordering::Acquire) || f.build_err.is_some() {
         return None;
     }
     if r.plain_calls || !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(id).is_some() || matches!(f.key, FnKey::Sandbox(_)) {
@@ -211,7 +211,7 @@ pub(super) unsafe fn split_normal(up: *mut Unit, id: u32) -> Option<Prep> {
         return None;
     }
     let f = &(&*up).fns[id as usize];
-    if !needs_normal(f) || f.building || f.inflight || f.build_err.is_some() || matches!(f.key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
+    if !needs_normal(f) || f.building || f.inflight.load(Ordering::Acquire) || f.build_err.is_some() || matches!(f.key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
         return None;
     }
     begin_build(up, id).ok()?;
@@ -339,45 +339,106 @@ pub(crate) enum Begin {
     Back(BackWork),
 }
 
+/// What `link_cached_ahead_on_owner` did with a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkCached {
+    /// its stored code waits for its first call
+    Linked,
+    /// it has code, or code that waits, already
+    AlreadyDone,
+    /// the cache verifies its entries: the slot is built (spec_build)
+    Verify,
+    /// the cache has no entry that still links
+    Missed,
+}
+
+/// (owner) The code a disk-cache lookup of slot `id` just returned, left for the slot's first call
+/// as run-ahead O3 leaves it (LinkedAhead: what a link does to the tiering waits for that call),
+/// and counted (AO_CACHED). `split_begin`'s and `link_cached_ahead_on_owner`'s.
+pub(super) unsafe fn store_linked_ahead_spec(up: *mut Unit, id: u32, code: Vec<u8>, map: Vec<(u32, u64)>, crelocs: Vec<relax_backend::rir::RelocAt>) {
+    let u = &mut *up;
+    let Some(c) = u.cache.as_mut() else { return };
+    let (digest, o2, provisional) = (c.last_digest.take(), std::mem::take(&mut c.last_o2), c.last_provisional.take());
+    let callees = std::mem::take(&mut c.last_callees);
+    let kept = std::mem::take(&mut c.last_kept);
+    let tier1 = c.last_tier1.take().map(|inlined| (inlined, kept));
+    if u.fns[id as usize].spec.is_none() {
+        u.reload_specs.insert(id);
+        let mut sc = SpecCode::new(&code, &map, &crelocs, false);
+        sc.digest = digest;
+        sc.deferred = Some(crate::zone_alloc::slots_with(|| Box::new(LinkedAhead { callees, tier1, o2, provisional })));
+        u.fns[id as usize].spec = Some(sc);
+        u.fns[id as usize].spec_state = 1;
+        u.exec_note(id, crate::exec_profile::SPEC);
+        let session = crate::jit::unit_session(up);
+        note_spec_built(&session.options, &*up, id);
+        AHEAD_O3_STATS[AO_CACHED].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A speculative lookup either returns code to stage or installs a stored alias on the
+/// owner. Both callers check the slot after lookup since a relocation may also install it.
+unsafe fn spec_cache_lookup(up: *mut Unit, id: u32) -> Option<crate::cache::LinkedCode> {
+    let t0 = wall_ns();
+    let code = cache_lookup(up, id);
+    let installed = (&*up).fns[id as usize].compiled;
+    let hit = if code.is_some() {
+        !installed
+    } else {
+        let alias = (&mut *up).cache.as_mut().and_then(|c| c.last_alias.take()).filter(|a| a.0 == id);
+        alias.is_some_and(|(_, p, deps)| !installed && cached_alias(up, id, p, deps).is_some())
+    };
+    if hit {
+        if let Some(c) = (&mut *up).cache.as_mut() {
+            c.stats.spec_hits += 1;
+            c.stats.spec_link_ns += wall_ns() - t0;
+        }
+    }
+    code
+}
+
+/// (owner, inside `publish_or_bail`) Links slot `id` from the disk cache and leaves the code for
+/// its first call, without a build of its own (run-ahead O3's batch: ahead_o3_step_and_link_batch).
+/// A link may reach what a publish may not run (a static's initializer the cache has no value
+/// for): that bails, and the caller's `catch_unwind` sees the `PublishBail`.
+pub(crate) unsafe fn link_cached_ahead_on_owner(up: *mut Unit, id: u32) -> LinkCached {
+    owner::forbid_in_strict_publish("a warm-cache link", id);
+    {
+        let u = &*up;
+        let f = &u.fns[id as usize];
+        if f.compiled || f.spec.is_some() {
+            return LinkCached::AlreadyDone;
+        }
+        let Some(c) = u.cache.as_ref() else { return LinkCached::Missed };
+        if matches!(c.mode, crate::cache::Mode::Verify) {
+            return LinkCached::Verify;
+        }
+    }
+    let r = spec_cache_lookup(up, id);
+    if (&*up).fns[id as usize].compiled {
+        return LinkCached::AlreadyDone;
+    }
+    let Some((code, map, crelocs)) = r else { return LinkCached::Missed };
+    store_linked_ahead_spec(up, id, code, map, crelocs);
+    LinkCached::Linked
+}
+
 /// The front of a split compile of slot `id` (unit call, outermost): the disk cache first for a
 /// speculative build, then type check + lower (+ inline candidates' fronts); the slot and its
 /// deferred candidates are in flight until `split_finish`.
-pub(super) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
+pub(crate) unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
     let _why = why_compile(&*up, id);
     cost_name(up, id);
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
     // the disk cache first (unit lock held): a speculative build of a cached fn only links it
     if spec {
-        let t0 = wall_ns();
-        let r = cache_lookup(up, id);
+        let r = spec_cache_lookup(up, id);
         if (&*up).fns[id as usize].compiled { return Begin::Done(Split::Spec); }
-        if r.is_some() {
-            if let Some(c) = (&mut *up).cache.as_mut() {
-                c.stats.spec_hits += 1;
-                c.stats.spec_link_ns += wall_ns() - t0;
-            }
-        }
         let ahead = r.is_some() && ahead_o3_builds_first_code(up, id) && !(&*up).cache.as_ref().is_some_and(|c| matches!(c.mode, crate::cache::Mode::Verify));
         if ahead {
             if let Some((code, map, crelocs)) = r {
-                let u = &mut *up;
-                let Some(c) = u.cache.as_mut() else { return Begin::Done(Split::Spec) };
-                let (digest, o2, provisional) = (c.last_digest.take(), std::mem::take(&mut c.last_o2), c.last_provisional.take());
-                let callees = std::mem::take(&mut c.last_callees);
-                let kept = std::mem::take(&mut c.last_kept);
-                let tier1 = c.last_tier1.take().map(|inlined| (inlined, kept));
-                if u.fns[id as usize].spec.is_none() {
-                    u.reload_specs.insert(id);
-                    let mut sc = SpecCode::new(&code, &map, &crelocs, false);
-                    sc.digest = digest;
-                    sc.deferred = Some(crate::zone_alloc::slots_with(|| Box::new(LinkedAhead { callees, tier1, o2, provisional })));
-                    u.fns[id as usize].spec = Some(sc);
-                    u.fns[id as usize].spec_state = 1;
-                    u.exec_note(id, crate::exec_profile::SPEC);
-                    note_spec_built(options, &*up, id);
-                    AHEAD_O3_STATS[AO_CACHED].fetch_add(1, Ordering::Relaxed);
-                }
+                store_linked_ahead_spec(up, id, code, map, crelocs);
             }
             return Begin::Done(Split::Spec);
         }
@@ -489,8 +550,11 @@ impl BackWork {
                 BACK_END_GATE.store(2, Ordering::SeqCst);
             }
             BACK_END_STOPPED.1.notify_all();
-            while BACK_END_GATE.load(Ordering::SeqCst) != 0 {
+            while BACK_END_GATE.load(Ordering::SeqCst) == 2 {
                 std::thread::yield_now();
+            }
+            if BACK_END_GATE.compare_exchange(4, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                panic!("test panic in the held back end");
             }
         }
         #[cfg(test)]
@@ -638,7 +702,7 @@ impl BackWork {
 /// are no longer in flight, and the code is installed (or kept for the first call when
 /// speculative). Restart: a live patch landed while the back end ran (build again from the new
 /// source). Never runs a front.
-pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone) -> Split {
+pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone, guard: &mut FlightGuard) -> Split {
     let BackDone { id, spec, slots, epoch, built, done } = d;
     let session = unsafe { crate::jit::unit_session(up) };
     let options = &session.options;
@@ -671,6 +735,7 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone) -> Split {
             }
         }
         end_flight(up, &slots);
+        guard.disarm();
     }
     lap(0);
     if stale {
@@ -736,7 +801,7 @@ pub(super) unsafe fn split_finish(up: *mut Unit, d: BackDone) -> Split {
                 }
                 Split::Spec
             } else {
-                let a = install_compiled(up, id, &code, map, &relocs, true, Some(pc));
+                let a = install_compiled_owned(up, id, code.into(), map, relocs.into(), true, Some(pc));
                 lap(2);
                 Split::Installed(a)
             }
@@ -760,12 +825,16 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
     let fresh = |up: *mut Unit| {
         let f = &(&*up).fns[id as usize];
         if f.building { SEED_RECURSIVE_SKIPPED.fetch_add(1, Ordering::Relaxed); }
-        !SPEC_STOP.load(Ordering::SeqCst) && !(f.compiled || f.spec.is_some() || f.inflight || f.building || f.build_err.is_some())
+        !SPEC_STOP.load(Ordering::SeqCst) && !(f.compiled || f.spec.is_some() || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some())
     };
     // a slot with a stored code entry links it (split_begin looks the disk cache up first): its
     // type check and lowering are not made ahead. One whose entry no longer links (a dependency
     // was edited) needs its front in the take, which bails for it (take_prefronted).
-    let Some((front, stored)) = owner::publish(|| fresh(up).then(|| ((&*up).front.clone(), (&mut *up).has_stored_entry(id)))) else { return true };
+    let Some((front, stored)) = owner::publish(|| fresh(up).then(|| {
+        let u = &mut *up;
+        let stored = u.has_stored_entry(id) || u.cache.as_ref().is_some_and(|c| c.has_stored_alias(u, id));
+        (u.front.clone(), stored)
+    })) else { return true };
     if !stored {
         prefront_slot(&front, id);
     }
@@ -780,8 +849,9 @@ pub(super) unsafe fn spec_build(up: *mut Unit, id: u32) -> bool {
     match b {
         Some(Begin::Back(w)) => {
             busy::note(busy::SPEC);
+            let mut guard = FlightGuard::new(up, w.slots.clone());
             let d = w.run();
-            owner::publish(|| split_finish(up, d));
+            owner::publish(|| split_finish(up, d, &mut guard));
             COMPILE_LAST.store(wall_ns(), Ordering::Relaxed);
             busy::touch();
             SPEC_BACK_RAN.with(|b| b.set(true));
@@ -1018,7 +1088,8 @@ pub(super) fn prefront_closure_as(front: &FrontShared, into: u32, id: u32, plain
         let _guard = LowerAheadGuard;
         let _plain = PlainLower::enter(plain.map(|t| (id, t)));
         LOWER_AHEAD_IDS.with(|a| a.borrow_mut().body = Some(body.clone()));
-        let (func, _) = lower_checked_body(u, id, &key, &body)?;
+        let (mut func, _) = lower_checked_body(u, id, &key, &body)?;
+        if !crate::coverage::on() { func.digest = Some(crate::gate::take(&func)); }
         crate::lower::rt_check_notes(u, into, &func);
         let (callees, consts, tls) = LOWER_AHEAD_IDS.with(|a| { let mut a = a.borrow_mut(); (std::mem::take(&mut a.keys), std::mem::take(&mut a.consts), std::mem::take(&mut a.tls)) });
         Ok::<_, String>(LoweredAhead { epoch, file: u.fns[into as usize].file, func, body: plain.is_none().then(|| body.clone()), callees, consts, tls })
@@ -1355,14 +1426,15 @@ pub(super) unsafe fn tree_child(up: *mut Unit, c: u32, how: u8) -> Result<Option
 
 /// (owner) a build tree's take of `nodes`: their preparations one after another, stopping between
 /// them once a program request waits (the caller takes the rest in its next take).
-pub(super) unsafe fn tree_take(up: *mut Unit, nodes: &[(u32, u8)]) -> Vec<TreeOut> {
+pub(super) unsafe fn tree_take(up: *mut Unit, tree_ref: &Tree, nodes: &[(u32, u8, &[u32])]) -> Vec<TreeOut> {
     let _kept = KeptCopies;
     let _done = FrontsDone::set(false);
     let mut out = Vec::with_capacity(nodes.len());
-    for (i, &(c, how)) in nodes.iter().enumerate() {
+    for (i, &(c, how, open)) in nodes.iter().enumerate() {
         if i > 0 && owner::program_waiting() {
             break;
         }
+        let _t = TreeTake::enter(tree_ref, open);
         let _ = owner::take_needs();
         let back = TakenBack::start();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tree_child(up, c, how)));
@@ -1403,15 +1475,16 @@ pub(super) fn prefront_kids(front: &FrontShared, ids: &[(u32, u8)]) {
     }
 }
 
-/// Builds the children `asks` of slot `asker` (its own ancestors `anc`) off the owner, bottom-up:
-/// each in its own take, as the asker's preparation would have built it inside its take
-/// (tree_child), optimised here and stored by a finish (o3_candidates_finish: `epoch0` and its
-/// checks: no other store), so the asker's next take snapshots it. A child that asks for its own
-/// children goes back under them; one that needs fronts gets them (FRONT_TRIES each, as a take's
-/// rounds do) and goes again; one that cannot be built now is left out (`tree.left`). False: the
-/// tree ends (a patch landed, the process ends, a take bailed whole, the unit is gone) and the
-/// caller drops its build.
+const TREE_WAVE_CAP: usize = 16;
+
 pub(super) unsafe fn build_children(up: *mut Unit, front: &FrontShared, epoch0: u64, anc: &[u32], asker: u32, asks: &[(u32, u8)], tree: &mut Tree) -> bool {
+    build_children_batch(up, front, epoch0, anc, &[(asker, asks.to_vec())], tree)
+}
+
+/// Builds the children of all asking preparations, bottom-up in waves. Each child keeps its
+/// own ancestor chain for cycle detection. One finish stores the wave before any retry can
+/// snapshot it. A patch or an abandoned take ends the whole batch.
+pub(super) unsafe fn build_children_batch(up: *mut Unit, front: &FrontShared, epoch0: u64, anc: &[u32], groups: &[(u32, Vec<(u32, u8)>)], tree: &mut Tree) -> bool {
     if owner::is_owner() || up.is_null() {
         return false;
     }
@@ -1421,68 +1494,70 @@ pub(super) unsafe fn build_children(up: *mut Unit, front: &FrontShared, epoch0: 
     struct Node {
         id: u32,
         how: u8,
-        /// the node whose take asked for it (usize::MAX: `asker`)
-        parent: usize,
+        /// The original group and the chain of subsequently discovered parents.
+        asker: u32,
+        parent: Option<usize>,
+        depth: u16,
         /// fronts its takes needed, with their tries
         tries: Vec<(u32, u8)>,
     }
-    let base: Vec<u32> = anc.iter().copied().chain([asker]).collect();
     let mut nodes: Vec<Node> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut kids: Vec<(u32, u8)> = Vec::new();
-    for &(c, how) in asks {
-        if !tree.done.contains(&tree_class(c, how)) && !base.contains(&c) && !kids.iter().any(|k| tree_class(k.0, k.1) == tree_class(c, how)) {
-            kids.push((c, how));
+    let mut kids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (asker, asks) in groups {
+        for &(id, how) in asks {
+            let key = tree_class(id, how);
+            if id != *asker && !anc.contains(&id) && !tree.done.contains(&key) && seen.insert(key) {
+                nodes.push(Node { id, how, asker: *asker, parent: None, depth: 0, tries: Vec::new() });
+                kids.push((id, how));
+            }
         }
     }
     prefront_kids(front, &kids);
-    for &(c, how) in kids.iter().rev() {
-        nodes.push(Node { id: c, how, parent: usize::MAX, tries: Vec::new() });
-        stack.push(nodes.len() - 1);
-    }
-    TREE_STATS[TS_NODES].fetch_add(kids.len() as u64, Ordering::Relaxed);
-    while let Some(&top) = stack.last() {
-        // a piece: the nodes on top with one parent (siblings), CAND_TAKE at most, as a take of
-        // O3 candidates (a publish is bounded by its item count)
-        let parent = nodes[top].parent;
+    TREE_STATS[TS_NODES].fetch_add(nodes.len() as u64, Ordering::Relaxed);
+    let mut buckets: Vec<Vec<usize>> = vec![(0..nodes.len()).rev().collect()];
+    while let Some(bucket) = buckets.last_mut() {
+        if bucket.is_empty() {
+            buckets.pop();
+            continue;
+        }
         let mut piece: Vec<usize> = Vec::new();
-        while let Some(&i) = stack.last() {
-            if nodes[i].parent != parent || piece.len() == CAND_TAKE {
-                break;
-            }
-            stack.pop();
-            // (built meanwhile for another node of this tree)
-            if !tree.done.contains(&tree_class(nodes[i].id, nodes[i].how)) {
+        while piece.len() < TREE_WAVE_CAP {
+            let Some(i) = bucket.pop() else { break };
+            let key = tree_class(nodes[i].id, nodes[i].how);
+            if !tree.done.contains(&key) && !piece.iter().any(|&j| tree_class(nodes[j].id, nodes[j].how) == key) {
                 piece.push(i);
             }
         }
-        if piece.is_empty() {
-            continue;
-        }
-        // open in its take: the asker's ancestors and the asker, then the chain down to the piece
-        let mut chain = Vec::new();
-        let mut p = parent;
-        while p != usize::MAX {
-            chain.push(nodes[p].id);
-            p = nodes[p].parent;
-        }
-        TREE_STATS[TS_DEEPEST].fetch_max(chain.len() as u64 + 1, Ordering::Relaxed);
-        let mut open = base.clone();
-        open.extend(chain.iter().rev());
-        let ask: Vec<(u32, u8)> = piece.iter().map(|&i| (nodes[i].id, nodes[i].how)).collect();
+        if piece.is_empty() { continue; }
+        let depth = nodes[piece[0]].depth;
+        TREE_STATS[TS_DEEPEST].fetch_max(u64::from(depth) + 1, Ordering::Relaxed);
+        let chains: Vec<_> = piece.iter().map(|&i| {
+            let mut open = Vec::with_capacity(anc.len() + 1 + depth as usize);
+            open.extend_from_slice(anc);
+            open.push(nodes[i].asker);
+            let start = open.len();
+            let mut parent = nodes[i].parent;
+            while let Some(p) = parent {
+                open.push(nodes[p].id);
+                parent = nodes[p].parent;
+            }
+            open[start..].reverse();
+            open
+        }).collect();
+        let ask: Vec<_> = piece.iter().zip(&chains).map(|(&i, open)| (nodes[i].id, nodes[i].how, open.as_slice())).collect();
         let tree_ref: &Tree = tree;
         let r = owner::publish_or_bail(|| {
             if !front.alive.load(Ordering::SeqCst) || front.unit.load(Ordering::Acquire) != up {
                 return None;
             }
-            let _t = TreeTake::enter(tree_ref, &open);
-            Some(tree_take(up, &ask))
+            Some(tree_take(up, tree_ref, &ask))
         });
         let Ok(Some(outs)) = r else { return false };
         TREE_STATS[TS_TAKES].fetch_add(1, Ordering::Relaxed);
         // (the nodes it did not reach, a program request waiting: again as they were)
         for &i in piece[outs.len()..].iter().rev() {
-            stack.push(i);
+            bucket.push(i);
         }
         let mut done: Vec<Deferred> = Vec::new();
         let mut again: Vec<usize> = Vec::new();
@@ -1549,14 +1624,20 @@ pub(super) unsafe fn build_children(up: *mut Unit, front: &FrontShared, epoch0: 
         }
         // a node that asked goes back under its new children
         for &i in again.iter().rev() {
-            stack.push(i);
+            bucket.push(i);
         }
-        let batch: Vec<(u32, u8)> = new_kids.iter().map(|x| (x.0, x.1)).collect();
+        if new_kids.is_empty() { continue; }
+        seen.clear();
+        let batch: Vec<_> = new_kids.iter().filter_map(|&(id, how, _)| {
+            seen.insert(tree_class(id, how)).then_some((id, how))
+        }).collect();
         prefront_kids(front, &batch);
+        let mut child_bucket = Vec::with_capacity(new_kids.len());
         for &(g, how, i) in new_kids.iter().rev() {
-            nodes.push(Node { id: g, how, parent: i, tries: Vec::new() });
-            stack.push(nodes.len() - 1);
+            nodes.push(Node { id: g, how, asker: nodes[i].asker, parent: Some(i), depth: nodes[i].depth.saturating_add(1), tries: Vec::new() });
+            child_bucket.push(nodes.len() - 1);
         }
+        buckets.push(child_bucket);
         TREE_STATS[TS_NODES].fetch_add(new_kids.len() as u64, Ordering::Relaxed);
     }
     true
@@ -1730,5 +1811,53 @@ pub(super) unsafe fn build_rir_or_skip(up: *mut Unit, id: u32, mode: RirMode) ->
             }
             Err(p) => std::panic::resume_unwind(p),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_children_batch_preserves_bottom_up_order() {
+        isolated_test!(build_children_batch_preserves_bottom_up_order);
+        crate::borrowck::lazy::disable_gandalf();
+        use std::fmt::Write;
+        let count = TREE_WAVE_CAP + 2;
+        let mut source = String::from("#![no_std]\n");
+        let mut names = Vec::new();
+        for i in 0..count {
+            writeln!(source, "pub fn parent_{i}(x: u32) -> u32 {{ leaf_{i}(x) }}").unwrap();
+            names.push(format!("parent_{i}"));
+        }
+        for i in 0..count {
+            let body = match i {
+                0 => "leaf_1(x) ^ 1".to_string(),
+                2 => format!("leaf_{}(x) ^ 2", count - 1),
+                _ => format!("x ^ {i}"),
+            };
+            writeln!(source, "#[inline(always)] pub fn leaf_{i}(x: u32) -> u32 {{ {body} }}").unwrap();
+            names.push(format!("leaf_{i}"));
+        }
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let (mut u, ids) = crate::jit::tests::unit_of("tree_batch", &source, &refs, false);
+        let (parents, leaves) = ids.split_at(count);
+        let groups: Vec<_> = parents.iter().zip(leaves).map(|(&p, &c)| (p, vec![(c, HOW_NEW)])).collect();
+        let front = u.front.clone();
+        let epoch = PATCH_EPOCH.load(Ordering::SeqCst);
+        let takes = TREE_STATS[TS_TAKES].load(Ordering::Relaxed);
+        let asked = TREE_STATS[TS_ASKED].load(Ordering::Relaxed);
+        let mut tree = Tree::default();
+        assert!(unsafe { build_children_batch(&mut *u, &front, epoch, &[], &groups, &mut tree) });
+        let takes = TREE_STATS[TS_TAKES].load(Ordering::Relaxed) - takes;
+        assert!(TREE_STATS[TS_ASKED].load(Ordering::Relaxed) > asked, "A had to wait for B's RIR");
+        assert!(takes > 0 && takes * 3 <= groups.len() as u64, "{takes} takes for {count} distinct parents");
+        owner::call(owner::Class::Program, || {
+            for &id in leaves { assert!(u.fns[id as usize].rir.is_some(), "missing stored RIR for #{id}"); }
+            let a = u.fns[leaves[0] as usize].rir.as_ref().unwrap();
+            assert!(a.inl_slots.contains(&leaves[1]), "A inlined the stored B on its retry");
+            let c = u.fns[leaves[2] as usize].rir.as_ref().unwrap();
+            assert!(c.inl_slots.contains(&leaves[count - 1]), "a child outside the first wave was stored before its parent");
+        });
     }
 }

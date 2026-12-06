@@ -76,10 +76,10 @@ struct Collector<'a> {
 impl Visitor for Collector<'_> {
     fn visit_local(&mut self, index: &Local, context: PlaceContext, location: Location) {
         // We're only interested in temporaries and the return place
-        let decl = &self.ccx.body.local_decls[index.0 as usize];
-        match decl.kind {
+        let flags = self.ccx.body.local_decls.flags(*index);
+        match flags.kind() {
             LocalKind::Arg | LocalKind::UserVar => return,
-            LocalKind::Temp if decl.is_user_variable() => return,
+            LocalKind::Temp if flags.is_user_variable() => return,
             LocalKind::Return | LocalKind::Temp => {}
         }
 
@@ -112,8 +112,8 @@ impl Visitor for Collector<'_> {
         };
     }
 
-    fn visit_rvalue(&mut self, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(rvalue, location);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(projs, rvalue, location);
 
         if let Rvalue::Ref(..) = *rvalue {
             self.candidates.push(Candidate { location });
@@ -124,7 +124,7 @@ impl Visitor for Collector<'_> {
 fn collect_temps_and_candidates(ccx: &ConstCx<'_>) -> (Vec<TempState>, Vec<Candidate>) {
     let mut collector = Collector { temps: vec![TempState::Undefined; ccx.body.local_decls.len()], candidates: vec![], ccx };
     for bb in super::simplify::reverse_postorder(ccx.body) {
-        collector.visit_basic_block_data(bb, &ccx.body.basic_blocks[bb.0 as usize]);
+        collector.visit_basic_block_data(&ccx.body.projs, bb, &ccx.body.basic_blocks[bb.0 as usize]);
     }
     (collector.temps, collector.candidates)
 }
@@ -145,7 +145,7 @@ pub fn promote_temps(
     // There's not really any point in promoting errorful MIR.
     //
     // This does not include MIR that failed const-checking, which we still try to promote.
-    if tcx.tys.flags(body.local_decls[0].ty).intersects(crate::types::TypeFlags::HAS_ERROR) {
+    if tcx.tys.flags(body.local_decls.ty_at(0)).intersects(crate::types::TypeFlags::HAS_ERROR) {
         return Ok(Vec::new());
     }
     if matches!(body.source.kind, BodyKind::Promoted(..)) {

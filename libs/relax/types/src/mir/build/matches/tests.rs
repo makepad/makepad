@@ -49,7 +49,7 @@ fn run<R>(source: &str, name: &str, f: impl FnOnce(&mut Builder<'_>, &[Pat], &ty
         fixed_temps: HashMap::default(),
         fixed_temps_scope: None,
         var_indices: HashMap::default(),
-        local_decls: Vec::new(),
+        local_decls: crate::mir::LocalDecls::new(),
         canonical_user_type_annotations: Vec::new(),
         upvars: Vec::new(),
         upvar_env: None,
@@ -57,6 +57,7 @@ fn run<R>(source: &str, name: &str, f: impl FnOnce(&mut Builder<'_>, &[Pat], &ty
         desugaring_let: false,
         unit_temp: None,
         allocs: AllocMap::default(),
+        projs: crate::mir::ProjTable::new(),
     };
     let decl = |ty, kind| LocalDecl { ty, mutability: Mutability::Mut, user_ty: Vec::new(), source_info: SourceInfo::default(), kind, local_info: LocalInfo::Boring };
     builder.local_decls.push(decl(unit, LocalKind::Return));
@@ -87,6 +88,7 @@ fn finish(builder: &mut Builder<'_>, name: &str) -> (Body, String) {
         spread_arg: None,
         promoted: Vec::new(),
         coroutine: None,
+        projs: builder.projs.clone(),
     };
     let text = crate::mir::pretty::print_body(builder.root.cx.prog, builder.root.cx.tcx, name, &body);
     (body, text)
@@ -160,7 +162,7 @@ fn or_pattern_binds_on_every_sub_branch() {
         assert_eq!(first.sub_branches.len(), 2, "one sub-branch per alternative");
         for sub in &first.sub_branches {
             assert_eq!(sub.bindings.len(), 1);
-            assert_eq!(sub.bindings[0].source.projection.len(), 1, "x is bound from (_1.0)");
+            assert_eq!(b.projs.len(sub.bindings[0].source.proj), 1, "x is bound from (_1.0)");
             assert_eq!(sub.bindings[0].var_id, first.sub_branches[0].bindings[0].var_id);
         }
         assert_ne!(first.sub_branches[0].success_block, first.sub_branches[1].success_block);
@@ -184,11 +186,11 @@ fn guards_fake_borrow_the_matched_places() {
         let scrutinee = PlaceBuilder::from(Local(1));
         let patterns = pats.iter().zip([HasMatchGuard::Yes, HasMatchGuard::No, HasMatchGuard::No]).collect();
         let built = b.lower_match_tree(BasicBlock(0), Span::default(), &scrutinee, Span::default(), patterns, false).unwrap();
-        let places: Vec<_> = built.fake_borrow_temps.iter().map(|(p, _, k)| (p.projection.len(), *k)).collect();
+        let places: Vec<_> = built.fake_borrow_temps.iter().map(|(p, _, k)| (b.projs.len(p.proj), *k)).collect();
         // only the scrutinee `_1` is switched on; `(_1 as A).0` is bound by value (no deref prefix)
         assert_eq!(places, [(0, FakeBorrowKind::Shallow)]);
         for (_, temp, _) in &built.fake_borrow_temps {
-            assert!(matches!(b.local_decls[temp.0 as usize].local_info, LocalInfo::FakeBorrow));
+            assert!(matches!(b.local_decls.local_info(*temp), LocalInfo::FakeBorrow));
         }
         // no guard, no fake borrows: a second lowering starts from a block of its own (the first
         // ended BasicBlock(0) with its switch)
@@ -218,8 +220,8 @@ fn declare_bindings_creates_user_locals() {
         let scope = b.declare_bindings(None, Span::default(), &pats[0], Some(ExprId(0)), None).unwrap();
         assert!(scope.is_some());
         // x and y: each has an arm-body local and, for the guard, a reference local
-        assert!(matches!(b.local_decls[before].local_info, LocalInfo::User(BindingForm::Var(_))));
-        assert!(matches!(b.local_decls[before + 1].local_info, LocalInfo::User(BindingForm::RefForGuard(_))));
+        assert!(matches!(b.local_decls.local_info_at(before), LocalInfo::User(BindingForm::Var(_))));
+        assert!(matches!(b.local_decls.local_info_at(before + 1), LocalInfo::User(BindingForm::RefForGuard(_))));
         assert_eq!(b.local_decls.len() - before, 4);
         assert!(b.var_indices.values().all(|l| matches!(l, LocalsForNode::ForGuard { .. })));
         assert_eq!(b.var_debug_info.len(), 4);
@@ -232,7 +234,7 @@ fn guards_fake_borrow_deref_prefixes_of_bound_places() {
         let scrutinee = PlaceBuilder::from(Local(1));
         let patterns = pats.iter().zip([HasMatchGuard::Yes, HasMatchGuard::No]).collect();
         let built = b.lower_match_tree(BasicBlock(0), Span::default(), &scrutinee, Span::default(), patterns, false).unwrap();
-        let places: Vec<_> = built.fake_borrow_temps.iter().map(|(p, _, k)| (p.projection.clone(), *k)).collect();
+        let places: Vec<_> = built.fake_borrow_temps.iter().map(|(p, _, k)| (b.projs.elems(p.proj).to_vec(), *k)).collect();
         // `(*_1)` is switched on; `_1` is its deref prefix; the bound `&(*_1 as A).0` has the same prefix
         assert!(places.contains(&(vec![], FakeBorrowKind::Shallow)), "{places:?}");
         assert!(places.contains(&(vec![PlaceElem::Deref], FakeBorrowKind::Shallow)), "{places:?}");

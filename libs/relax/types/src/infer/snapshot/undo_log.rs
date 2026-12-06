@@ -1,4 +1,5 @@
 // ported from N:rustc_infer/src/infer/snapshot/undo_log.rs @8d1a764
+use crate::next_solver::scratch::recycle_vec;
 use crate::infer::{InferCtxtInner, opaque_types, region_constraints, type_variable};
 
 pub(crate) enum UndoLog {
@@ -22,6 +23,15 @@ pub(crate) struct InferCtxtUndoLogs {
 }
 
 impl InferCtxtUndoLogs {
+    pub(crate) fn new_kept() -> Self {
+        Self { logs: Vec::with_capacity(64), num_open_snapshots: 0 }
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        self.num_open_snapshots = 0;
+        recycle_vec(&mut self.logs, 256);
+    }
+
     pub(crate) fn push(&mut self, undo: UndoLog) {
         if self.in_snapshot() { self.logs.push(undo); }
     }

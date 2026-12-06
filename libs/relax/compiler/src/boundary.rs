@@ -175,7 +175,7 @@ pub fn note_call(u: &Unit, def: DefId, args: &[TyId], callee: u32) {
     let kind = if generic { "generic" } else { "call" };
     if !generic && !a.sigs.contains_key(&name) {
         if let Some(s) = u.tcx.fn_sig(&u.prog, cd) {
-            a.sigs.insert(name.clone(), (s.params.clone(), s.ret));
+            a.sigs.insert(name.clone(), (s.params(&u.tcx.tys).to_vec(), s.ret));
         }
     }
     let e = a.rec.entry((kind, name)).or_default();
@@ -650,7 +650,7 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
         let md = &prog.mods[m as usize];
         for (ns_type, map) in [(true, &md.types), (false, &md.values)] {
             for (&name, &d) in map {
-                let public = if md.import_pub.contains_key(&(name, ns_type)) { pub_imports.contains(&(m, name)) } else { item_pub(d) };
+                let public = if md.has_import_pub(&(name, ns_type)) { pub_imports.contains(&(m, name)) } else { item_pub(d) };
                 if !public || !in_provided(d) {
                     continue;
                 }
@@ -660,7 +660,7 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
                 }
             }
         }
-        for &(t, vis) in &md.globs {
+        for &(t, vis) in md.globs() {
             if vis.is_none() && in_provided(t) && prog.def(t).kind == DefKind::Mod {
                 mq.push(prog.def(t).sub);
             }
@@ -697,11 +697,11 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
         if !in_provided(im.def) {
             continue;
         }
-        let Some(&st) = u.tcx.impl_self.get(&im.def) else { continue };
+        let Some(st) = u.tcx.impl_self(&u.prog, im.def) else { continue };
         let mut st = st;
         while let TyKind::Ref(_, x, _) = u.tcx.tys.kind(st).clone() { st = x; }
         let adt = match u.tcx.tys.kind(st).clone() { TyKind::Adt(d, ..) if in_provided(d) => Some(d), _ => None };
-        let tr = u.tcx.impl_trait.get(&im.def).copied();
+        let tr = u.tcx.impl_trait(&u.prog, im.def);
         if tr.is_some() && tr == drop_trait && adt.is_some_and(handle) {
             continue;
         }
@@ -774,7 +774,7 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
                 if sigs_read.insert(f) && loader_text(f).is_none() {
                     if let Some(sig) = u.tcx.fn_sig(prog, f) {
                         let mut out = Vec::new();
-                        for &t in sig.params.iter().chain(std::iter::once(&sig.ret)) { adts_in(u, t, &mut out); }
+                        for &t in sig.params(&u.tcx.tys).iter().chain(std::iter::once(&sig.ret)) { adts_in(u, t, &mut out); }
                         for &d in out.iter().filter(|&&d| in_provided(d)) {
                             hold_why.entry(d).or_insert_with(|| format!("the signature of `{}`", prog.def_path(f)));
                         }

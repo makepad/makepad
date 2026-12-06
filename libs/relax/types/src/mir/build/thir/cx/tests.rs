@@ -256,7 +256,7 @@ fn async_block(source: &str) -> BuildResult<ThirBody> {
         "thir_cx_probe",
         |body, prog| {
             let ast = &prog.files[body.file as usize].ast;
-            let e = (0..body.expr_ty.len()).map(|i| body.expr_at(i)).find(|&e| matches!(ast.expr(e).kind, crate::ast::ExprKind::Async(..))).expect("an async block");
+            let e = (0..body.expr_ty.len()).map(|i| body.expr_at(i)).find(|&e| matches!(ast.expr(e).kind(), crate::ast::ExprKind::Async(..))).expect("an async block");
             BodyKind::Closure(e)
         },
         |r| r,

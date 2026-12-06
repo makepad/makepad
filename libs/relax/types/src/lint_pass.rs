@@ -12,20 +12,35 @@ use crate::typeck::{Body, Res};
 // ---------------------------------------------------------------- item-level passes
 
 /// Runs the passes over the definitions of the crates marked in `own`.
-pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) { check_items_files(prog, tcx, own, None, true, true) }
+
+/// `check_items` of what the files `files` hold (None: all; a module's definition when its
+/// item or its own file is there), the identifier token lints (`tokens`) too or not: a resident
+/// check keeps each file's item lints and runs them again for the files a body edit changed.
+/// The definitions `check_items_files` checks: the crates `own`'s in `files` (None: all), and the
+/// modules whose files those are.
+pub fn item_defs(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) -> Vec<DefId> {
+    (0..prog.defs.len() as u32).map(DefId).filter(|&d| {
+        let def = prog.def(d);
+        own.get(def.krate as usize).copied().unwrap_or(false) && prog.is_live_def(d)
+            && (lint::in_files(files, def.file) || (def.kind == DefKind::Mod && lint::in_files(files, prog.mods[def.sub as usize].file)))
+    }).collect()
+}
+
+pub fn check_items_files(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>, tokens: bool, items: bool) {
     if !lint::enabled() { return; }
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false)).collect();
+    let defs = item_defs(prog, own, files);
     let defs = &defs;
     // the passes side by side on the pool (each splits its own work there): each reports lints
     // only, and the check's sort orders them by place and text (check_order.rs), never by the
     // order they came in
-    let early = || crate::lint_early::check_items(prog, tcx, own, defs);
+    let early = || crate::lint_early::check_items_in(prog, tcx, own, if items { defs } else { &[] }, files, tokens);
     let style = || {
         let named: Vec<DefId> = defs.iter().copied().filter(|&d| !lint::generated(prog, d)).collect();
         lint::par_each(&named, |&d| nonstandard_style_item(prog, d));
     };
     let mut passes: Vec<(&'static str, &(dyn Fn() + Sync))> = vec![("lint_early", &early), ("nonstandard_style", &style)];
-    let late = crate::lint_late::item_passes(prog, tcx, own);
+    let late = crate::lint_late::item_passes_in(prog, tcx, own, files);
     passes.extend(late.iter().map(|(name, pass)| (*name, &**pass)));
     let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
     for t in lint::par_each(&passes, |(name, pass)| {

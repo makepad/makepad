@@ -796,7 +796,7 @@ pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u3
     let used = crate::rir::used_slots(f);
     // Small baseline frames do not repay the address/lifetime analysis. Keep
     // colouring sizeable frames: recursive parsers rely on their stack savings.
-    let share = share && (!f.baseline || ns >= 8 && f.slots.iter().map(|s| s.size as u64).sum::<u64>() >= SLOT_SHARE_MIN_BYTES);
+    let share = share && (!f.baseline || ns >= 8 && f.slots.iter().map(|s| s.size as u64).sum::<u64>() >= BASELINE_SLOT_SHARE_MIN_BYTES);
     let to = if share { slot_colors_used(f, SLOT_SHARE_MIN, &used) } else { None };
     let mut at = vec![off; ns];
     let mut over = vec![0u32; ns];
@@ -838,6 +838,7 @@ pub const SLOT_SHARE_MIN: u32 = 8;
 
 /// functions whose slots of that size take less than this keep them apart (slot_colors)
 pub const SLOT_SHARE_MIN_BYTES: u64 = 256;
+const BASELINE_SLOT_SHARE_MIN_BYTES: u64 = 4096;
 
 /// color_slots' address analysis: the SET of slots (up to SLOT_SET_MAX) each value may point
 /// into -- through moves, address arithmetic, selects and calls (a call's results may point

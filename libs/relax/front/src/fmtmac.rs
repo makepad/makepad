@@ -911,17 +911,17 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         loop {
-            match &self.ast.expr(e).kind {
+            match &self.ast.expr(e).kind() {
                 ExprKind::Paren(x) | ExprKind::AddrOf(false, false, x) => e = *x,
                 _ => break,
             }
         }
         let ex = self.ast.expr(e);
-        let kind = match &ex.kind {
+        let kind = match &ex.kind() {
             ExprKind::Lit(k) => k.clone(),
             _ => return None,
         };
-        let text = String::from_utf8_lossy(self.bytes(ex.lo, ex.hi)).into_owned();
+        let text = String::from_utf8_lossy(self.bytes(ex.lo, self.ast.expr_hi(e))).into_owned();
         match kind {
             LitKind::Str | LitKind::RawStr => Some(crate::lit::unescape_str(&text)),
             LitKind::Int => {
@@ -982,8 +982,7 @@ impl<'a> Parser<'a> {
             if let Some(&&(at, e)) = interps.peek() {
                 if at as usize == i {
                     interps.next();
-                    let x = self.ast.expr(e);
-                    let (lo, hi) = (x.lo, x.hi);
+                    let (lo, hi) = self.ast.expr_span(e);
                     self.interp.insert(self.toks.len() as u32, e);
                     self.toks.push(Tok { kind: T::Interp, lo, hi });
                     continue;

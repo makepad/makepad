@@ -9,7 +9,7 @@ use super::driver::closure_children;
 use super::{build_mir, BuildCx, BuildRoot};
 use crate::ast::ExprKind;
 use crate::borrowck::body::{self, BodyKind, CheckedBody};
-use crate::borrowck::infer_ctxt::BorrowckInferCtxt;
+use crate::borrowck::infer_ctxt::{BorrowckInferCtxt, GroupBorrowckEnv};
 use crate::borrowck::mir_nll::{type_check_body, MirNllInput};
 use crate::borrowck::root_cx::{BorrowCheckRootCtxt, RootBody};
 use crate::borrowck::type_check::ClauseOwner;
@@ -141,7 +141,7 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
     // Nested bodies before their parents: inner closures (smaller spans) first, the owner last.
     let ast = &prog.files[tb.file as usize].ast;
     let mut nested = closure_children(prog, tcx, tb);
-    let span_of = |b: &CheckedBody| if let BodyKind::Closure(e) = b.kind { let x = ast.expr(e); (x.lo, x.hi) } else { (0, 0) };
+    let span_of = |b: &CheckedBody| if let BodyKind::Closure(e) = b.kind { ast.expr_span(e) } else { (0, 0) };
     nested.sort_by_key(|b| { let (lo, hi) = span_of(b); (hi - lo, lo) });
     let owner_sig = match SignatureRegions::function(tcx, prog, tb.def) {
         Some(sig) => sig,
@@ -150,19 +150,20 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
             return out;
         }
     };
-    struct Prepared {
+    struct Prepared<'a> {
         key: ClauseOwner,
         mir: Body,
         moves: MoveData,
-        infcx: BorrowckInferCtxt<'static>,
+        infcx: BorrowckInferCtxt<'a>,
         typeck: Option<crate::borrowck::mir_nll::MirTypeck>,
         nested: bool,
         at: String,
     }
-    let mut prepared: Vec<Prepared> = Vec::new();
+    let mut prepared = Vec::new();
     let provider = super::driver::BuildProvider { prog, tcx, memo: Default::default() };
     let mut all: Vec<CheckedBody> = nested.clone();
     all.push(owner);
+    let group_env = GroupBorrowckEnv::new(tcx, prog, tb.def, &tb.args);
     for b in all {
         let at = if let BodyKind::Closure(e) = b.kind { format!("{path}::{{closure#{}}} ({}:{})", e.0, prog.file_paths[tb.file as usize], line_of(prog, tb.file, ast.expr(e).lo)) } else { path.clone() };
         let mut mir = match build_mir(&root, b) {
@@ -209,20 +210,18 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
                     }
                 };
                 let plan = crate::borrowck::universal_regions::coroutine_closure_upvars(tb, e.0);
-                let Some(sig) = SignatureRegions::closure_in(tcx, prog, tb.def, e.0, sigs, plan.as_ref().map(|p| (p, mir.local_decls[1].ty)), parent_sig) else {
+                let Some(sig) = SignatureRegions::closure_in(tcx, prog, tb.def, e.0, sigs, plan.as_ref().map(|p| (p, mir.local_decls.ty_at(1))), parent_sig) else {
                     out.unchecked.push(("closure has no signature regions".into(), at));
                     return out;
                 };
-                sig.with_closure_env(tcx, tb.def, e.0, mir.local_decls[1].ty)
+                sig.with_closure_env(tcx, tb.def, e.0, mir.local_decls.ty_at(1))
             }
         };
         // rustc_borrowck: `MoveData::gather_moves(body, tcx, |_| true)`.
-        let moves = MoveData::gather_moves(&mir, prog, tcx, env, &|_| true);
+        let moves = MoveData::gather_moves(&mut mir, prog, tcx, env, &|_| true);
         let has_loans = mir.basic_blocks.iter().flat_map(|b| &b.statements).any(|s| matches!(&s.kind, crate::mir::StatementKind::Assign(_, crate::mir::Rvalue::Ref(..))));
-        // SAFETY: the inference context borrows only the program and type context, which outlive this function;
-        // the 'static is a lifetime erasure for the Vec below.
-        let (prog_s, tcx_s): (&'static Program, &'static Tcx) = unsafe { (std::mem::transmute(prog), std::mem::transmute(tcx)) };
-        let mut infcx = BorrowckInferCtxt::new(tcx_s, prog_s, tb.def, tb.def, &tb.args);
+        let mut infcx = BorrowckInferCtxt::with_group_env(tcx, prog, tb.def, &group_env);
+        infcx.root_typeck = Some(tb);
         let item_lo = prog.files[tb.file as usize].ast.item(prog.def(tb.def).item).lo;
         let def_span = Span { file: tb.file, lo: item_lo, hi: item_lo };
         let nested_flag = closure.is_some();
@@ -237,14 +236,14 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
             None => ClauseOwner::Def(tb.def),
             Some(e) => {
                 let id = ClosureId { file: tb.file, expr: e.0 };
-                if matches!(ast.expr(e).kind, ExprKind::Async(..)) { ClauseOwner::Coroutine(id) } else { ClauseOwner::Closure(id) }
+                if matches!(ast.expr(e).kind(), ExprKind::Async(..)) { ClauseOwner::Coroutine(id) } else { ClauseOwner::Closure(id) }
             }
         };
         prepared.push(Prepared { key, mir, moves, infcx, typeck: Some(typeck), nested: nested_flag, at });
     }
     let ats: Vec<String> = prepared.iter().map(|p| p.at.clone()).collect();
     let mut items = prepared;
-    let bodies: Vec<RootBody<'_>> = items.iter_mut().map(|p| RootBody { key: p.key, body: unsafe { &*(&p.mir as *const Body) }, moves: unsafe { &*(&p.moves as *const MoveData) }, infcx: &mut p.infcx, typeck: p.typeck.take().unwrap(), nested: p.nested }).collect();
+    let bodies: Vec<RootBody<'_>> = items.iter_mut().map(|p| RootBody { key: p.key, body: &p.mir, moves: &p.moves, infcx: &mut p.infcx, typeck: p.typeck.take().unwrap(), nested: p.nested }).collect();
     let result = BorrowCheckRootCtxt { tcx, prog }.do_mir_borrowck(bodies);
     out.checked = result.bodies.len();
     for (checked, at) in result.bodies.iter().zip(&ats) {

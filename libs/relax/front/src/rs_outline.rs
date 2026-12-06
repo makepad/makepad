@@ -52,22 +52,7 @@ fn verify_elision(src: &[u8], tokens: &[Tok], got: &NameIndex) {
 }
 
 fn index(src: &[u8], tokens: &[Tok]) -> Option<NameIndex> {
-    // The name index reads no doc comments (an explicit #[doc = ...] attribute is a
-    // token, not a comment): blank every comment between tokens and drop doc-comment
-    // tokens, so building the token trees does not turn each doc line into an
-    // attribute (positions are unchanged).
-    let kept;
-    let tokens = if tokens.iter().any(|t| t.kind == T::DocComment) {
-        kept = tokens.iter().copied().filter(|t| t.kind != T::DocComment).collect::<Vec<_>>();
-        &kept[..]
-    } else { tokens };
-    let mut copy = None::<Vec<u8>>;
-    for w in tokens.windows(2) {
-        let (lo, hi) = (w[0].hi as usize, w[1].lo as usize);
-        if lo < hi && src[lo..hi].contains(&b'/') { copy.get_or_insert_with(|| src.to_vec())[lo..hi].fill(b' '); }
-    }
-    let src = copy.as_deref().unwrap_or(src);
-    let stream = crate::pm_tokens::from_toks(src, tokens, &|lo, hi| crate::pm_tokens::Span {
+    let stream = crate::pm_tokens::from_toks_no_docs(src, tokens, &|lo, hi| crate::pm_tokens::Span {
         lo, hi, ..crate::pm_tokens::Span::DUMMY
     }).ok()?;
     Some(crate::rs_index::of_tokens(&stream))
@@ -155,5 +140,60 @@ fn surface(src: &[u8], tokens: &[Tok], ends: &[u32], mut at: usize, hi: usize, o
         }
         out.push(t);
         at += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_index_preserves_items_after_interleaved_macros_with_comments() {
+        let src = br#"
+            macro_rules! m1 { () => { pub fn first() {} }; }
+            m1!();
+            // Between the first expansion and the next declaration.
+            pub fn middle() {}
+            macro_rules! m1 { () => { pub fn second() {} }; }
+            m1!();
+            // After the second expansion.
+            /// A documented source item.
+            pub fn tail() {}
+        "#;
+        let mut toks = Vec::new();
+        assert!(crate::lexer::lex(src, 2021, &mut toks).is_ok());
+        let cfg = CfgSet::host(&Default::default(), &[]);
+        let ctx = crate::builtins::FileCtx::new("app", "lib.rs", "app", &cfg);
+        let surface = crate::parser::rs_expand::expand(src, toks, 2021, ctx.into(), Default::default());
+        assert!(surface.unknown.is_empty(), "{:?}", surface.unknown);
+        let index = expanded_index(&surface.text(src), &surface.toks).unwrap();
+        let names: Vec<_> = index.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["m1", "first", "middle", "m1", "second", "tail"]);
+    }
+
+    #[test]
+    fn from_toks_no_docs_matches_rs_index_with_doc_comments() {
+        use crate::lexer::{lex_with, LexOptions};
+        use crate::pm_tokens::{from_toks, from_toks_no_docs, Span};
+
+        let src = br#"mod documented {
+            //! Inner docs
+            /// Line docs
+            #[cfg(feature = "one")]
+            pub fn first() {}
+            /** Block docs */
+            #[doc = "explicit"]
+            pub struct Second;
+        }"#;
+        let span = |lo, hi| Span { lo, hi, ..Span::DUMMY };
+        for trivia in [false, true] {
+            let mut toks = Vec::new();
+            lex_with(src, &LexOptions { edition: 2021, trivia }, &mut toks).unwrap();
+            let full = from_toks(src, &toks, &span).unwrap();
+            let bare = from_toks_no_docs(src, &toks, &span).unwrap();
+            assert_eq!(full.to_string().matches("doc =").count(), 4);
+            assert_eq!(bare.to_string().matches("doc =").count(), 1);
+            assert_eq!(crate::rs_index::of_tokens(&bare), crate::rs_index::of_tokens(&full));
+        }
     }
 }

@@ -281,12 +281,12 @@ mod moved_type_tests {
         assert!(!outcome.lines.iter().any(|l| l.contains("internal compiler error")), "{:?}", outcome.lines);
         if outcome.rung == Rung::Patch {
             // the kept fn is declared with the moved type, as a fresh build declares it
-            let param = unit.tcx.fn_sig(&unit.prog, width).unwrap().params[0];
+            let param = unit.tcx.fn_sig(&unit.prog, width).unwrap().params(&unit.tcx.tys)[0];
             let moved = (0..unit.prog.defs.len() as u32).map(DefId).find(|d| unit.prog.def(*d).krate == krate && unit.prog.def_path(*d).ends_with("decode::Pic")).unwrap();
             assert!(ty_names_def(&unit, param, &[moved], 0), "width takes the moved type");
         } else {
             // nothing installed: the running declaration is back, the type before the move
-            let param = unit.tcx.fn_sig(&unit.prog, width).unwrap().params[0];
+            let param = unit.tcx.fn_sig(&unit.prog, width).unwrap().params(&unit.tcx.tys)[0];
             let running = (0..unit.prog.defs.len() as u32).map(DefId).find(|d| unit.prog.def(*d).krate == krate && unit.prog.def(*d).kind == DefKind::Struct && !unit.prog.def_path(*d).contains("decode")).unwrap();
             assert!(ty_names_def(&unit, param, &[running], 0), "width takes the running type again");
         }
@@ -1000,6 +1000,107 @@ mod round52_scope_tests {
         let recomputed: Vec<bool> = (0..3).map(|i| !std::sync::Arc::ptr_eq(&before[i], &after[i])).collect();
         assert_eq!(recomputed, vec![false, true, true], "lib and its dependent app recompute; base keeps its result");
         for b in &after { assert!(b.errors.is_empty(), "{:?}", b.errors); }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A live edit adds a struct, a trait, trait impls, an inherent impl and a fn to a running
+    /// program: the dense declaration tables (ADTs, signatures, the impl and trait tables,
+    /// destructors) grow to hold them and answer for them, the rollback takes the added impls out
+    /// again, and a crate collected again (its impls renumbered) keeps every other crate's impl
+    /// rows at their new slots.
+    #[test]
+    fn reload_add_items_grows_dense_tables_cleanly() {
+        isolated_test!(reload_add_items_grows_dense_tables_cleanly);
+        let dir = std::env::temp_dir().join(format!("relax-dense-grow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, src: &str| { let p = dir.join(name); std::fs::write(&p, src).unwrap(); p.to_str().unwrap().to_string() };
+        let base_src = "#![no_std]\n#[lang = \"sized\"] pub trait Sized {}\n#[lang = \"drop\"] pub trait Drop { fn drop(&mut self); }\npub trait Name { fn name(&self) -> u32; }\npub struct A;\nimpl Name for A { fn name(&self) -> u32 { 1 } }\npub fn base_fn() -> u32 { 0 }\n";
+        let lib_src = "#![no_std]\npub struct L;\nimpl dense_base::Name for L { fn name(&self) -> u32 { 2 } }\nimpl L { pub fn get(&self) -> u32 { 5 } }\n";
+        let (base_path, lib_path) = (write("base.rs", base_src), write("lib.rs", lib_src));
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let mut prog = Program::new(&session);
+        let base = prog.load_crate("dense_base", &base_path, 2021, cfg.clone(), vec![]).unwrap();
+        let base_sym = prog.syms.intern("dense_base");
+        let lib = prog.load_crate("dense_lib", &lib_path, 2021, cfg, vec![(base_sym, base)]).unwrap();
+        prog.resolve_imports();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let latest = |prog: &Program, name: &str, kind: DefKind| (0..prog.defs.len()).rev().map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name && prog.def(*d).kind == kind).unwrap();
+        let impls_of_ty = |prog: &Program, tcx: &crate::tcx::Tcx, adt: DefId| -> Vec<DefId> { prog.impls.iter().map(|im| im.def)
+            .filter(|&d| tcx.impl_self(prog, d).is_some_and(|t| matches!(tcx.tys.kind(t), crate::types::TyKind::Adt(a, ..) if *a == adt))).collect() };
+        let (name, rows_before) = (named(&prog, "Name"), tcx.impls.len());
+        assert_eq!(tcx.trait_impls_of(&prog, name).len(), 2);
+
+        // the edit: every table grows past its collected end
+        let base_file = prog.mods[prog.crates[base as usize].root_mod as usize].file;
+        let added_src = format!("{base_src}pub struct Added(pub u32);\npub trait Fresh: Name {{}}\nimpl Name for Added {{ fn name(&self) -> u32 {{ self.0 }} }}\nimpl Fresh for Added {{}}\nimpl Added {{ pub fn get(&self) -> u32 {{ self.0 }} }}\nimpl Drop for Added {{ fn drop(&mut self) {{}} }}\npub fn added_fn() -> u32 {{ 3 }}\n");
+        let defs_before = prog.defs.len();
+        let (new, pairs, visible, _) = item_edit(&mut prog, &mut tcx, base_file, &base_path, added_src);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let (added, fresh, added_fn) = (latest(&prog, "Added", DefKind::Struct), latest(&prog, "Fresh", DefKind::Trait), latest(&prog, "added_fn", DefKind::Fn));
+        assert!(tcx.adts.get(&added).is_some_and(|a| a.variants[0].fields.len() == 1), "the new struct's ADT");
+        assert!(tcx.fn_item_sig(&prog, added_fn).is_some(), "the new fn's signature");
+        let added_impls = impls_of_ty(&prog, &tcx, added);
+        assert_eq!((added_impls.len(), tcx.impls.len()), (4, rows_before + 4), "four impls of the new struct, each with its row");
+        for &d in &added_impls { assert_eq!(tcx.impls.row(prog.def(d).sub as usize), tcx.impl_row(&prog, d), "its row by its slot"); }
+        assert_eq!(tcx.impl_trait(&prog, added_impls[2]), None, "the inherent impl");
+        assert_eq!(tcx.trait_closure(&prog, fresh), Some(&[fresh, name][..]), "the new trait's slot");
+        assert_eq!(tcx.trait_impls_of(&prog, fresh).len(), 1);
+        assert_eq!(tcx.trait_impls_of(&prog, name).len(), 3);
+        let dtor = tcx.adt_destructor(added).expect("the new struct's destructor");
+        assert_eq!(prog.name(dtor.did), "drop");
+        assert!(tcx.typeck(&prog, added_fn).errors.is_empty(), "a query of the new fn answers");
+
+        // the rollback: the added impls leave every list, their rows stay for code that names them
+        prog.unbind_defs(&(defs_before..prog.defs.len()).map(|i| DefId(i as u32)).collect::<Vec<_>>());
+        tcx.uncollect_impls(&added_impls);
+        prog.revert_version(base_file, new, &pairs);
+        tcx.publish_declarations(Some(&visible));
+        assert_eq!((tcx.trait_impls_of(&prog, name).len(), tcx.trait_impls_of(&prog, fresh).len()), (2, 0));
+        assert!(tcx.adt_destructor(added).is_none() && added_impls.iter().all(|d| tcx.refused_impls.contains(d)));
+        assert!(tcx.impl_row(&prog, added_impls[0]).is_some());
+
+        // the base crate collected again: its impls leave the program's impl list, so the lib's
+        // impls are renumbered and their rows move with them
+        let lib_impls = impls_of_ty(&prog, &tcx, named(&prog, "L"));
+        let lib_rows: Vec<_> = lib_impls.iter().map(|&d| tcx.impl_row(&prog, d).unwrap()).collect();
+        let lib_subs = |prog: &Program| lib_impls.iter().map(|&d| prog.def(d).sub).collect::<Vec<_>>();
+        let subs_before = lib_subs(&prog);
+        let old: Vec<DefId> = (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|&d| prog.def(d).krate == base && prog.is_live_def(d)).collect();
+        let old_impls: Vec<DefId> = old.iter().copied().filter(|&d| prog.def(d).kind == DefKind::Impl).collect();
+        tcx.uncollect_impls(&old_impls);
+        tcx.invalidate_check(&old);
+        let files = prog.current_source_module_files(|_| true).into_iter()
+            .map(|(p, of)| (p, of.into_iter().filter(|f| prog.file_crate[*f as usize] == base).collect::<Vec<_>>()))
+            .filter(|(_, of)| !of.is_empty()).collect();
+        let defs = prog.recollect_check_crate(base, files).unwrap();
+        assert!(lib_subs(&prog).iter().zip(&subs_before).all(|(a, b)| a < b), "the lib's impls moved to earlier slots: {:?} -> {:?}", subs_before, lib_subs(&prog));
+        // as serve does after recollect_check_crate
+        tcx.renumber_impls(&prog);
+        for (&d, row) in lib_impls.iter().zip(&lib_rows) {
+            assert_eq!(tcx.impl_row(&prog, d), Some(*row), "a lib impl's row at its new slot");
+            assert_eq!(tcx.impls.row(prog.def(d).sub as usize), Some(*row));
+        }
+        // the dependent crate names the replaced trait: it leaves the impl tables before the
+        // base is collected again, and is collected again before the coherence check
+        let lib_defs: Vec<DefId> = (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|&d| prog.def(d).krate == lib && prog.is_live_def(d)).collect();
+        tcx.uncollect_impls(&lib_impls);
+        tcx.invalidate_check(&lib_defs);
+        tcx.collect_check(&prog, &defs);
+        let name = latest(&prog, "Name", DefKind::Trait);
+        let base_impl = defs.iter().copied().find(|&d| prog.def(d).kind == DefKind::Impl && tcx.impl_trait(&prog, d) == Some(name)).expect("the recollected base's impl of Name");
+        assert!(subs_before.contains(&prog.def(base_impl).sub), "the recollected impl took a slot of the lib's: {} in {:?}", prog.def(base_impl).sub, subs_before);
+        assert_eq!(tcx.impl_trait_ref(&prog, base_impl, &tcx.generic_indices_of(&prog, base_impl).identity_args(&tcx.tys)).def_id, name, "the impl in a slot the lib's impl held answers for itself");
+        tcx.collect_check(&prog, &lib_defs);
+        // as serve does once every affected crate is collected again
+        tcx.check_coherence(&prog);
+        let lib_impl = lib_impls.iter().copied().find(|&d| tcx.impl_trait(&prog, d).is_some()).expect("the lib's trait impl");
+        assert_eq!(tcx.impl_trait(&prog, lib_impl), Some(name), "the lib's impl names the recollected trait");
+        assert_eq!(tcx.trait_impls_of(&prog, name).len(), 2, "the recollected A's impl and the lib's");
+        for im in prog.impls.iter() { assert_eq!(tcx.impls.row(prog.def(im.def).sub as usize), tcx.impl_row(&prog, im.def)); }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

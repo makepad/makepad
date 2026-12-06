@@ -82,7 +82,7 @@ impl TypeFolder for NormalizationFolder<'_, '_, '_> {
         let mut universes = std::mem::take(&mut self.universes);
         let mut replacer = BoundVarReplacer::new(infcx, &mut universes);
         let alias = if escaping { let mapped = replacer.fold_const(tys, ct, 0); let ConstKind::Alias(_, alias) = tys.const_kind(mapped) else { unreachable!() }; alias } else { alias };
-        let result = match self.normalize_alias_term(AliasTerm::Const(alias)) {
+        let result = match self.normalize_alias_term(AliasTerm::from_const(alias)) {
             Ok((Term::Const(result), ambiguous)) => {
                 if escaping && ambiguous && max_universe_of_infer_vars(infcx, tys.intern(TyKind::Const(result))).can_name(replacer.universe_indices[0].unwrap()) { ct }
                 else if escaping { PlaceholderReplacer { replacer }.fold_const(tys, result, 0) } else { result }

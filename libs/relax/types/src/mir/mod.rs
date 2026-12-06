@@ -9,12 +9,14 @@ pub mod build;
 pub mod transform;
 pub mod shim;
 mod place_ty;
+pub mod place_table;
 pub mod pretty;
 pub mod syntax;
 pub mod validate;
 pub mod visit;
 pub use syntax::*;
 pub use place_ty::PlaceTy;
+pub use place_table::{OwnedPlace, Place, ProjId, ProjTable, PROJ_HAS_DEREF, PROJ_HAS_INDEX, PROJ_HAS_TY};
 
 use crate::program::{DefId, Sym};
 use crate::types::TyId;
@@ -181,6 +183,7 @@ pub enum CoroutineSource {
 }
 
 /// rustc_middle/src/mir/mod.rs:967. Region skeletons belong to borrowck, not local declarations.
+/// A construction record: bodies store locals as `LocalDecls` (struct of arrays).
 #[derive(Clone, Debug)]
 pub struct LocalDecl {
     pub ty: TyId,
@@ -226,7 +229,7 @@ pub enum LocalInfo {
 #[derive(Clone, Debug)]
 pub enum BindingForm {
     /// A non-`self` binding, or a `self` with an explicit type.
-    Var(VarBindingForm),
+    Var(Box<VarBindingForm>),
     /// `self`/`&self`/`&mut self` where the type is implicit.
     ImplicitSelf(ImplicitSelfKind),
     /// The reference used in a guard expression to ensure immutability.
@@ -292,45 +295,330 @@ impl VarBindingForm {
 }
 impl LocalInfo {
     pub fn user_var(binding_mode: BindingMode, opt_match_place: Option<(Option<Place>, Span)>, pat_span: Span) -> Self {
-        LocalInfo::User(BindingForm::Var(VarBindingForm { binding_mode, opt_ty_info: None, opt_match_place, pat_span, introductions: Vec::new(), from_desugaring: false }))
+        LocalInfo::User(BindingForm::Var(Box::new(VarBindingForm { binding_mode, opt_ty_info: None, opt_match_place, pat_span, introductions: Vec::new(), from_desugaring: false })))
     }
 }
-impl LocalDecl {
+impl LocalInfo {
     /// rustc_middle/src/mir/mod.rs:1180: a local a compiler desugaring declared (see
     /// VarBindingForm::from_desugaring); borrowck names it as a temporary.
     pub fn from_compiler_desugaring(&self) -> bool {
-        matches!(&self.local_info, LocalInfo::User(BindingForm::Var(VarBindingForm { from_desugaring: true, .. })))
+        matches!(self, LocalInfo::User(BindingForm::Var(var)) if var.from_desugaring)
     }
     /// rustc_middle/src/mir/mod.rs:1117: a binding that can itself be made mutable by adding `mut`.
     pub fn can_be_made_mutable(&self) -> bool {
-        matches!(
-            &self.local_info,
-            LocalInfo::User(BindingForm::Var(VarBindingForm { binding_mode: BindingMode(ByRef::No, _), .. }) | BindingForm::ImplicitSelf(ImplicitSelfKind::Imm))
-        )
+        match self {
+            LocalInfo::User(BindingForm::Var(var)) => matches!(var.binding_mode, BindingMode(ByRef::No, _)),
+            LocalInfo::User(BindingForm::ImplicitSelf(ImplicitSelfKind::Imm)) => true,
+            _ => false,
+        }
     }
     /// rustc_middle/src/mir/mod.rs:1130: definitely not a `ref` / `ref mut` binding.
     pub fn is_nonref_binding(&self) -> bool {
-        matches!(
-            &self.local_info,
-            LocalInfo::User(BindingForm::Var(VarBindingForm { binding_mode: BindingMode(ByRef::No, _), .. }) | BindingForm::ImplicitSelf(_))
-        )
-    }
-    /// rustc_middle/src/mir/mod.rs:1142: a user variable or argument (not a temporary).
-    pub fn is_user_variable(&self) -> bool {
-        matches!(&self.local_info, LocalInfo::User(_))
+        match self {
+            LocalInfo::User(BindingForm::Var(var)) => matches!(var.binding_mode, BindingMode(ByRef::No, _)),
+            LocalInfo::User(BindingForm::ImplicitSelf(_)) => true,
+            _ => false,
+        }
     }
     /// rustc_middle/src/mir/mod.rs:1155: the reference a guard uses for a binding.
     pub fn is_ref_for_guard(&self) -> bool {
-        matches!(&self.local_info, LocalInfo::User(BindingForm::RefForGuard(_)))
+        matches!(self, LocalInfo::User(BindingForm::RefForGuard(_)))
     }
+}
+
+/// 1-byte hot per-local bitflags packed alongside `LocalDecls::tys`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalFlags(u8);
+
+impl LocalFlags {
+    const KIND_MASK: u8 = 0b0000_0011; // 0=Return, 1=Arg, 2=UserVar, 3=Temp
+    const MUTABLE: u8 = 1 << 2;
+    const HAS_USER_TY: u8 = 1 << 3;
+    const IS_USER_INFO: u8 = 1 << 4; // matches!(local_info, LocalInfo::User(_))
+    const IS_DEREF_TEMP: u8 = 1 << 5; // matches!(local_info, LocalInfo::DerefTemp)
+    const IS_STATIC_REF: u8 = 1 << 6; // matches!(local_info, LocalInfo::StaticRef { .. })
+    const IS_THREAD_LOCAL: u8 = 1 << 7; // matches!(local_info, LocalInfo::StaticRef { is_thread_local: true, .. })
+    const INFO_MASK: u8 = Self::IS_USER_INFO | Self::IS_DEREF_TEMP | Self::IS_STATIC_REF | Self::IS_THREAD_LOCAL;
+
+    #[inline]
+    pub fn new(kind: LocalKind, mutability: Mutability, info: &LocalInfo, has_user_ty: bool) -> Self {
+        let mut bits = Self::kind_bits(kind) | Self::info_bits(info);
+        if mutability == Mutability::Mut { bits |= Self::MUTABLE; }
+        if has_user_ty { bits |= Self::HAS_USER_TY; }
+        Self(bits)
+    }
+    #[inline]
+    fn kind_bits(kind: LocalKind) -> u8 {
+        match kind {
+            LocalKind::Return => 0,
+            LocalKind::Arg => 1,
+            LocalKind::UserVar => 2,
+            LocalKind::Temp => 3,
+        }
+    }
+    #[inline]
+    fn info_bits(info: &LocalInfo) -> u8 {
+        match info {
+            LocalInfo::User(_) => Self::IS_USER_INFO,
+            LocalInfo::DerefTemp => Self::IS_DEREF_TEMP,
+            LocalInfo::StaticRef { is_thread_local: true, .. } => Self::IS_STATIC_REF | Self::IS_THREAD_LOCAL,
+            LocalInfo::StaticRef { is_thread_local: false, .. } => Self::IS_STATIC_REF,
+            _ => 0,
+        }
+    }
+    #[inline]
+    fn with_kind(self, kind: LocalKind) -> Self { Self(self.0 & !Self::KIND_MASK | Self::kind_bits(kind)) }
+    #[inline]
+    fn with_mutability(self, mutability: Mutability) -> Self {
+        Self(if mutability == Mutability::Mut { self.0 | Self::MUTABLE } else { self.0 & !Self::MUTABLE })
+    }
+    #[inline]
+    fn with_info(self, info: &LocalInfo) -> Self { Self(self.0 & !Self::INFO_MASK | Self::info_bits(info)) }
+    #[inline]
+    fn with_user_ty(self, has_user_ty: bool) -> Self {
+        Self(if has_user_ty { self.0 | Self::HAS_USER_TY } else { self.0 & !Self::HAS_USER_TY })
+    }
+    #[inline]
+    pub fn kind(self) -> LocalKind {
+        match self.0 & Self::KIND_MASK {
+            0 => LocalKind::Return,
+            1 => LocalKind::Arg,
+            2 => LocalKind::UserVar,
+            _ => LocalKind::Temp,
+        }
+    }
+    #[inline]
+    pub fn mutability(self) -> Mutability { if self.0 & Self::MUTABLE != 0 { Mutability::Mut } else { Mutability::Not } }
+    #[inline]
+    pub fn has_user_ty(self) -> bool { self.0 & Self::HAS_USER_TY != 0 }
+    #[inline]
+    pub fn is_user_variable(self) -> bool { self.0 & Self::IS_USER_INFO != 0 }
+    #[inline]
+    pub fn is_deref_temp(self) -> bool { self.0 & Self::IS_DEREF_TEMP != 0 }
+    #[inline]
+    pub fn is_ref_to_static(self) -> bool { self.0 & Self::IS_STATIC_REF != 0 }
+    #[inline]
+    pub fn is_ref_to_thread_local(self) -> bool { self.0 & Self::IS_THREAD_LOCAL != 0 }
+}
+
+/// Cold per-local metadata (`BindingForm::Var(Box<VarBindingForm>)` keeps `LocalInfo` small).
+#[derive(Clone, Debug)]
+pub struct LocalMeta {
+    pub source_info: SourceInfo,
+    pub local_info: LocalInfo,
+}
+const _: () = assert!(std::mem::size_of::<LocalFlags>() == 1);
+const _: () = assert!(std::mem::size_of::<LocalMeta>() <= 48);
+
+/// SoA storage for `Body::local_decls` and `Builder::local_decls`.
+/// Invariant: `tys.len() == flags.len() == meta.len()`, and `flags[i]` always mirrors
+/// `(kind, mutability, info bits of meta[i].local_info, user_tys contains Local(i))`.
+/// `user_tys` is sparse: most bodies have no annotated locals and allocate nothing for it.
+#[derive(Clone, Debug, Default)]
+pub struct LocalDecls {
+    tys: Vec<TyId>,
+    flags: Vec<LocalFlags>,
+    meta: Vec<LocalMeta>,
+    user_tys: Vec<(Local, UserTypeProjection)>,
+}
+
+impl LocalDecls {
+    pub fn new() -> Self { Self::default() }
+    pub fn with_capacity(n: usize) -> Self {
+        Self { tys: Vec::with_capacity(n), flags: Vec::with_capacity(n), meta: Vec::with_capacity(n), user_tys: Vec::new() }
+    }
+    #[inline]
+    pub fn len(&self) -> usize { self.tys.len() }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.tys.is_empty() }
+    fn reserve(&mut self, n: usize) {
+        self.tys.reserve(n);
+        self.flags.reserve(n);
+        self.meta.reserve(n);
+    }
+    pub fn push(&mut self, decl: LocalDecl) -> Local {
+        let local = Local(self.tys.len() as u32);
+        let has_user_ty = !decl.user_ty.is_empty();
+        self.tys.push(decl.ty);
+        self.flags.push(LocalFlags::new(decl.kind, decl.mutability, &decl.local_info, has_user_ty));
+        self.meta.push(LocalMeta { source_info: decl.source_info, local_info: decl.local_info });
+        self.user_tys.extend(decl.user_ty.into_iter().map(|proj| (local, proj)));
+        local
+    }
+    /// A mutable `LocalKind::Temp` with `LocalInfo::Boring` and no user type.
+    pub fn push_temp(&mut self, ty: TyId, source_info: SourceInfo) -> Local {
+        const TEMP: LocalFlags = LocalFlags(3 | LocalFlags::MUTABLE);
+        let local = Local(self.tys.len() as u32);
+        self.tys.push(ty);
+        self.flags.push(TEMP);
+        self.meta.push(LocalMeta { source_info, local_info: LocalInfo::Boring });
+        local
+    }
+    pub fn clear(&mut self) {
+        self.tys.clear();
+        self.flags.clear();
+        self.meta.clear();
+        self.user_tys.clear();
+    }
+    pub fn truncate(&mut self, n: usize) {
+        self.tys.truncate(n);
+        self.flags.truncate(n);
+        self.meta.truncate(n);
+        self.user_tys.retain(|(l, _)| (l.0 as usize) < n);
+    }
+    pub fn extend(&mut self, iter: impl IntoIterator<Item = LocalDecl>) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
+        for decl in iter {
+            self.push(decl);
+        }
+    }
+
+    // Hot reads: `tys` and `flags` only.
+    #[inline]
+    pub fn ty(&self, local: Local) -> TyId { self.tys[local.0 as usize] }
+    #[inline]
+    pub fn ty_at(&self, i: usize) -> TyId { self.tys[i] }
+    #[inline]
+    pub fn get_ty(&self, i: usize) -> Option<TyId> { self.tys.get(i).copied() }
+    #[inline]
+    pub fn tys(&self) -> &[TyId] { &self.tys }
+    #[inline]
+    pub fn tys_mut(&mut self) -> &mut [TyId] { &mut self.tys }
+    #[inline]
+    pub fn ty_mut(&mut self, local: Local) -> &mut TyId { &mut self.tys[local.0 as usize] }
+    #[inline]
+    pub fn flags(&self, local: Local) -> LocalFlags { self.flags[local.0 as usize] }
+    #[inline]
+    pub fn flags_at(&self, i: usize) -> LocalFlags { self.flags[i] }
+    #[inline]
+    pub fn kind(&self, local: Local) -> LocalKind { self.flags(local).kind() }
+    #[inline]
+    pub fn mutability(&self, local: Local) -> Mutability { self.flags(local).mutability() }
+    /// rustc_middle/src/mir/mod.rs:1142: a user variable or argument (not a temporary).
+    #[inline]
+    pub fn is_user_variable(&self, local: Local) -> bool { self.flags(local).is_user_variable() }
+    /// A transparent alias for the place CopyForDeref copied from.
+    #[inline]
+    pub fn is_deref_temp(&self, local: Local) -> bool { self.flags(local).is_deref_temp() }
     /// rustc_middle/src/mir/mod.rs:1160: a temporary that references a static.
-    pub fn is_ref_to_static(&self) -> bool {
-        matches!(&self.local_info, LocalInfo::StaticRef { .. })
-    }
+    #[inline]
+    pub fn is_ref_to_static(&self, local: Local) -> bool { self.flags(local).is_ref_to_static() }
     /// rustc_middle/src/mir/mod.rs:1166.
-    pub fn is_ref_to_thread_local(&self) -> bool {
-        matches!(&self.local_info, LocalInfo::StaticRef { is_thread_local: true, .. })
+    #[inline]
+    pub fn is_ref_to_thread_local(&self, local: Local) -> bool { self.flags(local).is_ref_to_thread_local() }
+    #[inline]
+    pub fn has_user_ty(&self, local: Local) -> bool { self.flags(local).has_user_ty() }
+
+    // Cold reads.
+    pub fn source_info(&self, local: Local) -> SourceInfo { self.meta[local.0 as usize].source_info }
+    pub fn source_info_at(&self, i: usize) -> SourceInfo { self.meta[i].source_info }
+    pub fn source_info_mut(&mut self, local: Local) -> &mut SourceInfo { &mut self.meta[local.0 as usize].source_info }
+    pub fn local_info(&self, local: Local) -> &LocalInfo { &self.meta[local.0 as usize].local_info }
+    pub fn local_info_at(&self, i: usize) -> &LocalInfo { &self.meta[i].local_info }
+    pub fn meta(&self, local: Local) -> &LocalMeta { &self.meta[local.0 as usize] }
+    /// rustc_middle/src/mir/mod.rs:1117: a binding that can itself be made mutable by adding `mut`.
+    pub fn can_be_made_mutable(&self, local: Local) -> bool {
+        self.is_user_variable(local) && self.local_info(local).can_be_made_mutable()
     }
+    /// rustc_middle/src/mir/mod.rs:1130: definitely not a `ref` / `ref mut` binding.
+    pub fn is_nonref_binding(&self, local: Local) -> bool {
+        self.is_user_variable(local) && self.local_info(local).is_nonref_binding()
+    }
+    /// rustc_middle/src/mir/mod.rs:1180: a local a compiler desugaring declared.
+    pub fn from_compiler_desugaring(&self, local: Local) -> bool {
+        self.is_user_variable(local) && self.local_info(local).from_compiler_desugaring()
+    }
+    /// rustc_middle/src/mir/mod.rs:1155: the reference a guard uses for a binding.
+    pub fn is_ref_for_guard(&self, local: Local) -> bool {
+        self.is_user_variable(local) && self.local_info(local).is_ref_for_guard()
+    }
+    /// The user type projections of `local`, in declaration order.
+    pub fn user_tys_of(&self, local: Local) -> impl Iterator<Item = &UserTypeProjection> + '_ {
+        let all: &[(Local, UserTypeProjection)] = if self.has_user_ty(local) { &self.user_tys } else { &[] };
+        all.iter().filter(move |(l, _)| *l == local).map(|(_, proj)| proj)
+    }
+    pub fn user_tys_empty(&self) -> bool { self.user_tys.is_empty() }
+
+    // Synchronized mutators: `flags` follows every change.
+    pub fn set_kind(&mut self, local: Local, kind: LocalKind) {
+        let f = &mut self.flags[local.0 as usize];
+        *f = f.with_kind(kind);
+    }
+    pub fn set_mutability(&mut self, local: Local, mutability: Mutability) {
+        let f = &mut self.flags[local.0 as usize];
+        *f = f.with_mutability(mutability);
+    }
+    pub fn set_local_info(&mut self, local: Local, info: LocalInfo) {
+        let i = local.0 as usize;
+        self.flags[i] = self.flags[i].with_info(&info);
+        self.meta[i].local_info = info;
+    }
+    /// Edits a `LocalInfo::User(BindingForm::Var(..))` in place; the variant cannot change, so the
+    /// flags stay valid. Returns false (and does not call `f`) for any other local info.
+    pub fn set_var_binding_mut(&mut self, local: Local, f: impl FnOnce(&mut VarBindingForm)) -> bool {
+        match &mut self.meta[local.0 as usize].local_info {
+            LocalInfo::User(BindingForm::Var(var)) => {
+                f(var);
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn push_user_ty(&mut self, local: Local, proj: UserTypeProjection) {
+        let f = &mut self.flags[local.0 as usize];
+        *f = f.with_user_ty(true);
+        self.user_tys.push((local, proj));
+    }
+    pub fn set_user_tys(&mut self, local: Local, projs: Vec<UserTypeProjection>) {
+        if self.has_user_ty(local) {
+            self.user_tys.retain(|(l, _)| *l != local);
+        }
+        let f = &mut self.flags[local.0 as usize];
+        *f = f.with_user_ty(!projs.is_empty());
+        self.user_tys.extend(projs.into_iter().map(|proj| (local, proj)));
+    }
+    pub fn clear_user_tys(&mut self) {
+        if self.user_tys.is_empty() { return; }
+        for &(local, _) in &self.user_tys {
+            let f = &mut self.flags[local.0 as usize];
+            *f = f.with_user_ty(false);
+        }
+        self.user_tys.clear();
+    }
+    pub fn replace(&mut self, local: Local, decl: LocalDecl) {
+        let i = local.0 as usize;
+        self.tys[i] = decl.ty;
+        self.flags[i] = LocalFlags::new(decl.kind, decl.mutability, &decl.local_info, false);
+        self.meta[i] = LocalMeta { source_info: decl.source_info, local_info: decl.local_info };
+        self.user_tys.retain(|(l, _)| *l != local);
+        self.set_user_tys(local, decl.user_ty);
+    }
+    /// The declaration of `local` as a standalone `LocalDecl` (tests and diagnostics).
+    pub fn clone_decl(&self, local: Local) -> LocalDecl {
+        let flags = self.flags(local);
+        let meta = self.meta(local);
+        LocalDecl {
+            ty: self.ty(local),
+            mutability: flags.mutability(),
+            user_ty: self.user_tys_of(local).cloned().collect(),
+            source_info: meta.source_info,
+            kind: flags.kind(),
+            local_info: meta.local_info.clone(),
+        }
+    }
+    pub fn user_tys_mut(&mut self) -> &mut [(Local, UserTypeProjection)] { &mut self.user_tys }
+}
+
+impl FromIterator<LocalDecl> for LocalDecls {
+    fn from_iter<I: IntoIterator<Item = LocalDecl>>(iter: I) -> Self {
+        let mut decls = LocalDecls::new();
+        decls.extend(iter);
+        decls
+    }
+}
+impl From<Vec<LocalDecl>> for LocalDecls {
+    fn from(decls: Vec<LocalDecl>) -> Self { decls.into_iter().collect() }
 }
 
 /// rustc_middle/src/mir/mod.rs:1536 ProjectionKind (= ProjectionElem<(), ()>): the projections of
@@ -367,7 +655,7 @@ impl CanonicalUserTypeAnnotation {
     pub fn for_test(ty: TyId, span: Span) -> Self {
         use crate::types::user_type::{UserType, UserTypeKind};
         Self {
-            user_ty: Box::new(crate::next_solver::canonical::Canonical { value: UserType::new(UserTypeKind::Ty(ty)), max_universe: crate::types::UniverseIndex::ROOT, var_kinds: Vec::new() }),
+            user_ty: Box::new(crate::next_solver::canonical::Canonical { value: UserType::new(UserTypeKind::Ty(ty)), max_universe: crate::types::UniverseIndex::ROOT, var_kinds: crate::types::List::EMPTY }),
             span,
             inferred_ty: ty,
         }
@@ -424,7 +712,7 @@ pub struct Body {
     pub phase: MirPhase,
     pub source: MirSource,
     pub basic_blocks: Vec<BasicBlockData>,
-    pub local_decls: Vec<LocalDecl>,
+    pub local_decls: LocalDecls,
     pub source_scopes: Vec<SourceScopeData>,
     /// The span of the whole body (rustc_middle Body::span).
     pub span: Span,
@@ -439,6 +727,8 @@ pub struct Body {
     pub spread_arg: Option<Local>,
     pub promoted: Vec<Body>,
     pub coroutine: Option<CoroutineInfo>,
+    /// The projections of every `Place` in this body (promoted bodies own their own).
+    pub projs: ProjTable,
 }
 
 /// rustc_middle/src/mir/mod.rs:1319. An unfinished builder block may lack a terminator;

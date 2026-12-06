@@ -231,7 +231,9 @@ fn arith(op: IOp, it: IntTy, a: R, b: R) -> Option<R> {
             let p = if top == 0 { 0 } else { u64::MAX >> top.leading_zeros() };
             mk(if op == IOp::Or { al.max(bl) } else { 0 }, p as u128, m)
         }
-        IOp::Shr if b.lo == b.hi && b.lo < 64 => mk(al >> bl, ah >> bl, m),
+        // (a count of the type's width or more is not this shift: the backends mask an immediate
+        // count to the width, `u32 >> 32` is the value unshifted)
+        IOp::Shr if b.lo == b.hi && b.lo < bits(it) as u64 => mk(al >> bl, ah >> bl, m),
         IOp::Shl if b.lo == b.hi && b.lo < 64 => {
             let s = b.lo as u32;
             if ah.leading_zeros() as u32 >= s + 64 {
@@ -431,7 +433,7 @@ fn def_range(st: &State, i: &Inst) -> Option<R> {
                 (_, Some(ra), Some(kr)) => arith(*op, *it, ra, kr),
                 (IOp::And, None, Some(kr)) if kr.hi <= nat_max(*it) => Some(R { lo: 0, hi: kr.hi }),
                 (IOp::Rem, None, Some(kr)) if !it.signed && kr.lo > 0 => Some(R { lo: 0, hi: kr.lo - 1 }),
-                (IOp::Shr, None, Some(kr)) if !it.signed && kr.lo > 0 && kr.lo < 64 => Some(R { lo: 0, hi: nat_max(*it) >> kr.lo }),
+                (IOp::Shr, None, Some(kr)) if !it.signed && kr.lo > 0 && kr.lo < bits(*it) as u64 => Some(R { lo: 0, hi: nat_max(*it) >> kr.lo }),
                 _ => None,
             }
         }
@@ -665,9 +667,12 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     // a counting-up loop variable anywhere (v = v + k, or v = t after t = v + k)?
     let any_iv = f.blocks.iter().any(|b| (0..b.insts.len()).any(|k| counter_step(&b.insts, k).is_some()));
     let mut res = Vec::new();
+    // the return ranges of the direct callees (`Func::call_summaries`; RELAX_OPT=-ipsummary: none)
+    let sums: Vec<(u32, IpSummary)> = if relax_backend::stats::opt_off(options, "-ipsummary") { Vec::new() } else { f.call_summaries.iter().copied().filter(|x| x.1.return_range().is_some()).collect() };
+    let sums = &sums[..];
     if !any_iv || iv_off(options) {
         let mut ed = Edges::default();
-        let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed));
+        let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums);
         return thread_decided(f, &ed) | ch;
     }
     // hypotheses found not to hold, per (header, vreg): left out of the next round
@@ -676,7 +681,7 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
         let mut g = f.clone();
         res.clear();
         let mut ed = Edges::default();
-        let ch = run(&mut g, &off, true, &mut res, Some(&mut ed));
+        let ch = run(&mut g, &off, true, &mut res, Some(&mut ed), sums);
         if iv_trace() {
             eprintln!("iv: round {} hyps {} failed {}", round, res.len(), res.iter().filter(|r| !r.1).count());
         }
@@ -699,7 +704,7 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     res.clear();
     let mut ed = Edges::default();
-    let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed));
+    let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums);
     thread_decided(f, &ed) | ch
 }
 
@@ -715,7 +720,8 @@ fn iv_off(options: &relax_session::Options) -> bool {
 /// One forward pass. `spec`: loop variables get the hypotheses `lv` allows; each one used is
 /// reported in `res` as ((header, vreg), holds on every back edge).
 /// `out`: the states on the edges and the blocks' reverse-postorder numbers (thread_decided).
-fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u32, u32), bool)>, out: Option<&mut Edges>) -> bool {
+/// `sums`: the direct callees whose result has a known range (sorted by slot).
+fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u32, u32), bool)>, out: Option<&mut Edges>, sums: &[(u32, IpSummary)]) -> bool {
     let n = f.blocks.len();
     let reach = reachable(f);
     let idom = relax_backend::dom::idoms(f);
@@ -963,10 +969,19 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
             }
         }
         // the instructions
+        let guard_calls = &f.guard_calls;
         let blk = &mut f.blocks[bi];
         for k in 0..blk.insts.len() {
             changed |= nonneg_div(&mut blk.insts, k, &st, &nuse);
-            changed |= step(&mut st, &mut blk.insts[k], &marks);
+            // (a guarded inline copy's slow call runs a patched body: nothing is known of its
+            // result, `Func::guard_call`)
+            let guarded = !sums.is_empty()
+                && !guard_calls.is_empty()
+                && matches!(&blk.insts[k], Inst::Call(Callee::Fn(id), ..) if {
+                    let p = blk.pos.get(k).copied().unwrap_or(0) & !POS_PATCHED;
+                    guard_calls.iter().any(|&(q, s)| q == p && s == *id)
+                });
+            changed |= step(&mut st, &mut blk.insts[k], &marks, if guarded { &[] } else { sums });
         }
         // out-edges
         match blk.term {
@@ -1059,7 +1074,8 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
             let mut st = st0.clone();
             for i in &blk.insts {
                 let mut j = i.clone();
-                step(&mut st, &mut j, &ed.marks);
+                // (no call in a block that small is copied: no summary to read)
+                step(&mut st, &mut j, &ed.marks, &[]);
             }
             if let Some(R { lo, hi }) = st.get(c.0) {
                 if lo == hi {
@@ -1086,7 +1102,8 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
 
 /// One instruction's transfer: decides the compares (and `(b + k) - b`) the state fixes, rewriting
 /// `i` into a constant, then applies its definitions to the state. Returns whether `i` changed.
-fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>) -> bool {
+/// `sums`: the direct callees whose result has a known range (sorted by slot).
+fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u32, IpSummary)]) -> bool {
     let mut changed = false;
     // A narrowing conversion is an identity when the full source value fits
     // in the nonnegative part of the destination. This includes comparisons
@@ -1143,6 +1160,17 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>) -> bool {
                     Some(x) if x.lo.max(m.lo) <= x.hi.min(m.hi) => R { lo: x.lo.max(m.lo), hi: x.hi.min(m.hi) },
                     _ => m,
                 });
+            }
+        }
+    }
+    // the result of a callee whose every return lies in a known range (set here, before the
+    // definitions are applied below: the result's old facts go first, then this one stands)
+    if let Inst::Call(Callee::Fn(c), _, rets) = &*i {
+        if rets.len() == 1 && !sums.is_empty() {
+            if let Ok(x) = sums.binary_search_by_key(c, |x| x.0) {
+                if let Some((_, lo, hi)) = sums[x].1.return_range() {
+                    r = Some(R { lo, hi });
+                }
             }
         }
     }
@@ -1332,7 +1360,7 @@ mod tests {
             let mut state = State::default();
             state.rng.insert(src.0, R { lo: 0, hi });
             let mut i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
-            assert_eq!(step(&mut state, &mut i, &HashMap::default()), keep_value);
+            assert_eq!(step(&mut state, &mut i, &HashMap::default(), &[]), keep_value);
             assert_eq!(matches!(i, Inst::Mov(d, s) if d == dst && s == src), keep_value);
         }
     }
@@ -1346,6 +1374,24 @@ mod tests {
         assert_eq!(arith(IOp::Add, IntTy { bits: 8, signed: false }, R { lo: 0, hi: 200 }, R { lo: 0, hi: 100 }), None);
         // sub that may go below zero: none
         assert_eq!(arith(IOp::Sub, U64, R { lo: 0, hi: 5 }, konst(1)), None);
+    }
+
+    #[test]
+    fn shr_by_the_width_gives_no_interval() {
+        // Why: the backends mask an immediate shift count to the type's width, so `u32 >> 32`
+        // is the value unshifted, not zero: a count of the width or more bounds nothing.
+        let t32 = IntTy { bits: 32, signed: false };
+        let all = R { lo: 0, hi: u32::MAX as u64 };
+        assert_eq!(arith(IOp::Shr, t32, all, konst(31)), Some(R { lo: 0, hi: 1 }));
+        assert_eq!(arith(IOp::Shr, t32, all, konst(32)), None, "a known operand shifted by the width");
+        assert_eq!(arith(IOp::Shr, U64, R { lo: 0, hi: u64::MAX }, konst(63)), Some(R { lo: 0, hi: 1 }));
+        // (an operand nothing is known of: the type's own bound, shifted)
+        let st = State::default();
+        let shr = |it: IntTy, k: i64| def_range(&st, &Inst::IBinI(IOp::Shr, it, VReg(1), VReg(0), k));
+        assert_eq!(shr(t32, 31), Some(R { lo: 0, hi: 1 }));
+        assert_eq!(shr(t32, 32), None, "an unknown operand shifted by the width");
+        assert_eq!(shr(IntTy { bits: 8, signed: false }, 8), None);
+        assert_eq!(shr(U64, 63), Some(R { lo: 0, hi: 1 }));
     }
 
     #[test]
@@ -1375,6 +1421,52 @@ mod tests {
         assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7)), Some(true));
         st.rng.insert(5, R { lo: 0, hi: u32::MAX as u64 });
         assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7)), None);
+    }
+
+    #[test]
+    fn ranges_bce_eliminates_bounds_check_from_call_return_range() {
+        // Why: an index a callee in another crate returns (not inlined) kept its bounds check in
+        // the caller, though every return of the callee lies below the length. The callee's
+        // summary carries its return range; the compare against the length is then decided.
+        // `fold`: whether `idx < 8` after `idx = callee()` became a constant, with this summary.
+        let fold = |summary: Option<IpSummary>, opt: &[&str], guard: bool| -> Option<i64> {
+            let mut f = Func::new("call_range".into(), 0);
+            let (idx, c, one, zero) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.rets = vec![Cls::I];
+            let (b0, b1, b2) = (f.block(), f.block(), f.block());
+            f.blocks[b0 as usize].insts = vec![Inst::Call(Callee::Fn(7), vec![], vec![idx]), Inst::ICmpI(Cond::Lt, false, c, idx, 8)];
+            f.blocks[b0 as usize].pos = vec![POS_GUARD | 40, 0];
+            f.blocks[b0 as usize].term = Term::Branch(c, b1, b2);
+            f.blocks[b1 as usize].insts = vec![Inst::Iconst(one, 1)];
+            f.blocks[b1 as usize].pos = vec![0];
+            f.blocks[b1 as usize].term = Term::Ret(vec![one]);
+            f.blocks[b2 as usize].insts = vec![Inst::Iconst(zero, 0)];
+            f.blocks[b2 as usize].pos = vec![0];
+            f.blocks[b2 as usize].term = Term::Ret(vec![zero]);
+            f.call_summaries = summary.map(|s| (7, s)).into_iter().collect();
+            if guard {
+                f.guard_calls = vec![(POS_GUARD | 40, 7)];
+            }
+            f.verify().unwrap();
+            let mut options = relax_session::Options::default();
+            options.opt = opt.iter().map(|t| t.to_string()).collect();
+            let changed = fold_ranges(&options, &mut f);
+            f.verify().unwrap();
+            let k = f.blocks[b0 as usize].insts.iter().find_map(|i| match i {
+                Inst::Iconst(d, k) if *d == c => Some(*k),
+                _ => None,
+            });
+            assert_eq!(changed, k.is_some(), "the pass reports the fold");
+            k
+        };
+        let ranged = |lo, hi| IpSummary { flags: IP_VALID | IP_HAS_RANGE, ret_bytes: 8, ret_lo: lo, ret_hi: hi, ..IpSummary::UNKNOWN };
+        assert_eq!(fold(Some(ranged(0, 7)), &[], false), Some(1), "a result in [0, 7] is below 8: the check goes");
+        assert_eq!(fold(Some(ranged(8, 20)), &[], false), Some(0), "a result in [8, 20] never is");
+        assert_eq!(fold(Some(ranged(0, 8)), &[], false), None, "a result that may be 8 keeps its check");
+        assert_eq!(fold(None, &[], false), None, "no summary, no fact");
+        assert_eq!(fold(Some(IpSummary { flags: IP_VALID | IP_PURE, ..IpSummary::UNKNOWN }), &[], false), None, "a summary without a range says nothing of the result");
+        assert_eq!(fold(Some(ranged(0, 7)), &["-ipsummary"], false), None, "RELAX_OPT=-ipsummary: the summary is not read");
+        assert_eq!(fold(Some(ranged(0, 7)), &[], true), None, "a guarded copy's slow call runs a patched body: its result is unknown");
     }
 
     #[test]

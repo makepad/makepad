@@ -289,6 +289,27 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     crate::os::proc::ensure_private_dir(dir)
 }
 
+pub fn unit_graph_cache(relax_dir: &Path) -> Option<crate::unit_cache::UnitGraphCache> {
+    unit_graph_cache_with(relax_dir, |name| std::env::var(name).ok())
+}
+
+fn unit_graph_cache_with(
+    relax_dir: &Path,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<crate::unit_cache::UnitGraphCache> {
+    let mode = var("RELAX_CACHE");
+    if matches!(mode.as_deref(), Some("off" | "0")) {
+        return None;
+    }
+    let cache_dir = relax_dir.join("cache");
+    if mode.as_deref() == Some("readonly") && !cache_dir.is_dir() {
+        return None;
+    }
+    ensure_private_dir(relax_dir).ok()?;
+    ensure_private_dir(&cache_dir).ok()?;
+    Some(crate::unit_cache::UnitGraphCache::from_private_dir_with(cache_dir, var))
+}
+
 /// A run's run dir made private before the run writes into it: created owner-only when missing
 /// (with the mode at its mkdir; on Windows with the owner-only DACL at its creation), checked when
 /// present. Err for one that belongs to another user, which a run never uses: its `exe/`,
@@ -304,6 +325,38 @@ pub fn own_run_dir(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn unit_graph_cache_creates_private_dirs_and_rejects_writable() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("relax-unit-graph-dir-{}-{}", std::process::id(), super::nonce()));
+        let target = base.join("target");
+        let dir = target.join("relax");
+        let cache = dir.join("cache");
+        let open = |mode: &str| super::unit_graph_cache_with(&dir, |key| (key == "RELAX_CACHE").then(|| mode.to_owned()));
+
+        for mode in ["off", "0", "readonly"] {
+            assert!(open(mode).is_none());
+            assert!(!base.exists(), "{mode} created a directory");
+        }
+        assert!(open("on").is_some());
+        for path in [&target, &dir, &cache] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0, "{}", path.display());
+        }
+        super::ensure_private_dir(&dir).unwrap();
+        super::ensure_private_dir(&cache).unwrap();
+        assert!(open("readonly").is_some());
+        for path in [&dir, &cache] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(open("on").is_none() && open("readonly").is_none(), "{} is group-writable", path.display());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir(&cache).unwrap();
+        assert!(open("readonly").is_none() && !cache.exists(), "readonly created the missing cache subdirectory");
+        fs::remove_dir_all(base).unwrap();
+    }
+
     /// A run dir is created owner-only at its mkdir, with the folders above it it creates (one
     /// that create_dir_all made group-writable, under umask 002, turned the cache off for good),
     /// and is the run's; another user's (`/` is root's) is refused, naming why.

@@ -8,7 +8,7 @@
 //! Check-only (reports through the lint sink); `makepad run` never calls this.
 
 use crate::ast::*;
-use crate::lint::{self, Lint};
+use crate::lint;
 use crate::program::Program;
 use crate::tcx::Tcx;
 use crate::typeck::Body;
@@ -75,7 +75,7 @@ impl<'a> Cx<'a> {
         let ty = b.expr_ty[i];
         if !matches!(self.tcx.tys.kind(ty), TyKind::Adt(..)) { return false; }
         // a tuple-struct or variant constructor is an aggregate, not a call
-        if let ExprKind::Call(f, _) = self.ast.expr(e).kind {
+        if let ExprKind::Call(f, _) = self.ast.expr(e).kind() {
             if matches!(self.body.res.get(&f.0), Some(crate::typeck::Res::Def(d)) if matches!(self.prog.def(*d).kind, crate::program::DefKind::Struct | crate::program::DefKind::Variant)) { return false; }
         }
         if !matches!(self.prog.def(b.def).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn) { return false; }
@@ -203,7 +203,7 @@ impl<'a> Cx<'a> {
     /// rustc `check_expr_with_expectation_and_args`.
     fn expr(&mut self, e: ExprId) {
         let ex = *self.ast.expr(e);
-        if let ExprKind::Paren(x) = ex.kind {
+        if let ExprKind::Paren(x) = ex.kind() {
             return self.expr(x);
         }
         // Warn for expressions after diverging siblings.
@@ -211,7 +211,7 @@ impl<'a> Cx<'a> {
         let old = std::mem::replace(&mut self.div, Div::Maybe);
         self.kind(e, ex);
         // Warn for non-block expressions with diverging children.
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Block(..) | ExprKind::Unsafe(..) | ExprKind::If(..) | ExprKind::Let(..) | ExprKind::Loop(..) | ExprKind::Match(..)
             | ExprKind::While(..) | ExprKind::For(..) | ExprKind::Cast(..) => {}
             // a block (its `Try::from_output` tail call is skipped as try-block desugaring)
@@ -230,7 +230,7 @@ impl<'a> Cx<'a> {
         }
         if self.is_never(e) && !self.not_a_read(e) {
             self.div = self.div.max(Div::Always);
-        } else if matches!(ex.kind, ExprKind::Call(..) | ExprKind::MethodCall(..)) && self.uninhabited_call(e) {
+        } else if matches!(ex.kind(), ExprKind::Call(..) | ExprKind::MethodCall(..)) && self.uninhabited_call(e) {
             if self.div != Div::Always { self.unin = true; }
             self.div = self.div.max(Div::Always);
         }
@@ -238,9 +238,9 @@ impl<'a> Cx<'a> {
     }
 
     fn is_destructuring(&self, mut l: ExprId) -> bool {
-        while let ExprKind::Paren(x) = self.ast.expr(l).kind { l = x; }
-        matches!(self.ast.expr(l).kind, ExprKind::Underscore | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(_))
-            || matches!(self.ast.expr(l).kind, ExprKind::Call(f, _) if matches!(self.ast.expr(f).kind, ExprKind::Path(_)))
+        while let ExprKind::Paren(x) = self.ast.expr(l).kind() { l = x; }
+        matches!(self.ast.expr(l).kind(), ExprKind::Underscore | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Struct(_))
+            || matches!(self.ast.expr(l).kind(), ExprKind::Call(f, _) if matches!(self.ast.expr(f).kind(), ExprKind::Path(_)))
     }
 
     /// A place expression of type `!` that is not read diverges nothing
@@ -249,7 +249,7 @@ impl<'a> Cx<'a> {
 
     fn kind(&mut self, e: ExprId, ex: Expr) {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Underscore | ExprKind::Paren(_) => {}
             ExprKind::Continue(_) => {}
             ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Box(x) | ExprKind::Await(x)
@@ -393,7 +393,7 @@ impl<'a> Cx<'a> {
         for &a in ast.list(args) {
             let pos = ast.expr(a).lo;
             self.warn(pos, "expression");
-            if matches!(ast.expr(a).kind, ExprKind::Closure(_)) {
+            if matches!(ast.expr(a).kind(), ExprKind::Closure(_)) {
                 closures.push(a);
             } else {
                 self.expr(a);
@@ -487,6 +487,3 @@ impl<'a> Cx<'a> {
         self.div = scrut.max(all);
     }
 }
-
-#[allow(dead_code)]
-fn _lint(_: &Lint) {}

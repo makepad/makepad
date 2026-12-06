@@ -31,10 +31,10 @@ pub fn build_drop_shim(provider: &dyn DropProvider, def: DefId, ty: TyId) -> Res
     let ptr_ty = tcx.tys.intern(TyKind::Ptr(true, ty));
     let mut body = Body {
         phase: MirPhase::Runtime(RuntimePhase::Initial), source: MirSource { owner: def, kind: BodyKind::Shim(ShimKind::DropGlue(ty)) },
-        basic_blocks: Vec::new(), local_decls: Vec::new(),
+        basic_blocks: Vec::new(), local_decls: LocalDecls::with_capacity(2),
         source_scopes: vec![SourceScopeData { span: source.span, parent_scope: None }],
         user_type_annotations: Vec::new(), span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(), var_debug_info: Vec::new(), arg_count: 1,
-        spread_arg: None, promoted: Vec::new(), coroutine: None,
+        spread_arg: None, promoted: Vec::new(), coroutine: None, projs: ProjTable::new(),
     };
     for (ty, kind) in [(tcx.tys.unit, LocalKind::Return), (ptr_ty, LocalKind::Arg)] {
         body.local_decls.push(LocalDecl { ty, kind, source_info: source, mutability: Mutability::Mut,
@@ -58,7 +58,7 @@ pub fn build_drop_shim(provider: &dyn DropProvider, def: DefId, ty: TyId) -> Res
             unwind: UnwindAction::Continue, call_source: CallSource::Misc, fn_span: source.span, arg_spans: vec![source.span] });
     } else {
         let resume = patch.exit(UnwindAction::Continue, source);
-        let site = DropSite { place: project(&Place::local(Local(1)), PlaceElem::Deref), path: 0,
+        let site = DropSite { place: patch.projs.project_place(Place::local(Local(1)), PlaceElem::Deref), path: 0,
             succ: BasicBlock(1), unwind: Unwind::To(resume), source };
         DropCtxt { body: &body, provider, elaborator: &DropShimElaborator, patch: &mut patch }.elaborate(&site, BasicBlock(0))?;
     }

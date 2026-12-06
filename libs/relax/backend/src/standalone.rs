@@ -77,6 +77,152 @@ pub enum Alloc {
     Thorough,
 }
 
+/// Machine architecture of a freestanding 64-bit object.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AotArch {
+    Aarch64,
+    X86_64,
+}
+
+/// One unlinked function. Pool data follows its instructions.
+pub struct AotObject {
+    pub code: Vec<u8>,
+    pub text_len: u32,
+    pub relocs: Vec<rir::RelocAt>,
+}
+
+/// Emits O3 code into ordinary memory. The caller owns placement and symbol resolution.
+#[cfg(feature = "cross-backends")]
+pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotArch) -> Result<AotObject, String> {
+    if o.no_codegen {
+        return Err("code generation is disabled".into());
+    }
+    f.verify().map_err(|why| format!("{} before O3: {why}", f.name))?;
+    let mut options = o.clone();
+    options.opt.clear();
+    options.cpu = Default::default();
+    options.target = match arch {
+        AotArch::Aarch64 => "aarch64-unknown-none",
+        AotArch::X86_64 => "x86_64-unknown-none",
+    }.into();
+    let target_conv = match arch {
+        AotArch::Aarch64 => rir::CConv::Aapcs64,
+        AotArch::X86_64 => rir::CConv::SysV64,
+    };
+    let set_conv = |sig: &mut rir::CSig| -> Result<(), String> {
+        if sig.conv == rir::CConv::Host {
+            sig.conv = target_conv;
+        }
+        if (sig.conv == rir::CConv::Aapcs64) != (arch == AotArch::Aarch64) {
+            return Err(format!("calling convention {:?} is unavailable for {arch:?}", sig.conv));
+        }
+        if arch == AotArch::X86_64 {
+            let floats = |agg: &rir::CAgg| agg.fields.iter().any(|(_, m)| !matches!(m, rir::Mem::Int(..)));
+            if sig.conv == rir::CConv::Win64 || sig.ret.as_ref().is_some_and(floats) || sig.args.iter().any(|arg| match arg {
+                rir::CArg::Agg(a) => floats(a),
+                rir::CArg::Scalar(m) => !matches!(m, rir::Mem::Int(..)),
+            }) {
+                return Err("unsupported C ABI on the integer-only x86_64 kernel target".into());
+            }
+        }
+        Ok(())
+    };
+    if let Some(sig) = &mut f.cabi {
+        set_conv(sig)?;
+    }
+    for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let rir::Inst::Call(rir::Callee::CHost(_, sig) | rir::Callee::CIndirect(_, sig) | rir::Callee::CFn(_, sig), _, _) = inst {
+            set_conv(sig)?;
+        }
+    }
+    f.baseline = false;
+    f.full = true;
+    optimise(&options, f, Passes::Kernel);
+    f.verify().map_err(|why| format!("{} after O3: {why}", f.name))?;
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        if matches!(inst, rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage { .. }) {
+            return Err(format!("{} requires JIT thread-local storage or profiling", f.name));
+        }
+    }
+    if arch == AotArch::X86_64 && (f.vregs.iter().chain(&f.rets).any(|c| *c != rir::Cls::I)
+        || f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, rir::Inst::FpEnv(..)))) {
+        return Err(format!("{} requires soft-float lowering on the integer-only x86_64 kernel target", f.name));
+    }
+    let mut compiled = match arch {
+        AotArch::Aarch64 => crate::arm64::compile(&options, f, &crate::arm64::Env::standalone(true))?,
+        AotArch::X86_64 => crate::x64::compile(&options, f, &crate::x64::Env::standalone(true))?,
+    };
+    if !compiled.part_calls.is_empty() {
+        return Err(format!("{} has an unresolved outlined call", f.name));
+    }
+    // The JIT appends stack-walking metadata after the constant pool.
+    let len = rir::split_unwind_info(&compiled.code).code_len;
+    compiled.code.truncate(len);
+    Ok(AotObject { code: compiled.code, text_len: compiled.text_len, relocs: compiled.relocs })
+}
+
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn freestanding_calls_use_target_abi_and_target_relocations() {
+    use rir::{CArg, CConv, CSig, Callee, Cls, Func, Inst, Mem, Reloc, Term};
+    // Nine integer arguments put a different number of arguments on each target's stack.
+    let signature = CSig { conv: CConv::Host, args: vec![CArg::Scalar(Mem::Int(8, false)); 9],
+        ret: None, n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
+    let mut caller = Func::new("forward".into(), 0);
+    caller.block();
+    for _ in 0..9 {
+        let arg = caller.vreg(Cls::I);
+        caller.params.push(arg);
+    }
+    let result = caller.vreg(Cls::I);
+    caller.cabi = Some(Box::new(signature.clone()));
+    caller.rets.push(Cls::I);
+    caller.blocks[0].insts.push(Inst::Call(Callee::CFn(7, Box::new(signature)), caller.params.clone(), vec![result]));
+    caller.blocks[0].pos.push(0);
+    caller.blocks[0].term = Term::Ret(vec![result]);
+    for (arch, conv, kind) in [(AotArch::X86_64, CConv::SysV64, rir::RelocKind::X64Branch32),
+                               (AotArch::Aarch64, CConv::Aapcs64, rir::RelocKind::A64Branch26)] {
+        let mut f = caller.clone();
+        let obj = compile_o3_for(&Default::default(), &mut f, arch).unwrap();
+        assert_eq!(f.cabi.unwrap().conv, conv);
+        assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+            Inst::Call(Callee::CFn(7, sig), ..) if sig.conv == conv)));
+        assert!(obj.relocs.iter().any(|r| r.target == Reloc::Call(7) && r.kind == kind && r.at < obj.text_len));
+    }
+}
+
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn freestanding_atomics_and_copies_use_baseline_instructions() {
+    use rir::{AtomOrd, Cls, Func, Inst, Mem, RmwOp, Term};
+    let mut f = Func::new("copy".into(), 0);
+    f.block();
+    let dst = f.vreg(Cls::I);
+    let src = f.vreg(Cls::I);
+    f.params.extend([dst, src]);
+    f.blocks[0].insts.push(Inst::Copy(dst, src, 160));
+    f.blocks[0].pos.push(0);
+    f.blocks[0].term = Term::Ret(Vec::new());
+    let object = compile_o3_for(&Default::default(), &mut f, AotArch::X86_64).unwrap();
+    assert!(object.code[..object.text_len as usize].windows(2).any(|w| w == [0xf3, 0xa4]),
+        "integer-only kernel copies must use REP MOVSB for this size");
+
+    let mut f = Func::new("fetch_add".into(), 0);
+    f.block();
+    let address = f.vreg(Cls::I);
+    let increment = f.vreg(Cls::I);
+    let old = f.vreg(Cls::I);
+    f.params.extend([address, increment]);
+    f.rets.push(Cls::I);
+    f.blocks[0].insts.push(Inst::AtomicRmw(RmwOp::Add, Mem::Int(8, false), AtomOrd::AcqRel, old, address, increment));
+    f.blocks[0].pos.push(0);
+    f.blocks[0].term = Term::Ret(vec![old]);
+    let object = compile_o3_for(&Default::default(), &mut f, AotArch::Aarch64).unwrap();
+    assert!(object.code[..object.text_len as usize].chunks_exact(4).any(|word|
+        u32::from_le_bytes(word.try_into().unwrap()) & 0xffff_fc00 == 0xc85f_fc00),
+        "an ARMv8.0 fetch_add must use an exclusive load");
+}
+
 /// Standalone code and the layout information kept after linking.
 pub struct Emitted {
     /// the linked code, mapped executable

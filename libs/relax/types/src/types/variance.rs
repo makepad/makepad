@@ -56,6 +56,12 @@ pub struct GenericIndices {
 }
 
 impl GenericIndices {
+    pub const EMPTY: Self = Self { lifetimes: Vec::new(), types_consts: Vec::new(), consts: Vec::new() };
+
+    pub fn is_empty(&self) -> bool {
+        self.lifetimes.is_empty() && self.types_consts.is_empty() && self.consts.is_empty()
+    }
+
     pub(crate) fn from_env(env: &GenEnv) -> Self {
         let mut lifetimes: Vec<_> = env.regions.names.iter().filter_map(|(_, r)| {
             if let RegionKind::ReEarlyParam(i) = r { Some(*i) } else { None }
@@ -106,11 +112,11 @@ impl Tcx {
     pub fn fn_def_variances(&self, prog: &crate::program::Program, def: DefId) -> Vec<V> {
         let Some(sig) = self.ctor_sigs.get(&def).filter(|_| self.adts.contains_key(&def)) else { return self.variances_of(prog, def) };
         let values = self.variances.get_or_init(|| infer(self));
-        let mut walk = Walk { tcx: self, tys: &self.tys, values, indices: &sig.generic_indices,
-            uses: vec![V::Bi; sig.generic_indices.len()], deps: HashSet::default() };
-        for &p in &sig.params { walk.ty(p, V::Contra); }
+        let mut walk = Walk { tcx: self, tys: &self.tys, values, indices: sig.generic_indices(),
+            uses: vec![V::Bi; sig.generic_indices().len()], deps: HashSet::default() };
+        for &p in sig.params(&self.tys) { walk.ty(p, V::Contra); }
         walk.ty(sig.ret, V::Co);
-        for &i in &sig.generic_indices.consts { walk.uses[i as usize] = V::Inv; }
+        for &i in &sig.generic_indices().consts { walk.uses[i as usize] = V::Inv; }
         for v in &mut walk.uses { if *v == V::Bi { *v = V::Inv; } }
         walk.uses
     }
@@ -124,11 +130,11 @@ impl Tcx {
         let Some(parts) = self.signature_parts(prog, def) else { return Vec::new(); };
         crate::query::init_once(&parts.variances, || {
             let sig = self.fn_sig(prog, def).unwrap();
-            let mut walk = Walk { tcx: self, tys: &self.tys, values, indices: &sig.generic_indices,
-                uses: vec![V::Bi; sig.generic_indices.len()], deps: HashSet::default() };
-            for &p in &sig.params { walk.ty(p, V::Contra); }
+            let mut walk = Walk { tcx: self, tys: &self.tys, values, indices: sig.generic_indices(),
+                uses: vec![V::Bi; sig.generic_indices().len()], deps: HashSet::default() };
+            for &p in sig.params(&self.tys) { walk.ty(p, V::Contra); }
             walk.ty(sig.ret, V::Co);
-            for &i in &sig.generic_indices.consts { walk.uses[i as usize] = V::Inv; }
+            for &i in &sig.generic_indices().consts { walk.uses[i as usize] = V::Inv; }
             for v in &mut walk.uses { if *v == V::Bi { *v = V::Inv; } }
             walk.uses
         }, |_| {}).clone()
@@ -158,19 +164,19 @@ pub(crate) fn infer_added(tcx: &Tcx, values: &mut HashMap<DefId, Vec<V>>, added:
 /// Infers the declarations `only` names (None: every ADT and constructor) into `values`, which
 /// holds the converged variances of every other declaration they can name.
 fn solve(tcx: &Tcx, values: &mut HashMap<DefId, Vec<V>>, only: Option<&[DefId]>) {
-    fn ctor_decl(sig: &crate::tcx::FnSigT) -> Declaration<'_> {
-        let mut types: Vec<_> = sig.params.iter().map(|&t| (t, V::Contra)).collect();
+    fn ctor_decl<'a>(tys: &Types, sig: &'a crate::tcx::FnSigT) -> Declaration<'a> {
+        let mut types: Vec<_> = sig.params(tys).iter().map(|&t| (t, V::Contra)).collect();
         types.push((sig.ret, V::Co));
-        Declaration { indices: &sig.generic_indices, types, function: true }
+        Declaration { indices: sig.generic_indices(), types, function: true }
     }
     fn adt_decl(adt: &crate::tcx::AdtT) -> Declaration<'_> {
         let types = adt.variants.iter().flat_map(|v| v.fields.iter().map(|f| (f.ty, V::Co))).collect();
-        Declaration { indices: &adt.generic_indices, types, function: false }
+        Declaration { indices: adt.generic_indices(), types, function: false }
     }
     let mut decls = HashMap::default();
     match only {
-        None => for (&d, sig) in tcx.ctor_sigs.iter() { decls.insert(d, ctor_decl(sig)); },
-        Some(defs) => for &d in defs { if let Some(sig) = tcx.ctor_sigs.get(&d) { decls.insert(d, ctor_decl(sig)); } },
+        None => for (&d, sig) in tcx.ctor_sigs.iter() { decls.insert(d, ctor_decl(&tcx.tys, sig)); },
+        Some(defs) => for &d in defs { if let Some(sig) = tcx.ctor_sigs.get(&d) { decls.insert(d, ctor_decl(&tcx.tys, sig)); } },
     }
     // A tuple struct shares its DefId with its constructor: ADT variance wins.
     match only {
@@ -254,7 +260,7 @@ impl Walk<'_> {
     fn ct(&mut self, ct: crate::consts::Const, v: V) {
         use crate::consts::{ConstKind, GenericArg};
         match self.tys.const_kind(ct) {
-            ConstKind::Alias(_, alias) => for arg in &*alias.args {
+            ConstKind::Alias(_, alias) => for arg in self.tys.list(alias.args) {
                 match *arg {
                     GenericArg::Type(t) => self.ty(t, v),
                     GenericArg::Const(ct) => self.ct(ct, v),
@@ -288,8 +294,8 @@ impl Walk<'_> {
             }
             TyKind::Adt(d, ts, rs) | TyKind::FnDef(d, ts, rs) => {
                 self.deps.insert(d);
-                let target = self.tcx.adts.get(&d).map(|a| &a.generic_indices)
-                    .or_else(|| self.tcx.ctor_sigs.get(&d).map(|s| &s.generic_indices));
+                let target = self.tcx.adts.get(&d).map(|a| a.generic_indices())
+                    .or_else(|| self.tcx.ctor_sigs.get(&d).map(|s| s.generic_indices()));
                 for (i, &t) in self.tys.list(ts).iter().enumerate() {
                     let arg_v = target.and_then(|decl| decl.types_consts.get(i))
                         .map_or(V::Inv, |&full| self.values[&d][full as usize]);

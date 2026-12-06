@@ -13,7 +13,7 @@ use crate::upvar::CaptureKind;
 use super::cfg::BlockAnd;
 use crate::fxhash::HashMap;
 use crate::mir::{
-    AllocMap, Body, BlockTailInfo, CanonicalUserTypeAnnotation, CapturedPlace, CoroutineInfo, Local, LocalDecl, LocalInfo, LocalKind,
+    AllocMap, Body, BlockTailInfo, CanonicalUserTypeAnnotation, CapturedPlace, CoroutineInfo, Local, LocalDecl, LocalDecls, LocalInfo, LocalKind,
     MirSource, Mutability, Place, SourceInfo, SourceScope, SourceScopeData, Span, VarDebugInfo,
 };
 use crate::region_scope::ScopeId;
@@ -84,11 +84,13 @@ pub struct Builder<'a> {
     pub fixed_temps: HashMap<super::thir::ExprId, Local>,
     pub fixed_temps_scope: Option<ScopeId>,
     pub var_indices: HashMap<LocalVarId, LocalsForNode>,
-    pub local_decls: Vec<LocalDecl>,
+    pub local_decls: LocalDecls,
     pub canonical_user_type_annotations: Vec<CanonicalUserTypeAnnotation>,
     pub upvars: Vec<CapturedPlace>,
     pub upvar_env: Option<UpvarEnv>,
     pub var_debug_info: Vec<VarDebugInfo>,
+    /// The projections of every place built so far; moved into the finished `Body`.
+    pub projs: crate::mir::ProjTable,
     /// Declaring the bindings of a desugaring's `let` (StmtKind::Let::super_).
     pub desugaring_let: bool,
     pub unit_temp: Option<Place>,
@@ -142,11 +144,12 @@ impl<'a> Builder<'a> {
             fixed_temps: HashMap::default(),
             fixed_temps_scope: None,
             var_indices: HashMap::default(),
-            local_decls: Vec::new(),
+            local_decls: LocalDecls::new(),
             canonical_user_type_annotations: Vec::new(),
             upvars: Vec::new(),
             upvar_env: None,
             var_debug_info: Vec::new(),
+            projs: crate::mir::ProjTable::new(),
             desugaring_let: false,
             unit_temp: None,
             allocs: AllocMap::default(),
@@ -245,21 +248,21 @@ impl<'a> Builder<'a> {
             match &pat.kind {
                 // Don't introduce extra copies for simple bindings.
                 PatKind::Binding { var, mode: BindingMode(ByRef::No, mutability), subpattern: None, .. } => {
-                    let decl = &mut self.local_decls[local.0 as usize];
-                    decl.mutability = *mutability;
-                    decl.source_info.scope = self.source_scope;
-                    decl.local_info = if let Some(kind) = param.self_kind {
+                    self.local_decls.set_mutability(local, *mutability);
+                    self.local_decls.source_info_mut(local).scope = self.source_scope;
+                    let local_info = if let Some(kind) = param.self_kind {
                         LocalInfo::User(BindingForm::ImplicitSelf(kind))
                     } else {
-                        LocalInfo::User(BindingForm::Var(VarBindingForm {
+                        LocalInfo::User(BindingForm::Var(Box::new(VarBindingForm {
                             binding_mode: BindingMode(ByRef::No, *mutability),
                             opt_ty_info: param.ty_span,
                             opt_match_place: Some((None, span)),
                             pat_span: span,
                             introductions: vec![VarBindingIntroduction { span, is_shorthand: false }],
                             from_desugaring: false,
-                        }))
+                        })))
                     };
+                    self.local_decls.set_local_info(local, local_info);
                     self.var_indices.insert(*var, LocalsForNode::One(local));
                 }
                 _ => {
@@ -289,9 +292,8 @@ impl<'a> Builder<'a> {
     /// builder/mod.rs:`insert_upvar_arg`: name the captures of a closure/coroutine body (`_1`'s fields).
     fn insert_upvar_arg(&mut self) -> BuildResult<()> {
         let OwnerKind::Closure(closure) = self.owner.kind else { return Ok(()) };
-        let Some(closure_arg) = self.local_decls.get(1) else { return Ok(()) };
+        let Some(mut closure_ty) = self.local_decls.get_ty(1) else { return Ok(()) };
         let tys = &self.root.cx.tcx.tys;
-        let mut closure_ty = closure_arg.ty;
         let mut by_ref = false;
         if let TyKind::Ref(_, inner, _) = *tys.kind(closure_ty) {
             by_ref = true;
@@ -327,7 +329,7 @@ impl<'a> Builder<'a> {
             self.var_debug_info.push(VarDebugInfo {
                 name: cp.name.clone(),
                 source_info: SourceInfo { span: Span { file: self.body_span.file, lo: place.span.lo, hi: place.span.hi }, scope: SourceScope(0) },
-                place: Place { local: env, projection },
+                place: self.projs.place_from_slice(env, &projection),
             });
             upvars.push(cp);
         }
@@ -403,36 +405,15 @@ impl<'a> Builder<'a> {
     /// and the like, which needs the module-aware inhabitedness query); the lint is not ported.
     fn lint_and_remove_uninhabited(&mut self) {
         let never = self.root.cx.tcx.tys.never;
-        let view = self.local_decls_view();
         for index in 0..self.cfg.basic_blocks.len() {
             let Some(term) = self.cfg.basic_blocks[index].terminator.as_ref() else { continue };
             let TerminatorKind::Call { destination, target: Some(_), .. } = &term.kind else { continue };
-            let Some(ty) = destination.ty(&view, &self.root.cx.tcx).map(|t| t.ty) else { continue };
+            let Ok(ty) = self.place_ty(destination).map(|t| t.ty) else { continue };
             if ty == never {
                 if let Some(Terminator { kind: TerminatorKind::Call { target, .. }, .. }) = self.cfg.basic_blocks[index].terminator.as_mut() {
                     *target = None;
                 }
             }
-        }
-    }
-
-    fn local_decls_view(&self) -> Body {
-        // Place typing only reads `local_decls`; a view body avoids a second place-typing implementation.
-        Body {
-            phase: MirPhase::Built,
-            source: self.source.clone(),
-            basic_blocks: Vec::new(),
-            local_decls: self.local_decls.clone(),
-            source_scopes: Vec::new(),
-            span: self.body_span,
-            user_type_annotations: Vec::new(),
-            upvars: Vec::new(),
-            allocs: AllocMap::default(),
-            var_debug_info: Vec::new(),
-            arg_count: self.arg_count as u32,
-            spread_arg: None,
-            promoted: Vec::new(),
-            coroutine: None,
         }
     }
 
@@ -459,6 +440,7 @@ impl<'a> Builder<'a> {
             spread_arg: None,
             promoted: Vec::new(),
             coroutine: self.coroutine,
+            projs: self.projs,
         })
     }
 
@@ -499,8 +481,10 @@ impl<'a> Builder<'a> {
     }
     pub fn new_local(&mut self, ty: TyId, mutability: Mutability, kind: LocalKind, local_info: LocalInfo, span: Span) -> Local {
         let source_info = self.source_info(span);
-        self.local_decls.push(LocalDecl { ty, mutability, user_ty: Vec::new(), source_info, kind, local_info });
-        Local(self.local_decls.len() as u32 - 1)
+        if kind == LocalKind::Temp && mutability == Mutability::Mut && matches!(local_info, LocalInfo::Boring) {
+            return self.local_decls.push_temp(ty, source_info);
+        }
+        self.local_decls.push(LocalDecl { ty, mutability, user_ty: Vec::new(), source_info, kind, local_info })
     }
     /// builder/matches/mod.rs `var_local_id`: the local of a binding as seen inside/outside its guard.
     pub fn var_local_id(&self, id: LocalVarId, for_guard: ForGuard) -> Local {

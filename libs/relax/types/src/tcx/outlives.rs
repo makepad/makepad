@@ -20,9 +20,23 @@ pub struct RegionContract {
     pub assumed_wf: Vec<TyId>,
     pub type_names: Vec<String>,
     pub own_types: Vec<Option<u32>>,
-    pub self_ty: Option<TyId>,
     pub trait_types: Vec<TyId>,
     pub trait_regions: Vec<RegionId>,
+}
+
+impl RegionContract {
+    /// The contract of a declaration with no region parameters or predicates.
+    pub const EMPTY: Self = Self {
+        callable_signatures: Vec::new(), regions: Vec::new(), predicates: Vec::new(),
+        caller_predicates: Vec::new(), assumed_wf: Vec::new(), type_names: Vec::new(),
+        own_types: Vec::new(), trait_types: Vec::new(), trait_regions: Vec::new(),
+    };
+
+    pub fn is_empty(&self) -> bool {
+        self.callable_signatures.is_empty() && self.regions.is_empty() && self.predicates.is_empty()
+            && self.caller_predicates.is_empty() && self.assumed_wf.is_empty() && self.type_names.is_empty()
+            && self.own_types.is_empty() && self.trait_types.is_empty() && self.trait_regions.is_empty()
+    }
 }
 
 impl Tcx {
@@ -86,12 +100,11 @@ impl Tcx {
                 }
             })
             .collect();
-        c.self_ty = env.self_ty;
         let parent = pd.parent;
         if parent != NO_DEF {
             let pp = prog.def(parent);
             if matches!(pp.kind, DefKind::Impl | DefKind::Trait) {
-                let caller = !self.impl_trait.contains_key(&parent);
+                let caller = self.impl_trait(prog, parent).is_none();
                 // collect/predicates_of.rs:96-101 + gather_explicit_predicates_of: the
                 // parent's predicates are lowered in the parent's own item (its
                 // resolve_bound_vars table, resolve_bound_vars.rs:253-285); the child's
@@ -104,16 +117,12 @@ impl Tcx {
                 parent_env.regions.enabled = enabled;
                 self.contract_generics(cx, prog, parent, &parent_env, caller, &mut c);
                 if pp.kind == DefKind::Impl {
-                    if let Some(t) = self.impl_self.get(&parent) {
-                        c.assumed_wf.push(*t);
+                    if let Some(t) = self.impl_self(prog, parent) {
+                        c.assumed_wf.push(t);
                     }
-                    c.trait_types = self
-                        .impl_trait_args
-                        .get(&parent)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(rs) = self.impl_trait_regions.get(&parent) {
-                        c.trait_regions = self.tys.region_args(*rs).to_vec();
+                    c.trait_types = self.impl_trait_args(prog, parent).to_vec();
+                    if let Some(rs) = self.impl_trait_regions(prog, parent) {
+                        c.trait_regions = self.tys.region_args(rs).to_vec();
                     }
                 } else {
                     let n = self.trait_generic_count(prog, parent);

@@ -565,6 +565,191 @@ pub(super) unsafe fn test_edit(up: *mut Unit, paths: Vec<String>, o: &mut Outcom
     back
 }
 
+pub(super) const DEFERRED_MTIME_SLOP: std::time::Duration = std::time::Duration::from_secs(2);
+/// Never matches a disk stamp, a deletion, or an unedited mounted-store file.
+pub(super) const DEFERRED_INVALID_STAMP: inputs::Stamp = Some((std::time::UNIX_EPOCH, u64::MAX));
+
+pub(super) fn initial_ledger(inputs: &Inputs, files: &[WatchFile]) -> Ledger {
+    if files.iter().any(|f| f.2 == DEFERRED_INVALID_STAMP && crate::vfs::in_store(&f.0)) {
+        Ledger(DEFERRED_INVALID_STAMP)
+    } else if let Some(stamp) = inputs.edits_ledger {
+        Ledger(stamp)
+    } else {
+        Ledger::now()
+    }
+}
+
+fn is_std_source(path: &str, std_dir: &str) -> bool {
+    !std_dir.is_empty() && crate::vfs::relative_path(path, std_dir).is_some()
+}
+
+struct LoadedSources {
+    ledger_moved: bool,
+    own: std::collections::HashMap<String, u32>,
+    std_loaded: Vec<(String, u32)>,
+    hashes: std::collections::HashMap<String, u128>,
+}
+
+fn snapshot_loaded_sources(
+    prog: &crate::program::Program,
+    inputs: &Inputs,
+    std_dir: &str,
+) -> LoadedSources {
+    let cutoff = inputs
+        .deferred_since
+        .map(|t| t.checked_sub(DEFERRED_MTIME_SLOP).unwrap_or(std::time::UNIX_EPOCH));
+    let deferred = cutoff.is_some();
+    let ledger_moved = deferred
+        && inputs.edits_ledger.is_some_and(|l0| crate::vfs::edits_ledger_stamp() != l0);
+    let all = prog.current_source_files(|p| own_source(p, std_dir) || (deferred && is_std_source(p, std_dir)));
+    let mut own = std::collections::HashMap::with_capacity(all.len());
+    let mut std_loaded = Vec::new();
+    let mut hashes = std::collections::HashMap::new();
+    for (path, file) in all {
+        let is_std = is_std_source(&path, std_dir);
+        if let Some(cutoff) = cutoff {
+            let needs_hash = match inputs.paths.get(&path) {
+                Some((st, inputs::Kind::Source | inputs::Kind::Std)) => {
+                    st.is_none_or(|(mt, _)| mt >= cutoff) || (ledger_moved && crate::vfs::in_store(&path))
+                }
+                None => !is_std && std::path::Path::new(&path).is_absolute(),
+                _ => false,
+            };
+            if needs_hash {
+                if let Some(pf) = prog.files.get(file as usize) {
+                    hashes.insert(path.clone(), pf.source_hash(&path));
+                }
+            }
+        }
+        if is_std {
+            std_loaded.push((path, file));
+        } else {
+            own.insert(path, file);
+        }
+    }
+    LoadedSources { own, std_loaded, hashes, ledger_moved }
+}
+
+fn reconcile_deferred_with_hashes(
+    inputs: &Inputs,
+    files: &mut [WatchFile],
+    loaded_hashes: &std::collections::HashMap<String, u128>,
+    cutoff: std::time::SystemTime,
+    ledger_moved: bool,
+) {
+    let mut recent_provided = Vec::new();
+    for (idx, f) in files.iter_mut().enumerate() {
+        if f.2 == DEFERRED_INVALID_STAMP {
+            continue;
+        }
+        let kind = inputs.paths.get(&f.0).map(|(_, k)| k);
+        if matches!(kind, Some(inputs::Kind::Source | inputs::Kind::Std))
+            || (kind.is_none() && f.1 != u32::MAX)
+        {
+            if !f.2.is_none_or(|(mt, _)| mt >= cutoff) && !(ledger_moved && crate::vfs::in_store(&f.0)) {
+                continue;
+            }
+            if let Some(&loaded_hash) = loaded_hashes.get(&f.0) {
+                let diverged = match crate::vfs::read(&f.0) {
+                    Ok(bytes) => crate::crate_image::file_hash(&f.0, &bytes) != loaded_hash,
+                    Err(_) => true,
+                };
+                if diverged {
+                    f.2 = DEFERRED_INVALID_STAMP;
+                }
+            }
+        } else if matches!(kind, Some(inputs::Kind::Provided))
+            && (f.2.is_none_or(|(mt, _)| mt >= cutoff) || (ledger_moved && crate::vfs::in_store(&f.0)))
+        {
+            recent_provided.push(idx);
+        }
+    }
+    if !recent_provided.is_empty() {
+        if let Some((pkgs, only)) = inputs.provided_check.as_ref() {
+            if matches!(
+                crate::provided::check_sources(pkgs, *only),
+                Err(crate::provided::SourceCheckError::Changed(_))
+            ) {
+                for idx in recent_provided {
+                    files[idx].2 = DEFERRED_INVALID_STAMP;
+                }
+            }
+        }
+    }
+}
+
+fn finish_watch_files(
+    loaded: LoadedSources,
+    inputs: &mut Inputs,
+    std_dir: &str,
+) -> Vec<WatchFile> {
+    let cutoff = inputs
+        .deferred_since
+        .map(|t| t.checked_sub(DEFERRED_MTIME_SLOP).unwrap_or(std::time::UNIX_EPOCH));
+    let deferred = cutoff.is_some();
+    let mut files: Vec<WatchFile> = inputs
+        .paths
+        .iter()
+        .map(|(p, (st, _))| (p.clone(), loaded.own.get(p).copied().unwrap_or(u32::MAX), *st))
+        .collect();
+    for (p, file) in loaded.own {
+        if inputs.paths.contains_key(&p) {
+            continue;
+        }
+        if crate::vfs::is_file(&p) {
+            match stamp(&p) {
+                Some(s) => files.push((p, file, Some(s))),
+                None if deferred && std::path::Path::new(&p).is_absolute() => {
+                    let kind = inputs.missing_loaded_kind(&p, std_dir);
+                    inputs.paths.insert(p.clone(), (DEFERRED_INVALID_STAMP, kind));
+                    files.push((p, file, DEFERRED_INVALID_STAMP));
+                }
+                None => files.push((p, file, None)),
+            }
+        } else if deferred && std::path::Path::new(&p).is_absolute() {
+            let kind = inputs.missing_loaded_kind(&p, std_dir);
+            inputs.paths.insert(p.clone(), (DEFERRED_INVALID_STAMP, kind));
+            files.push((p, file, DEFERRED_INVALID_STAMP));
+        }
+    }
+    if deferred {
+        for (p, file) in loaded.std_loaded {
+            if inputs.paths.contains_key(&p) {
+                continue;
+            }
+            if !crate::vfs::is_file(&p) && std::path::Path::new(&p).is_absolute() {
+                inputs.paths.insert(p.clone(), (DEFERRED_INVALID_STAMP, inputs::Kind::Std));
+                files.push((p, file, DEFERRED_INVALID_STAMP));
+            }
+        }
+    }
+    if let Some(cutoff) = cutoff {
+        reconcile_deferred_with_hashes(inputs, &mut files, &loaded.hashes, cutoff, loaded.ledger_moved);
+    }
+    files
+}
+
+#[cfg(test)]
+pub(super) fn build_watch_files_from_prog(
+    prog: &crate::program::Program,
+    inputs: &mut Inputs,
+    std_dir: &str,
+) -> Vec<WatchFile> {
+    let loaded = snapshot_loaded_sources(prog, inputs, std_dir);
+    finish_watch_files(loaded, inputs, std_dir)
+}
+
+pub(super) unsafe fn build_watch_files(
+    up: *mut Unit,
+    inputs: &mut Inputs,
+    std_dir: &str,
+) -> Vec<WatchFile> {
+    let loaded = crate::owner::call(crate::owner::Class::Program, || {
+        snapshot_loaded_sources(&(*up).prog, inputs, std_dir)
+    });
+    finish_watch_files(loaded, inputs, std_dir)
+}
+
 pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
     if live_trace() {
         eprintln!("relax live: watcher up at t={:.0} ms (recovering {}, replacement {})", crate::clock::ms_since_start(), crate::hot_failure::recovering(), crate::hot_failure::replacement_running());
@@ -587,16 +772,15 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
     let own_files = |u: &Unit| -> Vec<(String, u32)> {
         u.prog.current_source_files(|p| own_source(p, &std_dir)).into_iter().filter(|(p, _)| crate::vfs::is_file(p)).collect()
     };
-    // (the watcher's holds read the program's files only: lock_unit_quick)
-    let mut files: Vec<WatchFile> = {
-        crate::owner::call(crate::owner::Class::Program, || {
-            let loaded: std::collections::HashMap<_, _> = own_files(&*up).into_iter().collect();
-            let mut v: Vec<_> = inputs.paths.iter().map(|(p, (stamp, _))| (p.clone(), loaded.get(p).copied().unwrap_or(u32::MAX), *stamp)).collect();
-            for (p, i) in loaded {
-                if !inputs.paths.contains_key(&p) { let s = stamp(&p); v.push((p, i, s)); }
-            }
-            v
-        })
+    // Install native watches from resolve's original stamps immediately. The boot and its
+    // incoming app domain need only one owner snapshot once normal live edits can run.
+    let ready_file = std::env::var_os("RELAX_LIVE_READY");
+    let mut deferred_snapshot = crate::run::hosted_run() && ready_file.is_none()
+        && !crate::harness::live::enabled() && !jit::live_edits_open();
+    let mut files: Vec<WatchFile> = if deferred_snapshot {
+        inputs.paths.iter().map(|(p, (s, _))| (p.clone(), u32::MAX, *s)).collect()
+    } else {
+        build_watch_files(up, &mut inputs, &std_dir)
     };
     // Proc-macro source crates are stripped from the app graph. Their inputs and
     // directories still participate in the existing watcher's changed-path batch.
@@ -631,7 +815,7 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
     if crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("relax live: watching {} source files; session log {}", files.len(), live_log_path()); }
     // the readiness signal for tools and tests, whatever the log verbosity: RELAX_LIVE_READY=<file>
     // gets the watched file count once the watcher runs (edits saved from now on are seen)
-    if let Some(ready) = std::env::var_os("RELAX_LIVE_READY") { let _ = std::fs::write(ready, format!("{}\n", files.len())); }
+    if let Some(ready) = ready_file { let _ = std::fs::write(ready, format!("{}\n", files.len())); }
     if live_trace() {
         eprintln!("relax live: watching {} files at t={:.0} ms (recovering {})", files.len(), crate::clock::ms_since_start(), crate::hot_failure::recovering());
     }
@@ -671,7 +855,7 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
     // the edits ledger as the last round that looked at the virtual files saw it (`Ledger`), and
     // which files are a mounted store's (asked once per watch set: the lookup normalizes the path
     // and walks the mounts)
-    let mut ledger = Ledger::now();
+    let mut ledger = initial_ledger(&inputs, &files);
     // the files the program read that are no compiled input, as the edits folder holds them now
     let mut resources = Resources::now(&Look::new());
     let mut cost = WatchCost::new();
@@ -759,18 +943,32 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         }
         if DOMAIN_LOADING.load(std::sync::atomic::Ordering::Acquire) { gate_note(1); continue; }
         let latest = DOMAIN_REVISION.load(std::sync::atomic::Ordering::Acquire);
-        if latest != revision {
+        if deferred_snapshot && !jit::live_edits_open() { gate_note(2); continue; }
+        let first_snapshot = std::mem::take(&mut deferred_snapshot);
+        if first_snapshot || latest != revision {
             revision = latest;
+            // Includes and macro inputs acquired watches before the owner snapshot. Preserve
+            // their original stamps across the rewatch so a save during startup is observed.
+            let extra_stamps = first_snapshot.then(|| files.iter().filter(|f| !inputs.paths.contains_key(&f.0))
+                .map(|f| (f.0.clone(), f.2)).collect::<std::collections::HashMap<_, _>>());
+            let mut fresh_inputs = false;
             if let Some(next) = DOMAIN_INPUTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 inputs = next;
                 inputs.add_runner();
                 *LOADED_HEADS.lock().unwrap_or_else(|e| e.into_inner()) = inputs.heads.clone();
+                fresh_inputs = true;
             }
-            let loaded = crate::owner::call(crate::owner::Class::Program, || own_files(&*up));
-            files = inputs.paths.iter().map(|(p, (s, _))| (p.clone(), u32::MAX, *s)).collect();
-            for (path, file) in loaded {
-                if let Some(f) = files.iter_mut().find(|f| f.0 == path) { f.1 = file; }
-                else { let s = stamp(&path); files.push((path, file, s)); }
+            files = build_watch_files(up, &mut inputs, &std_dir);
+            if let Some(mut extra) = extra_stamps {
+                for (p, _, st) in &mut files {
+                    if let Some(old) = extra.remove(p) {
+                        if !inputs.paths.contains_key(p) && *st != DEFERRED_INVALID_STAMP { *st = old; }
+                    }
+                }
+                files.extend(extra.into_iter().map(|(p, st)| (p, u32::MAX, st)));
+            }
+            if fresh_inputs || files.iter().any(|f| f.2 == DEFERRED_INVALID_STAMP && crate::vfs::in_store(&f.0)) {
+                ledger = initial_ledger(&inputs, &files);
             }
             set_watch_inputs(&inputs, &files);
             late_seen = crate::sip::late_count();
@@ -846,7 +1044,7 @@ pub(super) unsafe fn watch(up: *mut Unit, mut inputs: Inputs) {
         // A save ends the wait: the person waits for that edit, not for the first frames (a large app's
         // first edit right after its window showed waited 7.6 s here, 11-04). The scan's round
         // looks at every file, those the taken notifications named among them.
-        if startup_scan && crate::postframe::in_first_frames() {
+        if startup_scan && !first_snapshot && crate::postframe::in_first_frames() {
             let named = events.as_mut().map(|w| w.changed());
             // (events lost: the watch starts over)
             if matches!(named, Some(None)) { events = LiveWatch::new(files.iter().map(|f| f.0.as_str())); }

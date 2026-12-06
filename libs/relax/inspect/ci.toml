@@ -1,0 +1,7 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[tests.linux]
+date = "2026-12-05"
+digest = "ec8ac50839ee278cf80e16832b7c496e1df9327fe5ce49785078e841f09bbd04"
+main = "255e8d7c3e6bd47c1407bc96a0e86e05c385f191"
+work = "23f8325ffc5fe0af76fe19bc3e34425cce6768e5"

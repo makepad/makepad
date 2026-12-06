@@ -113,3 +113,48 @@ pub fn detach(cmd: &mut std::process::Command) {
         cmd.creation_flags(0x00000008 | 0x00000200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     }
 }
+
+#[cfg(unix)]
+pub fn uid() -> u32 {
+    extern "C" { fn getuid() -> u32; }
+    unsafe { getuid() }
+}
+
+/// Whether the other end of a Unix socket runs as this user (the check server's socket is 0600 in
+/// an owner-only folder too): `getpeereid` on macOS, `SO_PEERCRED` elsewhere.
+#[cfg(unix)]
+pub fn own_user_peer(fd: i32) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        extern "C" { fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32; }
+        let (mut uid, mut gid) = (u32::MAX, 0u32);
+        unsafe { getpeereid(fd, &mut uid, &mut gid) == 0 && uid == self::uid() }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        extern "C" { fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32; }
+        // SOL_SOCKET 1, SO_PEERCRED 17: struct ucred { pid, uid, gid }
+        let mut cred = [0u32; 3];
+        let mut len = 12u32;
+        unsafe { getsockopt(fd, 1, 17, cred.as_mut_ptr() as *mut u8, &mut len) == 0 && len >= 8 && cred[1] == self::uid() }
+    }
+}
+
+/// A short owner-only folder for sockets whose path under the workspace would pass the platform's
+/// `sun_path` limit (104 bytes on macOS, 108 on Linux): `/tmp/makepad-serve-<uid>`, made 0700 or
+/// accepted only when it is a real folder of this user's with no access for others.
+#[cfg(unix)]
+pub fn short_socket_dir() -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = std::path::PathBuf::from(format!("/tmp/makepad-serve-{}", uid()));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    let m = std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !m.is_dir() || m.uid() != uid() || m.permissions().mode() & 0o077 != 0 {
+        return Err(format!("{} is not an owner-only folder of this user", dir.display()));
+    }
+    Ok(dir)
+}

@@ -44,8 +44,8 @@ impl Builder<'_> {
     /// The type of `place`: its local's type under the projection (fields carry their types).
     pub(crate) fn place_ty(&self, place: &Place) -> BuildResult<PlaceTy> {
         let tcx = self.root.cx.tcx;
-        let mut ty = PlaceTy::from_ty(self.local_decls[place.local.0 as usize].ty);
-        for elem in &place.projection {
+        let mut ty = PlaceTy::from_ty(self.local_decls.ty(place.local));
+        for elem in self.projs.elems(place.proj) {
             ty = match ty.projection_ty(tcx, elem) {
                 Some(ty) => ty,
                 None => return Err(self.error(Span::default(), UnsupportedReason::UnresolvedFact("ill-typed place projection"))),
@@ -77,7 +77,7 @@ impl Builder<'_> {
                 Ok(Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_ })))
             }
             TyKind::Slice(_) => {
-                let direct = matches!(place.projection[..], [PlaceElem::Deref]) && is_trivially_pure_clone_copy(&tcx.tys, self.local_decls[place.local.0 as usize].ty);
+                let direct = matches!(self.projs.elems(place.proj), [PlaceElem::Deref]) && is_trivially_pure_clone_copy(&tcx.tys, self.local_decls.ty(place.local));
                 let ptr_or_ref = if direct {
                     // directly passed to `PtrMetadata`: only for `Copy` types, `&mut [_]` must pass NLL
                     Operand::Copy(Place::local(place.local))

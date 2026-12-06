@@ -86,14 +86,14 @@ impl<'a> Lcx<'a> {
 
     /// The drop flag of a local (created and registered in the current scope on first use).
     pub(super) fn flag_of(&mut self, li: u32) -> VReg {
-        if let Some(f) = self.drop_flags[li as usize] {
+        if let Some(f) = self.scratch.drop_flags[li as usize] {
             return f;
         }
         let f = self.f.vreg(Cls::I);
         self.entry_inits.push(Inst::Iconst(f, 0));
-        self.drop_flags[li as usize] = Some(f);
-        let top = self.scopes.len() - 1;
-        let at = self.decl_depth[li as usize].filter(|d| *d <= top).unwrap_or(top);
+        self.scratch.drop_flags[li as usize] = Some(f);
+        let top = self.scope_marks.len() - 1;
+        let at = self.scratch.decl_depth[li as usize].filter(|d| *d <= top).unwrap_or(top);
         if let Some((arg, n)) = self.decl_follow.filter(|&(arg, _)| arg != li) {
             self.decl_after.insert(li, (arg, n));
             self.decl_follow = Some((arg, n + 1));
@@ -103,15 +103,17 @@ impl<'a> Lcx<'a> {
         // numbered in declaration order, but for an async fn's pattern bindings (decl_after)
         let rank = |x: u32| self.decl_after.get(&x).map_or((x, 0), |&(arg, n)| (arg, 1 + n));
         let r = rank(li);
-        let pos = self.scopes[at].iter().position(|&x| rank(x) > r).unwrap_or(self.scopes[at].len());
-        self.scopes[at].insert(pos, li);
+        let range = self.scope_local_range(at);
+        let pos = self.scope_locals[range.clone()].iter().position(|&x| rank(x) > r).unwrap_or(range.len());
+        self.scope_locals.insert(range.start + pos, li);
+        for mark in &mut self.scope_marks[at + 1..] { mark.locals += 1; }
         f
     }
 
     /// A local now owns a value: drop a previous one still owned (rebinding in loops),
     /// then set its flag.
     pub(super) fn own_local(&mut self, li: u32) {
-        if self.foreign[li as usize] {
+        if self.scratch.foreign[li as usize] {
             return;
         }
         let lt = self.monomorphize(self.b.locals[li as usize].ty);
@@ -125,13 +127,13 @@ impl<'a> Lcx<'a> {
     /// Drop a previous value of a local about to be overwritten (before the write).
     pub(super) fn drop_local_before_rebind(&mut self, li: u32) {
         let lt = self.monomorphize(self.b.locals[li as usize].ty);
-        if self.needs_drop_glue(lt) && self.drop_flags[li as usize].is_some() {
+        if self.needs_drop_glue(lt) && self.scratch.drop_flags[li as usize].is_some() {
             self.drop_local_if_live(li);
         }
     }
 
     pub(super) fn moved_local(&mut self, li: u32) {
-        if self.foreign[li as usize] {
+        if self.scratch.foreign[li as usize] {
             // a by-value capture moved out of an FnOnce closure's state: clear its drop flag
             if let Some(&(env, off)) = self.capture_flag.get(&li) {
                 let z = self.iconst(0);
@@ -190,7 +192,7 @@ impl<'a> Lcx<'a> {
         if self.dead_blk == Some(self.cur) {
             return;
         }
-        let f = match self.drop_flags[li as usize] {
+        let f = match self.scratch.drop_flags[li as usize] {
             Some(f) => f,
             None => return,
         };
@@ -221,10 +223,10 @@ impl<'a> Lcx<'a> {
     /// `local.f.g` (struct / tuple fields, no dereference) as (local, [(0, field)..]).
     pub(super) fn field_move_path(&self, e: ExprId) -> Option<(u32, Vec<(u32, u32)>)> {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Paren(x) => self.field_move_path(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
-                Some(Res::Local(li)) if !self.foreign[*li as usize] => Some((*li, Vec::new())),
+                Some(Res::Local(li)) if !self.scratch.foreign[*li as usize] => Some((*li, Vec::new())),
                 _ => None,
             },
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -271,10 +273,10 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         // as rustc's diagnostics print a type (`Vec<String>` for `Vec<String, Global>`)
         let ts = |l: &Self, t: TyId| crate::typeck::ty_to_diag_string(&l.u.prog, &l.u.tcx, t);
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Paren(x) => self.illegal_move(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
-                Some(Res::Local(li)) if self.foreign[li as usize] && !self.capture_flag.contains_key(&li) => Some(self.illegal_capture_move(li)),
+                Some(Res::Local(li)) if self.scratch.foreign[li as usize] && !self.capture_flag.contains_key(&li) => Some(self.illegal_capture_move(li)),
                 Some(Res::Def(d)) if matches!(self.u.prog.def(d).kind, DefKind::Static | DefKind::ForeignStatic) => Some("cannot move out of a static item (E0507)".to_string()),
                 _ => None,
             },
@@ -336,7 +338,7 @@ impl<'a> Lcx<'a> {
     /// The leaves of the pointer a value `v` of type `t` (a reference, a raw pointer or a Box) is to
     /// its `pointee`: the address, and the metadata when the pointee is unsized. A Box's allocator
     /// follows its pointer (in its leaves, or in memory when it is too big for registers).
-    pub(super) fn pointer_leaves(&mut self, v: Val, t: TyId, pointee: TyId) -> Vec<VReg> {
+    pub(super) fn pointer_leaves(&mut self, v: Val, t: TyId, pointee: TyId) -> SmallVRegs {
         let n = if self.unsized_ty(pointee) { 2 } else { 1 };
         let mut p = match v {
             // (its pointer is its first field)
@@ -367,7 +369,7 @@ impl<'a> Lcx<'a> {
     /// is the pointer to the contents.
     pub(super) fn box_free_args(&mut self, b: Val, t: TyId) -> Vec<VReg> {
         if self.layout(t).leaves.is_some() {
-            return self.to_leaves(b, t);
+            return self.to_leaves(b, t).into_vec();
         }
         let Val::M(base, off) = b else { return Vec::new() };
         let fields = &self.layout(t).fields;
@@ -377,7 +379,7 @@ impl<'a> Lcx<'a> {
             let fl = self.layout(ft);
             if fl.leaves.is_some() {
                 let v = self.load_val(base, at, ft);
-                args.extend(self.to_leaves(v, ft));
+                args.extend_from_slice(&self.to_leaves(v, ft));
             } else {
                 let tmp = self.new_arg_slot_for(ft);
                 let src = self.addr_add(base, at);
@@ -420,7 +422,7 @@ impl<'a> Lcx<'a> {
     /// coerced pointer (at the index it is given) into the target's ([T; N] -> [T] adds the
     /// length, T -> dyn the vtable, an upcast replaces the vtable); a struct's other fields are
     /// kept (a Box's allocator). None when `edit` finds no such pointer.
-    pub(super) fn coerce_ptr_leaves(&mut self, v: Val, src: TyId, dst: TyId, edit: &mut dyn FnMut(&mut Self, &mut Vec<VReg>, usize) -> bool) -> Option<Val> {
+    pub(super) fn coerce_ptr_leaves(&mut self, v: Val, src: TyId, dst: TyId, edit: &mut dyn FnMut(&mut Self, &mut SmallVRegs, usize) -> bool) -> Option<Val> {
         let at = self.coerced_field(src, dst);
         let in_regs = self.layout(src).leaves.is_some();
         let Some((f, _, inner)) = at.filter(|_| !in_regs) else {
@@ -466,7 +468,7 @@ impl<'a> Lcx<'a> {
             self.moved_local(li);
             return;
         }
-        if self.foreign[li as usize] {
+        if self.scratch.foreign[li as usize] {
             // part of a capture moved out: the capture is not dropped again (its other
             // fields leak; never a double drop)
             self.moved_local(li);
@@ -746,7 +748,7 @@ impl<'a> Lcx<'a> {
             return;
         }
         let mut seq = Vec::new();
-        let mut i = self.scopes.len();
+        let mut i = self.scope_marks.len();
         while i > from {
             i -= 1;
             // locals and `let`-extended temporaries of this scope, in reverse declaration order
@@ -792,15 +794,15 @@ impl<'a> Lcx<'a> {
         };
         let mut upper = self.stmt_temps.len();
         let mut carried: Vec<(usize, usize)> = Vec::new();
-        let mut i = self.scopes.len();
+        let mut i = self.scope_marks.len();
         while i > scope_from {
             i -= 1;
-            let mark = self.scope_marks.get(i).copied().unwrap_or(0).max(temps_from);
+            let mark = self.scope_marks[i].stmt.max(temps_from);
             for (a, b) in std::mem::take(&mut carried) {
                 temps(&mut acts, a, b);
             }
             if mark < upper {
-                let tail = self.tail_marks.get(i).copied().flatten().filter(|t| *t >= mark && *t < upper);
+                let tail = self.scope_marks[i].tail.filter(|t| *t >= mark && *t < upper);
                 match tail {
                     Some(t) => {
                         temps(&mut acts, mark, t);
@@ -837,8 +839,8 @@ impl<'a> Lcx<'a> {
         match *a {
             DropAct::Local(li) => {
                 k.push(li as u64);
-                k.push(self.drop_flags[li as usize].map_or(u64::MAX, |f| f.0 as u64));
-                match &self.locals[li as usize] {
+                k.push(self.scratch.drop_flags[li as usize].map_or(u64::MAX, |f| f.0 as u64));
+                match &self.scratch.locals[li as usize] {
                     Some(LocalSt::Slot(v)) => k.push(0xD000_0000_0000_0000 | v.0 as u64),
                     Some(LocalSt::Regs(r)) => {
                         k.push(0xC000_0000_0000_0000 | r.len() as u64);
@@ -870,28 +872,29 @@ impl<'a> Lcx<'a> {
 
     /// Adds a temporary living to the end of scope `d`, after the locals declared so far.
     pub(super) fn push_scope_temp(&mut self, d: usize, x: (VReg, TyId, Option<VReg>)) {
-        let pos = self.scopes.get(d).map_or(0, |s| s.len());
+        let pos = self.scope_local_range(d).len();
         self.push_scope_temp_at(d, x, pos);
     }
 
     /// Adds a temporary living to the end of scope `d` that drops after its first `pos`
     /// locals (a value its own `let` / parameter pattern binds from: before those bindings).
     pub(super) fn push_scope_temp_at(&mut self, d: usize, x: (VReg, TyId, Option<VReg>), pos: usize) {
-        self.scope_temps[d].push(x);
-        if let Some(p) = self.scope_temp_pos.get_mut(d) {
-            p.push(pos);
-        }
+        let end = self.scope_temp_range(d).end;
+        self.scope_temps.insert(end, x);
+        self.scope_temp_pos.insert(end, pos);
+        for mark in &mut self.scope_marks[d + 1..] { mark.temps += 1; }
     }
 
     /// The drops of scope `i`'s locals and scope temporaries, last declared first.
     pub(super) fn scope_drop_acts(&self, i: usize, acts: &mut Vec<DropAct>) {
-        let locals: &[u32] = self.scopes.get(i).map_or(&[], |v| &v[..]);
-        let ts: &[(VReg, TyId, Option<VReg>)] = self.scope_temps.get(i).map_or(&[], |v| &v[..]);
-        let pos: &[usize] = self.scope_temp_pos.get(i).map_or(&[], |v| &v[..]);
+        let locals = &self.scope_locals[self.scope_local_range(i)];
+        let range = self.scope_temp_range(i);
+        let ts = &self.scope_temps[range.clone()];
+        let pos = &self.scope_temp_pos[range];
         let mut t = ts.len();
         let mut k = locals.len();
         loop {
-            while t > 0 && pos.get(t - 1).copied().unwrap_or(0) >= k {
+            while t > 0 && pos[t - 1] >= k {
                 t -= 1;
                 let x = ts[t];
                 acts.push(DropAct::Temp(x.0, x.1, x.2));
@@ -909,24 +912,39 @@ impl<'a> Lcx<'a> {
         }
     }
 
+    pub(super) fn scope_local_range(&self, d: usize) -> std::ops::Range<usize> {
+        let start = |i| self.scope_marks.get(i).map_or(self.scope_locals.len(), |m: &ScopeMark| m.locals as usize);
+        start(d)..start(d + 1)
+    }
+
+    pub(super) fn scope_temp_range(&self, d: usize) -> std::ops::Range<usize> {
+        let start = |i| self.scope_marks.get(i).map_or(self.scope_temps.len(), |m: &ScopeMark| m.temps as usize);
+        start(d)..start(d + 1)
+    }
+
     pub(super) fn push_scope(&mut self) {
-        self.scopes.push(Vec::new());
-        self.scope_temps.push(Vec::new());
-        self.scope_temp_pos.push(Vec::new());
-        self.scope_marks.push(self.stmt_temps.len());
-        self.tail_marks.push(None);
-        self.sd_scope_marks.push(self.sd.len());
+        self.scope_marks.push(ScopeMark {
+            locals: u32::try_from(self.scope_locals.len()).expect("local index"),
+            temps: u32::try_from(self.scope_temps.len()).expect("temporary index"),
+            stmt: self.stmt_temps.len(),
+            sd: self.sd.len(),
+            tail: None,
+        });
+    }
+
+    pub(super) fn truncate_scopes(&mut self, depth: usize) {
+        if let Some(mark) = self.scope_marks.get(depth) {
+            self.scope_locals.truncate(mark.locals as usize);
+            self.scope_temps.truncate(mark.temps as usize);
+            self.scope_temp_pos.truncate(mark.temps as usize);
+            self.scope_marks.truncate(depth);
+        }
     }
 
     pub(super) fn pop_scope(&mut self) {
-        let n = self.scopes.len();
-        self.drop_scopes_from(n - 1);
-        self.scopes.pop();
-        self.scope_temps.pop();
-        self.scope_temp_pos.pop();
-        self.scope_marks.pop();
-        self.tail_marks.pop();
-        self.sd_scope_marks.pop();
+        let depth = self.scope_marks.len() - 1;
+        self.drop_scopes_from(depth);
+        self.truncate_scopes(depth);
     }
 
     /// `&` operands in extending position of a `let` initializer (rustc's temporary lifetime
@@ -934,7 +952,7 @@ impl<'a> Lcx<'a> {
     /// constructor calls, casts, parens, block tails, if branches and match arms.
     pub(super) fn collect_extending(&self, e: ExprId, out: &mut Vec<u32>, super_lets: &mut Vec<u32>) {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => {
                 let x = strip_paren(ast, *x);
                 out.push(x.0);
@@ -996,7 +1014,7 @@ impl<'a> Lcx<'a> {
     /// expression also has an extended temporary scope."): `let s = &vec![1, 2][..];`
     pub(super) fn extend_place_operands(&self, e: ExprId, out: &mut Vec<u32>) {
         let ast = self.ast();
-        let base = match &ast.expr(e).kind {
+        let base = match &ast.expr(e).kind() {
             ExprKind::Index(b, _) | ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Unary(UnOp::Deref, b) | ExprKind::AddrOf(_, _, b) => *b,
             _ => return,
         };
@@ -1011,7 +1029,7 @@ impl<'a> Lcx<'a> {
     /// After a failed guard dropped them: the flags of scope `d`'s temporaries are clear, so a
     /// later candidate's failure (or-patterns run the guard again) does not drop them again.
     pub(super) fn clear_scope_temp_flags(&mut self, d: usize) {
-        let fs: Vec<VReg> = self.scope_temps.get(d).map(|v| v.iter().filter_map(|x| x.2).collect()).unwrap_or_default();
+        let fs: Vec<VReg> = self.scope_temps[self.scope_temp_range(d)].iter().filter_map(|x| x.2).collect();
         for f in fs {
             self.emit(Inst::Iconst(f, 0));
         }
@@ -1038,7 +1056,7 @@ impl<'a> Lcx<'a> {
 
     /// Root local of a place expression (for partial moves).
     pub(super) fn place_root_local(&self, e: ExprId) -> Option<u32> {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(li)) => Some(*li),
                 _ => None,
@@ -1148,7 +1166,7 @@ impl<'a> Lcx<'a> {
                 // the type's own Drop first, then the fields (the tail last)
                 if let (Some(dtor), Some(td)) = (self.u.tcx.adt_destructor(d), self.u.tcx.lang_items.get(LangItem::Drop)) {
                     {
-                        let trait_ref = relax_types::next_solver::TraitRef { def_id: td, args: vec![relax_types::consts::GenericArg::Type(t)] };
+                        let trait_ref = relax_types::next_solver::TraitRef::new(&self.u.tcx.tys, td, &[relax_types::consts::GenericArg::Type(t)]);
                         let selected = self.u.tcx.codegen_select_candidate(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), trait_ref.clone()).unwrap_or_else(|error| panic!("established destructor dispatch failed for {trait_ref:?}: {error:?}"));
                         let relax_types::next_solver::select::ImplSource::UserDefined { args, .. } = selected else { panic!("destructor without impl") };
                         let mut iargs = Vec::new();
@@ -1163,7 +1181,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 let n = adt.variants[0].fields.len();
-                let place = Place::Regs(vec![p, len]);
+                let place = Place::Regs(SmallVRegs::pair(p, len));
                 for fi in 0..n {
                     // Project through the fat pointer: a dyn tail's offset must
                     // be rounded to its vtable alignment, just like a field read.
@@ -1185,7 +1203,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn may_exit(&self, e: ExprId) -> bool {
         let ex = self.ast().expr(e);
         let src = &self.u.prog.files[self.b.file as usize].src;
-        let (lo, hi) = (ex.lo as usize, (ex.hi as usize).min(src.len()));
+        let (lo, hi) = (ex.lo as usize, (self.ast().expr_hi(e) as usize).min(src.len()));
         if lo >= hi {
             return false;
         }
@@ -1205,7 +1223,7 @@ impl<'a> Lcx<'a> {
         }
         let ex = self.ast().expr(e);
         let src = &self.u.prog.files[self.b.file as usize].src;
-        let (lo, hi) = (ex.lo as usize, (ex.hi as usize).min(src.len()));
+        let (lo, hi) = (ex.lo as usize, (self.ast().expr_hi(e) as usize).min(src.len()));
         lo < hi && src[lo..hi].iter().any(|c| matches!(c, b'(' | b'[' | b'!'))
     }
 

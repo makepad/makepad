@@ -104,6 +104,54 @@ pub extern "C" fn key_set(key: u32, value: *const c_void) {
 /// The TLS block is installed while callbacks run, and the registration stays live even if a
 /// destructor blocks forever. No arbitrary destructor limit drops app data.
 pub(crate) unsafe fn finish(block: u64) -> Vec<(u64, u64)> {
+    finish_with(block, |key_base, dtor, value| {
+        crate::domain::enter(key_base);
+        let f: extern "C" fn(*mut c_void) = std::mem::transmute(dtor);
+        f(value as *mut c_void);
+    })
+}
+
+/// A destructor call on Relax's ABI (`call_jit_nested`'s entry): `key_dtor` is `extern "C"`.
+#[repr(C)]
+struct DtorCall {
+    f: extern "C" fn(*mut c_void),
+    value: *mut c_void,
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "sysv64" fn dtor_body(c: *mut DtorCall) {
+    unsafe { ((*c).f)((*c).value) };
+}
+#[cfg(all(unix, not(target_arch = "x86_64")))]
+extern "C" fn dtor_body(c: *mut DtorCall) {
+    unsafe { ((*c).f)((*c).value) };
+}
+#[cfg(windows)]
+extern "sysv64" fn dtor_body(c: *mut DtorCall) {
+    unsafe { ((*c).f)((*c).value) };
+}
+
+/// `finish` for a thread that lives on (a pooled test worker between two tests,
+/// jit::relax_test_reset_tls): each destructor runs inside its own recovery point, so one that
+/// panics or faults ends there, and the rest still run (nothing leaks). Also returns whether one
+/// of them panicked.
+pub(crate) unsafe fn finish_caught(block: u64) -> (Vec<(u64, u64)>, bool) {
+    let mut panicked = false;
+    let u = crate::jit::cur_unit();
+    let registrations = finish_with(block, |key_base, dtor, value| {
+        crate::domain::enter(key_base);
+        let mut call = DtorCall { f: std::mem::transmute(dtor), value: value as *mut c_void };
+        if u.is_null() {
+            (call.f)(call.value);
+        } else if crate::jit::call_jit_nested(u, dtor_body as *const () as usize as u64, &mut call as *mut DtorCall as u64).is_err() {
+            panicked = true;
+        }
+    });
+    (registrations, panicked)
+}
+
+/// `finish`'s two passes, each destructor run by `run(key_base, dtor, value)`.
+unsafe fn finish_with(block: u64, mut run: impl FnMut(u64, usize, usize)) -> Vec<(u64, u64)> {
     let slot = (block as *mut u64).add(1);
     if *slot == 0 {
         return Vec::new();
@@ -130,9 +178,7 @@ pub(crate) unsafe fn finish(block: u64) -> Vec<(u64, u64)> {
         if value == 0 {
             continue;
         }
-        crate::domain::enter(key_base);
-        let f: extern "C" fn(*mut c_void) = std::mem::transmute(dtor);
-        f(value as *mut c_void);
+        run(key_base, dtor, value);
     }
     // No program code runs any more: the late keys' slots are freed (their destructor drops no
     // value, so it touches no other key).
@@ -152,9 +198,7 @@ pub(crate) unsafe fn finish(block: u64) -> Vec<(u64, u64)> {
         })
         .collect();
     for (key_base, dtor, value) in late {
-        crate::domain::enter(key_base);
-        let f: extern "C" fn(*mut c_void) = std::mem::transmute(dtor);
-        f(value as *mut c_void);
+        run(key_base, dtor, value);
     }
     *slot = 0;
     let registrations = std::mem::take(&mut (*p).registrations);
@@ -165,6 +209,65 @@ pub(crate) unsafe fn finish(block: u64) -> Vec<(u64, u64)> {
 
 // ---- the program's threads
 
+thread_local! {
+    /// A pooled test worker's count of the program threads its current test started (and theirs,
+    /// whatever their depth) that have not ended yet: a test that leaves one running retires its
+    /// worker (std::relax::test). Per worker, never process-wide: the tests beside it start
+    /// threads too. None on every other thread.
+    static WORKER_CHILDREN: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A pooled test worker starts its next test: its threads are counted from here (the count of
+/// the last test, at 0, goes on: no allocation).
+pub(crate) fn test_worker_begin() {
+    let _ = WORKER_CHILDREN.try_with(|w| {
+        let _kept = crate::zone_alloc::kept();
+        let mut w = w.borrow_mut();
+        if w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire) == 0) {
+            return;
+        }
+        *w = Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    });
+}
+
+/// A pooled test worker's test is over (its thread-locals destroyed, so one whose destructor
+/// joined a thread has): whether a thread it started still runs. Such a count is detached: the
+/// threads end with their own reference to it.
+pub(crate) fn test_worker_end_has_live_children() -> bool {
+    WORKER_CHILDREN
+        .try_with(|w| {
+            let _kept = crate::zone_alloc::kept();
+            let mut w = w.borrow_mut();
+            let live = w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire) != 0);
+            if live {
+                *w = None;
+            }
+            live
+        })
+        .unwrap_or(false)
+}
+
+/// The count of the worker whose test started this thread (`WORKER_CHILDREN`), one more.
+fn worker_children_add() -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+    WORKER_CHILDREN.try_with(|w| w.borrow().clone()).ok().flatten().inspect(|c| {
+        c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    })
+}
+
+/// A started thread's place in its worker's count: taken when its body is done.
+struct ChildGuard(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _kept = crate::zone_alloc::kept();
+        if let Some(c) = self.0.take() {
+            let _ = WORKER_CHILDREN.try_with(|w| w.borrow_mut().take());
+            c.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 /// A thread the program starts: native code of the runtime starts it and runs around its JIT code,
 /// so it always has somewhere to go when the run ends under it. No JIT frame is on its OS stack.
 struct Start {
@@ -172,6 +275,8 @@ struct Start {
     base: u64,
     token: u64,
     body: Body,
+    /// the count of the pooled test worker whose test started it (WORKER_CHILDREN)
+    children: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 enum Body {
@@ -217,6 +322,15 @@ fn thread_main(start: *mut Start) -> OsRet {
         *unsafe { Box::from_raw(start) }
     };
     crate::jit::ensure_altstack();
+    // its own threads count for the same worker; its place goes when its body is done
+    let _child = {
+        let _kept = crate::zone_alloc::kept();
+        if let Some(c) = &s.children {
+            let c = c.clone();
+            let _ = WORKER_CHILDREN.try_with(|w| *w.borrow_mut() = Some(c));
+        }
+        ChildGuard(s.children)
+    };
     crate::domain::relax_domain_enter(s.base, s.token);
     // a thread of the program: its signal handlers run here (os/progsig.rs)
     let _program = crate::os::program_thread();
@@ -252,7 +366,8 @@ fn new_start(body: Body) -> *mut Start {
     let token = crate::domain::relax_domain_reserve(base);
     let enter = unsafe { (*crate::jit::cur_unit()).enter };
     let _kept = crate::zone_alloc::kept();
-    Box::into_raw(Box::new(Start { enter, base, token, body }))
+    let children = worker_children_add();
+    Box::into_raw(Box::new(Start { enter, base, token, body, children }))
 }
 
 /// The thread did not start: its record and its place go.
@@ -261,6 +376,13 @@ unsafe fn start_failed(start: *mut Start) {
         let _kept = crate::zone_alloc::kept();
         *Box::from_raw(start)
     };
+    if let Some(c) = &s.children {
+        c.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    {
+        let _kept = crate::zone_alloc::kept();
+        drop(s.children);
+    }
     crate::domain::thread_finished(s.base, s.token);
 }
 

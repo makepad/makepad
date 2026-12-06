@@ -24,6 +24,10 @@ pub mod fault;
 #[cfg(any(windows, test))]
 #[path = "os/implib.rs"]
 pub(crate) mod implib;
+// MakepadOS's kernel-served part (code memory): os/makepados.rs
+#[cfg(all(feature = "makepados", target_os = "linux"))]
+#[path = "os/makepados.rs"]
+pub(crate) mod makepados;
 #[path = "os/mem.rs"]
 pub mod mem;
 #[path = "os/proc.rs"]

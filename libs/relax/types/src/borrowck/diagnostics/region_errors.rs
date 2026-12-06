@@ -90,7 +90,7 @@ fn report_advisories(cx: &DiagCx<'_>) {
 fn blame(cx: &DiagCx<'_>, from: RegionVid, to: RegionVid) -> (ConstraintCategory, Span, Vec<OutlivesConstraint>, bool) {
     let regioncx = &cx.regions.regioncx;
     let path = regioncx.constraint_path_to(from, |r| r == to, true).map(|p| p.0).unwrap_or_default();
-    match regioncx.best_blame_constraint(cx.tcx, from, regioncx.definitions[from].origin, to) {
+    match regioncx.best_blame_constraint(cx.tcx, from, regioncx.definitions[from as usize].origin, to) {
         Some(c) => (c.category, c.span, path, c.from_closure),
         None => (ConstraintCategory::Boring, Span::default(), path, false),
     }
@@ -221,7 +221,7 @@ fn try_report_named_anon_conflict(cx: &DiagCx<'_>, fr: RegionVid, outlived_fr: R
 fn report_erroneous_rvid_reaches_placeholder(cx: &DiagCx<'_>, longer_fr: RegionVid, error_vid: RegionVid) -> Diag {
     use crate::borrowck::type_check::UniverseInfo;
     let (_, span, _, _) = blame(cx, longer_fr, error_vid);
-    let universe = match cx.regions.regioncx.definitions[longer_fr].origin {
+    let universe = match cx.regions.regioncx.definitions[longer_fr as usize].origin {
         crate::borrowck::region_infer::NllRegionVariableOrigin::Placeholder(p) => match cx.tcx.tys.region_kind(p) {
             RegionKind::RePlaceholder { universe, .. } => Some(universe),
             _ => None,

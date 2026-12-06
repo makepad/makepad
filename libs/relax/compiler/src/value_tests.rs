@@ -914,13 +914,12 @@ fn a_constants_code_counts_its_steps_and_the_programs_does_not() {
     assert_eq!((of("AT_COMPILE"), of("count"), of("bump")), (1, 2, 0), "steps counted at the calls of fns and at the loop's back edge: {twins:?}");
 }
 
-/// A static whose value holds a union has no value entry in the disk cache (the data walk cannot
-/// tell its pointer words: syms.rs obj_ptrs), so every run runs its initializer, as println!'s
-/// STDOUT (a OnceLock) does; ctfe.rs cannot build the union and falls back to code. The
-/// constant-evaluation twins that run (the initializer's, the const fns' it calls) are cached like
-/// the program's code, and an initializer whose twin is cached runs it without trying ctfe.rs
-/// first: the next run links every twin and type-checks none of their bodies (before, every warm
-/// run did both again: the JIT legs' cache_warm_statics warm misses).
+/// A static whose value holds a union: ctfe.rs cannot build the union and falls back to code, so
+/// the first run runs its initializer as constant-evaluation twins (the initializer's, the const
+/// fns' it calls). Those twins are cached like the program's code, and so is the static's value.
+/// The next run takes the value from the disk cache and need not run a twin; a twin that does run
+/// there links from the disk cache. Either way it builds no twin and type-checks none of their
+/// bodies (before, every warm run did both again: the JIT legs' cache_warm_statics warm misses).
 const CTFE_WARM: &str = r#"
 const fn bump(x: &mut u32) { *x += 1; }
 pub const fn count(n: u32) -> u32 { let mut i = 0; while i < n { bump(&mut i); } i }
@@ -979,8 +978,8 @@ fn a_constants_twins_link_from_the_disk_cache_in_the_next_run() {
             .map(|f| (f.name.to_string(), crate::inspect::codever::kind_at(&u, f.code).origin_name())).collect()
     });
     let ran = |name: &str| twins.iter().any(|t| t.0.contains(name));
-    assert!(ran("HITS") && ran("bits") && ran("count") && ran("bump"), "the initializer and the const fns it calls run as twins ({phase} run): {twins:?}");
     if phase == "cold" {
+        assert!(ran("HITS") && ran("bits") && ran("count") && ran("bump"), "the initializer and the const fns it calls run as twins (cold run): {twins:?}");
         assert!(twins.iter().all(|t| t.1 == "fresh"), "the first run builds them: {twins:?}");
         crate::owner::call(crate::owner::Class::Program, || {
             u.flush_cache_records();
@@ -988,7 +987,7 @@ fn a_constants_twins_link_from_the_disk_cache_in_the_next_run() {
         });
     } else {
         let built: Vec<_> = twins.iter().filter(|t| t.1 != "warm-cache").collect();
-        assert!(built.is_empty(), "the next run links every twin from the disk cache; built again: {built:?} of {twins:?}");
+        assert!(built.is_empty(), "the next run links every twin that runs from the disk cache; built again: {built:?} of {twins:?}");
         relax_codegen::warm::finish();
     }
     // (process exit owns the runtime's teardown)

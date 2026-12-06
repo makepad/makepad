@@ -26,8 +26,8 @@ pub fn report_use_of_moved_or_uninitialized(cx: &DiagCx<'_>, error: &BorrowckErr
     let is_partial_move = moves.iter().any(|site| {
         let move_out = cx.moves.moves[site.moi];
         let moved = &cx.moves.move_paths[move_out.path].place;
-        let is_box_move = moved.projection == [PlaceElem::Deref] && cx.is_box(cx.body.local_decls[moved.local.0 as usize].ty);
-        !is_box_move && used_place != moved && used_place.local == moved.local && moved.projection.starts_with(&used_place.projection)
+        let is_box_move = cx.body.projs.elems(moved.proj) == [PlaceElem::Deref] && cx.is_box(cx.body.local_decls.ty(moved.local));
+        !is_box_move && used_place != moved && used_place.local == moved.local && cx.body.projs.starts_with(moved.proj, used_place.proj)
     });
     let partial_str = if is_partial_move { "partial " } else { "" };
     let partially_str = if is_partial_move { "partially " } else { "" };
@@ -73,8 +73,8 @@ pub fn report_use_of_moved_or_uninitialized(cx: &DiagCx<'_>, error: &BorrowckErr
     if needs_note {
         let ty_s = cx.ty_string(ty);
         let partial = if is_partial_move { "partial " } else { "" };
-        if place.projection.is_empty() {
-            let decl_span = cx.body.local_decls[place.local.0 as usize].source_info.span;
+        if place.proj.is_empty() {
+            let decl_span = cx.body.local_decls.source_info(place.local).span;
             err.span_label(decl_span, format!("move occurs because {note_msg} has type `{ty_s}`, which does not implement the `Copy` trait"));
             let _ = partial;
         } else {
@@ -89,12 +89,12 @@ pub fn report_use_of_moved_or_uninitialized(cx: &DiagCx<'_>, error: &BorrowckErr
 /// "possibly-uninitialized").
 fn report_use_of_uninitialized(cx: &DiagCx<'_>, mpi: usize, used_place: &Place, moved_place: &Place, action: InitAction, span: Span) -> Diag {
     let move_path = &cx.moves.move_paths[mpi];
-    let decl_span = cx.body.local_decls[move_path.place.local.0 as usize].source_info.span;
+    let decl_span = cx.body.local_decls.source_info(move_path.place.local).span;
     let mut spans: Vec<Span> = Vec::new();
     for &init_idx in &cx.moves.init_path_map[mpi] {
         let init = cx.moves.inits[init_idx];
         let s = match init.location {
-            crate::mir::move_paths::InitLocation::Argument(l) => cx.body.local_decls[l.0 as usize].source_info.span,
+            crate::mir::move_paths::InitLocation::Argument(l) => cx.body.local_decls.source_info(l).span,
             crate::mir::move_paths::InitLocation::Statement(at) => cx.span_at(at),
         };
         if s != Span::default() && !spans.contains(&s) { spans.push(s); }
@@ -297,9 +297,9 @@ fn describe_place_for_conflicting_borrow(cx: &DiagCx<'_>, first: &Place, second:
     let tys = &cx.tcx.tys;
     // The first union field projection along both places, comparing prefixes.
     let union_field = |place: &Place| -> Option<(usize, Place)> {
-        for (i, elem) in place.projection.iter().enumerate() {
+        for (i, elem) in cx.body.projs.elems(place.proj).iter().enumerate() {
             if matches!(elem, PlaceElem::Field(..)) {
-                let base = Place { local: place.local, projection: place.projection[..i].to_vec() };
+                let base = place.prefix(&cx.body.projs, i);
                 if let TyKind::Adt(d, ..) = tys.kind(cx.place_ty(&base)) {
                     if cx.tcx.adts[d].is_union { return Some((i, base)); }
                 }
@@ -308,11 +308,11 @@ fn describe_place_for_conflicting_borrow(cx: &DiagCx<'_>, first: &Place, second:
         None
     };
     if let (Some((i1, b1)), Some((i2, b2))) = (union_field(first), union_field(second)) {
-        if b1 == b2 && first.projection.get(i1) != second.projection.get(i2) {
+        if b1 == b2 && cx.body.projs.elems(first.proj).get(i1) != cx.body.projs.elems(second.proj).get(i2) {
             let name = |p: &Place, i: usize| {
-                let base = cx.describe_place(&Place { local: p.local, projection: p.projection[..i].to_vec() }).unwrap_or_default();
-                let PlaceElem::Field(f, _) = p.projection[i] else { unreachable!() };
-                let ty = cx.place_ty(&Place { local: p.local, projection: p.projection[..i].to_vec() });
+                let base = cx.describe_place(&p.prefix(&cx.body.projs, i)).unwrap_or_default();
+                let PlaceElem::Field(f, _) = cx.body.projs.elems(p.proj)[i] else { unreachable!() };
+                let ty = cx.place_ty(&p.prefix(&cx.body.projs, i));
                 let fname = cx.tcx.place_field_name(cx.prog, ty, 0, f.0);
                 format!("`{base}.{fname}`")
             };
@@ -378,7 +378,7 @@ pub fn report_borrowed_value_does_not_live_long_enough(cx: &DiagCx<'_>, error: &
     let borrowed_local = borrow.borrowed_place.local;
     let borrow_spans = cx.retrieve_borrow_spans(borrow);
     let borrow_span = borrow_spans.var_or_use_path_span();
-    let proper_span = cx.body.local_decls[borrowed_local.0 as usize].source_info.span;
+    let proper_span = cx.body.local_decls.source_info(borrowed_local).span;
 
     if matches!(error.kind, ErrorKind::ThreadLocalEscapes) {
         let mut err = Diag::new("E0712", borrow_span, "thread-local variable borrowed past end of function");
@@ -420,7 +420,7 @@ fn report_local_value_does_not_live_long_enough(cx: &DiagCx<'_>, name: &str, bor
     let name = format!("`{name}`");
     let mut err = Diag::new("E0597", borrow_span, format!("{name} does not live long enough"));
     // conflict_errors.rs: the declaration of the borrowed binding is labeled by the explanation.
-    err.span_label(cx.body.local_decls[borrow.borrowed_place.local.0 as usize].source_info.span, format!("binding {name} declared here"));
+    err.span_label(cx.body.local_decls.source_info(borrow.borrowed_place.local).span, format!("binding {name} declared here"));
     err.span_label(borrow_span, "borrowed value does not live long enough");
     err.span_label(drop_span, format!("{name} dropped here while still borrowed"));
     if let UseSpans::ClosureUse { is_coroutine, args_span, .. } = borrow_spans {
@@ -471,10 +471,9 @@ fn try_report_cannot_return_reference_to_local(cx: &DiagCx<'_>, borrow: &BorrowI
     let return_kind = match category { ConstraintCategory::Return(_) => "return", ConstraintCategory::Yield => "yield", _ => return Ok(()) };
     let reference_desc = if return_span == cx.span_at(borrow.reserve_location) { "reference to" } else { "value referencing" };
     let local = borrow.borrowed_place.local;
-    let decl = &cx.body.local_decls[local.0 as usize];
     let (place_desc, note) = if let Some(place_desc) = opt_place_desc {
-        let local_kind = if borrow.borrowed_place.projection.is_empty() {
-            match decl.kind {
+        let local_kind = if borrow.borrowed_place.proj.is_empty() {
+            match cx.body.local_decls.kind(local) {
                 LocalKind::UserVar | LocalKind::Temp => "local variable ",
                 LocalKind::Arg => "function parameter ",
                 LocalKind::Return => "local variable ",
@@ -482,7 +481,7 @@ fn try_report_cannot_return_reference_to_local(cx: &DiagCx<'_>, borrow: &BorrowI
         } else { "local data " };
         (format!("{local_kind}`{place_desc}`"), format!("`{place_desc}` is borrowed here"))
     } else {
-        match decl.kind {
+        match cx.body.local_decls.kind(local) {
             LocalKind::Arg => ("function parameter".to_string(), "function parameter borrowed here".to_string()),
             LocalKind::UserVar => ("local binding".to_string(), "local binding introduced here".to_string()),
             LocalKind::Return | LocalKind::Temp => ("temporary value".to_string(), "temporary value created here".to_string()),

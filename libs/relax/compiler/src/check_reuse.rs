@@ -78,7 +78,7 @@ use crate::sip::Sip128;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
 const KIND_CRATE: u32 = 1;
 const KIND_RUN: u32 = 2;
 /// a checked crate's interface by node (`Table`), under its identity and interface hash
@@ -89,6 +89,20 @@ const KIND_EARLY: u32 = 4;
 const KIND_LATE: u32 = 5;
 /// a fresh crate's stored body verdicts (check_bodies.rs), under its body base key
 const KIND_BODIES: u32 = 6;
+/// a check of this environment and checked set stored every verdict and its run record
+/// (`store_warm_for_env`: the next check's load keeps the unchanged checked crates)
+const KIND_ENV_WARM: u32 = 7;
+// Borrowed summary payloads need uncompressed kinds in the shared store writer
+// (cache::compressible_kind also applies to the check store).
+const KIND_CRATE_FACTS: u32 = 0x100;
+const KIND_IFACE: u32 = 0x101;
+/// Clean target std bodies, with the late inputs observed by their dependency closure.
+const KIND_STD_CLEAN: u32 = 0x102;
+/// a file's interface digest and check extra (`Digests`), under its parse and its crate's places
+const KIND_FILE_DIGEST: u32 = 0x103;
+/// The crates whose file digests the store keeps one by one: an edit of one file of such a crate
+/// computes that file's digest alone.
+const FILE_DIGEST_FILES: usize = 8;
 /// a late lint: printed only when the required analyses passed (check_order.rs Stage::required)
 pub(crate) const LATE: u8 = 1;
 /// reported by the well-formedness checks, which run only when nothing failed before them
@@ -148,6 +162,221 @@ impl Table {
     }
 }
 
+/// How a constant of one crate can read its own position (items.rs `places_crates` makes it;
+/// `check_extra` and check_bodies.rs ask it). `line!()` and `column!()` expand to their value's
+/// text, which the interface and the body hashes hold. Beyond them a constant reads its line and
+/// column only through:
+/// - `core::panic::Location::caller` or `core::intrinsics::caller_location` (the identifier
+///   `caller` or `caller_location`), outside the expansion of a built-in panic;
+/// - a `#[track_caller] const fn` outside the sysroot that reads the location it is handed or
+///   hands it on (`names`, with every `use .. as` name for one);
+/// - with no name written at all (`coarse`): a `#[track_caller] const fn` of a trait or a trait
+///   impl, or a trait method call under `const_trait_impl`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CratePlaces {
+    /// The places of each whole file of the crate are hashed: the crate or one below it defines a
+    /// `#[track_caller] const fn` in a trait or a trait impl, or enables `const_trait_impl` with a
+    /// tracked const fn in reach.
+    pub(crate) coarse: bool,
+    /// Sorted, without duplicates, raw identifiers without their `r#`: the names beyond `caller`
+    /// and `caller_location` that read a position in this crate.
+    pub(crate) names: Vec<Box<str>>,
+}
+
+impl CratePlaces {
+    /// Whether the identifier `ident` (without `r#`) can read a position in this crate.
+    #[inline]
+    pub(crate) fn matches_ident(&self, ident: &str) -> bool {
+        ident == "caller" || ident == "caller_location" || self.names.binary_search_by(|s| s.as_ref().cmp(ident)).is_ok()
+    }
+}
+
+/// Crate-local inputs to the caller-location fixpoint. Names are stored as text:
+/// symbols and crate indices may differ on the next load.
+#[derive(Default)]
+pub(crate) struct CrateFacts {
+    pub(crate) coarse_local: bool,
+    pub(crate) tracked_local: bool,
+    pub(crate) const_trait_impl_feature: bool,
+    pub(crate) fns: Vec<TrackedConstFn>,
+    pub(crate) renames: Vec<(Box<str>, Box<str>)>,
+    pub(crate) attrs: u8,
+}
+
+pub(crate) struct TrackedConstFn {
+    pub(crate) name: Box<str>,
+    pub(crate) observes: bool,
+    pub(crate) body_idents: Vec<Box<str>>,
+}
+
+impl CrateFacts {
+    pub(crate) const HAS_EXPORT_SYM: u8 = 1;
+    pub(crate) const HAS_GLOBAL_ALLOCATOR: u8 = 2;
+    pub(crate) const HAS_PANIC_HANDLER: u8 = 4;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = W(vec![self.attrs, self.coarse_local as u8, self.tracked_local as u8, self.const_trait_impl_feature as u8]);
+        w.u32(self.fns.len() as u32);
+        for f in &self.fns {
+            w.str(&f.name);
+            w.0.push(f.observes as u8);
+            w.u32(f.body_idents.len() as u32);
+            for name in &f.body_idents { w.str(name); }
+        }
+        w.u32(self.renames.len() as u32);
+        for (orig, to) in &self.renames { w.str(orig); w.str(to); }
+        w.0
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = R(bytes);
+        let mut facts = Self { attrs: r.u8()?, coarse_local: r.boolean()?, tracked_local: r.boolean()?,
+            const_trait_impl_feature: r.boolean()?, ..Self::default() };
+        for _ in 0..r.u32()? {
+            let name = r.str()?.into();
+            let observes = r.boolean()?;
+            let mut body_idents = Vec::new();
+            for _ in 0..r.u32()? { body_idents.push(r.str()?.into()); }
+            facts.fns.push(TrackedConstFn { name, observes, body_idents });
+        }
+        for _ in 0..r.u32()? { facts.renames.push((r.str()?.into(), r.str()?.into())); }
+        r.0.is_empty().then_some(facts)
+    }
+}
+
+/// The crates Relax's own sysroot holds.
+pub(crate) fn sysroot_crate(prog: &crate::program::Program, c: usize) -> bool {
+    matches!(prog.syms.str(prog.crates[c].name), "core" | "alloc" | "std" | "proc_macro" | "test")
+}
+
+pub(crate) fn files_by_crate(prog: &Program) -> Vec<Vec<usize>> {
+    let mut by_crate = vec![Vec::new(); prog.crates.len()];
+    for (f, &c) in prog.file_crate.iter().take(prog.files.len()).enumerate() {
+        if let Some(v) = by_crate.get_mut(c as usize) { v.push(f); }
+    }
+    by_crate
+}
+
+/// The complete file list of one crate at open, including its macro expansions.
+pub(crate) struct CrateFiles {
+    ident: u128,
+    sysroot: bool,
+    files: Vec<usize>,
+}
+
+impl CrateFiles {
+    pub(crate) fn index(prog: &Program) -> Vec<Self> {
+        files_by_crate(prog).into_iter().enumerate().map(|(c, files)| Self { ident: ident(prog, c as u32), sysroot: sysroot_crate(prog, c), files }).collect()
+    }
+}
+
+/// The ordered immutable parse images, including item-macro fragments. The per-crate
+/// file index makes certifying the whole graph a single pass over its file metadata.
+/// The crate identity covers its name, root, edition, proc-macro flag and cfg.
+pub(crate) fn crate_parse_key(prog: &Program, c: &CrateFiles) -> Option<u128> {
+    if prog.has_edit_versions() || prog.files.len() != prog.file_paths.len() || prog.files.len() != prog.file_crate.len() { return None; }
+    let mut h = Sip128::new();
+    h.str("relax-check-crate-facts");
+    h.u32(VERSION);
+    h.u128(c.ident);
+    h.u8(c.sysroot as u8);
+    h.u64(c.files.len() as u64);
+    for &f in &c.files {
+        let pf = &prog.files[f];
+        let image = pf.image.as_ref()?;
+        h.str(&crate::dirs::anchored(&prog.file_paths[f]));
+        h.u8(prog.front_macro_fragments.contains(&f) as u8);
+        h.str(&image.store);
+        h.u128(image.key);
+        if let Some(part) = pf.part.get() {
+            if part.next.get().is_some() { return None; }
+            let image = part.image.as_ref()?;
+            h.u8(1);
+            h.str(&image.store);
+            h.u128(image.key);
+        } else { h.u8(0); }
+        h.u32(pf.src_len);
+        h.u8(pf.token_input as u8);
+        h.u64(pf.line_origins.0.len() as u64);
+        for &(at, line, col) in &pf.line_origins.0 { h.u32(at); h.u32(line); h.u32(col); }
+    }
+    Some(h.finish128())
+}
+
+fn places_hash(places: &CratePlaces) -> u128 {
+    let mut h = Sip128::new();
+    h.str("relax-check-places");
+    h.u8(places.coarse as u8);
+    h.u64(places.names.len() as u64);
+    for name in &places.names { h.str(name); }
+    h.finish128()
+}
+
+/// The store key of file `f`'s digest and check extra (`KIND_FILE_DIGEST`): what
+/// `crate_parse_key` holds of the file, its crate's identity (`ident`) and places. A file parsed
+/// with no parse image (a load from source) is keyed by its text with its expansions' (the text
+/// the digest reads: `src` holds the expansions after the authored bytes) and where they were
+/// called from; None for one whose lazily parsed bodies have no image (a parse of this process).
+fn file_digest_key(prog: &Program, f: usize, ident: u128, places: &CratePlaces) -> Option<u128> {
+    if prog.has_edit_versions() || f >= prog.file_paths.len() { return None; }
+    let pf = &prog.files[f];
+    let mut h = Sip128::new();
+    h.str("relax-check-file-digest");
+    h.u32(VERSION);
+    h.u128(ident);
+    h.str(&crate::dirs::anchored(&prog.file_paths[f]));
+    h.u8(prog.front_macro_fragments.contains(&f) as u8);
+    match &pf.image {
+        Some(image) => {
+            h.u8(1);
+            h.str(&image.store);
+            h.u128(image.key);
+        }
+        None => {
+            h.u8(0);
+            h.u64(pf.src.len() as u64);
+            h.write(&pf.src[..]);
+            for (elo, ehi, call) in pf.exp_map.iter() { h.u32(elo); h.u32(ehi); h.u32(call); }
+        }
+    }
+    if let Some(part) = pf.part.get() {
+        if part.next.get().is_some() { return None; }
+        let image = part.image.as_ref()?;
+        h.u8(1);
+        h.str(&image.store);
+        h.u128(image.key);
+    } else { h.u8(0); }
+    h.u32(pf.src_len);
+    h.u8(pf.token_input as u8);
+    h.u64(pf.line_origins.0.len() as u64);
+    for &(at, line, col) in &pf.line_origins.0 { h.u32(at); h.u32(line); h.u32(col); }
+    h.u128(places_hash(places));
+    Some(h.finish128())
+}
+
+/// Where `Digests` keeps file digests: the check store (none: each computed), the summaries to
+/// write, whether a compaction keeps the hits (`keep`) and whether the check writes.
+struct DigestStore<'a> {
+    store: Option<&'a crate::store::Store>,
+    summaries: &'a mut Summaries,
+    keep: bool,
+    write: bool,
+}
+
+fn iface_cache_key(parse: u128, head: u128, places: &CratePlaces, skipped: &[(String, u128)]) -> u128 {
+    let mut h = Sip128::new();
+    h.str("relax-check-iface-cache");
+    h.u32(VERSION);
+    h.u128(parse);
+    h.u128(head);
+    h.u128(places_hash(places));
+    let mut skipped: Vec<_> = skipped.iter().map(|(p, hash)| (crate::dirs::anchored(p), hash)).collect();
+    skipped.sort_unstable();
+    h.u64(skipped.len() as u64);
+    for (p, hash) in skipped { h.str(&p); h.u128(*hash); }
+    h.finish128()
+}
+
 /// A file of a checked crate that a checked crate depends on, now: its path, the file (None: the
 /// load skipped it; its text hash stands for its interface), its interface hash.
 struct CurFile {
@@ -158,9 +387,20 @@ struct CurFile {
     extra: u128,
 }
 
+/// The app checker finishes first. Commit its records and the std verdict together,
+/// so compaction can retain the current std entry and a failing app can still seed one.
+#[derive(Default)]
+struct CheckWrite {
+    entries: Vec<crate::pack::NewEntry>,
+    compact: bool,
+    complete: bool,
+}
+
 /// One check's reuse: the checked crates' keys, the hits and their diagnostics.
 pub(crate) struct Reuse {
     path: PathBuf,
+    store: Option<crate::store::Store>,
+    after_std: Option<CheckWrite>,
     write: bool,
     checked: Vec<u32>,
     /// parallel to `checked`
@@ -176,22 +416,26 @@ pub(crate) struct Reuse {
     /// by crate: in some checked crate's closure and keyed there by its interface (checked, or
     /// `interface_stands_for`; no proc macro crate)
     iface_of: Vec<bool>,
-    /// by crate: a constant in it can read a position with no `caller` token (items.rs places_crates)
-    places: Vec<bool>,
+    /// by crate: how a constant in it can read a position (items.rs places_crates)
+    places: Vec<CratePlaces>,
     stored: Vec<Stored>,
     run_key: u128,
     run_hit: bool,
     /// by crate: identity, text
     idents: Vec<u128>,
     texts: Vec<u128>,
-    /// by crate, of the crates `iface_of` marks: head, interface hash, files
-    /// (CurFile), whether the store holds that interface's table
+    /// Cached attribute bits by crate; a missing fact must visit the crate's items.
+    attr_masks: Vec<u8>,
+    defs_at_open: usize,
+    /// Immutable parse certificates at open, before checking materializes any lazy parts.
+    parse_keys: Vec<Option<u128>>,
+    /// By crate: its head and, for `iface_of` crates, its interface hash.
     heads: Vec<u128>,
     ifaces: Vec<u128>,
-    cur: Vec<Vec<CurFile>>,
+    summaries: Summaries,
     table_stored: Vec<bool>,
     /// by file: the digests of `cur`'s files (their nodes: CheckNode)
-    digests: Vec<Option<std::sync::Arc<crate::cache::FileDigest>>>,
+    digests: Digests,
     /// by crate: its interface's table now, once made (`Dirty::of`, `record`)
     tables: Vec<Option<Table>>,
     /// parallel to `checked`: (identity, interface) of the crates of its closure keyed by
@@ -200,7 +444,7 @@ pub(crate) struct Reuse {
     /// parallel to `checked`: a hit whose verdict was checked against interfaces that changed since
     /// (stored again with today's)
     restore: Vec<bool>,
-    store_entries: usize,
+    drop_all: bool,
     /// run.rs: no signature error was printed (a run record may be stored)
     pub(crate) sig_clean: bool,
     pub(crate) t_keys: std::time::Duration,
@@ -328,39 +572,118 @@ fn crate_files(prog: &Program, skipped: &[(u32, String, u128)]) -> Vec<Vec<(Stri
     files
 }
 
-/// The files of the crates `of` marks, by crate: their interfaces (CurFile), by path; and the
-/// loaded ones' digests, by file. The fragments (the expansions of item macros the load expanded
-/// after the file's parse, under its path) are files of the crate's interface too: an edit of a
-/// macro another crate defines changes them.
-fn iface_files(prog: &Program, of: &[bool], skipped: &[(u32, String, u128)], places: &[bool]) -> (Vec<Vec<CurFile>>, Vec<Option<std::sync::Arc<crate::cache::FileDigest>>>) {
-    let mut files: Vec<Vec<CurFile>> = (0..prog.crates.len()).map(|_| Vec::new()).collect();
-    let want: Vec<usize> = (0..prog.files.len())
-        .filter(|f| prog.file_crate.get(*f).is_some_and(|&c| of.get(c as usize).copied().unwrap_or(false)))
-        .collect();
-    let digests = crate::cache::file_digests_of(prog, &want);
-    // (a file that names `caller` is scanned whole: on the pool)
-    let extras = relax_types::lint::par_each(&want, |&f| prog.file_crate.get(f).map_or(0, |&c| crate::cache::check_extra(&prog.files[f], places[c as usize])));
-    for (f, extra) in want.into_iter().zip(extras) {
-        let (Some(&c), Some(path), Some(Some(d))) = (prog.file_crate.get(f), prog.file_paths.get(f), digests.get(f)) else { continue };
-        let iface = if extra == 0 { d.iface } else {
-            let mut h = Sip128::new();
-            h.str("check-file");
-            h.u128(d.iface);
-            h.u128(extra);
-            h.finish128()
-        };
-        files[c as usize].push(CurFile { path: path.clone(), file: Some(f), iface, extra });
+/// Keep the file membership at open. A deferred module loaded during checking must
+/// not turn a skipped-file node into a parsed node in a table for the earlier interface.
+struct Digests {
+    crates: Vec<CrateFiles>,
+    skipped: Vec<Vec<(String, u128)>>,
+    ready: Vec<bool>,
+    cur: Vec<Vec<CurFile>>,
+    by_file: Vec<Option<std::sync::Arc<crate::cache::FileDigest>>>,
+    open_files: usize,
+    /// By file at open, before the check parses any lazy body (`file_digest_key`): the store key
+    /// of the digest of each file of a crate whose digests are stored by file (`keyed`).
+    keys: Vec<Option<u128>>,
+}
+
+impl Digests {
+    fn new(prog: &Program, crates: Vec<CrateFiles>, skipped: &[(u32, String, u128)]) -> Self {
+        let n = prog.crates.len();
+        let mut by_crate = vec![Vec::new(); n];
+        for (c, path, hash) in skipped { by_crate[*c as usize].push((path.clone(), *hash)); }
+        Self { crates, skipped: by_crate, ready: vec![false; n],
+            cur: (0..n).map(|_| Vec::new()).collect(), by_file: vec![None; prog.files.len()], open_files: prog.files.len(), keys: Vec::new() }
     }
-    for (c, path, h) in skipped {
-        if of.get(*c as usize).copied().unwrap_or(false) {
-            files[*c as usize].push(CurFile { path: path.clone(), file: None, iface: *h, extra: 0 });
+
+    /// The file digest keys of `crates`' files (those of `FILE_DIGEST_FILES` files or more), at open.
+    fn keyed(&mut self, prog: &Program, crates: impl Iterator<Item = usize>, places: &[CratePlaces]) {
+        self.keys = vec![None; prog.files.len()];
+        for c in crates {
+            let cf = &self.crates[c];
+            if cf.files.len() < FILE_DIGEST_FILES { continue; }
+            for &f in &cf.files { if let Some(k) = self.keys.get_mut(f) { *k = file_digest_key(prog, f, cf.ident, &places[c]); } }
         }
     }
-    for v in &mut files {
-        v.sort_unstable_by(|a, b| (&a.path, a.iface).cmp(&(&b.path, b.iface)));
-        v.dedup_by(|a, b| a.path == b.path && a.iface == b.iface);
+
+    /// The digests of `crates`' files, each crate's once. A crate of `FILE_DIGEST_FILES` files or
+    /// more takes those of its unchanged files from `ds` (an edit computes the edited ones) and
+    /// stores the ones it computes.
+    fn ensure_crate_digests(&mut self, prog: &Program, crates: &[u32], places: &[CratePlaces], ds: DigestStore<'_>) {
+        let missing: Vec<_> = crates.iter().map(|&c| c as usize).filter(|&c| !self.ready[c]).collect();
+        if missing.is_empty() { return; }
+        let want: Vec<_> = missing.iter().flat_map(|&c| self.crates[c].files.iter().copied()).collect();
+        // (file, store key) of the files a crate's digests are stored by; their hits
+        let keyed: HashMap<usize, u128> = if ds.store.is_none() && !ds.write { HashMap::new() } else {
+            want.iter().filter_map(|&f| Some((f, (*self.keys.get(f)?)?))).collect()
+        };
+        let mut stored: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::new();
+        for (&f, &key) in &keyed {
+            if let Some((d, extra)) = ds.summaries.read(ds.store, Some(key), KIND_FILE_DIGEST, ds.keep, crate::cache::FileDigest::decode) {
+                stored.insert(f, (std::sync::Arc::new(d), extra));
+            }
+        }
+        let compute: Vec<usize> = want.iter().copied().filter(|f| !stored.contains_key(f)).collect();
+        let mut digests = crate::cache::file_digests_of(prog, &compute);
+        let extras = relax_types::lint::par_each(&compute, |&f| crate::cache::check_extra(&prog.files[f], &places[prog.file_crate[f] as usize]));
+        if std::env::var_os("RELAX_CHECK_TIMES").is_some() && !keyed.is_empty() {
+            eprintln!("relax check: file digests by file: {} from the store, {} computed", stored.len(), compute.iter().filter(|f| keyed.contains_key(f)).count());
+        }
+        let mut computed: HashMap<usize, (std::sync::Arc<crate::cache::FileDigest>, u128)> = HashMap::new();
+        for (f, extra) in compute.into_iter().zip(extras) {
+            let Some(d) = digests[f].take() else { continue };
+            if let Some(&key) = keyed.get(&f).filter(|_| ds.write) {
+                ds.summaries.new.push(crate::pack::NewEntry { key, kind: KIND_FILE_DIGEST, payload: d.encode(extra) });
+            }
+            computed.insert(f, (d, extra));
+        }
+        self.by_file.resize(prog.files.len(), None);
+        for f in want {
+            let Some((d, extra)) = stored.remove(&f).or_else(|| computed.remove(&f)) else { continue };
+            let iface = if extra == 0 { d.iface } else {
+                let mut h = Sip128::new();
+                h.str("check-file");
+                h.u128(d.iface);
+                h.u128(extra);
+                h.finish128()
+            };
+            self.by_file[f] = Some(d);
+            if let Some(path) = prog.file_paths.get(f) {
+                self.cur[prog.file_crate[f] as usize].push(CurFile { path: path.clone(), file: Some(f), iface, extra });
+            }
+        }
+        for c in missing {
+            let v = &mut self.cur[c];
+            v.extend(self.skipped[c].iter().map(|(p, hash)| CurFile { path: p.clone(), file: None, iface: *hash, extra: 0 }));
+            v.sort_unstable_by(|a, b| (&a.path, a.iface).cmp(&(&b.path, b.iface)));
+            v.dedup_by(|a, b| a.path == b.path && a.iface == b.iface);
+            self.ready[c] = true;
+        }
     }
-    (files, digests)
+
+    fn iface(&self, c: usize, head: u128, anchors: &crate::dirs::Anchors) -> u128 {
+        debug_assert!(self.ready[c]);
+        crate_hash(anchors, "check-iface", head, self.cur[c].iter().map(|f| (f.path.as_str(), f.iface)))
+    }
+}
+
+/// New summaries are appended even on a failed check. Existing ones only need to be
+/// copied when a passing check compacts the store.
+#[derive(Default)]
+struct Summaries {
+    new: Vec<crate::pack::NewEntry>,
+    keep: Vec<crate::pack::NewEntry>,
+}
+
+impl Summaries {
+    fn read<T>(&mut self, store: Option<&crate::store::Store>, key: Option<u128>, kind: u32, keep: bool,
+        decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        let key = key?;
+        let (stored_kind, payload) = store?.get_checked(key)?;
+        if stored_kind != kind { return None; }
+        let value = decode(payload)?;
+        if keep { self.keep.push(crate::pack::NewEntry { key, kind, payload: payload.to_vec() }); }
+        Some(value)
+    }
 }
 
 /// A crate's head: its identity and its dependencies by alias.
@@ -378,16 +701,61 @@ fn head_hash(prog: &Program, c: u32, idents: &[u128]) -> u128 {
 }
 
 /// A crate's hash over its head and `files` (path, hash).
-fn crate_hash<'a>(what: &str, head: u128, files: impl ExactSizeIterator<Item = (&'a str, u128)>) -> u128 {
+fn crate_hash<'a>(anchors: &crate::dirs::Anchors, what: &str, head: u128, files: impl ExactSizeIterator<Item = (&'a str, u128)>) -> u128 {
     let mut h = Sip128::new();
     h.str(what);
     h.u128(head);
     h.u32(files.len() as u32);
-    for (p, x) in files { h.str(&crate::dirs::anchored(p)); h.u128(x); }
+    for (p, x) in files { anchors.hash_anchored(&mut h, p); h.u128(x); }
     h.finish128()
 }
 
 /// The store key of a checked crate's interface table.
+/// The checked set's key: the root and the checked crates, by identity.
+fn set_key(root: u128, mut checked: Vec<u128>) -> u128 {
+    let mut h = Sip128::new();
+    h.str("relax-check-set");
+    h.u128(root);
+    checked.sort_unstable();
+    checked.dedup();
+    h.u32(checked.len() as u32);
+    for x in checked { h.u128(x); }
+    h.finish128()
+}
+
+/// `set_key` before the load, of the crates as the load will make them (`ident` of each): the
+/// root and the checked ones.
+pub(crate) fn pre_set<'a>(root: &crate::preload::PreCrate, checked: impl Iterator<Item = &'a crate::preload::PreCrate>) -> u128 {
+    let ident = |c: &crate::preload::PreCrate| crate::crate_image::fingerprint_head(&c.name, &c.root, c.edition, c.proc_macro, &c.cfg.set).finish128();
+    set_key(ident(root), checked.map(ident).collect())
+}
+
+fn store_path(dir: &Path, set: u128) -> PathBuf {
+    dir.join(format!("check-{:016x}.rcs", set as u64))
+}
+
+/// Marking a store used stamps its mtime. A read-only or verifying check leaves it alone.
+fn open_check_store(path: &Path, write: bool) -> Option<crate::store::Store> {
+    if write { crate::store::Store::open(path) } else { crate::store::Store::open_unmarked(path) }
+}
+
+fn warm_key(env: u128, set: u128) -> u128 {
+    let mut h = Sip128::new();
+    h.str("relax-check-env-warm");
+    h.u128(env);
+    h.u128(set);
+    h.finish128()
+}
+
+/// Whether a check of this environment (`env_key`) and checked set (`set`: `pre_set`) stored
+/// every verdict and its run record in the store in `dir` (`KIND_ENV_WARM`, `Reuse::record`).
+/// run.rs asks before the load: the unchanged checked crates of such a check are most likely
+/// hits, which no lint reads, so the load keeps them (a hit that turns out a miss loads again).
+pub(crate) fn store_warm_for_env(dir: &Path, set: u128, env_key: u128) -> bool {
+    crate::store::Store::open_unmarked(&store_path(dir, set))
+        .is_some_and(|store| matches!(store.get_checked(warm_key(env_key, set)), Some((KIND_ENV_WARM, _))))
+}
+
 fn table_key(ident: u128, iface: u128) -> u128 {
     let mut h = Sip128::new();
     h.str("relax-check-table");
@@ -562,7 +930,9 @@ impl Reuse {
     /// store's mode (RELAX_CACHE). None: the cache is off.
     pub(crate) fn open(prog: &Program, root: u32, checked: &[u32]) -> Option<Reuse> {
         let mode = crate::cache::mode_from_env(&prog.session.options)?;
-        Some(Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode))
+        let mut r = Self::open_in(prog, root, checked, &crate::dirs::relax_dir().join("cache"), mode);
+        if r.write { r.after_std = Some(CheckWrite::default()); }
+        Some(r)
     }
 
     /// `open` with the store in `dir`. On: the check stores what it finds. ReadOnly: it stores
@@ -575,7 +945,8 @@ impl Reuse {
         let mut checked = checked.to_vec();
         checked.sort_unstable();
         checked.dedup();
-        let idents: Vec<u128> = (0..n as u32).map(|c| ident(prog, c)).collect();
+        let crates = CrateFiles::index(prog);
+        let idents: Vec<u128> = crates.iter().map(|c| c.ident).collect();
         let heads: Vec<u128> = (0..n as u32).map(|c| head_hash(prog, c, &idents)).collect();
         let mut is_checked = vec![false; n];
         for &c in &checked { is_checked[c as usize] = true; }
@@ -588,22 +959,63 @@ impl Reuse {
         }
         let skipped = skipped_files(prog, None);
         let text_files = crate_files(prog, &skipped);
-        let texts: Vec<u128> = (0..n).map(|c| crate_hash("check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
-        let places = crate::cache::places_crates(prog);
-        let (cur, digests) = iface_files(prog, &iface_of, &skipped, &places);
-        let ifaces: Vec<u128> = (0..n).map(|c| if iface_of[c] { crate_hash("check-iface", heads[c], cur[c].iter().map(|f| (f.path.as_str(), f.iface))) } else { 0 }).collect();
-        let mut deep: HashMap<u32, u128> = HashMap::new();
+        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
+        let texts: Vec<u128> = (0..n).map(|c| crate_hash(&anchors, "check-text", heads[c], text_files[c].iter().map(|(p, h)| (p.as_str(), *h)))).collect();
         let env = env_key(prog);
-        let set = {
-            let mut h = Sip128::new();
-            h.str("relax-check-set");
-            h.u128(idents[root as usize]);
-            let mut v: Vec<u128> = checked.iter().map(|&c| idents[c as usize]).collect();
-            v.sort_unstable();
-            h.u32(v.len() as u32);
-            for x in v { h.u128(x); }
-            h.finish128()
-        };
+        let set = set_key(idents[root as usize], checked.iter().map(|&c| idents[c as usize]).collect());
+        let path = store_path(dir, set);
+        let store = if verify { None } else { open_check_store(&path, write) };
+        // The active set includes a local fact record per crate, a cached interface per
+        // table and a std-clean record. Copy hit payloads only for an upcoming compaction.
+        let tables = iface_of.iter().filter(|&&of| of).count();
+        // (and a digest per file of the crates whose digests are stored by file)
+        let digest_files: usize = crates.iter().enumerate().filter(|(c, f)| (iface_of[*c] || is_checked[*c]) && f.files.len() >= FILE_DIGEST_FILES).map(|(_, f)| f.files.len()).sum();
+        let budget = 8 * checked.len() + 2 * tables + 64 + n + tables + 1 + digest_files;
+        let drop_all = write && store.as_ref().is_some_and(|s| s.index.len() > budget);
+        let mut summaries = Summaries::default();
+        let mut digests = Digests::new(prog, crates, &skipped);
+        let parse_keys: Vec<_> = digests.crates.iter().map(|c|
+            if verify { None } else { crate_parse_key(prog, c) }).collect();
+        let mut fact_hits = 0;
+        let mut attr_masks = vec![u8::MAX; n];
+        let facts: Vec<_> = parse_keys.iter().enumerate().map(|(c, &key)| {
+            if let Some(facts) = summaries.read(store.as_ref(), key, KIND_CRATE_FACTS, drop_all, CrateFacts::decode) {
+                fact_hits += 1;
+                attr_masks[c] = facts.attrs;
+                return facts;
+            }
+            let facts = CrateFacts::read(prog, c, &digests.crates[c].files, true);
+            if let Some(key) = key.filter(|_| write) {
+                summaries.new.push(crate::pack::NewEntry { key, kind: KIND_CRATE_FACTS, payload: facts.encode() });
+            }
+            facts
+        }).collect();
+        let places = crate::cache::places_crates(prog, &facts);
+        if !verify { digests.keyed(prog, (0..n).filter(|&c| iface_of[c] || is_checked[c]), &places); }
+        let mut ifaces = vec![0; n];
+        let mut missing = Vec::new();
+        let mut iface_keys = vec![None; n];
+        for c in 0..n {
+            if !iface_of[c] { continue; }
+            let key = parse_keys[c].map(|parse| iface_cache_key(parse, heads[c], &places[c], &digests.skipped[c]));
+            iface_keys[c] = key;
+            match summaries.read(store.as_ref(), key, KIND_IFACE, drop_all, |p| Some(u128::from_le_bytes(p.try_into().ok()?))) {
+                Some(iface) => ifaces[c] = iface,
+                None => missing.push(c as u32),
+            }
+        }
+        if std::env::var_os("RELAX_CHECK_TIMES").is_some() {
+            eprintln!("relax check: reuse summaries: {fact_hits}/{n} crate facts, {}/{tables} interfaces", tables - missing.len());
+        }
+        digests.ensure_crate_digests(prog, &missing, &places, DigestStore { store: store.as_ref(), summaries: &mut summaries, keep: drop_all, write });
+        for &c in &missing {
+            let c = c as usize;
+            ifaces[c] = digests.iface(c, heads[c], &anchors);
+            if let Some(key) = iface_keys[c].filter(|_| write) {
+                summaries.new.push(crate::pack::NewEntry { key, kind: KIND_IFACE, payload: ifaces[c].to_le_bytes().to_vec() });
+            }
+        }
+        let mut deep: HashMap<u32, u128> = HashMap::new();
         let keys: Vec<u128> = checked.iter().zip(&closures).map(|(&c, closure)| {
             let ci = &prog.crates[c as usize];
             let mut h = Sip128::new();
@@ -637,17 +1049,16 @@ impl Reuse {
             for x in v { h.u128(x); }
             h.finish128()
         };
-        let path = dir.join(format!("check-{:016x}.rcs", set as u64));
         let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
         // (its folders as its own files print them: a stored path is read back in this spelling)
-        let mut anchors = crate::dirs::Anchors::current(&crate::std_dir());
         anchors.learn_printed(prog.file_paths.iter().map(String::as_str));
         let checkout = if write { crate::cache::CheckoutText::of(&anchors) } else { None };
         let mut r = Reuse {
-            path, write, hit: vec![false; checked.len()], raw: vec![None; checked.len()],
+            attr_masks, defs_at_open: prog.defs.len(),
+            path, store: None, after_std: None, write, hit: vec![false; checked.len()], raw: vec![None; checked.len()],
             vkeys: vec![0; checked.len()], late_names: vec![None; checked.len()], keys, checked, closures, iface_of, places,
-            stored: Vec::new(), run_key, run_hit: false, idents, texts, heads, ifaces, cur, table_stored: vec![false; n],
-            digests, tables: (0..n).map(|_| None).collect(), deps, restore: Vec::new(), store_entries: 0, sig_clean: false, t_keys: Default::default(),
+            stored: Vec::new(), run_key, run_hit: false, idents, texts, parse_keys, heads, ifaces, summaries, table_stored: vec![false; n],
+            digests, tables: (0..n).map(|_| None).collect(), deps, restore: Vec::new(), drop_all, sig_clean: false, t_keys: Default::default(),
             skipped: (skipped.iter().filter(|s| is_checked[s.0 as usize]).count(), skipped.iter().filter(|s| !is_checked[s.0 as usize]).count()),
             files: Vec::new(), late: Vec::new(), complete: false, recorded: Vec::new(),
             verify, env, set, bodies_new: Vec::new(), bodies_keep: Vec::new(), anchors, checkout,
@@ -655,11 +1066,13 @@ impl Reuse {
         r.restore = vec![false; r.checked.len()];
         // RELAX_CHECK_REUSE_TRACE: each crate's key parts (two checks' traces diff to what changed)
         if trace {
+            let which: Vec<u32> = (0..n as u32).filter(|&c| r.iface_of[c as usize]).collect();
+            r.digests.ensure_crate_digests(prog, &which, &r.places, DigestStore { store: r.store.as_ref(), summaries: &mut r.summaries, keep: r.drop_all, write: r.write });
             for c in 0..n {
                 let j = r.checked.binary_search(&(c as u32)).ok();
                 eprintln!("check-reuse-trace: {} checked={} text={:032x} iface={:032x} key={}", prog.syms.str(prog.crates[c].name), j.is_some(), r.texts[c], r.ifaces[c], j.map_or(String::new(), |j| format!("{:032x}", r.keys[j])));
                 for (p, h) in &text_files[c] { eprintln!("check-reuse-trace:   {} {:032x}", p, h); }
-                for f in &r.cur[c] { eprintln!("check-reuse-trace:   {} {:032x} iface", f.path, f.iface); }
+                for f in &r.digests.cur[c] { eprintln!("check-reuse-trace:   {} {:032x} iface", f.path, f.iface); }
             }
             for s in &skipped { eprintln!("check-reuse-trace: skipped {} {}", prog.syms.str(prog.crates[s.0 as usize].name), s.1); }
             // (=<path part>[,<path part>..]: the interface text of the files whose path holds one)
@@ -671,10 +1084,9 @@ impl Reuse {
                 }
             }
         }
-        if let Some(store) = crate::store::Store::open(&r.path).filter(|_| !verify) {
-            r.store_entries = store.index.len();
+        if let Some(store) = store.as_ref() {
             for c in 0..n {
-                if r.iface_of[c] { r.table_stored[c] = matches!(store.get_checked(table_key(r.idents[c], r.ifaces[c])), Some((KIND_TABLE, _))); }
+                if r.iface_of[c] { r.table_stored[c] = store.has_entry(table_key(r.idents[c], r.ifaces[c]), KIND_TABLE); }
             }
             let by_ident: HashMap<u128, u32> = r.idents.iter().enumerate().map(|(c, &i)| (i, c as u32)).collect();
             let mut late_memo: HashMap<(String, u8, String), u128> = HashMap::new();
@@ -733,7 +1145,7 @@ impl Reuse {
                 }
             }
             if !changed.is_empty() {
-                let dirty = Dirty::of(prog, &mut r, &store, &changed, trace);
+                let dirty = Dirty::of(prog, &mut r, store, &changed, trace);
                 let stow = Stow::new(&r.anchors, r.checkout.as_ref(), prog.file_paths.iter().map(String::as_str));
                 for (j, v, since) in changed {
                     let c = r.checked[j];
@@ -756,6 +1168,8 @@ impl Reuse {
             }
             r.run_hit = matches!(store.get_checked(r.run_key), Some((KIND_RUN, _)));
         }
+        // Verify reads stored bodies to compare them, while all crate and item summaries miss.
+        r.store = if verify { open_check_store(&r.path, false) } else { store };
         r.files = text_files.into_iter().flatten().collect();
         r.t_keys = t0.elapsed();
         r
@@ -766,12 +1180,13 @@ impl Reuse {
 
     /// The nodes now of each crate of `which` (CheckNode; a file the load skipped is one always
     /// node of its text), by crate.
-    fn nodes_now(&self, prog: &Program, which: &[u32], user: &crate::cache::UserNames) -> Vec<(u32, Vec<CheckNode>)> {
-        let want: Vec<usize> = which.iter().flat_map(|&c| self.cur[c as usize].iter().filter_map(|f| f.file)).collect();
-        let mut by_file = crate::cache::check_nodes_of(prog, &want, &self.digests, &user.macros);
+    fn nodes_now(&mut self, prog: &Program, which: &[u32], user: &crate::cache::UserNames) -> Vec<(u32, Vec<CheckNode>)> {
+        self.digests.ensure_crate_digests(prog, which, &self.places, DigestStore { store: self.store.as_ref(), summaries: &mut self.summaries, keep: self.drop_all, write: self.write });
+        let want: Vec<usize> = which.iter().flat_map(|&c| self.digests.cur[c as usize].iter().filter_map(|f| f.file)).collect();
+        let mut by_file = crate::cache::check_nodes_of(prog, &want, &self.digests.by_file, &user.macros);
         which.iter().map(|&c| {
             let mut v = Vec::new();
-            for f in &self.cur[c as usize] {
+            for f in &self.digests.cur[c as usize] {
                 let (tag, hash) = match f.file {
                     Some(k) => {
                         v.extend(by_file.get_mut(k).and_then(Option::take).unwrap_or_default());
@@ -792,9 +1207,22 @@ impl Reuse {
         }).collect()
     }
 
+    /// A deferred load can add items after the immutable parse facts were read.
+    pub(crate) fn attr_masks(&self, prog: &Program) -> Option<&[u8]> {
+        (!self.verify && self.defs_at_open == prog.defs.len() && self.digests.open_files == prog.files.len())
+            .then_some(&self.attr_masks)
+    }
+
     /// Whether checked crate `c`'s verdict is reused.
     pub(crate) fn is_hit(&self, c: u32) -> bool {
         self.checked.binary_search(&c).is_ok_and(|j| self.hit[j])
+    }
+
+    /// Whether a reused verdict covers this crate's full source text.
+    pub(crate) fn text_covered(&self, k: u32) -> bool {
+        if self.is_hit(k) { return true; }
+        !self.iface_of.get(k as usize).copied().unwrap_or(true)
+            && self.closures.iter().enumerate().any(|(j, cl)| self.hit[j] && cl.contains(&k))
     }
 
     pub(crate) fn hits(&self) -> usize { self.hit.iter().filter(|h| **h).count() }
@@ -907,16 +1335,15 @@ impl Reuse {
         }
         if self.sig_clean {
             new.push(crate::pack::NewEntry { key: self.run_key, kind: KIND_RUN, payload: VERSION.to_le_bytes().to_vec() });
+            // (with the verdicts above: the store holds one of every checked crate now)
+            new.push(crate::pack::NewEntry { key: warm_key(self.env, self.set), kind: KIND_ENV_WARM, payload: VERSION.to_le_bytes().to_vec() });
         }
         new.extend(self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }));
+        new.append(&mut self.summaries.new);
         if new.is_empty() { return; }
-        // a store that holds many checks' worth of verdicts starts again from this check's (each
-        // interface it holds a table of is one entry of a first check: without them in the bound an
-        // app with a hundred dependencies started again at every check, and a reverted edit found
-        // no verdict)
-        let tables = self.iface_of.iter().filter(|&&i| i).count();
-        let drop_all = self.store_entries > 8 * self.checked.len() + 2 * tables + 64;
+        let drop_all = self.drop_all;
         if drop_all {
+            new.append(&mut self.summaries.keep);
             new.extend(self.bodies_keep.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }));
             for j in 0..self.checked.len() {
                 if let Some(p) = self.raw[j].take() { new.push(crate::pack::NewEntry { key: self.vkeys[j], kind: KIND_CRATE, payload: p }); }
@@ -924,7 +1351,7 @@ impl Reuse {
             }
         }
         // the interfaces the verdicts were checked against, by node (a later check compares them)
-        let want: Vec<u32> = (0..self.cur.len() as u32).filter(|&c| self.ifaces[c as usize] != 0 && (drop_all || !self.table_stored[c as usize])).collect();
+        let want: Vec<u32> = (0..self.ifaces.len() as u32).filter(|&c| self.ifaces[c as usize] != 0 && (drop_all || !self.table_stored[c as usize])).collect();
         let missing: Vec<u32> = want.iter().copied().filter(|&c| self.tables[c as usize].is_none()).collect();
         if !missing.is_empty() {
             let user = crate::cache::user_names(prog);
@@ -935,11 +1362,7 @@ impl Reuse {
                 new.push(crate::pack::NewEntry { key: table_key(self.idents[c as usize], self.ifaces[c as usize]), kind: KIND_TABLE, payload: encode_table(t) });
             }
         }
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        let r = dir.parent().map_or(Ok(()), crate::pack::ensure_private_dir).and_then(|_| crate::pack::ensure_private_dir(dir))
-            .and_then(|_| crate::store::append(&self.path, new, drop_all).map_err(|e| e.to_string()));
-        self.complete = r.is_ok() && self.sig_clean;
-        if verbose { eprintln!("relax check: verdicts stored ({:?})", r.err()); }
+        self.append(CheckWrite { entries: new, compact: drop_all, complete: self.sig_clean }, verbose);
     }
 
     /// `record` stored every verdict and the run record (`complete`).
@@ -1012,16 +1435,21 @@ impl Reuse {
     /// change is a new key). The crate's file digests are kept (`digest`).
     pub(crate) fn body_base(&mut self, prog: &Program, c: u32) -> Option<u128> {
         let j = self.checked.binary_search(&c).ok()?;
-        let iface = if self.iface_of[c as usize] { self.ifaces[c as usize] } else {
-            let mut of = vec![false; prog.crates.len()];
-            of[c as usize] = true;
-            let (cur, digests) = iface_files(prog, &of, &skipped_files(prog, Some(c)), &self.places);
-            if self.digests.len() < digests.len() { self.digests.resize(digests.len(), None); }
-            for (f, d) in digests.into_iter().enumerate() {
-                if d.is_some() && self.digests[f].is_none() { self.digests[f] = d; }
-            }
-            crate_hash("check-iface", self.heads[c as usize], cur[c as usize].iter().map(|f| (f.path.as_str(), f.iface)))
-        };
+        let k = c as usize;
+        let added: Vec<_> = (self.digests.open_files..prog.files.len()).filter(|&f| prog.file_crate.get(f) == Some(&c)).collect();
+        if !self.iface_of[k] && !self.digests.ready[k] {
+            // A crate outside the interface set takes its body base after its skipped modules load.
+            self.digests.crates[k].files.extend_from_slice(&added);
+            self.digests.skipped[k] = skipped_files(prog, Some(c)).into_iter().map(|(_, p, h)| (p, h)).collect();
+        }
+        self.digests.ensure_crate_digests(prog, &[c], &self.places, DigestStore { store: self.store.as_ref(), summaries: &mut self.summaries, keep: self.drop_all, write: self.write });
+        let iface = if self.iface_of[k] {
+            // The body key would describe the open-time interface, but the body checker
+            // now sees additional parsed declarations (possibly children of a skipped
+            // module). Check them live rather than replaying a blob for the earlier set.
+            if !added.is_empty() { return None; }
+            self.ifaces[k]
+        } else { self.digests.iface(k, self.heads[k], &self.anchors) };
         let mut parts: Vec<(u128, u128)> = self.closures[j].iter().filter(|&&d| d != c).map(|&d| {
             if prog.crates[d as usize].proc_macro { (1, deep_text(prog, d, &self.texts)) }
             else if self.iface_of[d as usize] { (self.idents[d as usize], self.ifaces[d as usize]) }
@@ -1044,14 +1472,19 @@ impl Reuse {
         Some(h.finish128())
     }
 
+    /// How a constant of crate `c` can read a position (items.rs places_crates).
+    pub(crate) fn crate_places(&self, c: u32) -> Option<&CratePlaces> {
+        self.places.get(c as usize)
+    }
+
     /// File `f`'s digest, of a crate whose interface or body base this reuse computed.
     pub(crate) fn digest(&self, f: usize) -> Option<&std::sync::Arc<crate::cache::FileDigest>> {
-        self.digests.get(f)?.as_ref()
+        self.digests.by_file.get(f)?.as_ref()
     }
 
     /// The stored body verdict blobs under `keys` (check_bodies.rs), by key.
     pub(crate) fn body_blobs(&self, keys: &[u128]) -> Vec<Option<Vec<u8>>> {
-        let Some(store) = crate::store::Store::open(&self.path) else { return vec![None; keys.len()] };
+        let Some(store) = &self.store else { return vec![None; keys.len()] };
         keys.iter().map(|&k| match store.get_checked(k) { Some((KIND_BODIES, p)) => Some(p.to_vec()), _ => None }).collect()
     }
 
@@ -1062,14 +1495,120 @@ impl Reuse {
         self.bodies_keep = keep;
     }
 
-    /// Stores the body verdict blobs `record` did not: a check with errors stores its clean bodies.
+    /// A check with errors still stores its clean bodies and immutable parse summaries.
     pub(crate) fn flush_bodies(&mut self, verbose: bool) {
-        if !self.write || self.bodies_new.is_empty() { return; }
-        let new: Vec<crate::pack::NewEntry> = self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }).collect();
+        if !self.write || self.verify { return; }
+        let mut new: Vec<crate::pack::NewEntry> = self.bodies_new.drain(..).map(|(key, payload)| crate::pack::NewEntry { key, kind: KIND_BODIES, payload }).collect();
+        new.append(&mut self.summaries.new);
+        if new.is_empty() { return; }
+        self.append(CheckWrite { entries: new, ..Default::default() }, verbose);
+    }
+
+    fn append(&mut self, mut batch: CheckWrite, verbose: bool) {
+        if let Some(waiting) = &mut self.after_std {
+            waiting.entries.append(&mut batch.entries);
+            waiting.compact |= batch.compact;
+            waiting.complete |= batch.complete;
+            return;
+        }
+        self.store = None;
         let dir = self.path.parent().unwrap_or(Path::new("."));
         let r = dir.parent().map_or(Ok(()), crate::pack::ensure_private_dir).and_then(|_| crate::pack::ensure_private_dir(dir))
-            .and_then(|_| crate::store::append(&self.path, new, false).map_err(|e| e.to_string()));
-        if verbose { eprintln!("relax check: body verdicts stored ({:?})", r.err()); }
+            .and_then(|_| crate::store::append(&self.path, batch.entries, batch.compact).map_err(|e| e.to_string()));
+        self.complete |= r.is_ok() && batch.complete;
+        if verbose { eprintln!("relax check: verdicts stored ({:?})", r.err()); }
+    }
+
+    /// The app may have loaded a deferred module since open. Its newly discovered
+    /// children were absent from `texts`; never certify std from that partial view.
+    fn std_inputs_covered(&self, prog: &Program, std: &[u32]) -> bool {
+        std.iter().all(|&k| self.digests.skipped[k as usize].is_empty())
+            && !prog.skipped_files.keys().any(|m| std.contains(&prog.mods[*m as usize].krate))
+            && !prog.file_crate[self.digests.open_files..].iter().any(|k| std.contains(k))
+    }
+
+    pub(crate) fn std_clean_key(&self, prog: &Program, root: u32, std: &[u32], collected: Option<&crate::cache::CollectedCache>) -> Option<u128> {
+        if self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std) { return None; }
+        let mut h = Sip128::new();
+        h.str("relax-check-std-clean");
+        h.u32(VERSION);
+        h.u32(crate::cache::CRATE_CHECK_VERSION);
+        h.u128(self.env);
+        h.str(&crate::codegen_id::target_tag());
+        h.u32(prog.ptr_bytes);
+        h.u8(prog.std_simd as u8);
+        h.u8(prog.std_overflow_checks as u8);
+        let mut crates = std.to_vec();
+        crates.sort_unstable_by_key(|&k| self.idents[k as usize]);
+        h.u32(crates.len() as u32);
+        for k in crates {
+            let i = k as usize;
+            h.u128(self.idents[i]);
+            h.u128(prog.crates[i].context.fingerprint());
+            h.u128(self.texts[i]);
+            let files = &self.digests.crates[i];
+            if let Some(parse) = self.parse_keys[i] {
+                h.u8(1);
+                h.u128(parse);
+            } else {
+                h.u8(0);
+                let fragments: Vec<_> = files.files.iter().filter(|&f| prog.front_macro_fragments.contains(f)).collect();
+                h.u32(fragments.len() as u32);
+                for &f in fragments {
+                    h.str(&crate::dirs::anchored(&prog.file_paths[f]));
+                    h.u128(crate::sip::hash_bytes(&prog.files[f].src));
+                }
+            }
+            let mut deps: Vec<_> = crate::check::dependency_closure(prog, k).into_iter().filter(|d| !std.contains(d)).map(|d| {
+                if prog.crates[d as usize].proc_macro { deep_text(prog, d, &self.texts) } else { self.texts[d as usize] }
+            }).collect();
+            deps.sort_unstable();
+            h.u32(deps.len() as u32);
+            for dep in deps { h.u128(dep); }
+        }
+        crate::cache::hash_global_allocator(&mut h, prog, crate::cache::cached_global_allocator(prog, root, collected), self.idents.len());
+        Some(h.finish128())
+    }
+
+    pub(crate) fn std_clean_hit(&mut self, key: Option<u128>) -> bool {
+        let Some(key) = key else { return false };
+        if self.verify { return false; }
+        let Some((KIND_STD_CLEAN, payload)) = self.store.as_ref().and_then(|s| s.get_checked(key)) else { return false };
+        let Some(late) = decode_std_clean(payload, &self.anchors) else { return false };
+        if !late.iter().all(|(c, k, name, hash)| late_current(c, *k, name, *hash)) { return false; }
+        // Front and early records made after this hit must carry the same inputs.
+        for (c, kind, name, hash) in late { crate::sip::note_late_hash(&c, kind, &name, hash); }
+        if let Some(batch) = self.after_std.as_mut().filter(|b| b.compact) {
+            batch.entries.push(crate::pack::NewEntry { key, kind: KIND_STD_CLEAN, payload: payload.to_vec() });
+        }
+        true
+    }
+
+    /// Called only after std passed. A body may have discovered late inputs during its check.
+    pub(crate) fn record_std_clean(&mut self, key: u128, prog: &Program, std: &[u32]) {
+        if !self.write || self.verify || crate::check::audit_dir().is_some() || !self.std_inputs_covered(prog, std)
+            || relax_types::borrowck::relaxed_pending() || crate::relaxed::pending() { return; }
+        let mut names = HashSet::new();
+        for &k in std {
+            for d in std::iter::once(k).chain(crate::check::dependency_closure(prog, k)) {
+                names.insert(prog.syms.str(prog.crates[d as usize].name));
+            }
+        }
+        if crate::sip::late_moved().iter().any(|(c, ..)| names.contains(c.as_str())) { return; }
+        let late = crate::sip::late_inputs().into_iter().filter(|(c, ..)| names.contains(c.as_str())).collect();
+        let (tree, late) = self.stow_late(late);
+        let mut w = W(Vec::new());
+        w.u128(tree);
+        w.u32(late.len() as u32);
+        for (c, kind, name, hash) in late { w.str(&c); w.0.push(kind); w.str(&name); w.u128(hash); }
+        self.summaries.new.push(crate::pack::NewEntry { key, kind: KIND_STD_CLEAN, payload: w.0 });
+    }
+
+    pub(crate) fn flush_after_std(&mut self, verbose: bool) {
+        self.flush_bodies(verbose);
+        if let Some(batch) = self.after_std.take().filter(|b| !b.entries.is_empty()) {
+            self.append(batch, verbose);
+        }
     }
 }
 
@@ -1281,6 +1820,10 @@ struct EarlyRecord {
     texts: Vec<String>,
 }
 
+const EARLY_STAMP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn early_stamp_path(early_store: &Path) -> PathBuf { early_store.with_extension("stamp") }
+
 impl Early {
     /// The early record of a check (`args`: its command line) of the crates `pre` with the unit
     /// graph `graph` (`graph_key`). None: the cache is off or verifying, or the load's graph
@@ -1289,6 +1832,7 @@ impl Early {
         let mode = crate::cache::mode_from_env(&prog.session.options)?;
         if mode == crate::cache::Mode::Verify { return None; }
         let cert = images.certificate(pre)?;
+        let anchors = crate::dirs::Anchors::current(&crate::std_dir());
         let mut h = Sip128::new();
         h.str("relax-check-early");
         h.u32(VERSION);
@@ -1298,13 +1842,13 @@ impl Early {
         h.u128(graph);
         h.u128(cert.identity);
         h.u32(cert.inputs.len() as u32);
-        for (p, x) in &cert.inputs { h.str(&crate::dirs::anchored(p)); h.u128(*x); }
+        for (p, x) in &cert.inputs { anchors.hash_anchored(&mut h, p); h.u128(*x); }
         h.u32(cert.probes.len() as u32);
-        for (p, e) in &cert.probes { h.str(&crate::dirs::anchored(p)); h.u8(*e as u8); }
+        for (p, e) in &cert.probes { anchors.hash_anchored(&mut h, p); h.u8(*e as u8); }
         let path = crate::dirs::relax_dir().join("cache").join(format!("check-early-{:016x}.rcs", cert.identity as u64));
         Some(Early {
             path, key: h.finish128(), write: mode == crate::cache::Mode::On, inputs: cert.inputs.iter().cloned().collect(), n_probes: cert.probes.len(),
-            anchors: crate::dirs::Anchors::current(&crate::std_dir()),
+            anchors,
         })
     }
 
@@ -1312,7 +1856,7 @@ impl Early {
     /// check's exit code. None: no current record.
     pub(crate) fn replay(&self) -> Option<i32> {
         let times = std::env::var_os("RELAX_CHECK_TIMES").is_some();
-        let found = crate::store::Store::open(&self.path).and_then(|store| match store.get_checked(self.key) {
+        let found = open_check_store(&self.path, self.write).and_then(|store| match store.get_checked(self.key) {
             Some((KIND_EARLY, p)) => decode_early(p, &self.anchors),
             _ => None,
         });
@@ -1321,7 +1865,7 @@ impl Early {
             eprintln!("relax check: early record ({} inputs, {} probes): {}", self.inputs.len(), self.n_probes, if current.is_some() { "current" } else { "none" });
         }
         let r = current?;
-        for s in &r.stores { crate::store::stamp_used(Path::new(s)); }
+        if self.write { crate::store::stamp_used_throttled(&r.stores, &early_stamp_path(&self.path), EARLY_STAMP_INTERVAL); }
         Some(print_reused_texts(&r.texts, r.crates as usize))
     }
 
@@ -1364,6 +1908,7 @@ impl Early {
         // (one record per recipe: the last check's)
         let r = self.path.parent().map_or(Ok(()), crate::pack::ensure_private_dir)
             .and_then(|_| crate::store::append(&self.path, vec![entry], true).map_err(|e| e.to_string()));
+        if r.is_ok() { crate::store::touch_stamp_marker(&early_stamp_path(&self.path)); }
         if verbose { eprintln!("relax check: early record stored ({:?})", r.err()); }
     }
 }
@@ -1403,6 +1948,7 @@ impl<'a> R<'a> {
         self.0 = b;
         Some(a)
     }
+    fn boolean(&mut self) -> Option<bool> { match self.u8()? { 0 => Some(false), 1 => Some(true), _ => None } }
     fn u8(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
     fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
     fn u64(&mut self) -> Option<u64> { Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?)) }
@@ -1413,6 +1959,18 @@ impl<'a> R<'a> {
         (0..n).map(|_| self.u64()).collect()
     }
     fn str(&mut self) -> Option<String> { let n = self.u32()? as usize; String::from_utf8(self.take(n)?.to_vec()).ok() }
+}
+
+fn decode_std_clean(p: &[u8], anchors: &crate::dirs::Anchors) -> Option<Vec<(String, u8, String, u128)>> {
+    let mut r = R(p);
+    let u = Unstow::of(anchors, r.u128()?)?;
+    let mut late = Vec::new();
+    for _ in 0..r.u32()? {
+        let c = r.str()?;
+        let kind = r.u8()?;
+        late.push((c, kind, u.late_name(kind, r.str()?)?, r.u128()?));
+    }
+    r.0.is_empty().then_some(late)
 }
 
 /// The sorted names of a verdict's late inputs, without their values, as stored (`Stow`).

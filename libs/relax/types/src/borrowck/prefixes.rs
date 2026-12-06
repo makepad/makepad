@@ -1,6 +1,6 @@
 // ported from N:rustc_borrowck/src/prefixes.rs @8d1a764
 // STOP: M0 lacks UnwrapUnsafeBinder and PhantomDeref projection variants.
-use crate::mir::{Place, PlaceElem};
+use crate::mir::{Place, PlaceElem, ProjId, ProjTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixSet {
@@ -8,23 +8,27 @@ pub enum PrefixSet {
     Shallow,
 }
 
+/// Walks the place's projection prefixes through the projection table's parent links: no
+/// allocation, each prefix an 8-byte `Place`.
 pub struct Prefixes<'a> {
-    place: &'a Place,
-    next: Option<usize>,
+    projs: &'a ProjTable,
+    local: crate::mir::Local,
+    next: Option<ProjId>,
     kind: PrefixSet,
 }
 
-pub fn prefixes(place: &Place, kind: PrefixSet) -> Prefixes<'_> {
-    Prefixes { place, next: Some(place.projection.len()), kind }
+pub fn prefixes(projs: &ProjTable, place: Place, kind: PrefixSet) -> Prefixes<'_> {
+    Prefixes { projs, local: place.local, next: Some(place.proj), kind }
 }
 
 impl Iterator for Prefixes<'_> {
     type Item = Place;
     fn next(&mut self) -> Option<Place> {
-        let mut len = self.next?;
+        let mut cur = self.next?;
         loop {
-            self.next = len.checked_sub(1);
-            match len.checked_sub(1).map(|i| &self.place.projection[i]) {
+            let split = self.projs.split_last(cur);
+            self.next = split.map(|(parent, _)| parent);
+            match split.map(|(_, elem)| elem) {
                 None | Some(PlaceElem::Field(..)) => {}
                 Some(PlaceElem::Deref) => {
                     if self.kind == PrefixSet::Shallow {
@@ -39,11 +43,11 @@ impl Iterator for Prefixes<'_> {
                     | PlaceElem::Downcast(..)
                     | PlaceElem::OpaqueCast(_),
                 ) => {
-                    len -= 1;
+                    cur = self.next.expect("a projection element has a parent");
                     continue;
                 }
             }
-            return Some(Place { local: self.place.local, projection: self.place.projection[..len].to_vec() });
+            return Some(Place { local: self.local, proj: cur });
         }
     }
 }

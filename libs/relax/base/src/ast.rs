@@ -243,84 +243,58 @@ impl FlatArray<TyId> for Ast {
     }
 }
 
-impl FlatArray<FieldExpr> for Ast {
-    const BASE: usize = 10;
-    fn array(a: &Ast) -> &[FieldExpr] {
-        &a.field_exprs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<FieldExpr> {
-        a.field_exprs.vec_mut()
-    }
+macro_rules! cold_flat_arrays {
+    ($($ty:ty => $field:ident: $index:literal),* $(,)?) => {$(
+        impl FlatArray<$ty> for Ast {
+            const BASE: usize = $index;
+            #[inline]
+            fn array(a: &Ast) -> &[$ty] { a.cold_slice(|c| &c.$field) }
+            #[inline]
+            fn array_mut(a: &mut Ast) -> &mut Vec<$ty> { a.cold_mut().$field.vec_mut() }
+        }
+    )*};
 }
 
-impl FlatArray<Arm> for Ast {
-    const BASE: usize = 11;
-    fn array(a: &Ast) -> &[Arm] {
-        &a.arms
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Arm> {
-        a.arms.vec_mut()
-    }
-}
-
-impl FlatArray<ClosureParam> for Ast {
-    const BASE: usize = 12;
-    fn array(a: &Ast) -> &[ClosureParam] {
-        &a.closure_params
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ClosureParam> {
-        a.closure_params.vec_mut()
-    }
-}
-
-impl FlatArray<FieldPat> for Ast {
-    const BASE: usize = 13;
-    fn array(a: &Ast) -> &[FieldPat] {
-        &a.field_pats
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<FieldPat> {
-        a.field_pats.vec_mut()
-    }
-}
-
-impl FlatArray<GenericArg> for Ast {
-    const BASE: usize = 17;
-    fn array(a: &Ast) -> &[GenericArg] {
-        &a.generic_arg_lists
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<GenericArg> {
-        a.generic_arg_lists.vec_mut()
-    }
-}
-
-impl FlatArray<Bound> for Ast {
-    const BASE: usize = 18;
-    fn array(a: &Ast) -> &[Bound] {
-        &a.bounds
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Bound> {
-        a.bounds.vec_mut()
-    }
-}
-
-impl FlatArray<GenericParam> for Ast {
-    const BASE: usize = 19;
-    fn array(a: &Ast) -> &[GenericParam] {
-        &a.generic_params
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<GenericParam> {
-        a.generic_params.vec_mut()
-    }
-}
-
-impl FlatArray<Ident> for Ast {
-    const BASE: usize = 20;
-    fn array(a: &Ast) -> &[Ident] {
-        &a.ident_lists
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Ident> {
-        a.ident_lists.vec_mut()
-    }
+cold_flat_arrays! {
+    FieldExpr => field_exprs: 10,
+    Arm => arms: 11,
+    ClosureParam => closure_params: 12,
+    FieldPat => field_pats: 13,
+    GenericArg => generic_arg_lists: 17,
+    Bound => bounds: 18,
+    GenericParam => generic_params: 19,
+    Ident => ident_lists: 20,
+    AsmOp => asm_ops: 22,
+    Param => params: 25,
+    FieldDef => field_defs: 26,
+    Variant => variants: 27,
+    UseTree => use_trees: 28,
+    ItemId => item_lists: 29,
+    MethodCallRow => method_calls: 31,
+    ForRow => for_exprs: 32,
+    ClosureRow => closure_exprs: 33,
+    StructRow => struct_exprs: 34,
+    MacCall => mac_calls: 35,
+    WhileRow => while_exprs: 36,
+    LetStmt => let_stmts: 37,
+    AttrsStmt => attrs_stmts: 38,
+    UseItem => use_items: 39,
+    StructItem => struct_items: 40,
+    UnionItem => union_items: 41,
+    EnumItem => enum_items: 42,
+    TypeAliasItem => alias_items: 43,
+    TraitItem => trait_items: 44,
+    TraitAliasItem => trait_alias_items: 45,
+    ImplItem => impl_items: 46,
+    ForeignModItem => foreign_mods: 47,
+    Path => vis_paths: 48,
+    GenericBindingRow => generic_bindings: 49,
+    GenericConstraintRow => generic_constraints: 50,
+    ParenArgsRow => paren_args: 51,
+    TupleStructPatRow => tuple_struct_pats: 53,
+    StructPatRow => struct_pats: 54,
+    PathSegOverflow => path_seg_overflow: 55,
+    WherePred => where_preds: 30,
 }
 
 impl FlatArray<Attr> for Ast {
@@ -330,316 +304,6 @@ impl FlatArray<Attr> for Ast {
     }
     fn array_mut(a: &mut Ast) -> &mut Vec<Attr> {
         a.attrs.vec_mut()
-    }
-}
-
-impl FlatArray<AsmOp> for Ast {
-    const BASE: usize = 22;
-    fn array(a: &Ast) -> &[AsmOp] {
-        &a.asm_ops
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<AsmOp> {
-        a.asm_ops.vec_mut()
-    }
-}
-
-impl FlatArray<Param> for Ast {
-    const BASE: usize = 25;
-    fn array(a: &Ast) -> &[Param] {
-        &a.params
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Param> {
-        a.params.vec_mut()
-    }
-}
-
-impl FlatArray<FieldDef> for Ast {
-    const BASE: usize = 26;
-    fn array(a: &Ast) -> &[FieldDef] {
-        &a.field_defs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<FieldDef> {
-        a.field_defs.vec_mut()
-    }
-}
-
-impl FlatArray<Variant> for Ast {
-    const BASE: usize = 27;
-    fn array(a: &Ast) -> &[Variant] {
-        &a.variants
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Variant> {
-        a.variants.vec_mut()
-    }
-}
-
-impl FlatArray<UseTree> for Ast {
-    const BASE: usize = 28;
-    fn array(a: &Ast) -> &[UseTree] {
-        &a.use_trees
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<UseTree> {
-        a.use_trees.vec_mut()
-    }
-}
-
-impl FlatArray<ItemId> for Ast {
-    const BASE: usize = 29;
-    fn array(a: &Ast) -> &[ItemId] {
-        &a.item_lists
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ItemId> {
-        a.item_lists.vec_mut()
-    }
-}
-
-impl FlatArray<MethodCallRow> for Ast {
-    const BASE: usize = 31;
-    fn array(a: &Ast) -> &[MethodCallRow] {
-        &a.method_calls
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<MethodCallRow> {
-        a.method_calls.vec_mut()
-    }
-}
-
-impl FlatArray<ForRow> for Ast {
-    const BASE: usize = 32;
-    fn array(a: &Ast) -> &[ForRow] {
-        &a.for_exprs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ForRow> {
-        a.for_exprs.vec_mut()
-    }
-}
-
-impl FlatArray<ClosureRow> for Ast {
-    const BASE: usize = 33;
-    fn array(a: &Ast) -> &[ClosureRow] {
-        &a.closure_exprs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ClosureRow> {
-        a.closure_exprs.vec_mut()
-    }
-}
-
-impl FlatArray<StructRow> for Ast {
-    const BASE: usize = 34;
-    fn array(a: &Ast) -> &[StructRow] {
-        &a.struct_exprs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<StructRow> {
-        a.struct_exprs.vec_mut()
-    }
-}
-
-impl FlatArray<MacCall> for Ast {
-    const BASE: usize = 35;
-    fn array(a: &Ast) -> &[MacCall] {
-        &a.mac_calls
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<MacCall> {
-        a.mac_calls.vec_mut()
-    }
-}
-
-impl FlatArray<WhileRow> for Ast {
-    const BASE: usize = 36;
-    fn array(a: &Ast) -> &[WhileRow] {
-        &a.while_exprs
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<WhileRow> {
-        a.while_exprs.vec_mut()
-    }
-}
-
-impl FlatArray<LetStmt> for Ast {
-    const BASE: usize = 37;
-    fn array(a: &Ast) -> &[LetStmt] {
-        &a.let_stmts
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<LetStmt> {
-        a.let_stmts.vec_mut()
-    }
-}
-
-impl FlatArray<AttrsStmt> for Ast {
-    const BASE: usize = 38;
-    fn array(a: &Ast) -> &[AttrsStmt] {
-        &a.attrs_stmts
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<AttrsStmt> {
-        a.attrs_stmts.vec_mut()
-    }
-}
-
-impl FlatArray<UseItem> for Ast {
-    const BASE: usize = 39;
-    fn array(a: &Ast) -> &[UseItem] {
-        &a.use_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<UseItem> {
-        a.use_items.vec_mut()
-    }
-}
-
-impl FlatArray<StructItem> for Ast {
-    const BASE: usize = 40;
-    fn array(a: &Ast) -> &[StructItem] {
-        &a.struct_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<StructItem> {
-        a.struct_items.vec_mut()
-    }
-}
-
-impl FlatArray<UnionItem> for Ast {
-    const BASE: usize = 41;
-    fn array(a: &Ast) -> &[UnionItem] {
-        &a.union_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<UnionItem> {
-        a.union_items.vec_mut()
-    }
-}
-
-impl FlatArray<EnumItem> for Ast {
-    const BASE: usize = 42;
-    fn array(a: &Ast) -> &[EnumItem] {
-        &a.enum_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<EnumItem> {
-        a.enum_items.vec_mut()
-    }
-}
-
-impl FlatArray<TypeAliasItem> for Ast {
-    const BASE: usize = 43;
-    fn array(a: &Ast) -> &[TypeAliasItem] {
-        &a.alias_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<TypeAliasItem> {
-        a.alias_items.vec_mut()
-    }
-}
-
-impl FlatArray<TraitItem> for Ast {
-    const BASE: usize = 44;
-    fn array(a: &Ast) -> &[TraitItem] {
-        &a.trait_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<TraitItem> {
-        a.trait_items.vec_mut()
-    }
-}
-
-impl FlatArray<TraitAliasItem> for Ast {
-    const BASE: usize = 45;
-    fn array(a: &Ast) -> &[TraitAliasItem] {
-        &a.trait_alias_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<TraitAliasItem> {
-        a.trait_alias_items.vec_mut()
-    }
-}
-
-impl FlatArray<ImplItem> for Ast {
-    const BASE: usize = 46;
-    fn array(a: &Ast) -> &[ImplItem] {
-        &a.impl_items
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ImplItem> {
-        a.impl_items.vec_mut()
-    }
-}
-
-impl FlatArray<ForeignModItem> for Ast {
-    const BASE: usize = 47;
-    fn array(a: &Ast) -> &[ForeignModItem] {
-        &a.foreign_mods
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ForeignModItem> {
-        a.foreign_mods.vec_mut()
-    }
-}
-
-impl FlatArray<Path> for Ast {
-    const BASE: usize = 48;
-    fn array(a: &Ast) -> &[Path] {
-        &a.vis_paths
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<Path> {
-        a.vis_paths.vec_mut()
-    }
-}
-
-impl FlatArray<GenericBindingRow> for Ast {
-    const BASE: usize = 49;
-    fn array(a: &Ast) -> &[GenericBindingRow] {
-        &a.generic_bindings
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<GenericBindingRow> {
-        a.generic_bindings.vec_mut()
-    }
-}
-
-impl FlatArray<GenericConstraintRow> for Ast {
-    const BASE: usize = 50;
-    fn array(a: &Ast) -> &[GenericConstraintRow] {
-        &a.generic_constraints
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<GenericConstraintRow> {
-        a.generic_constraints.vec_mut()
-    }
-}
-
-impl FlatArray<ParenArgsRow> for Ast {
-    const BASE: usize = 51;
-    fn array(a: &Ast) -> &[ParenArgsRow] {
-        &a.paren_args
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<ParenArgsRow> {
-        a.paren_args.vec_mut()
-    }
-}
-
-impl FlatArray<TupleStructPatRow> for Ast {
-    const BASE: usize = 53;
-    fn array(a: &Ast) -> &[TupleStructPatRow] {
-        &a.tuple_struct_pats
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<TupleStructPatRow> {
-        a.tuple_struct_pats.vec_mut()
-    }
-}
-
-impl FlatArray<StructPatRow> for Ast {
-    const BASE: usize = 54;
-    fn array(a: &Ast) -> &[StructPatRow] {
-        &a.struct_pats
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<StructPatRow> {
-        a.struct_pats.vec_mut()
-    }
-}
-
-impl FlatArray<PathSegOverflow> for Ast {
-    const BASE: usize = 55;
-    fn array(a: &Ast) -> &[PathSegOverflow] {
-        &a.path_seg_overflow
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<PathSegOverflow> {
-        a.path_seg_overflow.vec_mut()
-    }
-}
-
-impl FlatArray<WherePred> for Ast {
-    const BASE: usize = 30;
-    fn array(a: &Ast) -> &[WherePred] {
-        &a.where_preds
-    }
-    fn array_mut(a: &mut Ast) -> &mut Vec<WherePred> {
-        a.where_preds.vec_mut()
     }
 }
 
@@ -659,6 +323,10 @@ const QSELF_BIT: u32 = 1 << 30;
 const LEN_MASK: u32 = !(GLOBAL_BIT | QSELF_BIT);
 
 impl SegList {
+    #[inline]
+    pub(crate) fn raw_n(self) -> u32 { self.n }
+    #[inline]
+    pub(crate) fn from_raw(lo: u32, n: u32) -> Self { Self { lo, n } }
     #[inline]
     pub fn new(lo: u32, len: u32, global: bool) -> SegList {
         SegList { lo, n: len | if global { GLOBAL_BIT } else { 0 } }
@@ -756,6 +424,10 @@ opt_id!(
 pub struct OptIdent(Ident);
 
 impl OptIdent {
+    #[inline]
+    pub(crate) fn raw(self) -> Ident { self.0 }
+    #[inline]
+    pub(crate) fn from_raw(id: Ident) -> Self { Self(id) }
     pub const NONE: OptIdent = OptIdent(Ident { lo: u32::MAX, hi: u32::MAX });
     #[inline]
     pub fn get(self) -> Option<Ident> {
@@ -1468,11 +1140,48 @@ pub enum BinOp {
     Gt,
 }
 
+impl BinOp {
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Add,
+            1 => Self::Sub,
+            2 => Self::Mul,
+            3 => Self::Div,
+            4 => Self::Rem,
+            5 => Self::And,
+            6 => Self::Or,
+            7 => Self::BitXor,
+            8 => Self::BitAnd,
+            9 => Self::BitOr,
+            10 => Self::Shl,
+            11 => Self::Shr,
+            12 => Self::Eq,
+            13 => Self::Lt,
+            14 => Self::Le,
+            15 => Self::Ne,
+            16 => Self::Ge,
+            _ => Self::Gt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
     Not,
     Deref,
+}
+
+impl UnOp {
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Neg,
+            1 => Self::Not,
+            _ => Self::Deref,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1486,6 +1195,39 @@ pub enum LitKind {
     Char,
     Byte,
     Bool(bool),
+}
+
+impl LitKind {
+    #[inline]
+    fn flag(self) -> u8 {
+        match self {
+            Self::Int => 0,
+            Self::Float => 1,
+            Self::Str => 2,
+            Self::ByteStr => 3,
+            Self::CStr => 4,
+            Self::RawStr => 5,
+            Self::Char => 6,
+            Self::Byte => 7,
+            Self::Bool(false) => 8,
+            Self::Bool(true) => 9,
+        }
+    }
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Int,
+            1 => Self::Float,
+            2 => Self::Str,
+            3 => Self::ByteStr,
+            4 => Self::CStr,
+            5 => Self::RawStr,
+            6 => Self::Char,
+            7 => Self::Byte,
+            8 => Self::Bool(false),
+            _ => Self::Bool(true),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1735,16 +1477,144 @@ pub enum ExprKind {
     Box(ExprId),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub lo: u32,
+/// Absolute end of an expression whose span length cannot be stored inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SpanOverflow {
+    pub id: u32,
     pub hi: u32,
 }
 
-// Expr used to be 44 bytes (ExprKind 36); the big, rare payloads live in rows, labels and optional ids are 8 / 4 bytes.
+/// Same-build image layout. Unused payload words and flags are always zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Expr {
+    pub lo: u32,
+    tag: u8,
+    flags: u8,
+    span_len: u16,
+    payload: [u32; 3],
+}
+
+impl Expr {
+    #[inline]
+    fn from_parts(lo: u32, span_len: u16, kind: ExprKind) -> Self {
+        use ExprKind::*;
+        let (tag, flags, payload) = match kind {
+            Lit(k) => (0, k.flag(), [0; 3]),
+            Path(p) => (1, 0, [p.segs.lo, p.segs.raw_n(), p.lo]),
+            Unary(op, e) => (2, op as u8, [e.0, 0, 0]),
+            Binary(op, a, b) => (3, op as u8, [a.0, b.0, 0]),
+            Assign(a, b) => (4, 0, [a.0, b.0, 0]),
+            AssignOp(op, a, b) => (5, op as u8, [a.0, b.0, 0]),
+            Call(f, args) => (6, 0, [f.0, args.lo, args.len]),
+            MethodCall(recv, row) => (7, 0, [recv.0, row.id, 0]),
+            Field(base, name) => (8, 0, [base.0, name.lo, name.hi]),
+            TupleField(base, idx) => (9, 0, [base.0, idx, 0]),
+            Index(a, i) => (10, 0, [a.0, i.0, 0]),
+            AddrOf(raw, mutable, e) => (11, raw as u8 | ((mutable as u8) << 1), [e.0, 0, 0]),
+            Cast(e, ty) => (12, 0, [e.0, ty.0, 0]),
+            Block(b, label) => (13, 0, [b.0, label.raw().lo, label.raw().hi]),
+            Unsafe(b) => (14, 0, [b.0, 0, 0]),
+            Async(mode, b) => (15, mode, [b.0, 0, 0]),
+            ConstBlock(b) => (16, 0, [b.0, 0, 0]),
+            TryBlock(b) => (17, 0, [b.0, 0, 0]),
+            If(c, t, e) => (18, 0, [c.0, t.0, e.0]),
+            Let(p, e) => (19, 0, [p.0, e.0, 0]),
+            Match(s, arms) => (20, 0, [s.0, arms.lo, arms.len]),
+            While(r) => (21, 0, [r.id, 0, 0]),
+            Loop(b, label) => (22, 0, [b.0, label.raw().lo, label.raw().hi]),
+            For(r) => (23, 0, [r.id, 0, 0]),
+            Break(label, v) => (24, 0, [label.raw().lo, label.raw().hi, v.0]),
+            Continue(label) => (25, 0, [label.raw().lo, label.raw().hi, 0]),
+            Return(v) => (26, 0, [v.0, 0, 0]),
+            Closure(r) => (27, 0, [r.id, 0, 0]),
+            Tuple(l) => (28, 0, [l.lo, l.len, 0]),
+            Array(l) => (29, 0, [l.lo, l.len, 0]),
+            Repeat(v, n) => (30, 0, [v.0, n.0, 0]),
+            Struct(r) => (31, 0, [r.id, 0, 0]),
+            Range(a, b, inclusive) => (32, inclusive as u8, [a.0, b.0, 0]),
+            Try(e) => (33, 0, [e.0, 0, 0]),
+            Await(e) => (34, 0, [e.0, 0, 0]),
+            Mac(r) => (35, 0, [r.id, 0, 0]),
+            Paren(e) => (36, 0, [e.0, 0, 0]),
+            Underscore => (37, 0, [0; 3]),
+            Yield(v) => (38, 0, [v.0, 0, 0]),
+            Box(e) => (39, 0, [e.0, 0, 0]),
+        };
+        Self { lo, tag, flags, span_len, payload }
+    }
+
+    #[inline(always)]
+    pub fn kind(&self) -> ExprKind {
+        let [a, b, c] = self.payload;
+        let label = |lo, hi| OptIdent::from_raw(Ident { lo, hi });
+        match self.tag {
+            0 => ExprKind::Lit(LitKind::from_flag(self.flags)),
+            1 => ExprKind::Path(Path { segs: SegList::from_raw(a, b), lo: c }),
+            2 => ExprKind::Unary(UnOp::from_flag(self.flags), ExprId(a)),
+            3 => ExprKind::Binary(BinOp::from_flag(self.flags), ExprId(a), ExprId(b)),
+            4 => ExprKind::Assign(ExprId(a), ExprId(b)),
+            5 => ExprKind::AssignOp(BinOp::from_flag(self.flags), ExprId(a), ExprId(b)),
+            6 => ExprKind::Call(ExprId(a), List::new(b, c)),
+            7 => ExprKind::MethodCall(ExprId(a), Row::new(b)),
+            8 => ExprKind::Field(ExprId(a), Ident { lo: b, hi: c }),
+            9 => ExprKind::TupleField(ExprId(a), b),
+            10 => ExprKind::Index(ExprId(a), ExprId(b)),
+            11 => ExprKind::AddrOf(self.flags & 1 != 0, self.flags & 2 != 0, ExprId(a)),
+            12 => ExprKind::Cast(ExprId(a), TyId(b)),
+            13 => ExprKind::Block(BlockId(a), label(b, c)),
+            14 => ExprKind::Unsafe(BlockId(a)),
+            15 => ExprKind::Async(self.flags, BlockId(a)),
+            16 => ExprKind::ConstBlock(BlockId(a)),
+            17 => ExprKind::TryBlock(BlockId(a)),
+            18 => ExprKind::If(ExprId(a), BlockId(b), OptExprId(c)),
+            19 => ExprKind::Let(PatId(a), ExprId(b)),
+            20 => ExprKind::Match(ExprId(a), List::new(b, c)),
+            21 => ExprKind::While(Row::new(a)),
+            22 => ExprKind::Loop(BlockId(a), label(b, c)),
+            23 => ExprKind::For(Row::new(a)),
+            24 => ExprKind::Break(label(a, b), OptExprId(c)),
+            25 => ExprKind::Continue(label(a, b)),
+            26 => ExprKind::Return(OptExprId(a)),
+            27 => ExprKind::Closure(Row::new(a)),
+            28 => ExprKind::Tuple(List::new(a, b)),
+            29 => ExprKind::Array(List::new(a, b)),
+            30 => ExprKind::Repeat(ExprId(a), ExprId(b)),
+            31 => ExprKind::Struct(Row::new(a)),
+            32 => ExprKind::Range(OptExprId(a), OptExprId(b), self.flags != 0),
+            33 => ExprKind::Try(ExprId(a)),
+            34 => ExprKind::Await(ExprId(a)),
+            35 => ExprKind::Mac(Row::new(a)),
+            36 => ExprKind::Paren(ExprId(a)),
+            37 => ExprKind::Underscore,
+            38 => ExprKind::Yield(OptExprId(a)),
+            39 => ExprKind::Box(ExprId(a)),
+            _ => ExprKind::Underscore,
+        }
+    }
+
+    #[inline]
+    pub fn set_match_arms(&mut self, arms: List<Arm>) {
+        debug_assert_eq!(self.tag, 20);
+        self.payload[1] = arms.lo;
+        self.payload[2] = arms.len;
+    }
+
+    #[inline]
+    pub fn match_arms(&self) -> Option<List<Arm>> {
+        (self.tag == 20).then(|| List::new(self.payload[1], self.payload[2]))
+    }
+
+    #[inline]
+    pub fn inline_hi(&self) -> Option<u32> {
+        (self.span_len != u16::MAX).then(|| self.lo + u32::from(self.span_len))
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<ExprKind>() == 16);
-const _: () = assert!(std::mem::size_of::<Expr>() == 24);
+const _: () = assert!(std::mem::size_of::<Expr>() == 20);
+const _: () = assert!(std::mem::size_of::<SpanOverflow>() == 8);
 
 /// `let pat: ty = init else { else_ };`
 #[derive(Clone, Copy)]
@@ -2098,7 +1968,7 @@ const _: () = assert!(std::mem::size_of::<StructRow>() == 24);
 const _: () = assert!(std::mem::size_of::<ImplItem>() == 44);
 
 /// Number of id ranges a tree has (Ast::base / Ast::ends).
-pub const ARENAS: usize = 56;
+pub const ARENAS: usize = 57;
 
 /// The features whose syntax the parser records in `Ast::gated_syntax`.
 pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
@@ -2106,6 +1976,7 @@ pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds"
 /// Where a tree being built stood (Ast::mark), for Ast::undo_to.
 #[derive(Debug, Clone, Copy)]
 pub struct AstMark {
+    had_cold: bool,
     ends: [u32; ARENAS],
     root_attrs: usize,
     root_items: usize,
@@ -2141,25 +2012,22 @@ impl From<[u32; ARENAS]> for Bases {
     }
 }
 
+/// A main file starts at zero in every arena. Only deferred bodies need an offset table.
+/// Indexing remains available to readers enumerating a tree's local rows.
 #[derive(Debug, Default)]
-pub struct Ast {
-    pub exprs: crate::arena::Arena<Expr>,
-    pub pats: crate::arena::Arena<Pat>,
-    pub tys: crate::arena::Arena<Ty>,
-    pub items: crate::arena::Arena<Item>,
-    pub blocks: crate::arena::Arena<Block>,
-    pub root_attrs: crate::arena::Arena<Attr>,
-    pub root_items: crate::arena::Arena<ItemId>,
+pub struct AstBases(Option<Box<Bases>>);
+
+impl std::ops::Index<usize> for AstBases {
+    type Output = u32;
+    #[inline]
+    fn index(&self, index: usize) -> &u32 {
+        &self.0.as_deref().map_or(&[0; ARENAS], |b| &b.0)[index]
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AstCold {
     pub mac_args: crate::arena::Arena<MacArgs>,
-    /// every path's segments (Path::segs indexes it)
-    pub path_segs: crate::arena::Arena<PathSeg>,
-    /// every block's statements (Block::stmts)
-    pub stmts: crate::arena::Arena<Stmt>,
-    /// child lists of nodes (call / tuple / array elements, patterns, types, struct literal
-    /// fields, match arms, closure params, struct pattern fields)
-    pub expr_lists: crate::arena::Arena<ExprId>,
-    pub pat_lists: crate::arena::Arena<PatId>,
-    pub ty_lists: crate::arena::Arena<TyId>,
     pub field_exprs: crate::arena::Arena<FieldExpr>,
     pub arms: crate::arena::Arena<Arm>,
     pub closure_params: crate::arena::Arena<ClosureParam>,
@@ -2177,10 +2045,7 @@ pub struct Ast {
     pub bounds: crate::arena::Arena<Bound>,
     pub generic_params: crate::arena::Arena<GenericParam>,
     pub ident_lists: crate::arena::Arena<Ident>,
-    pub attrs: crate::arena::Arena<Attr>,
     pub asm_ops: crate::arena::Arena<AsmOp>,
-    /// Item signatures and children (all position-independent, including use-tree edges).
-    pub fn_sigs: crate::arena::Arena<FnSig>,
     pub params: crate::arena::Arena<Param>,
     pub field_defs: crate::arena::Arena<FieldDef>,
     pub variants: crate::arena::Arena<Variant>,
@@ -2215,6 +2080,8 @@ pub struct Ast {
     pub tuple_struct_pats: crate::arena::Arena<TupleStructPatRow>,
     pub struct_pats: crate::arena::Arena<StructPatRow>,
     pub path_seg_overflow: crate::arena::Arena<PathSegOverflow>,
+    /// Sorted by the global expression id, including in deferred bodies.
+    pub expr_hi_overflow: crate::arena::Arena<SpanOverflow>,
     /// lint-level attributes (`#[allow(..)]` ..) of expression statements: cfg stripping drops the
     /// statement wrapper, this keeps the attributes for the lint passes (expression -> attributes)
     pub stmt_attrs: crate::arena::Arena<AttrsStmt>,
@@ -2222,39 +2089,171 @@ pub struct Ast {
     /// macro arguments included; rustc ParseSess::gated_spans): (feature, position). The
     /// feature is one of `GATED_SYNTAX` (a front image stores its index).
     pub gated_syntax: Vec<(&'static str, u32)>,
+}
+
+#[derive(Debug, Default)]
+pub struct Ast {
+    pub exprs: crate::arena::Arena<Expr>,
+    pub pats: crate::arena::Arena<Pat>,
+    pub tys: crate::arena::Arena<Ty>,
+    pub items: crate::arena::Arena<Item>,
+    pub blocks: crate::arena::Arena<Block>,
+    pub root_attrs: crate::arena::Arena<Attr>,
+    pub root_items: crate::arena::Arena<ItemId>,
+    /// every path's segments (Path::segs indexes it)
+    pub path_segs: crate::arena::Arena<PathSeg>,
+    /// every block's statements (Block::stmts)
+    pub stmts: crate::arena::Arena<Stmt>,
+    /// child lists of nodes (call / tuple / array elements, patterns, types, struct literal
+    /// fields, match arms, closure params, struct pattern fields)
+    pub expr_lists: crate::arena::Arena<ExprId>,
+    pub pat_lists: crate::arena::Arena<PatId>,
+    pub ty_lists: crate::arena::Arena<TyId>,
+    pub attrs: crate::arena::Arena<Attr>,
+    /// Item signatures and children (all position-independent, including use-tree edges).
+    pub fn_sigs: crate::arena::Arena<FnSig>,
+    cold: Option<Box<AstCold>>,
     /// first id of each arena (in `ends` order): 0 for a file's tree; a file's lazily parsed
     /// fn bodies (`part`) continue its ids
-    pub base: Bases,
+    pub base: AstBases,
     /// the fn bodies the file's parse skipped (FnSig::lazy_body), parsed on the first need of
     /// any of them (parser::ParsedFile::part): their nodes, ids after this tree's
     pub part: std::sync::OnceLock<Box<Ast>>,
 }
 
+const _: () = assert!(std::mem::size_of::<Ast>() <= 512);
+
+// The 57 numbered ID ranges. Root lists, saved statement attributes and gates use local lengths.
+macro_rules! hot_arenas {
+    ($visit:ident) => { $visit!(
+        exprs: 0, pats: 1, tys: 2, blocks: 3, path_segs: 5, stmts: 6, expr_lists: 7, pat_lists: 8,
+        ty_lists: 9, attrs: 21, items: 23, fn_sigs: 24,
+    ) };
+}
+
+macro_rules! cold_arenas {
+    ($visit:ident) => { $visit!(
+        mac_args: 4, field_exprs: 10, arms: 11, closure_params: 12, field_pats: 13, qselfs: 14,
+        generic_args: 15, fn_ptrs: 16, generic_arg_lists: 17, bounds: 18, generic_params: 19,
+        ident_lists: 20, asm_ops: 22, params: 25, field_defs: 26, variants: 27, use_trees: 28,
+        item_lists: 29, where_preds: 30, method_calls: 31, for_exprs: 32, closure_exprs: 33,
+        struct_exprs: 34, mac_calls: 35, while_exprs: 36, let_stmts: 37, attrs_stmts: 38, use_items: 39,
+        struct_items: 40, union_items: 41, enum_items: 42, alias_items: 43, trait_items: 44,
+        trait_alias_items: 45, impl_items: 46, foreign_mods: 47, vis_paths: 48, generic_bindings: 49,
+        generic_constraints: 50, paren_args: 51, block_attrs: 52, tuple_struct_pats: 53, struct_pats:
+        54, path_seg_overflow: 55, expr_hi_overflow: 56,
+    ) };
+}
+
+
 impl Ast {
+    #[inline(always)]
+    pub fn base_of(&self, idx: usize) -> u32 { self.base[idx] }
+
+    pub fn bases(&self) -> [u32; ARENAS] { self.base.0.as_deref().map_or([0; ARENAS], |b| b.0) }
+
+    pub fn set_base(&mut self, b: [u32; ARENAS]) {
+        self.base.0 = b.iter().any(|&x| x != 0).then(|| Box::new(Bases(b)));
+    }
+
+    #[inline]
+    pub fn cold(&self) -> Option<&AstCold> { self.cold.as_deref() }
+
+    #[inline]
+    pub fn cold_mut(&mut self) -> &mut AstCold { self.cold.get_or_insert_with(Default::default) }
+
+    #[inline]
+    pub fn cold_mut_if_present(&mut self) -> Option<&mut AstCold> { self.cold.as_deref_mut() }
+
+    /// Disjoint arrays used together while cfg-stripping item fields and body nodes.
+    pub fn cfg_arrays_mut(&mut self) -> Option<(&[Item], &[Attr], &mut crate::arena::Arena<FnSig>, &mut crate::arena::Arena<Expr>, &mut AstCold)> {
+        Some((&self.items, &self.attrs, &mut self.fn_sigs, &mut self.exprs, self.cold.as_deref_mut()?))
+    }
+
+    #[inline]
+    fn cold_slice<T: 'static>(&self, field: impl FnOnce(&AstCold) -> &crate::arena::Arena<T>) -> &[T] {
+        self.cold().map_or(&[], |c| &field(c)[..])
+    }
+
+    #[inline]
+    pub fn mac_calls(&self) -> &[MacCall] { self.cold_slice(|c| &c.mac_calls) }
+
+    #[inline]
+    pub fn gated_syntax(&self) -> &[(&'static str, u32)] {
+        self.cold().map_or(&[], |c| &c.gated_syntax)
+    }
+
+    pub fn push_gated_syntax(&mut self, feature: &'static str, pos: u32) {
+        self.cold_mut().gated_syntax.push((feature, pos));
+    }
+
+    #[inline]
+    pub fn push_expr(&mut self, kind: ExprKind, lo: u32, hi: u32) -> ExprId {
+        let id = ExprId(self.base_of(0) + self.exprs.len() as u32);
+        let span_len = match hi.checked_sub(lo) {
+            Some(d) if d < u32::from(u16::MAX) => d as u16,
+            _ => {
+                self.push_expr_hi_overflow(id.0, hi);
+                u16::MAX
+            }
+        };
+        self.exprs.push(Expr::from_parts(lo, span_len, kind));
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_expr_hi_overflow(&mut self, id: u32, hi: u32) {
+        self.cold_mut().expr_hi_overflow.push(SpanOverflow { id, hi });
+    }
+
+    #[inline]
+    pub fn expr_hi(&self, id: ExprId) -> u32 {
+        self.expr(id).inline_hi().unwrap_or_else(|| self.expr_hi_overflow_lookup(id))
+    }
+
+    #[inline]
+    pub fn expr_span(&self, id: ExprId) -> (u32, u32) {
+        let e = self.expr(id);
+        (e.lo, e.inline_hi().unwrap_or_else(|| self.expr_hi_overflow_lookup(id)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_hi_overflow_lookup(&self, id: ExprId) -> u32 {
+        if (id.0.wrapping_sub(self.base_of(0)) as usize) < self.exprs.len() {
+            let i = self.cold_slice(|c| &c.expr_hi_overflow).binary_search_by_key(&id.0, |row| row.id)
+                .expect("expression with overflow length missing its span");
+            self.cold_slice(|c| &c.expr_hi_overflow)[i].hi
+        } else {
+            self.part_or_panic("expr_hi_overflow", id.0).expr_hi_overflow_lookup(id)
+        }
+    }
+
     #[inline]
     pub fn expr(&self, id: ExprId) -> &Expr {
-        match self.exprs.get(id.0.wrapping_sub(self.base[0]) as usize) {
+        match self.exprs.get(id.0.wrapping_sub(self.base_of(0)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("expr", id.0).expr(id),
         }
     }
     #[inline]
     pub fn pat(&self, id: PatId) -> &Pat {
-        match self.pats.get(id.0.wrapping_sub(self.base[1]) as usize) {
+        match self.pats.get(id.0.wrapping_sub(self.base_of(1)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("pat", id.0).pat(id),
         }
     }
     #[inline]
     pub fn ty(&self, id: TyId) -> &Ty {
-        match self.tys.get(id.0.wrapping_sub(self.base[2]) as usize) {
+        match self.tys.get(id.0.wrapping_sub(self.base_of(2)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("ty", id.0).ty(id),
         }
     }
     #[inline]
     pub fn item(&self, id: ItemId) -> &Item {
-        match self.items.get(id.0.wrapping_sub(self.base[23]) as usize) {
+        match self.items.get(id.0.wrapping_sub(self.base_of(23)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("item", id.0).item(id),
         }
@@ -2262,24 +2261,24 @@ impl Ast {
     /// Whether this tree holds item `id`: in its own arrays, or in a lazily parsed part that is
     /// present. A reader that may come before the part's parse asks first.
     pub fn has_item(&self, id: ItemId) -> bool {
-        if (id.0.wrapping_sub(self.base[23]) as usize) < self.items.len() {
+        if (id.0.wrapping_sub(self.base_of(23)) as usize) < self.items.len() {
             return true;
         }
         self.part.get().is_some_and(|p| p.has_item(id))
     }
     #[inline]
     pub fn block(&self, id: BlockId) -> &Block {
-        match self.blocks.get(id.0.wrapping_sub(self.base[3]) as usize) {
+        match self.blocks.get(id.0.wrapping_sub(self.base_of(3)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("block", id.0).block(id),
         }
     }
     pub fn push_block(&mut self, attrs: List<Attr>, stmts: List<Stmt>, lo: u32, hi: u32) -> BlockId {
-        let id = BlockId(self.base[3] + self.blocks.len() as u32);
+        let id = BlockId(self.base_of(3) + self.blocks.len() as u32);
         let has_attrs = !attrs.is_empty();
         self.blocks.push(Block::new(stmts, has_attrs, lo, hi));
         if has_attrs {
-            self.block_attrs.push(BlockAttrsRow { block: id, attrs });
+            self.cold_mut().block_attrs.push(BlockAttrsRow { block: id, attrs });
         }
         id
     }
@@ -2295,11 +2294,11 @@ impl Ast {
     #[cold]
     #[inline(never)]
     fn block_attrs_slow(&self, id: BlockId) -> List<Attr> {
-        if (id.0.wrapping_sub(self.base[3]) as usize) < self.blocks.len() {
-            let i = self.block_attrs
+        if (id.0.wrapping_sub(self.base_of(3)) as usize) < self.blocks.len() {
+            let i = self.cold_slice(|c| &c.block_attrs)
                 .binary_search_by_key(&id.0, |r| r.block.0)
                 .expect("Block with has_attrs missing from Ast::block_attrs");
-            self.block_attrs[i].attrs
+            self.cold_slice(|c| &c.block_attrs)[i].attrs
         } else {
             self.part_or_panic("block_attrs", id.0).block_attrs_slow(id)
         }
@@ -2307,7 +2306,7 @@ impl Ast {
     /// A built-in macro's parsed arguments (MacCall::args).
     #[inline]
     pub fn mac_arg(&self, i: u32) -> &MacArgs {
-        match self.mac_args.get(i.wrapping_sub(self.base[4]) as usize) {
+        match self.cold_slice(|c| &c.mac_args).get(i.wrapping_sub(self.base_of(4)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("mac_args", i).mac_arg(i),
         }
@@ -2326,8 +2325,8 @@ impl Ast {
         const FULL_NONE: u32 = (1 << 29) - 1;
         let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
         assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
-        let idx = self.base[55] + self.path_seg_overflow.len() as u32;
-        self.path_seg_overflow.push(PathSegOverflow {
+        let idx = self.base_of(55) + self.cold_slice(|c| &c.path_seg_overflow).len() as u32;
+        self.cold_mut().path_seg_overflow.push(PathSegOverflow {
             name,
             kind_args: ((kind as u32) << 29) | id,
         });
@@ -2343,8 +2342,8 @@ impl Ast {
             return;
         }
         if seg.is_overflow() {
-            let local = seg.overflow_index().wrapping_sub(self.base[55]) as usize;
-            if let Some(slot) = self.path_seg_overflow.vec_mut().get_mut(local) {
+            let local = seg.overflow_index().wrapping_sub(self.base_of(55)) as usize;
+            if let Some(slot) = self.cold_mut().path_seg_overflow.vec_mut().get_mut(local) {
                 const FULL_NONE: u32 = (1 << 29) - 1;
                 let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
                 assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
@@ -2358,7 +2357,7 @@ impl Ast {
     #[cold]
     #[inline(never)]
     fn seg_overflow(&self, idx: u32) -> &PathSegOverflow {
-        match self.path_seg_overflow.get(idx.wrapping_sub(self.base[55]) as usize) {
+        match self.cold_slice(|c| &c.path_seg_overflow).get(idx.wrapping_sub(self.base_of(55)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("path_seg_overflow", idx).seg_overflow(idx),
         }
@@ -2405,7 +2404,7 @@ impl Ast {
         if l.is_empty() {
             return &[];
         }
-        let i = l.lo.wrapping_sub(self.base[5]) as usize;
+        let i = l.lo.wrapping_sub(self.base_of(5)) as usize;
         match self.path_segs.get(i..i + l.len()) {
             Some(x) => x,
             None => self.part_or_panic("path segments", l.lo).segs(l),
@@ -2418,7 +2417,7 @@ impl Ast {
             return None;
         }
         let q = self.seg_args(self.segs(SegList::new(p.segs.lo - 1, 1, false))[0]).0;
-        match self.qselfs.get(q.wrapping_sub(self.base[14]) as usize) {
+        match self.cold_slice(|c| &c.qselfs).get(q.wrapping_sub(self.base_of(14)) as usize) {
             Some(q) => Some(q),
             None => self.part_or_panic("qself", q).qself(p),
         }
@@ -2429,7 +2428,7 @@ impl Ast {
         if id.is_none() {
             return None;
         }
-        match self.generic_args.get(id.0.wrapping_sub(self.base[15]) as usize) {
+        match self.cold_slice(|c| &c.generic_args).get(id.0.wrapping_sub(self.base_of(15)) as usize) {
             Some(g) => Some(g),
             None => self.part_or_panic("generic args", id.0).gargs(id),
         }
@@ -2441,7 +2440,7 @@ impl Ast {
     /// A fn pointer type's signature (in this tree or its lazily parsed part).
     #[inline]
     pub fn fn_ptr(&self, id: FnPtrId) -> &FnPtr {
-        match self.fn_ptrs.get(id.0.wrapping_sub(self.base[16]) as usize) {
+        match self.cold_slice(|c| &c.fn_ptrs).get(id.0.wrapping_sub(self.base_of(16)) as usize) {
             Some(f) => f,
             None => self.part_or_panic("fn ptr", id.0).fn_ptr(id),
         }
@@ -2449,40 +2448,40 @@ impl Ast {
     /// An item function signature (in this tree or its lazily parsed part).
     #[inline]
     pub fn fn_sig(&self, id: FnSigId) -> &FnSig {
-        match self.fn_sigs.get(id.0.wrapping_sub(self.base[24]) as usize) {
+        match self.fn_sigs.get(id.0.wrapping_sub(self.base_of(24)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("fn_sigs", id.0).fn_sig(id),
         }
     }
     /// Stores an item function signature (a tree being built).
     pub fn push_fn_sig(&mut self, x: FnSig) -> FnSigId {
-        let id = FnSigId(self.base[24] + self.fn_sigs.len() as u32);
+        let id = FnSigId(self.base_of(24) + self.fn_sigs.len() as u32);
         self.fn_sigs.push(x);
         id
     }
     /// A use-tree path child (in this tree or its lazily parsed part).
     #[inline]
     pub fn use_tree(&self, id: UseTreeId) -> &UseTree {
-        match self.use_trees.get(id.0.wrapping_sub(self.base[28]) as usize) {
+        match self.cold_slice(|c| &c.use_trees).get(id.0.wrapping_sub(self.base_of(28)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("use_trees", id.0).use_tree(id),
         }
     }
     /// Stores a use-tree path child (a tree being built).
     pub fn push_use_tree(&mut self, x: UseTree) -> UseTreeId {
-        let id = UseTreeId(self.base[28] + self.use_trees.len() as u32);
-        self.use_trees.push(x);
+        let id = UseTreeId(self.base_of(28) + self.cold_slice(|c| &c.use_trees).len() as u32);
+        self.cold_mut().use_trees.push(x);
         id
     }
     /// Stores generic arguments (a tree being built).
     pub fn push_gargs(&mut self, g: GenericArgs) -> GenericArgsId {
-        self.generic_args.push(g);
-        GenericArgsId(self.base[15] + self.generic_args.len() as u32 - 1)
+        self.cold_mut().generic_args.push(g);
+        GenericArgsId(self.base_of(15) + self.cold_slice(|c| &c.generic_args).len() as u32 - 1)
     }
     /// Stores a fn pointer type's signature (a tree being built).
     pub fn push_fn_ptr(&mut self, f: FnPtr) -> FnPtrId {
-        self.fn_ptrs.push(f);
-        FnPtrId(self.base[16] + self.fn_ptrs.len() as u32 - 1)
+        self.cold_mut().fn_ptrs.push(f);
+        FnPtrId(self.base_of(16) + self.cold_slice(|c| &c.fn_ptrs).len() as u32 - 1)
     }
     /// A list's entries (in this tree or its lazily parsed part).
     #[inline]
@@ -2493,7 +2492,7 @@ impl Ast {
         if l.len == 0 {
             return &[];
         }
-        let i = l.lo.wrapping_sub(self.base[<Ast as FlatArray<T>>::BASE]) as usize;
+        let i = l.lo.wrapping_sub(self.base_of(<Ast as FlatArray<T>>::BASE)) as usize;
         match <Ast as FlatArray<T>>::array(self).get(i..i + l.len as usize) {
             Some(x) => x,
             None => self.part_or_panic("list", l.lo).list(l),
@@ -2567,7 +2566,7 @@ impl Ast {
     where
         Ast: FlatArray<T>,
     {
-        match <Ast as FlatArray<T>>::array(self).get(r.id.wrapping_sub(self.base[<Ast as FlatArray<T>>::BASE]) as usize) {
+        match <Ast as FlatArray<T>>::array(self).get(r.id.wrapping_sub(self.base_of(<Ast as FlatArray<T>>::BASE)) as usize) {
             Some(x) => x,
             None => self.part_or_panic("row", r.id).row(r),
         }
@@ -2578,7 +2577,7 @@ impl Ast {
         Ast: FlatArray<T>,
         T: Clone,
     {
-        let b = self.base[<Ast as FlatArray<T>>::BASE];
+        let b = self.base_of(<Ast as FlatArray<T>>::BASE);
         let a = <Ast as FlatArray<T>>::array_mut(self);
         &mut a[r.id.wrapping_sub(b) as usize]
     }
@@ -2587,7 +2586,7 @@ impl Ast {
     where
         Ast: FlatArray<T>,
     {
-        let b = self.base[<Ast as FlatArray<T>>::BASE];
+        let b = self.base_of(<Ast as FlatArray<T>>::BASE);
         let a = <Ast as FlatArray<T>>::array_mut(self);
         let id = b + a.len() as u32;
         a.push(x);
@@ -2598,7 +2597,11 @@ impl Ast {
     where
         Ast: FlatArray<T>,
     {
-        let b = self.base[<Ast as FlatArray<T>>::BASE];
+        let b = self.base_of(<Ast as FlatArray<T>>::BASE);
+        if v.is_empty() {
+            // Preserve the serialized start of an empty list without creating a cold arena.
+            return List::new(b + <Ast as FlatArray<T>>::array(self).len() as u32, 0);
+        }
         let a = <Ast as FlatArray<T>>::array_mut(self);
         let lo = b + a.len() as u32;
         let len = v.len() as u32;
@@ -2620,7 +2623,7 @@ impl Ast {
     }
     /// The lint-level attributes an expression statement was written with.
     pub fn stmt_attrs(&self, e: ExprId) -> List<Attr> {
-        if let Some(s) = self.stmt_attrs.iter().find(|s| s.expr == e) { return s.attrs(); }
+        if let Some(s) = self.cold_slice(|c| &c.stmt_attrs).iter().find(|s| s.expr == e) { return s.attrs(); }
         match self.part.get() {
             Some(p) => p.stmt_attrs(e),
             None => List::EMPTY,
@@ -2633,153 +2636,54 @@ impl Ast {
     }
     /// The expression exists (in this tree or its lazily parsed part).
     pub fn has_expr(&self, id: ExprId) -> bool {
-        (id.0.wrapping_sub(self.base[0]) as usize) < self.exprs.len() || self.part.get().map_or(false, |p| p.has_expr(id))
+        (id.0.wrapping_sub(self.base_of(0)) as usize) < self.exprs.len() || self.part.get().map_or(false, |p| p.has_expr(id))
     }
     pub fn has_block(&self, id: BlockId) -> bool {
-        (id.0.wrapping_sub(self.base[3]) as usize) < self.blocks.len() || self.part.get().map_or(false, |p| p.has_block(id))
+        (id.0.wrapping_sub(self.base_of(3)) as usize) < self.blocks.len() || self.part.get().map_or(false, |p| p.has_block(id))
     }
     /// Next ids of each arena after this tree (Ast::base order).
     pub fn ends(&self) -> [u32; ARENAS] {
-        [
-            self.base[0] + self.exprs.len() as u32,
-            self.base[1] + self.pats.len() as u32,
-            self.base[2] + self.tys.len() as u32,
-            self.base[3] + self.blocks.len() as u32,
-            self.base[4] + self.mac_args.len() as u32,
-            self.base[5] + self.path_segs.len() as u32,
-            self.base[6] + self.stmts.len() as u32,
-            self.base[7] + self.expr_lists.len() as u32,
-            self.base[8] + self.pat_lists.len() as u32,
-            self.base[9] + self.ty_lists.len() as u32,
-            self.base[10] + self.field_exprs.len() as u32,
-            self.base[11] + self.arms.len() as u32,
-            self.base[12] + self.closure_params.len() as u32,
-            self.base[13] + self.field_pats.len() as u32,
-            self.base[14] + self.qselfs.len() as u32,
-            self.base[15] + self.generic_args.len() as u32,
-            self.base[16] + self.fn_ptrs.len() as u32,
-            self.base[17] + self.generic_arg_lists.len() as u32,
-            self.base[18] + self.bounds.len() as u32,
-            self.base[19] + self.generic_params.len() as u32,
-            self.base[20] + self.ident_lists.len() as u32,
-            self.base[21] + self.attrs.len() as u32,
-            self.base[22] + self.asm_ops.len() as u32,
-            self.base[23] + self.items.len() as u32,
-            self.base[24] + self.fn_sigs.len() as u32,
-            self.base[25] + self.params.len() as u32,
-            self.base[26] + self.field_defs.len() as u32,
-            self.base[27] + self.variants.len() as u32,
-            self.base[28] + self.use_trees.len() as u32,
-            self.base[29] + self.item_lists.len() as u32,
-            self.base[30] + self.where_preds.len() as u32,
-            self.base[31] + self.method_calls.len() as u32,
-            self.base[32] + self.for_exprs.len() as u32,
-            self.base[33] + self.closure_exprs.len() as u32,
-            self.base[34] + self.struct_exprs.len() as u32,
-            self.base[35] + self.mac_calls.len() as u32,
-            self.base[36] + self.while_exprs.len() as u32,
-            self.base[37] + self.let_stmts.len() as u32,
-            self.base[38] + self.attrs_stmts.len() as u32,
-            self.base[39] + self.use_items.len() as u32,
-            self.base[40] + self.struct_items.len() as u32,
-            self.base[41] + self.union_items.len() as u32,
-            self.base[42] + self.enum_items.len() as u32,
-            self.base[43] + self.alias_items.len() as u32,
-            self.base[44] + self.trait_items.len() as u32,
-            self.base[45] + self.trait_alias_items.len() as u32,
-            self.base[46] + self.impl_items.len() as u32,
-            self.base[47] + self.foreign_mods.len() as u32,
-            self.base[48] + self.vis_paths.len() as u32,
-            self.base[49] + self.generic_bindings.len() as u32,
-            self.base[50] + self.generic_constraints.len() as u32,
-            self.base[51] + self.paren_args.len() as u32,
-            self.base[52] + self.block_attrs.len() as u32,
-            self.base[53] + self.tuple_struct_pats.len() as u32,
-            self.base[54] + self.struct_pats.len() as u32,
-            self.base[55] + self.path_seg_overflow.len() as u32,
-        ]
+        let mut ends = self.bases();
+        macro_rules! hot { ($($f:ident: $i:literal,)*) => { $(ends[$i] += self.$f.len() as u32;)* }; }
+        hot_arenas!(hot);
+        if let Some(c) = self.cold() {
+            macro_rules! cold { ($($f:ident: $i:literal,)*) => { $(ends[$i] += c.$f.len() as u32;)* }; }
+            cold_arenas!(cold);
+        }
+        ends
     }
     /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
     pub fn mark(&self) -> AstMark {
-        AstMark { ends: self.ends(), root_attrs: self.root_attrs.len(), root_items: self.root_items.len(), stmt_attrs: self.stmt_attrs.len(), gated_syntax: self.gated_syntax.len() }
+        AstMark { had_cold: self.cold.is_some(), ends: self.ends(), root_attrs: self.root_attrs.len(), root_items: self.root_items.len(), stmt_attrs: self.cold().map_or(0, |c| c.stmt_attrs.len()), gated_syntax: self.gated_syntax().len() }
     }
     /// Takes away everything added since `m` (a parse that must leave no trace): every arena
     /// ends where it ended then, so what is parsed next gets the ids it would have had.
     pub fn undo_to(&mut self, m: &AstMark) {
-        let mut n = [0usize; ARENAS];
-        for (i, k) in n.iter_mut().enumerate() { *k = (m.ends[i] - self.base[i]) as usize; }
-        // every field by name, no `..`: a field added to the tree does not compile here until it
-        // says how a look-ahead's additions to it go (the ids are Ast::ends order)
-        let Ast {
-            exprs, pats, tys, items, blocks, root_attrs, root_items, mac_args, path_segs, stmts, expr_lists,
-            pat_lists, ty_lists, field_exprs, arms, closure_params, field_pats, qselfs, generic_args,
-            fn_ptrs, generic_arg_lists, bounds, generic_params, ident_lists, attrs, asm_ops, fn_sigs, params,
-            field_defs, variants, use_trees, item_lists, where_preds, method_calls, for_exprs, closure_exprs,
-            struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items,
-            union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods,
-            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, stmt_attrs, gated_syntax, base: _, part: _,
-        } = self;
-        // (the bases name where this tree's ids start; the lazily parsed part is made after the tree)
-        exprs.truncate(n[0]);
-        pats.truncate(n[1]);
-        tys.truncate(n[2]);
-        blocks.truncate(n[3]);
-        mac_args.truncate(n[4]);
-        path_segs.truncate(n[5]);
-        stmts.truncate(n[6]);
-        expr_lists.truncate(n[7]);
-        pat_lists.truncate(n[8]);
-        ty_lists.truncate(n[9]);
-        field_exprs.truncate(n[10]);
-        arms.truncate(n[11]);
-        closure_params.truncate(n[12]);
-        field_pats.truncate(n[13]);
-        qselfs.truncate(n[14]);
-        generic_args.truncate(n[15]);
-        fn_ptrs.truncate(n[16]);
-        generic_arg_lists.truncate(n[17]);
-        bounds.truncate(n[18]);
-        generic_params.truncate(n[19]);
-        ident_lists.truncate(n[20]);
-        attrs.truncate(n[21]);
-        asm_ops.truncate(n[22]);
-        items.truncate(n[23]);
-        fn_sigs.truncate(n[24]);
-        params.truncate(n[25]);
-        field_defs.truncate(n[26]);
-        variants.truncate(n[27]);
-        use_trees.truncate(n[28]);
-        item_lists.truncate(n[29]);
-        where_preds.truncate(n[30]);
-        method_calls.truncate(n[31]);
-        for_exprs.truncate(n[32]);
-        closure_exprs.truncate(n[33]);
-        struct_exprs.truncate(n[34]);
-        mac_calls.truncate(n[35]);
-        while_exprs.truncate(n[36]);
-        let_stmts.truncate(n[37]);
-        attrs_stmts.truncate(n[38]);
-        use_items.truncate(n[39]);
-        struct_items.truncate(n[40]);
-        union_items.truncate(n[41]);
-        enum_items.truncate(n[42]);
-        alias_items.truncate(n[43]);
-        trait_items.truncate(n[44]);
-        trait_alias_items.truncate(n[45]);
-        impl_items.truncate(n[46]);
-        foreign_mods.truncate(n[47]);
-        vis_paths.truncate(n[48]);
-        generic_bindings.truncate(n[49]);
-        generic_constraints.truncate(n[50]);
-        paren_args.truncate(n[51]);
-        block_attrs.truncate(n[52]);
-        tuple_struct_pats.truncate(n[53]);
-        struct_pats.truncate(n[54]);
-        path_seg_overflow.truncate(n[55]);
-        root_attrs.truncate(m.root_attrs);
-        root_items.truncate(m.root_items);
-        stmt_attrs.truncate(m.stmt_attrs);
-        gated_syntax.truncate(m.gated_syntax);
+        let base = self.bases();
+        let len = |i: usize| (m.ends[i] - base[i]) as usize;
+        // Exhaustive patterns make a new arena require a rollback rule.
+        macro_rules! hot {
+            ($($f:ident: $i:literal,)*) => {{
+                let Ast { $($f,)* root_attrs, root_items, cold: _, base: _, part: _ } = self;
+                $($f.truncate(len($i));)*
+                root_attrs.truncate(m.root_attrs);
+                root_items.truncate(m.root_items);
+            }};
+        }
+        hot_arenas!(hot);
+        if !m.had_cold {
+            self.cold = None;
+        } else if let Some(c) = self.cold.as_deref_mut() {
+            macro_rules! cold {
+                ($($f:ident: $i:literal,)*) => {{
+                    let AstCold { $($f,)* stmt_attrs, gated_syntax } = c;
+                    $($f.truncate(len($i));)*
+                    stmt_attrs.truncate(m.stmt_attrs);
+                    gated_syntax.truncate(m.gated_syntax);
+                }};
+            }
+            cold_arenas!(cold);
+        }
         assert_eq!(self.ends(), m.ends, "Ast::undo_to: an arena not taken back");
     }
     #[cold]
@@ -2790,71 +2694,50 @@ impl Ast {
             None => panic!("relax: {} {} is outside the parsed tree (its lazily parsed body part is missing)", what, id),
         }
     }
-    /// Drops the arrays' growth slack (a parsed tree is not appended to again).
+    /// Heap use of the inline arenas and of the optional storage, respectively (excluding parts).
+    pub fn heap_bytes(&self) -> (u64, u64) {
+        macro_rules! hot { ($($f:ident: $i:literal,)*) => { 0 $(+ self.$f.heap_bytes())* }; }
+        let hot = hot_arenas!(hot) + self.root_items.heap_bytes() + self.root_attrs.heap_bytes();
+        let cold = self.cold().map_or(0, |c| {
+            macro_rules! bytes { ($($f:ident: $i:literal,)*) => { 0 $(+ c.$f.heap_bytes())* }; }
+            std::mem::size_of::<AstCold>() + cold_arenas!(bytes) + c.stmt_attrs.heap_bytes()
+                + c.gated_syntax.capacity() * std::mem::size_of::<(&str, u32)>()
+        });
+        (hot as u64, (cold + self.base.0.as_deref().map_or(0, std::mem::size_of_val)) as u64)
+    }
+
+    /// Release empty buffers and substantial slack in a finished tree.
     pub fn shrink(&mut self) {
-        self.exprs.shrink_to_fit();
-        self.pats.shrink_to_fit();
-        self.tys.shrink_to_fit();
-        self.items.shrink_to_fit();
-        self.blocks.shrink_to_fit();
-        self.root_attrs.shrink_to_fit();
-        self.root_items.shrink_to_fit();
-        self.mac_args.shrink_to_fit();
-        self.path_segs.shrink_to_fit();
-        self.stmts.shrink_to_fit();
-        self.expr_lists.shrink_to_fit();
-        self.pat_lists.shrink_to_fit();
-        self.ty_lists.shrink_to_fit();
-        self.field_exprs.shrink_to_fit();
-        self.arms.shrink_to_fit();
-        self.closure_params.shrink_to_fit();
-        self.field_pats.shrink_to_fit();
-        self.qselfs.shrink_to_fit();
-        self.generic_args.shrink_to_fit();
-        self.fn_ptrs.shrink_to_fit();
-        self.generic_arg_lists.shrink_to_fit();
-        self.bounds.shrink_to_fit();
-        self.generic_params.shrink_to_fit();
-        self.ident_lists.shrink_to_fit();
-        self.attrs.shrink_to_fit();
-        self.asm_ops.shrink_to_fit();
-        self.stmt_attrs.shrink_to_fit();
-        self.fn_sigs.shrink_to_fit();
-        self.params.shrink_to_fit();
-        self.field_defs.shrink_to_fit();
-        self.variants.shrink_to_fit();
-        self.use_trees.shrink_to_fit();
-        self.item_lists.shrink_to_fit();
-        self.where_preds.shrink_to_fit();
-        self.method_calls.shrink_to_fit();
-        self.for_exprs.shrink_to_fit();
-        self.closure_exprs.shrink_to_fit();
-        self.struct_exprs.shrink_to_fit();
-        self.mac_calls.shrink_to_fit();
-        self.while_exprs.shrink_to_fit();
-        self.let_stmts.shrink_to_fit();
-        self.attrs_stmts.shrink_to_fit();
-        self.use_items.shrink_to_fit();
-        self.struct_items.shrink_to_fit();
-        self.union_items.shrink_to_fit();
-        self.enum_items.shrink_to_fit();
-        self.alias_items.shrink_to_fit();
-        self.trait_items.shrink_to_fit();
-        self.trait_alias_items.shrink_to_fit();
-        self.impl_items.shrink_to_fit();
-        self.foreign_mods.shrink_to_fit();
-        self.vis_paths.shrink_to_fit();
-        self.generic_bindings.shrink_to_fit();
-        self.generic_constraints.shrink_to_fit();
-        self.paren_args.shrink_to_fit();
-        self.block_attrs.shrink_to_fit();
-        self.tuple_struct_pats.shrink_to_fit();
-        self.struct_pats.shrink_to_fit();
-        self.path_seg_overflow.shrink_to_fit();
+        #[inline]
+        fn shrink_vec<T>(v: &mut Vec<T>) {
+            let slack = v.capacity() - v.len();
+            if slack > 0 && (v.is_empty() || (slack > v.capacity() / 4 && slack.saturating_mul(std::mem::size_of::<T>()) >= 256)) {
+                v.shrink_to_fit();
+            }
+        }
+        #[inline]
+        fn shrink_arena<T>(a: &mut crate::arena::Arena<T>) {
+            if let crate::arena::Arena::Owned(v) = a { shrink_vec(v); }
+        }
+        macro_rules! hot { ($($f:ident: $i:literal,)*) => { $(shrink_arena(&mut self.$f);)* }; }
+        hot_arenas!(hot);
+        shrink_arena(&mut self.root_attrs);
+        shrink_arena(&mut self.root_items);
+        if let Some(c) = self.cold.as_deref_mut() {
+            macro_rules! cold { ($($f:ident: $i:literal,)*) => {{
+                $(shrink_arena(&mut c.$f);)*
+                true $(&& c.$f.is_empty())*
+            }}; }
+            shrink_arena(&mut c.stmt_attrs);
+            shrink_vec(&mut c.gated_syntax);
+            if cold_arenas!(cold) && c.stmt_attrs.is_empty() && c.gated_syntax.is_empty() {
+                self.cold = None;
+            }
+        }
     }
     /// Mutable block (cfg stripping of a tree being built).
     pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
-        let b = self.base[3];
+        let b = self.base_of(3);
         &mut self.blocks[(id.0 - b) as usize]
     }
 }
@@ -2881,6 +2764,149 @@ mod tests {
     }
 
     #[test]
+    fn ast_size_le_512_and_empty_allocates_no_cold_or_base() {
+        let mut ast = Ast::default();
+        assert!(std::mem::size_of::<Ast>() <= 512);
+        ast.set_base([0; ARENAS]);
+        assert!(ast.base.0.is_none() && ast.cold().is_none());
+        assert_eq!(ast.heap_bytes(), (0, 0));
+        let expr = ast.push_expr(ExprKind::Underscore, 0, 1);
+        ast.stmts.push(Stmt::Expr(false, expr));
+        ast.items.push(Item::new(false, [0; 4], List::EMPTY, Vis::PRIVATE, Ident::default(),
+            ItemKind::Const(OptTyId::NONE, OptExprId(expr.0)), 0, 1));
+        assert!(ast.push_list(Vec::<Arm>::new()).is_empty());
+        assert!(ast.cold().is_none());
+        let mark = ast.mark();
+        ast.push_row(Arm { attrs: List::EMPTY, pat: PatId(0), guard: OptExprId::NONE, body: expr });
+        ast.push_gated_syntax("coroutines", 1);
+        assert!(ast.cold().is_some());
+        ast.undo_to(&mark);
+        assert!(ast.gated_syntax().is_empty());
+        let small_cap = ast.exprs.vec_mut().capacity();
+        ast.stmts.vec_mut().reserve(256);
+        ast.shrink();
+        assert_eq!(ast.exprs.vec_mut().capacity(), small_cap);
+        assert_eq!(ast.stmts.vec_mut().capacity(), 1);
+        assert!(ast.cold().is_none() && ast.base.0.is_none());
+    }
+
+    #[test]
+    fn ast_part_non_zero_base_and_undo_roundtrip() {
+        let mut ast = Ast::default();
+        let name = Ident { lo: 0, hi: 300 };
+        fn append(tree: &mut Ast, name: Ident, hi: u32) -> (ExprId, PathSeg) {
+            (tree.push_expr(ExprKind::Underscore, 0, hi),
+             tree.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE))
+        }
+        let (main_expr, main_seg) = append(&mut ast, name, 80_000);
+        let mark = ast.mark();
+        append(&mut ast, name, 81_000);
+        ast.undo_to(&mark);
+        let mut part = Ast::default();
+        part.set_base(ast.ends());
+        assert!(part.base.0.is_some() && part.cold().is_none());
+        assert_eq!(part.ends(), ast.ends());
+        let mark = part.mark();
+        let (expr, seg) = append(&mut part, name, 90_000);
+        part.undo_to(&mark);
+        assert_eq!(part.ends(), ast.ends());
+        let other = Ident { lo: 7, hi: 307 };
+        let (kept_expr, kept_seg) = append(&mut part, other, 91_000);
+        assert_eq!((expr, seg.overflow_index()), (kept_expr, kept_seg.overflow_index()));
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!((ast.expr_hi(main_expr), ast.seg_name(main_seg)), (80_000, name));
+        assert_eq!((ast.expr_hi(kept_expr), ast.seg_name(kept_seg)), (91_000, other));
+    }
+
+    #[test]
+    fn expr_all_40_variants_round_trip_and_span_overflow() {
+        use ExprKind as K;
+        assert_eq!(std::mem::size_of::<Expr>(), 20);
+        assert_eq!(std::mem::size_of::<SpanOverflow>(), 8);
+        let (a, b) = (ExprId(21), ExprId(32));
+        let block = BlockId(43);
+        let id = Ident { lo: 54, hi: 65 };
+        let label = OptIdent::from(Some(id));
+        let some = OptExprId::from(Some(b));
+        let none = OptExprId::NONE;
+        let list = List::new(76, 87);
+        let path = Path { segs: SegList::new(12, 3, true).with_qself(), lo: 98 };
+        let cases = [
+            K::Lit(LitKind::Int), K::Path(path), K::Unary(UnOp::Neg, a),
+            K::Binary(BinOp::Add, a, b), K::Assign(a, b), K::AssignOp(BinOp::Add, a, b),
+            K::Call(a, list), K::MethodCall(a, Row::new(9)), K::Field(a, id),
+            K::TupleField(b, 5), K::Index(a, b), K::AddrOf(false, false, a),
+            K::Cast(b, TyId(7)), K::Block(block, label), K::Unsafe(block),
+            K::Async(ASYNC_PLAIN, block), K::ConstBlock(block), K::TryBlock(block),
+            K::If(a, block, some), K::Let(PatId(10), b), K::Match(a, List::new(7, 9)),
+            K::While(Row::new(11)), K::Loop(block, OptIdent::NONE), K::For(Row::new(13)),
+            K::Break(label, none), K::Continue(label), K::Return(some),
+            K::Closure(Row::new(15)), K::Tuple(list), K::Array(list), K::Repeat(a, b),
+            K::Struct(Row::new(17)), K::Range(none, some, false), K::Try(a), K::Await(b),
+            K::Mac(Row::new(19)), K::Paren(b), K::Underscore, K::Yield(none), K::Box(a),
+        ];
+        let round_trip = |tag, flags, kind| {
+            let e = Expr::from_parts(300, 11, kind);
+            assert_eq!((e.tag, e.flags), (tag, flags), "{kind:?}");
+            assert_eq!(format!("{:?}", e.kind()), format!("{kind:?}"));
+            assert_eq!(e.inline_hi(), Some(311));
+        };
+        assert_eq!(cases.len(), 40);
+        for (tag, kind) in cases.into_iter().enumerate() { round_trip(tag as u8, 0, kind); }
+        for (i, k) in [LitKind::Int, LitKind::Float, LitKind::Str, LitKind::ByteStr,
+            LitKind::CStr, LitKind::RawStr, LitKind::Char, LitKind::Byte, LitKind::Bool(false),
+            LitKind::Bool(true)].into_iter().enumerate() {
+            round_trip(0, i as u8, K::Lit(k));
+        }
+        for (i, op) in [UnOp::Neg, UnOp::Not, UnOp::Deref].into_iter().enumerate() {
+            round_trip(2, i as u8, K::Unary(op, a));
+        }
+        use BinOp::*;
+        for (i, op) in [Add, Sub, Mul, Div, Rem, And, Or, BitXor, BitAnd, BitOr, Shl, Shr,
+            Eq, Lt, Le, Ne, Ge, Gt].into_iter().enumerate() {
+            round_trip(3, i as u8, K::Binary(op, a, b));
+            round_trip(5, i as u8, K::AssignOp(op, a, b));
+        }
+        for flags in 0..4 { round_trip(11, flags, K::AddrOf(flags & 1 != 0, flags & 2 != 0, a)); }
+        for mode in [ASYNC_PLAIN, ASYNC_MOVE, ASYNC_CLOSURE_BODY] { round_trip(15, mode, K::Async(mode, block)); }
+        round_trip(32, 1, K::Range(some, none, true));
+
+        let mut ast = Ast::default();
+        for len in [0, 65534] {
+            let id = ast.push_expr(K::Underscore, 17, 17 + len);
+            assert_eq!(ast.expr(id).inline_hi(), Some(17 + len));
+            assert_eq!(ast.expr_span(id), (17, 17 + len));
+            assert!(ast.expr(id).match_arms().is_none());
+        }
+        assert!(ast.cold_slice(|c| &c.expr_hi_overflow).is_empty());
+        for (lo, hi) in [(17, 17 + 65535), (17, 1_000_017), (500, 400)] {
+            let id = ast.push_expr(K::Underscore, lo, hi);
+            assert_eq!(ast.expr(id).inline_hi(), None);
+            assert_eq!(ast.expr_span(id), (lo, hi));
+            assert_eq!(ast.cold_slice(|c| &c.expr_hi_overflow).last(), Some(&SpanOverflow { id: id.0, hi }));
+        }
+        let mut part = Ast::default();
+        part.set_base(ast.ends());
+        assert_eq!((part.base_of(0), part.base_of(56)), (5, 3));
+        let mark = part.mark();
+        let discarded = part.push_expr(K::Underscore, 0, 70_000);
+        part.undo_to(&mark);
+        assert!(part.cold_slice(|c| &c.expr_hi_overflow).is_empty());
+        let arms = List::new(3, 5);
+        let m = part.push_expr(K::Match(a, arms), 23, 80_123);
+        assert_eq!(discarded, m);
+        let e = &mut part.exprs.vec_mut()[0];
+        assert_eq!(e.match_arms(), Some(arms));
+        let new_arms = List::new(8, 2);
+        e.set_match_arms(new_arms);
+        assert!(matches!(e.kind(), K::Match(scrut, l) if scrut == a && l == new_arms));
+        assert_eq!(e.match_arms(), Some(new_arms));
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!(ast.expr_hi(ExprId(4)), 400);
+        assert_eq!(ast.expr_span(m), (23, 80_123));
+    }
+
+    #[test]
     fn path_seg_inline_and_overflow_bounds() {
         const SEG: PathSeg = PathSeg { lo: 3, meta: (1 << SEG_LEN_SHIFT) | SEG_ID_NONE };
         image_bytes!(PathSeg, 8, SEG);
@@ -2903,14 +2929,15 @@ mod tests {
                 }
             }
         }
-        assert!(ast.path_seg_overflow.is_empty());
+        assert!(ast.cold_slice(|c| &c.path_seg_overflow).is_empty());
 
         let long = Ident { lo: 100, hi: 356 };
         let main = ast.mk_path_seg(SegKind::Super, long, GenericArgsId::NONE);
         assert!(main.is_overflow());
         assert_eq!(ast.seg_args(main), GenericArgsId::NONE);
-        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
-        assert_eq!(part.base[55], 1);
+        let mut part = Ast::default();
+        part.set_base(ast.ends());
+        assert_eq!(part.base_of(55), 1);
         let inverted = Ident { lo: 100, hi: 50 };
         let mut lazy = part.mk_path_seg(SegKind::Crate, inverted, GenericArgsId(2));
         let mark = part.mark();
@@ -2924,11 +2951,11 @@ mod tests {
         assert!(!seg.is_overflow());
         assert_eq!(part.seg_args(seg), GenericArgsId(0x1F_FFFE));
         part.undo_to(&mark);
-        assert_eq!(part.path_seg_overflow.len(), 1);
+        assert_eq!(part.cold_slice(|c| &c.path_seg_overflow).len(), 1);
         let index = lazy.overflow_index();
         part.set_path_seg_args(&mut lazy, first_overflow_id);
         assert_eq!(lazy.overflow_index(), index, "updating a long name reuses its overflow row");
-        assert_eq!(part.path_seg_overflow.len(), 1);
+        assert_eq!(part.cold_slice(|c| &c.path_seg_overflow).len(), 1);
         ast.part.set(Box::new(part)).ok().unwrap();
         assert_eq!((ast.seg_name(main), ast.seg_kind(main), ast.seg_args(main)), (long, SegKind::Super, GenericArgsId::NONE));
         assert_eq!((ast.seg_name(lazy), ast.seg_kind(lazy), ast.seg_args(lazy)), (inverted, SegKind::Crate, first_overflow_id));
@@ -2948,7 +2975,8 @@ mod tests {
         let mut ast = Ast::default();
         let main_tuple = ast.push_row(TUPLE);
         let main_struct = ast.push_row(STRUCT);
-        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        let mut part = Ast::default();
+        part.set_base(ast.ends());
         let mark = part.mark();
         let tuple = part.push_row(TUPLE);
         let named = part.push_row(STRUCT);
@@ -3034,14 +3062,15 @@ mod tests {
         let mut ast = Ast::default();
         let empty = ast.push_block(List::EMPTY, List::EMPTY, 0, 1);
         let main = ast.push_block(ATTRS, List::EMPTY, 0, 9);
-        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        let mut part = Ast::default();
+        part.set_base(ast.ends());
         let mark = part.mark();
         let discarded = part.push_block(ATTRS, List::EMPTY, 11, 12);
         part.push_row(BINDING);
         part.push_row(CONSTRAINT);
         part.push_row(PAREN);
         part.undo_to(&mark);
-        assert!(part.block_attrs.is_empty());
+        assert!(part.cold_slice(|c| &c.block_attrs).is_empty());
         assert_eq!(part.ends(), ast.ends());
         let bare = part.push_block(List::EMPTY, List::EMPTY, 11, 14);
         assert_eq!(bare, discarded);

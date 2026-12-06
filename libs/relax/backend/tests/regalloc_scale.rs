@@ -603,3 +603,326 @@ fn spill_pack_and_copy_reuse_soundness() {
         }
     }
 }
+
+fn host_config(o: &relax_session::Options) -> regalloc::RegConfig {
+    #[cfg(target_arch = "aarch64")]
+    { let _ = o; native::reg_config() }
+    #[cfg(target_arch = "x86_64")]
+    { native::reg_config(o) }
+}
+
+// Each counter is used and redefined on the hot path and carried around the cold
+// calls. The optional load uses a two-level derived address after the cold path.
+fn cold_loop(nvals: usize, calls: usize, offset: bool) -> (Func, Vec<f32>) {
+    let mut f = Func::new("e1_cold_loop".into(), 0);
+    let (base, n, take_cold) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    f.params = vec![base, n, take_cold];
+    f.rets = vec![Cls::I];
+    let (entry, header, hot, latch, done) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    let mut fr = vec![1.0; 5];
+    let (w, ptr) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    if offset {
+        push(&mut f, entry, Inst::IBinI(IOp::Add, U64, w, base, 1000));
+        push(&mut f, entry, Inst::IBinI(IOp::Add, U64, ptr, w, 8));
+    }
+    let mut vals = Vec::new();
+    for k in 0..nvals {
+        let v = f.vreg(Cls::I);
+        push(&mut f, entry, Inst::IBinI(IOp::Xor, U64, v, base, 17 * k as i64));
+        vals.push(v);
+    }
+    f.blocks[entry as usize].term = Term::Jump(header);
+    f.blocks[header as usize].term = Term::Branch(n, hot, done);
+    let step = if offset {
+        let loaded = f.vreg(Cls::I);
+        push(&mut f, hot, Inst::Load(Mem::Int(8, false), loaded, ptr, 0));
+        loaded
+    } else {
+        n
+    };
+    for &v in &vals {
+        push(&mut f, hot, Inst::IBin(IOp::Add, U64, v, v, step));
+    }
+    let mut next = latch;
+    for _ in 0..calls {
+        let b = f.block();
+        push(&mut f, b, nop_call(vals[0]));
+        f.blocks[b as usize].term = Term::Jump(next);
+        fr.push(0.0);
+        next = b;
+    }
+    f.blocks[hot as usize].term = Term::Branch(take_cold, next, latch);
+    push(&mut f, latch, Inst::IBinI(IOp::Sub, U64, n, n, 1));
+    f.blocks[latch as usize].term = Term::Jump(header);
+    let sum = f.vreg(Cls::I);
+    push(&mut f, done, Inst::Mov(sum, base));
+    for v in vals {
+        push(&mut f, done, Inst::IBin(IOp::Add, U64, sum, sum, v));
+    }
+    f.blocks[done as usize].term = Term::Ret(vec![sum]);
+    f.verify().unwrap();
+    (f, fr)
+}
+
+fn check_cold_execution(f: &Func, fr: &[f32], o: &relax_session::Options, nvals: usize, offset: bool) {
+    let blob = native::compile_freq(o, f, &native::Env::standalone(true), Some(fr)).unwrap();
+    let code = Code::new(&blob.code).unwrap();
+    // The three RIR integer parameters and single integer result match this native ABI.
+    let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+    let cell = 23u64;
+    let base = if offset { (&cell as *const u64 as u64).wrapping_sub(1008) } else { 41 };
+    for n in [0u64, 3] {
+        let inc = if offset { cell * n } else { n * (n + 1) / 2 };
+        let expected = (0..nvals).fold(base, |s, k| s.wrapping_add((base ^ (17 * k as u64)).wrapping_add(inc)));
+        for take_cold in [0, 1] {
+            assert_eq!(run(base, n, take_cold), expected, "n={n}, cold={take_cold}");
+        }
+    }
+}
+
+fn saved_cold_calls(g: &Func) -> usize {
+    g.blocks.iter().filter(|b| b.insts.iter().enumerate().any(|(i, inst)| {
+        matches!(inst, Inst::Call(..)) && i > 0 && matches!(b.insts[i - 1], Inst::Mov(..))
+            && matches!(b.insts.get(i + 1), Some(Inst::Mov(..)))
+    })).count()
+}
+
+#[test]
+fn proactive_cold_split_high_pressure_loop_passes_checkra_and_matches_rust() {
+    let (f, fr) = cold_loop(14, 1, false);
+    let o = options(&[]);
+    let cfg = host_config(&o);
+    let (g, al, _) = regalloc::allocate_split(&o, &f, &cfg, true, Some(&fr));
+    let g = g.expect("high-pressure cold call should split");
+    assert_eq!(saved_cold_calls(&g), 1);
+    regalloc::check_or_fail(&o, &g, &cfg, &al, true).unwrap();
+    check_cold_execution(&f, &fr, &o, 14, false);
+}
+
+#[test]
+fn proactive_cold_split_remat_offset_chain_and_cap_soundness() {
+    let (f, fr) = cold_loop(20, 80, true);
+    for legacy in [false, true] {
+        let o = if legacy { options(&["-proactivecold"]) } else { options(&[]) };
+        let cfg = host_config(&o);
+        let (g, al, _) = regalloc::allocate_split(&o, &f, &cfg, true, Some(&fr));
+        let g = g.as_ref().unwrap_or(&f);
+        if !legacy {
+            let count = saved_cold_calls(g);
+            assert!(0 < count && count < 80, "expected a split prefix at the growth cap, got {count}");
+        }
+        regalloc::check_or_fail(&o, g, &cfg, &al, true).unwrap();
+        check_cold_execution(&f, &fr, &o, 20, true);
+    }
+}
+
+// An opaque asm with an explicit register mask forces values that cross it
+// into memory on either target. Its empty instruction stream leaves the
+// numerical reference independent of register counts and instruction selection.
+fn force_spills() -> Inst {
+    let asm = AsmBlock { regs: u32::MAX as u64, ..AsmBlock::opaque(Vec::new()) };
+    Inst::Call(Callee::Asm(Box::new(asm)), Vec::new(), Vec::new())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Payload {
+    CopyMerge,
+    Remat,
+    Conditional,
+    PreviousIteration,
+}
+
+// The winner crosses a clobber outside the loop and dies before the clobber
+// inside. Its root spills while its loop piece fits a register. The payload
+// and its copy each have a separate lifetime across an in-loop clobber.
+fn split_payload(mode: Payload) -> (Func, VReg, VReg, VReg) {
+    let mut f = Func::new("e1_stack_payload".into(), 0);
+    let (n, flag, seed) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    let (root, third, winner, u) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    let (i, acc, take) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    f.params = vec![n, flag, seed];
+    f.rets.push(Cls::I);
+    for v in [root, third, winner, u] {
+        f.dbg.push(DbgVar { ctx: 0, local: v.0, loc: DbgLoc::Regs(vec![v]), k: Vec::new() });
+    }
+    let (entry, init, pre, head, read, latch, fin) = (f.block(), f.block(), f.block(), f.block(), f.block(), f.block(), f.block());
+    push(&mut f, entry, Inst::IBinI(IOp::Xor, U64, third, seed, 99));
+    push(&mut f, entry, Inst::IBinI(IOp::Xor, U64, winner, seed, 13));
+    push(&mut f, entry, Inst::IBin(IOp::Xor, U64, i, seed, seed));
+    if mode == Payload::Conditional {
+        f.blocks[entry as usize].term = Term::Branch(flag, init, pre);
+        push(&mut f, init, Inst::IBinI(IOp::Xor, U64, root, seed, 7));
+    } else {
+        f.blocks[entry as usize].term = Term::Jump(pre);
+    }
+    f.blocks[init as usize].term = Term::Jump(pre);
+    if mode == Payload::Remat {
+        push(&mut f, pre, Inst::Iconst(root, 7));
+    }
+    push(&mut f, pre, force_spills());
+    push(&mut f, pre, Inst::Mov(acc, winner));
+    push(&mut f, pre, force_spills());
+    f.blocks[pre as usize].term = Term::Jump(head);
+
+    if mode == Payload::CopyMerge {
+        push(&mut f, head, Inst::IBin(IOp::Add, U64, root, seed, i));
+    }
+    push(&mut f, head, force_spills());
+    f.blocks[head as usize].term = match mode {
+        Payload::CopyMerge | Payload::Remat => Term::Jump(read),
+        Payload::Conditional => Term::Branch(flag, read, latch),
+        Payload::PreviousIteration => Term::Branch(i, read, latch),
+    };
+    push(&mut f, read, Inst::Mov(u, root));
+    push(&mut f, read, force_spills());
+    push(&mut f, read, Inst::IBin(IOp::Add, U64, acc, acc, u));
+    f.blocks[read as usize].term = Term::Jump(latch);
+    if mode == Payload::Remat {
+        // The root has only identical constant definitions. After splitting,
+        // the piece has a copy-in as well as a definition; it genuinely spills.
+        push(&mut f, latch, Inst::Iconst(root, 7));
+    }
+    if mode == Payload::PreviousIteration {
+        push(&mut f, latch, Inst::IBin(IOp::Add, U64, root, seed, i));
+    }
+    push(&mut f, latch, Inst::IBinI(IOp::Xor, U64, winner, i, 11));
+    push(&mut f, latch, Inst::IBin(IOp::Xor, U64, acc, acc, winner));
+    push(&mut f, latch, Inst::IBinI(IOp::Add, U64, i, i, 1));
+    push(&mut f, latch, Inst::ICmp(Cond::Lt, false, take, i, n));
+    f.blocks[latch as usize].term = Term::Branch(take, head, fin);
+    if mode == Payload::CopyMerge {
+        // Third dies at this move. It is disjoint from the root after loop
+        // splitting, but held through the failed piece's in-loop lifetime.
+        push(&mut f, fin, Inst::Mov(root, third));
+        push(&mut f, fin, force_spills());
+        push(&mut f, fin, Inst::IBin(IOp::Add, U64, acc, acc, root));
+    }
+    f.blocks[fin as usize].term = Term::Ret(vec![acc]);
+    f.verify().unwrap();
+    (f, root, third, winner)
+}
+
+fn debug_pieces(f: &Func, v: VReg) -> Vec<VReg> {
+    f.dbg.iter().filter(|d| d.local == v.0).filter_map(|d| match &d.loc {
+        DbgLoc::Regs(r) if r[0] != v => Some(r[0]),
+        _ => None,
+    }).collect()
+}
+
+fn check_split_payload(mode: Payload) {
+    let (f, root, third, winner) = split_payload(mode);
+    for skip in [true, false] {
+        let mut o = if skip { options(&[]) } else { options(&["-skipbackra"]) };
+        o.no_through = true;
+        let cfg = host_config(&o);
+        let (g, al, _) = regalloc::allocate_split(&o, &f, &cfg, true, None);
+        let g = g.expect("the mixed-success loop must keep its winning piece");
+        let winners = debug_pieces(&g, winner);
+        assert!(winners.iter().any(|v| matches!(al.loc[v.0 as usize], Loc::Reg(_))), "winning piece missing in {mode:?}");
+        let kept = debug_pieces(&g, root);
+        if mode == Payload::Remat {
+            assert!(kept.is_empty(), "a spilled piece of a recomputed constant must go back");
+            assert_eq!(al.remat[root.0 as usize], regalloc::Remat::Const(7));
+            assert_eq!(al.loc[root.0 as usize], Loc::None);
+        } else if skip {
+            assert_eq!(kept.len(), 1, "failed piece must remain in RIR under skip for {mode:?}");
+            assert!(matches!(al.loc[root.0 as usize], Loc::Stack(_)), "{mode:?} root must spill");
+            assert_eq!(al.loc[root.0 as usize], al.loc[kept[0].0 as usize]);
+            if mode == Payload::CopyMerge {
+                assert!(matches!(al.loc[third.0 as usize], Loc::Stack(_)));
+                assert_ne!(al.loc[root.0 as usize], al.loc[third.0 as usize]);
+            }
+        } else {
+            assert!(kept.is_empty(), "Pass 3 must erase the failed piece for {mode:?}");
+        }
+        regalloc::check_or_fail(&o, &g, &cfg, &al, true).unwrap();
+        let code = compile_checked(&o, &f);
+        let run: extern "C" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        let seed = 41u64;
+        for n in [1, 4] {
+            for flag in [0, 1] {
+                let mut want = seed ^ 13;
+                for i in 0..n {
+                    match mode {
+                        Payload::CopyMerge => want += seed + i,
+                        Payload::Remat => want += 7,
+                        Payload::Conditional if flag != 0 => want += seed ^ 7,
+                        Payload::PreviousIteration if i != 0 => want += seed + i - 1,
+                        _ => {}
+                    }
+                    want ^= i ^ 11;
+                }
+                if mode == Payload::CopyMerge { want += seed ^ 99; }
+                assert_eq!(run(n, flag, seed), want, "{mode:?} n={n}, flag={flag}, skip={skip}");
+            }
+        }
+    }
+}
+
+#[test]
+fn loop_split_skip_p3_soundness_and_remat_fallback() {
+    check_split_payload(Payload::CopyMerge);
+    check_split_payload(Payload::Conditional);
+    check_split_payload(Payload::Remat);
+    check_nested_fallback();
+}
+
+#[test]
+fn loop_initialized_option_keeps_failed_piece_in_root_slot() {
+    check_split_payload(Payload::PreviousIteration);
+}
+
+fn check_nested_fallback() {
+    let mut f = Func::new("e1_nested_fallback".into(), 0);
+    let (n, seed) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    let (root, i, j, acc) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    f.params = vec![n, seed];
+    f.rets.push(Cls::I);
+    f.dbg.push(DbgVar { ctx: 0, local: root.0, loc: DbgLoc::Regs(vec![root]), k: Vec::new() });
+    let (pre, outer, inner, leave, fin) = (f.block(), f.block(), f.block(), f.block(), f.block());
+    push(&mut f, pre, Inst::IBinI(IOp::Xor, U64, root, seed, 7));
+    push(&mut f, pre, force_spills());
+    push(&mut f, pre, Inst::Mov(i, n));
+    push(&mut f, pre, Inst::Iconst(acc, 0));
+    f.blocks[pre as usize].term = Term::Jump(outer);
+    push(&mut f, outer, Inst::IBin(IOp::Add, U64, root, root, seed));
+    push(&mut f, outer, Inst::Iconst(j, 2));
+    f.blocks[outer as usize].term = Term::Jump(inner);
+    push(&mut f, inner, force_spills());
+    push(&mut f, inner, Inst::IBin(IOp::Xor, U64, root, root, j));
+    push(&mut f, inner, Inst::IBinI(IOp::Sub, U64, j, j, 1));
+    f.blocks[inner as usize].term = Term::Branch(j, inner, leave);
+    push(&mut f, leave, Inst::IBin(IOp::Add, U64, acc, acc, root));
+    push(&mut f, leave, Inst::IBinI(IOp::Sub, U64, i, i, 1));
+    f.blocks[leave as usize].term = Term::Branch(i, outer, fin);
+    f.blocks[fin as usize].term = Term::Ret(vec![acc]);
+    f.verify().unwrap();
+    let mut reference = None;
+    for skip in [false, true] {
+        let mut o = if skip { options(&[]) } else { options(&["-skipbackra"]) };
+        o.no_through = true;
+        let cfg = host_config(&o);
+        let (g, al, _) = regalloc::allocate_split(&o, &f, &cfg, true, None);
+        let g = g.expect("nested loop should retain its outer piece");
+        let kept = debug_pieces(&g, root);
+        assert_eq!(kept.len(), 1, "failed inner piece must be renamed back to its root");
+        assert!(matches!(al.loc[kept[0].0 as usize], Loc::Reg(_)));
+        regalloc::check_or_fail(&o, &g, &cfg, &al, true).unwrap();
+        let body: Vec<_> = g.blocks.into_iter().map(|b| (b.insts, b.term)).collect();
+        if let Some((blocks, loc)) = &reference {
+            assert_eq!(&body, blocks, "nested fallback must perform the Pass 3 rename");
+            assert_eq!(&al.loc, loc);
+        }
+        reference = Some((body, al.loc));
+        let code = compile_checked(&o, &f);
+        let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        for n in [1, 4] {
+            let (mut value, mut sum) = (41 ^ 7, 0);
+            for _ in 0..n {
+                value = (value + 41) ^ 2 ^ 1;
+                sum += value;
+            }
+            assert_eq!(run(n, 41), sum);
+        }
+    }
+}

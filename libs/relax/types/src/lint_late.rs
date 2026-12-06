@@ -176,7 +176,7 @@ impl<'a> Late<'a> {
                 let found = self.tcx.item_bounds(self.prog, def).iter().find_map(|p| {
                     let crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Trait(c)) = &p.kind else { return None };
                     // only the self bounds of the impl-trait
-                    match c.trait_ref.args.first() {
+                    match self.tcx.tys.list(c.trait_ref.args).first() {
                         Some(&crate::consts::GenericArg::Type(s)) if matches!(self.kind(s), TyKind::Alias(_, sa) if sa.kind.def_id() == def) => {}
                         _ => return None,
                     }
@@ -193,7 +193,7 @@ impl<'a> Late<'a> {
             },
             TyKind::Tuple(l) => {
                 let tys = self.tcx.tys.list(l);
-                let elems: Vec<ExprId> = match self.ast.expr(unparen(self.ast, expr)).kind {
+                let elems: Vec<ExprId> = match self.ast.expr(unparen(self.ast, expr)).kind() {
                     ExprKind::Tuple(xs) => self.ast.list(xs).to_vec(),
                     _ => Vec::new(),
                 };
@@ -280,9 +280,9 @@ impl<'a> Late<'a> {
 
     /// check_fn_must_use: a call of a `#[must_use]` fn or method.
     fn check_fn_must_use(&self, e: ExprId, pos: u32) -> bool {
-        let def = match self.ast.expr(e).kind {
+        let def = match self.ast.expr(e).kind() {
             ExprKind::Call(callee, _) => {
-                if let ExprKind::Path(_) = self.ast.expr(unparen(self.ast, callee)).kind {
+                if let ExprKind::Path(_) = self.ast.expr(unparen(self.ast, callee)).kind() {
                     match self.body.res.get(&unparen(self.ast, callee).0) {
                         Some(Res::Def(d)) if matches!(self.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn) => Some(*d),
                         _ => None,
@@ -301,18 +301,18 @@ impl<'a> Late<'a> {
 
     fn check_unused_results(&self, s_lo: u32, mut expr: ExprId) {
         // blocks with a tail expression
-        while let ExprKind::Block(b, _) = self.ast.expr(expr).kind {
+        while let ExprKind::Block(b, _) = self.ast.expr(expr).kind() {
             let stmts = self.ast.stmts(b);
             match stmts.last() {
                 Some(Stmt::Expr(false, e)) => expr = *e,
                 _ => break,
             }
         }
-        if let ExprKind::Return(_) = self.ast.expr(expr).kind { return; }
+        if let ExprKind::Return(_) = self.ast.expr(expr).kind() { return; }
         let pos = self.ast.expr(expr).lo;
         // `foo().await;` on the future of an `async fn` marked `#[must_use]`
-        if let ExprKind::Await(f) = self.ast.expr(expr).kind {
-            let callee = match self.ast.expr(unparen(self.ast, f)).kind {
+        if let ExprKind::Await(f) = self.ast.expr(expr).kind() {
+            let callee = match self.ast.expr(unparen(self.ast, f)).kind() {
                 ExprKind::Call(c, _) => match self.body.res.get(&unparen(self.ast, c).0) { Some(Res::Def(d)) => Some(*d), _ => None },
                 ExprKind::MethodCall(..) => self.body.methods.get(&unparen(self.ast, f).0).map(|m| m.def),
                 _ => None,
@@ -340,7 +340,7 @@ impl<'a> Late<'a> {
         let fn_warned = self.check_fn_must_use(expr, pos);
         if !fn_warned && type_lint_emitted_or_trivial { return; }
         let inner = unparen(self.ast, expr);
-        let op = match self.ast.expr(inner).kind {
+        let op = match self.ast.expr(inner).kind() {
             ExprKind::Binary(op, ..) => Some(match op {
                 BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Ge | BinOp::Gt => "comparison",
                 BinOp::Add | BinOp::Sub | BinOp::Div | BinOp::Mul | BinOp::Rem => "arithmetic operation",
@@ -366,7 +366,7 @@ impl<'a> Late<'a> {
 
     fn check_path_statement(&self, e: ExprId) {
         let inner = unparen(self.ast, e);
-        if !matches!(self.ast.expr(inner).kind, ExprKind::Path(_)) { return; }
+        if !matches!(self.ast.expr(inner).kind(), ExprKind::Path(_)) { return; }
         let Some(ty) = self.expr_ty(inner).or_else(|| self.expr_ty(e)) else { return };
         let lo = self.ast.expr(e).lo;
         if self.tcx.needs_drop(self.prog, self.pcx.typing_env(), ty) {
@@ -385,14 +385,14 @@ impl<'a> Late<'a> {
     /// The definition a path expression resolves to.
     fn path_def(&self, e: ExprId) -> Option<DefId> {
         let e = unparen(self.ast, e);
-        if !matches!(self.ast.expr(e).kind, ExprKind::Path(_)) { return None; }
+        if !matches!(self.ast.expr(e).kind(), ExprKind::Path(_)) { return None; }
         match self.body.res.get(&e.0) { Some(Res::Def(d)) => Some(*d), _ => None }
     }
 
     /// `Expr::can_have_side_effects`.
     fn can_have_side_effects(&self, e: ExprId) -> bool {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Paren(x) => self.can_have_side_effects(x),
             ExprKind::Path(_) | ExprKind::Lit(_) | ExprKind::Underscore => false,
             ExprKind::Unary(_, b) | ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) | ExprKind::AddrOf(_, _, b) | ExprKind::Cast(b, _) => self.can_have_side_effects(b),
@@ -420,10 +420,10 @@ impl<'a> Late<'a> {
     fn check_implicit_autorefs(&mut self, e: ExprId) {
         let ex = *self.ast.expr(e);
         // the node whose operand adjustments hold the autoderef, and the adjusted operand
-        let (node, inner) = match ex.kind {
+        let (node, inner) = match ex.kind() {
             ExprKind::AddrOf(true, _, x) => {
                 let u = unparen(self.ast, x);
-                match self.ast.expr(u).kind { ExprKind::Unary(UnOp::Deref, y) => (u, y), _ => return }
+                match self.ast.expr(u).kind() { ExprKind::Unary(UnOp::Deref, y) => (u, y), _ => return }
             }
             ExprKind::Index(base, _) => (e, base),
             ExprKind::MethodCall(recv, _) => (e, recv),
@@ -435,8 +435,8 @@ impl<'a> Late<'a> {
         let adjusted = steps.last().map(|a| a.target).or_else(|| self.expr_ty(inner));
         let is_array = adjusted.is_some_and(|t| matches!(self.tcx.tys.kind(t), TyKind::Array(..)));
         // (rustc's trailing Unsize after the borrow: more than one adjustment is left, no lint)
-        let method = self.body.methods.get(&e.0).copied().filter(|_| matches!(ex.kind, ExprKind::MethodCall(..)));
-        let borrow = match ex.kind {
+        let method = self.body.methods.get(&e.0).copied().filter(|_| matches!(ex.kind(), ExprKind::MethodCall(..)));
+        let borrow = match ex.kind() {
             ExprKind::Index(..) => (self.body.ov_index.get(&e.0).is_some() || self.body.std_index.get(&e.0).is_some()) && !is_array,
             ExprKind::MethodCall(..) => method.is_some_and(|m| m.autoref != 0 && !(is_array && self.prog.def(self.prog.def(m.def).parent).kind != DefKind::Trait)),
             _ => false,
@@ -444,13 +444,13 @@ impl<'a> Late<'a> {
         if !borrow && !last_overloaded { return; }
         let mut place = unparen(self.ast, inner);
         loop {
-            match self.ast.expr(place).kind {
+            match self.ast.expr(place).kind() {
                 ExprKind::Index(base, _) => place = unparen(self.ast, base),
                 ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => place = unparen(self.ast, x),
                 _ => break,
             }
         }
-        let ExprKind::Unary(UnOp::Deref, dereferenced) = self.ast.expr(place).kind else { return };
+        let ExprKind::Unary(UnOp::Deref, dereferenced) = self.ast.expr(place).kind() else { return };
         if !self.expr_ty(dereferenced).is_some_and(|t| matches!(self.tcx.tys.kind(t), TyKind::Ptr(..))) { return; }
         if let Some(m) = method {
             let d = self.prog.def(m.def);
@@ -463,7 +463,7 @@ impl<'a> Late<'a> {
     fn check_expr(&mut self, e: ExprId) {
         self.check_implicit_autorefs(e);
         let ex = *self.ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Call(f, args) => {
                 self.check_drop_forget(e, f, args);
                 self.check_memory_fence(f, args);
@@ -521,7 +521,7 @@ impl<'a> Late<'a> {
     // ---- types.rs InvalidAtomicOrdering
     /// An inherent method of the standard `Atomic` types: its name and arguments.
     fn inherent_atomic_method_call(&self, e: ExprId, names: &[&str]) -> Option<(String, Vec<ExprId>)> {
-        let ExprKind::MethodCall(_, row) = self.ast.expr(e).kind else { return None };
+        let ExprKind::MethodCall(_, row) = self.ast.expr(e).kind() else { return None };
         let m = *self.ast.row(row);
         let name = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if !names.contains(&name.as_str()) { return None; }
@@ -529,8 +529,8 @@ impl<'a> Late<'a> {
         let parent = self.prog.def(md).parent;
         if parent == crate::program::NO_DEF || self.prog.def(parent).kind != DefKind::Impl { return None; }
         // an inherent impl
-        if self.tcx.impl_trait.contains_key(&parent) { return None; }
-        let st = *self.tcx.impl_self.get(&parent)?;
+        if self.tcx.impl_trait(self.prog, parent).is_some() { return None; }
+        let st = self.tcx.impl_self(self.prog, parent)?;
         let TyKind::Adt(adt, ..) = self.kind(st) else { return None };
         if self.diag_item(adt).as_deref() != Some("Atomic") { return None; }
         Some((name, self.ast.list(m.args).to_vec()))
@@ -658,7 +658,7 @@ impl<'a> Late<'a> {
 
     fn assign_wilds(&self, e: ExprId, out: &mut Vec<ExprId>) {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Underscore => out.push(e),
             ExprKind::Paren(x) => self.assign_wilds(x, out),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => { for &x in ast.list(xs) { self.assign_wilds(x, out); } }
@@ -672,9 +672,9 @@ impl<'a> Late<'a> {
 
     // ---- unused.rs UnusedAllocation
     fn check_unused_allocation(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, _) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, _) = self.ast.expr(e).kind() else { return };
         let recv = unparen(self.ast, recv);
-        let ExprKind::Call(f, args) = self.ast.expr(recv).kind else { return };
+        let ExprKind::Call(f, args) = self.ast.expr(recv).kind() else { return };
         if self.ast.list(args).len() != 1 { return; }
         let Some(d) = self.path_def(f) else { return };
         if self.diag_item(d).as_deref() != Some("box_new") { return; }
@@ -695,7 +695,7 @@ impl<'a> Late<'a> {
 
     // ---- noop_method_call.rs
     fn check_noop_method_call(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let m = *self.ast.row(row);
         if lint::external(self.prog, self.body.file, self.ast.seg_name(m.seg).lo) { return; }
         let Some(mr) = self.body.methods.get(&e.0) else { return };
@@ -706,7 +706,7 @@ impl<'a> Late<'a> {
         let parent = self.prog.def(d.parent);
         let trait_id = match parent.kind {
             DefKind::Trait => d.parent,
-            DefKind::Impl => match self.tcx.impl_trait.get(&d.parent) { Some(t) => *t, None => return },
+            DefKind::Impl => match self.tcx.impl_trait(self.prog, d.parent) { Some(t) => t, None => return },
             _ => return,
         };
         let trait_ = if Some(trait_id) == self.lang(LangItem::Clone) { "Clone" }
@@ -728,7 +728,7 @@ impl<'a> Late<'a> {
         let (Some(rt), Some(et)) = (self.expr_ty(recv), self.expr_ty(e)) else { return };
         // an overloaded deref among the receiver's adjustments: not linted
         if (0..mr.derefs as usize).any(|i| [e.0, recv.0, unparen(self.ast, recv).0].iter().any(|k| self.body.ov_deref(*k, i).is_some())) { return; }
-        let pos = self.ast.expr(recv).hi;
+        let pos = self.ast.expr_hi(recv);
         let (rt, et) = (self.tcx.tys.erase_all_regions(rt), self.tcx.tys.erase_all_regions(et));
         let method = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if rt == et {
@@ -767,7 +767,7 @@ impl<'a> Late<'a> {
     // ---- map_unit_fn.rs
     fn check_map_unit_fn(&self, stmt_expr: ExprId) {
         let e = unparen(self.ast, stmt_expr);
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let m = *self.ast.row(row);
         let args = self.ast.list(m.args);
         if args.len() != 1 { return; }
@@ -784,7 +784,7 @@ impl<'a> Late<'a> {
         let Some(rm) = self.body.methods.get(&recv.0) else { return };
         let ip = self.prog.def(rm.def).parent;
         if ip == crate::program::NO_DEF || self.prog.def(ip).kind != DefKind::Impl { return; }
-        if !self.tcx.impl_self.get(&ip).is_some_and(|&st| matches!(self.kind(st), TyKind::Slice(_))) { return; }
+        if !self.tcx.impl_self(self.prog, ip).is_some_and(|st| matches!(self.kind(st), TyKind::Slice(_))) { return; }
         let Some(mm) = self.body.methods.get(&e.0) else { return };
         if self.diag_item(mm.def).as_deref() != Some("IteratorMap") { return; }
         let Some(at) = self.expr_ty(arg) else { return };
@@ -809,12 +809,12 @@ impl<'a> Late<'a> {
             let lay = crate::layout::Layouts::new();
             if !lay.is_unsized(&lcx, self.tcx, pointee) && lay.of(&lcx, self.tcx, pointee).size == 0 { return false; }
         }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Cast(x, ty) => {
                 if matches!(self.ast.ty(ty), Ty::Ptr(..)) {
                     let x = unparen(self.ast, x);
-                    let zero = matches!(self.ast.expr(x).kind, ExprKind::Lit(LitKind::Int))
-                        && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr(x).hi)).unwrap_or("")) == Some(0);
+                    let zero = matches!(self.ast.expr(x).kind(), ExprKind::Lit(LitKind::Int))
+                        && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr_hi(x))).unwrap_or("")) == Some(0);
                     return zero || self.is_null_ptr(x);
                 }
                 false
@@ -841,7 +841,7 @@ impl<'a> Late<'a> {
         let (Some(to), Some(from)) = (self.expr_ty(e), self.expr_ty(x)) else { return };
         if matches!(self.kind(to), TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Ptr(..)) { return; }
         if matches!(self.kind(from), TyKind::FnDef(..)) {
-            self.emit(&FUNCTION_CASTS_AS_INTEGER, self.ast.expr(x).hi + 1, "direct cast of function item into an integer");
+            self.emit(&FUNCTION_CASTS_AS_INTEGER, self.ast.expr_hi(x) + 1, "direct cast of function item into an integer");
         }
     }
 
@@ -857,7 +857,7 @@ impl<'a> Late<'a> {
 }
 
 fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
-    while let ExprKind::Paren(x) = ast.expr(e).kind { e = x; }
+    while let ExprKind::Paren(x) = ast.expr(e).kind() { e = x; }
     e
 }
 
@@ -995,7 +995,7 @@ impl<'a> Scan<'a> {
     fn root_local(&self, e: ExprId) -> Option<u32> {
         let mut e = e;
         loop {
-            match self.ast.expr(e).kind {
+            match self.ast.expr(e).kind() {
                 ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Index(x, _) => e = x,
                 ExprKind::Path(_) => return match self.body.res.get(&e.0) { Some(Res::Local(l)) => Some(*l), _ => None },
                 _ => return None,
@@ -1044,7 +1044,7 @@ impl<'a> Visitor<'a> for Scan<'a> {
         ast_visit::walk_stmt(self, s);
     }
     fn expr(&mut self, e: ExprId) {
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => self.borrow(x),
             ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.assign(l),
             ExprKind::MethodCall(recv, _) => {
@@ -1189,19 +1189,19 @@ impl<'a> Kp<'a> {
 
     fn eval_kind(&mut self, e: ExprId, ex: Expr) -> V {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(LitKind::Bool(b)) => V::Bool(b),
             ExprKind::Lit(LitKind::Int) => {
                 let Some(TyKind::Int(p)) = self.ty_of(e) else { return V::Unknown };
                 let (bytes, signed) = self.tcx.tys.int_info(p);
-                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, self.ast.expr_hi(e))).unwrap_or("");
                 match crate::const_fold::parse_int_lit(text) {
                     Some(v) => { let v = v & mask(bytes); V::Int(if signed { signed_of(v, bytes) as u128 } else { v }) }
                     None => V::Unknown,
                 }
             }
             ExprKind::Lit(LitKind::Float) => {
-                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, self.ast.expr_hi(e))).unwrap_or("");
                 let digits: String = text.chars().filter(|c| *c != '_').collect();
                 let digits = digits.trim_end_matches("f32").trim_end_matches("f64");
                 digits.parse::<f64>().map_or(V::Unknown, V::Float)
@@ -1209,7 +1209,7 @@ impl<'a> Kp<'a> {
             ExprKind::Lit(_) | ExprKind::Underscore | ExprKind::Continue(_) => V::Unknown,
             ExprKind::Paren(x) => self.eval(x),
             ExprKind::Path(_) => self.eval_path(e),
-            ExprKind::Unary(UnOp::Neg, x) if matches!(self.ast.expr(unparen(self.ast, x)).kind, ExprKind::Lit(LitKind::Int)) && self.int_of(x).is_some() => {
+            ExprKind::Unary(UnOp::Neg, x) if matches!(self.ast.expr(unparen(self.ast, x)).kind(), ExprKind::Lit(LitKind::Int)) && self.int_of(x).is_some() => {
                 // a negated literal is one constant (THIR: the literal is negated, `-128i8` is fine)
                 let (bytes, signed) = self.int_of(x).unwrap();
                 if !signed { return V::Unknown; }
@@ -1413,8 +1413,8 @@ impl<'a> Kp<'a> {
 
     /// The unsigned value of an integer literal (before the type's range is applied).
     fn eval_lit_wide(&self, e: ExprId) -> Option<u128> {
-        let ex = self.ast.expr(e);
-        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+        let (lo, hi) = self.ast.expr_span(e);
+        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(lo, hi)).unwrap_or("");
         crate::const_fold::parse_int_lit(text)
     }
 
@@ -1456,7 +1456,7 @@ impl<'a> Kp<'a> {
         let body = self.tcx.typeck(self.prog, d);
         if !body.errors.is_empty() { return false; }
         fn simple(k: &Kp, ast: &Ast, body: &Body, e: ExprId, visited: &mut Vec<DefId>) -> bool {
-            match ast.expr(e).kind {
+            match ast.expr(e).kind() {
                 ExprKind::Lit(_) => true,
                 ExprKind::Paren(x) | ExprKind::Unary(_, x) | ExprKind::Cast(x, _) => simple(k, ast, body, x, visited),
                 ExprKind::Binary(_, a, b) => simple(k, ast, body, a, visited) && simple(k, ast, body, b, visited),
@@ -1692,16 +1692,18 @@ pub(crate) type ItemPass<'a> = (&'static str, Box<dyn Fn() + Sync + 'a>);
 
 /// Item-level passes over the definitions of the checked crates marked in `own`, each on its own
 /// (lint_pass.rs runs them side by side).
-pub(crate) fn item_passes<'a>(prog: &'a Program, tcx: &'a Tcx, own: &'a [bool]) -> Vec<ItemPass<'a>> {
+/// The item passes over what the files `files` hold (None: every file of the crates `own` marks):
+/// each reports at the item it looks at, in that item's file.
+pub(crate) fn item_passes_in<'a>(prog: &'a Program, tcx: &'a Tcx, own: &'a [bool], files: Option<&'a std::collections::HashSet<u32>>) -> Vec<ItemPass<'a>> {
     vec![
-        ("lint_late text_direction", Box::new(move || text_direction(prog, own))),
-        ("lint_late improper_ctypes", Box::new(move || improper_ctypes(prog, tcx, own))),
-        ("lint_late lint_nonlocal", Box::new(move || crate::lint_nonlocal::check(prog, tcx, own))),
-        ("lint_late lint_late2::check_items", Box::new(move || crate::lint_late2::check_items(prog, own))),
-        ("lint_late check_eq_impls", Box::new(move || crate::lint_late2::check_eq_impls(prog, tcx, own))),
-        ("lint_late check_use_deprecations", Box::new(move || crate::lint_late2::check_use_deprecations(prog, tcx, own))),
-        ("lint_late check_signature_deprecations", Box::new(move || crate::lint_late2::check_signature_deprecations(prog, tcx, own))),
-        ("lint_late check_refining_impls", Box::new(move || crate::lint_late2::check_refining_impls(prog, tcx, own))),
+        ("lint_late text_direction", Box::new(move || text_direction(prog, own, files))),
+        ("lint_late improper_ctypes", Box::new(move || improper_ctypes(prog, tcx, own, files))),
+        ("lint_late lint_nonlocal", Box::new(move || crate::lint_nonlocal::check_in(prog, tcx, own, files))),
+        ("lint_late lint_late2::check_items", Box::new(move || crate::lint_late2::check_items(prog, own, files))),
+        ("lint_late check_eq_impls", Box::new(move || crate::lint_late2::check_eq_impls(prog, tcx, own, files))),
+        ("lint_late check_use_deprecations", Box::new(move || crate::lint_late2::check_use_deprecations(prog, tcx, own, files))),
+        ("lint_late check_signature_deprecations", Box::new(move || crate::lint_late2::check_signature_deprecations(prog, tcx, own, files))),
+        ("lint_late check_refining_impls", Box::new(move || crate::lint_late2::check_refining_impls(prog, tcx, own, files))),
     ]
 }
 
@@ -1713,15 +1715,16 @@ fn is_text_flow_control(c: char) -> bool {
 /// rustc_parse lexer `lint_unicode_text_flow` / `lint_literal_unicode_text_flow`: comments,
 /// doc comments and string / char literals containing characters that change the visible
 /// direction of text. Reported while lexing, at the crate root's lint level.
-fn text_direction(prog: &Program, own: &[bool]) {
+fn text_direction(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     use crate::lexer::{LexOptions, T};
     let mut seen = std::collections::HashSet::new();
-    for m in &prog.mods {
+    for (mi, m) in prog.mods.iter().enumerate() {
+        if !prog.is_live_mod(mi as u32) { continue; }
         if !own.get(m.krate as usize).copied().unwrap_or(false) { continue; }
         let def = prog.def(m.def);
         // block modules have no file of their own
         if prog.block_owner.get(&def.sub).is_some() { continue; }
-        if !seen.insert(m.file) { continue; }
+        if !lint::in_files(files, m.file) || !seen.insert(m.file) { continue; }
         let pf = &prog.files[m.file as usize];
         let len = pf.src_len;
         if len == 0 { continue; }
@@ -1871,7 +1874,7 @@ impl<'a> Ffic<'a> {
         match self.kind(t) {
             TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) | TyKind::Foreign(_) => false,
             _ => match self.lang(LangItem::Sized) {
-                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: vec![crate::consts::GenericArg::Type(t)] }).must_apply_modulo_regions(),
+                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(t)]) }).must_apply_modulo_regions(),
                 None => true,
             },
         }
@@ -2226,6 +2229,27 @@ fn ast_extern_fnptrs(pf: &crate::parser::ParsedFile, t: crate::ast::TyId, out: &
     }
 }
 
+/// Whether a syntax type writes an extern fn pointer: `ast_extern_fnptrs` finds one. Asked before
+/// any type is lowered or looked up: nearly no item writes one, and `check_fnptrs` reports only at
+/// the pointers written (it pairs each semantic pointer with a written one).
+fn ast_has_extern_fnptr(pf: &crate::parser::ParsedFile, t: crate::ast::TyId) -> bool {
+    let ast = &pf.ast;
+    match *ast.ty(t) {
+        Ty::Fn(f) => {
+            let fp = *ast.fn_ptr(f);
+            let external = match fp.abi.get() { None => false, Some(None) => true, Some(Some(a)) => pf.text(a).trim_matches('"') != "Rust" };
+            external || ast.list(fp.params).iter().any(|&p| ast_has_extern_fnptr(pf, p)) || fp.ret.get().is_some_and(|r| ast_has_extern_fnptr(pf, r))
+        }
+        Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => ast_has_extern_fnptr(pf, x),
+        Ty::Tuple(l) => ast.list(l).iter().any(|&x| ast_has_extern_fnptr(pf, x)),
+        Ty::Path(p) => ast.segs(p.segs).iter().any(|seg| {
+            matches!(ast.gargs_kind(ast.seg_args(*seg)), Some(GenericArgsKind::Angle(l))
+                if ast.list(l).iter().any(|a| matches!(a.kind(), GenericArgKind::Type(x) if ast_has_extern_fnptr(pf, x))))
+        }),
+        _ => false,
+    }
+}
+
 /// The extern fn-pointer types inside a semantic type, pre-order.
 fn sem_extern_fnptrs(tcx: &Tcx, ty: TyId, out: &mut Vec<TyId>) {
     if let TyKind::FnPtr(_, _, h, _) = *tcx.tys.kind(ty) { if !is_rustic_abi(h.abi) { out.push(ty); } }
@@ -2266,7 +2290,7 @@ impl<'a> Improper<'a> {
         let ItemKind::Fn(fsig, _, _) = item.kind else { return };
         let fsig = *ast.fn_sig(fsig);
         let params = ast.list(fsig.params);
-        for (i, &pt) in sig.params.iter().enumerate() {
+        for (i, &pt) in sig.params(&self.tcx.tys).iter().enumerate() {
             let pos = params.get(i).and_then(|p| ast_ty_pos(ast, p.ty).or_else(|| match *ast.pat(p.pat) { Pat::Ident { name, .. } => Some(name.lo), _ => None })).unwrap_or(item.name.lo);
             let mut f = Ffic { prog: self.prog, tcx: self.tcx, env: self.env(d), krate: def.krate, cache: Default::default(), base_ty: pt, base_mode: mode, adt_env: Default::default() };
             f.base_ty = f.norm(pt);
@@ -2286,10 +2310,12 @@ impl<'a> Improper<'a> {
     fn check_fnptrs(&self, d: DefId, ast_ty: crate::ast::TyId, ty: TyId, state: VState, mode: CItemKind) {
         let def = self.prog.def(d);
         let pf = &self.prog.files[def.file as usize];
-        let mut sem = Vec::new();
-        sem_extern_fnptrs(self.tcx, ty, &mut sem);
         let mut syn = Vec::new();
         ast_extern_fnptrs(pf, ast_ty, &mut syn);
+        // (the reports pair each semantic pointer with a written one: none written, none reported)
+        if syn.is_empty() { return; }
+        let mut sem = Vec::new();
+        sem_extern_fnptrs(self.tcx, ty, &mut sem);
         for (fty, pos) in sem.into_iter().zip(syn) {
             let mut f = Ffic { prog: self.prog, tcx: self.tcx, env: self.env(d), krate: def.krate, cache: Default::default(), base_ty: fty, base_mode: mode, adt_env: Default::default() };
             f.base_ty = f.norm(fty);
@@ -2300,25 +2326,28 @@ impl<'a> Improper<'a> {
 
     /// `check_fn_for_external_abi_fnptr`: the extern fn pointers in a Rust-ABI fn's signature.
     fn check_fn_fnptrs(&self, d: DefId, mode: CItemKind) {
-        let Some(sig) = self.tcx.fn_item_sig(self.prog, d) else { return };
         let def = self.prog.def(d);
-        let ast = &self.prog.files[def.file as usize].ast;
+        let pf = &self.prog.files[def.file as usize];
+        let ast = &pf.ast;
         let ItemKind::Fn(fsig, _, _) = ast.item(def.item).kind else { return };
         let fsig = *ast.fn_sig(fsig);
+        // the syntax first: a signature that writes no extern fn pointer has nothing to report
+        if !ast.list(fsig.params).iter().any(|p| ast_has_extern_fnptr(pf, p.ty)) && !fsig.ret.get().is_some_and(|r| ast_has_extern_fnptr(pf, r)) { return; }
+        let Some(sig) = self.tcx.fn_item_sig(self.prog, d) else { return };
         for (i, p) in ast.list(fsig.params).iter().enumerate() {
-            if let Some(&pt) = sig.params.get(i) { self.check_fnptrs(d, p.ty, pt, VState::fn_entry(mode, FnPos::Arg), mode); }
+            if let Some(&pt) = sig.params(&self.tcx.tys).get(i) { self.check_fnptrs(d, p.ty, pt, VState::fn_entry(mode, FnPos::Arg), mode); }
         }
         if let Some(rt) = fsig.ret.get() { self.check_fnptrs(d, rt, sig.ret, VState::fn_entry(mode, FnPos::Ret), mode); }
     }
 }
 
 /// The improper_ctypes passes over the definitions of the checked crates.
-fn improper_ctypes(prog: &Program, tcx: &Tcx, own: &[bool]) {
+fn improper_ctypes(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let ip = Improper { prog, tcx };
     // the ABI of each foreign block's items
     let mut foreign_abi: std::collections::HashMap<(u32, u32), Option<crate::ast::Ident>> = std::collections::HashMap::new();
     for (fi, pf) in prog.files.iter().enumerate() {
-        if !prog.file_crate.get(fi).is_some_and(|&k| own.get(k as usize).copied().unwrap_or(false)) { continue; }
+        if !prog.is_current_version(fi as u32) || !lint::in_files(files, fi as u32) || !prog.file_crate.get(fi).is_some_and(|&k| own.get(k as usize).copied().unwrap_or(false)) { continue; }
         for (ii, it) in pf.ast.items.iter().enumerate() {
             if let ItemKind::ForeignMod(r) = it.kind {
                 let fm = *pf.ast.row(r);
@@ -2328,7 +2357,7 @@ fn improper_ctypes(prog: &Program, tcx: &Tcx, own: &[bool]) {
         }
     }
     // (each definition on its own: their lints are their own, and the check's sort orders them)
-    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false) && !lint::generated(prog, d)).collect();
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false) && lint::in_files(files, prog.def(d).file) && prog.is_live_def(d) && !lint::generated(prog, d)).collect();
     lint::par_each(&defs, |&d| improper_ctypes_def(&ip, &foreign_abi, d));
 }
 
@@ -2367,6 +2396,16 @@ fn improper_ctypes_def(ip: &Improper, foreign_abi: &std::collections::HashMap<(u
         }
         DefKind::Struct | DefKind::Union | DefKind::Enum => {
             // `check_field_def`: extern fn pointers in the fields
+            // the syntax first: fields that write no extern fn pointer have nothing to report
+            let fields_write_one = |l: List<FieldDef>| ast.list(l).iter().any(|fd| ast_has_extern_fnptr(file, fd.ty));
+            let data_writes_one = |data: VariantData| match data { VariantData::Struct(l) | VariantData::Tuple(l) => fields_write_one(l), VariantData::Unit => false };
+            let any = match ast.item(def.item).kind {
+                ItemKind::Struct(r) => data_writes_one(ast.row(r).data),
+                ItemKind::Union(r) => fields_write_one(ast.row(r).fields),
+                ItemKind::Enum(r) => ast.list(ast.row(r).variants).iter().any(|v| data_writes_one(v.data)),
+                _ => false,
+            };
+            if !any { return; }
             let Some(a) = tcx.adts.get(&d) else { return };
             let groups: Vec<List<FieldDef>> = match ast.item(def.item).kind {
                 ItemKind::Struct(r) => match ast.row(r).data { VariantData::Struct(l) | VariantData::Tuple(l) => vec![l], VariantData::Unit => vec![] },
@@ -2391,7 +2430,9 @@ fn improper_ctypes_def(ip: &Improper, foreign_abi: &std::collections::HashMap<(u
                 ItemKind::TypeAlias(r) => ast.row(r).ty.get(),
                 _ => None,
             };
-            if let (Some(ty_id), Some(t)) = (ty_id, if def.kind == DefKind::TypeAlias { tcx.type_of(prog, d).ok() } else { tcx.const_ty(prog, d) }) { ip.check_fnptrs(d, ty_id, t, VState::static_entry(), CItemKind::Definition); }
+            // the syntax first: a type that writes no extern fn pointer has nothing to report
+            let Some(ty_id) = ty_id.filter(|&t| ast_has_extern_fnptr(file, t)) else { return };
+            if let Some(t) = if def.kind == DefKind::TypeAlias { tcx.type_of(prog, d).ok() } else { tcx.const_ty(prog, d) } { ip.check_fnptrs(d, ty_id, t, VState::static_entry(), CItemKind::Definition); }
         }
         _ => {}
     }
@@ -2617,7 +2658,7 @@ pub fn missing_copy_implementations(prog: &Program, tcx: &Tcx, defs: &[DefId], r
         let infcx = std::cell::OnceCell::new();
         let implements = |tr: DefId, t: TyId| {
             let infcx = infcx.get_or_init(|| crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), d));
-            let predicate = crate::next_solver::collect::trait_predicate(tr, vec![crate::consts::GenericArg::Type(t)]);
+            let predicate = crate::next_solver::collect::trait_predicate(&tcx.tys, tr, &[crate::consts::GenericArg::Type(t)]);
             infcx.evaluate_obligation(prog, crate::next_solver::Goal { param_env: env, predicate }).must_apply_modulo_regions()
         };
         let is_copy = |t: TyId| {
@@ -2639,5 +2680,47 @@ pub fn missing_copy_implementations(prog: &Program, tcx: &Tcx, defs: &[DefId], r
         }
         if lint::external(prog, def.file, item.lo) { continue; }
         lint::emit(prog, d, &MISSING_COPY_IMPLEMENTATIONS, def.file, ast.item(def.item).lo, "type could implement `Copy`; consider adding `impl Copy`");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The syntax gate lets through every signature and field that writes an extern fn pointer
+    /// (also nested in a generic argument) and stops the ones that write none before any type is
+    /// looked up; the reports are the ones the ungated check makes.
+    #[test]
+    fn chk3_improper_ctypes_ast_gate_catches_nested_extern_fnptr() {
+        let text = "#![no_std]\n#[lang = \"sized\"] pub trait Sized {}\npub enum Opt<T> { None, Some(T) }\npub struct Vec<T>(T);\npub struct Point { x: u8, y: u8 }\npub struct NotC { a: u8, b: u16 }\npub fn f(cb: Opt<extern \"C\" fn(NotC)>) { loop {} }\npub struct S { cb: extern \"C\" fn(NotC) }\npub fn g(x: Vec<Point>) { loop {} }\npub struct Plain { p: Point, f: fn(NotC) }\npub type Alias = extern \"C\" fn(NotC);\npub type Quiet = fn(NotC);\n";
+        let path = std::env::temp_dir().join(format!("relax-chk3-ctypes-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
+        std::fs::write(&path, text).unwrap();
+        let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        prog.load_crate("probe", path.to_str().unwrap(), 2021, cfg, vec![]).unwrap();
+        let mut tcx = Tcx::new(); tcx.collect(&prog); tcx.publish_collected();
+        std::fs::remove_file(path).unwrap();
+        let named = |name: &str| (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap();
+        let pf = &prog.files[prog.def(named("f")).file as usize];
+        let ast = &pf.ast;
+        let param_ty = |name: &str| { let ItemKind::Fn(sig, _, _) = ast.item(prog.def(named(name)).item).kind else { panic!("fn") }; ast.list(ast.fn_sig(sig).params)[0].ty };
+        assert!(ast_has_extern_fnptr(pf, param_ty("f")), "an extern fn pointer in a generic argument is written");
+        assert!(!ast_has_extern_fnptr(pf, param_ty("g")), "`Vec<Point>` writes none");
+        lint::enable();
+        let ip = Improper { prog: &prog, tcx: &tcx };
+        let foreign_abi = Default::default();
+        let reports = |name: &str| -> Vec<String> {
+            let d = named(name);
+            lint::capture(|| improper_ctypes_def(&ip, &foreign_abi, d)).1.into_iter().map(|r| r.line).collect()
+        };
+        for name in ["f", "S", "Alias"] {
+            let got = reports(name);
+            assert_eq!(got.len(), 1, "{name}: {got:?}");
+            assert!(got[0].contains("`extern` fn uses type `NotC`, which is not FFI-safe"), "{name}: {got:?}");
+        }
+        for name in ["g", "Plain", "Quiet", "Point"] {
+            let got = reports(name);
+            assert!(got.is_empty(), "{name} writes no extern fn pointer: {got:?}");
+        }
     }
 }

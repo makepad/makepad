@@ -2,6 +2,7 @@
 // ported from N:rustc_type_ir/src/canonical.rs @8d1a764
 // ported from N:rustc_type_ir/src/infer_ctxt.rs @8d1a764
 // ported from N:rustc_infer/src/infer/canonical/mod.rs @8d1a764
+use super::scratch::{recycle_map, recycle_vec};
 use super::*;
 use super::fold::fold_predicate;
 use crate::types::fold::super_fold_const;
@@ -51,17 +52,126 @@ impl CanonicalVarKind {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Canonical<T> { pub value: T, pub max_universe: UniverseIndex, pub var_kinds: Vec<CanonicalVarKind> }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct QueryInput { pub goal: Goal, pub predefined_opaques_in_body: Vec<(OpaqueTypeKey, TyId)> }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+
+/// A `CanonicalVarKind` as a list holds it: three words, the unused ones 0 (an enum's unused
+/// payload bytes are uninitialised, so the enum itself cannot be read as words).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct PackedCanonicalVarKind { tag: u32, w1: u32, w2: u32 }
+impl PackedCanonicalVarKind {
+    const TY: u32 = 0x6000_0000;
+    const INT: u32 = 0x6000_0001;
+    const FLOAT: u32 = 0x6000_0002;
+    const REGION: u32 = 0x6000_0003;
+    const CONST: u32 = 0x6000_0004;
+    const PLACEHOLDER_TY: u32 = 0x6000_0005;
+    const PLACEHOLDER_REGION: u32 = 0x6000_0006;
+    const PLACEHOLDER_CONST: u32 = 0x6000_0007;
+
+    #[inline(always)]
+    pub const fn pack(k: CanonicalVarKind) -> Self {
+        let (tag, w1, w2) = match k {
+            CanonicalVarKind::Ty { ui, sub_root } => (Self::TY, ui.0, sub_root.0),
+            CanonicalVarKind::Int => (Self::INT, 0, 0),
+            CanonicalVarKind::Float => (Self::FLOAT, 0, 0),
+            CanonicalVarKind::Region(ui) => (Self::REGION, ui.0, 0),
+            CanonicalVarKind::Const(ui) => (Self::CONST, ui.0, 0),
+            CanonicalVarKind::PlaceholderTy(p) => (Self::PLACEHOLDER_TY, p.universe.0, p.bound.0),
+            CanonicalVarKind::PlaceholderRegion { universe, var } => (Self::PLACEHOLDER_REGION, universe.0, var.0),
+            CanonicalVarKind::PlaceholderConst(p) => (Self::PLACEHOLDER_CONST, p.universe.0, p.bound.var.0),
+        };
+        Self { tag, w1, w2 }
+    }
+    #[inline(always)]
+    pub const fn unpack(self) -> CanonicalVarKind {
+        let (ui, var) = (UniverseIndex(self.w1), BoundVar(self.w2));
+        match self.tag {
+            Self::TY => CanonicalVarKind::Ty { ui, sub_root: var },
+            Self::INT => CanonicalVarKind::Int,
+            Self::FLOAT => CanonicalVarKind::Float,
+            Self::REGION => CanonicalVarKind::Region(ui),
+            Self::CONST => CanonicalVarKind::Const(ui),
+            Self::PLACEHOLDER_TY => CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: ui, bound: var }),
+            Self::PLACEHOLDER_REGION => CanonicalVarKind::PlaceholderRegion { universe: ui, var },
+            Self::PLACEHOLDER_CONST => CanonicalVarKind::PlaceholderConst(PlaceholderConst { universe: ui, bound: BoundConst { var } }),
+            _ => unreachable!(),
+        }
+    }
+    #[inline(always)]
+    pub fn universe(self) -> UniverseIndex { self.unpack().universe() }
+    #[inline(always)]
+    pub fn with_updated_universe(self, ui: UniverseIndex) -> Self { Self::pack(self.unpack().with_updated_universe(ui)) }
+    #[cfg(test)]
+    pub(crate) fn words(self) -> [u32; 3] { [self.tag, self.w1, self.w2] }
+}
+impl std::fmt::Debug for PackedCanonicalVarKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.unpack().fmt(f) }
+}
+// SAFETY: three u32s, repr(C), no padding.
+unsafe impl ListElem for PackedCanonicalVarKind { const WORDS: usize = 3; }
+
+/// An opaque type the body already defines, as a query input names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct PredefinedOpaque {
+    /// always `PredefinedOpaque::TAG` (keeps a list of these apart from other lists' words)
+    tag: u32,
+    pub key: OpaqueTypeKey,
+    pub ty: TyId,
+}
+impl PredefinedOpaque {
+    const TAG: u32 = 0x7000_0000;
+    #[inline(always)]
+    pub const fn new(key: OpaqueTypeKey, ty: TyId) -> Self { Self { tag: Self::TAG, key, ty } }
+    #[cfg(test)]
+    pub(crate) fn tag(self) -> u32 { self.tag }
+}
+// SAFETY: four u32s (OpaqueTypeKey is repr(C) DefId + List), repr(C), no padding.
+unsafe impl ListElem for PredefinedOpaque {
+    const WORDS: usize = 4;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { self.key.args.is_scratch() || self.ty.is_scratch() }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        tys.flags(self.ty).intersects(TypeFlags::HAS_ANY_INFER) || tys.list(self.key.args).iter().any(|a| a.has_infer(tys))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Canonical<T> { pub value: T, pub max_universe: UniverseIndex, pub var_kinds: List<PackedCanonicalVarKind> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueryInput { pub goal: Goal, pub predefined_opaques_in_body: List<PredefinedOpaque> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // Program contains several crates; coherence_crate identifies the local crate
 // that rustc_next_trait_solver/src/coherence.rs obtains from its single-crate Tcx.
 // impl_view: the crate whose impl set applies (InferCtxt::impl_view). Only a goal with type or
 // const inference variables keeps it: with concrete or placeholder heads at most one impl of the
 // whole program can match (orphan rules), so those answers stay shared by every crate.
-pub struct CanonicalQueryInput { pub canonical: Canonical<QueryInput>, pub typing_mode: TypingModeEqWrapper, pub coherence_crate: Option<u32>, pub impl_view: Option<u32> }
+// (Both are stored as u32, u32::MAX for none, so the input is plain words with no drop glue.)
+pub struct CanonicalQueryInput { pub canonical: Canonical<QueryInput>, pub typing_mode: TypingModeEqWrapper, coherence_crate: u32, impl_view: u32 }
+impl CanonicalQueryInput {
+    #[inline]
+    pub fn new(canonical: Canonical<QueryInput>, typing_mode: TypingModeEqWrapper, coherence_crate: Option<u32>, impl_view: Option<u32>) -> Self {
+        debug_assert!(coherence_crate != Some(u32::MAX) && impl_view != Some(u32::MAX));
+        Self { canonical, typing_mode, coherence_crate: coherence_crate.unwrap_or(u32::MAX), impl_view: impl_view.unwrap_or(u32::MAX) }
+    }
+    #[inline(always)]
+    pub fn coherence_crate(&self) -> Option<u32> { (self.coherence_crate != u32::MAX).then_some(self.coherence_crate) }
+    #[inline(always)]
+    pub fn impl_view(&self) -> Option<u32> { (self.impl_view != u32::MAX).then_some(self.impl_view) }
+    /// Whether any id this input names lives in a scratch frame (a cached input must name none).
+    pub fn has_scratch(&self) -> bool {
+        let c = &self.canonical;
+        c.var_kinds.is_scratch() || c.value.predefined_opaques_in_body.is_scratch() || c.value.goal.has_scratch()
+    }
+}
+const _: () = {
+    assert!(std::mem::size_of::<PackedCanonicalVarKind>() == 12 && std::mem::align_of::<PackedCanonicalVarKind>() == 4);
+    assert!(std::mem::size_of::<PredefinedOpaque>() == 16 && std::mem::align_of::<PredefinedOpaque>() == 4);
+    assert!(std::mem::size_of::<QueryInput>() <= 40);
+    assert!(std::mem::size_of::<CanonicalQueryInput>() <= 64);
+    assert!(!std::mem::needs_drop::<CanonicalQueryInput>());
+};
 #[derive(Clone, Copy)]
 pub enum CanonicalizeMode {
     Input { in_param_env: bool },
@@ -74,12 +184,34 @@ pub enum CanonicalizeMode {
 #[derive(Default)]
 pub struct CanonicalizerState {
     variables: Vec<GenericArg>,
-    var_kinds: Vec<CanonicalVarKind>,
+    var_kinds: Vec<PackedCanonicalVarKind>,
     variable_lookup_table: HashMap<GenericArg, usize>,
     sub_root_lookup_table: HashMap<u32, usize>,
     cache: HashMap<(TyId, DebruijnIndex), TyId>,
+    // Travels with the allocation when the canonicalizer takes this state out of its context.
+    cache_kept_cap: usize,
 }
 impl CanonicalizerState {
+    pub(crate) fn new_kept() -> Self {
+        let cache = HashMap::with_capacity_and_hasher(32, Default::default());
+        Self {
+            variables: Vec::with_capacity(16),
+            var_kinds: Vec::with_capacity(16),
+            cache_kept_cap: cache.capacity(),
+            cache,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn reset_for_pool(&mut self) {
+        recycle_vec(&mut self.variables, 128);
+        recycle_vec(&mut self.var_kinds, 128);
+        recycle_map(&mut self.variable_lookup_table, 0);
+        recycle_map(&mut self.sub_root_lookup_table, 0);
+        recycle_map(&mut self.cache, self.cache_kept_cap);
+        self.cache_kept_cap = self.cache.capacity();
+    }
+
     fn clear(&mut self) {
         self.variables.clear(); self.var_kinds.clear(); self.variable_lookup_table.clear();
         self.sub_root_lookup_table.clear(); self.cache.clear();
@@ -89,7 +221,7 @@ impl CanonicalizerState {
 pub(crate) struct CanonicalParamEnvCacheEntry {
     param_env: ParamEnvId,
     variables: Vec<GenericArg>,
-    var_kinds: Vec<CanonicalVarKind>,
+    var_kinds: Vec<PackedCanonicalVarKind>,
     variable_lookup_table: HashMap<GenericArg, usize>,
 }
 
@@ -126,14 +258,14 @@ impl<'a, 'tcx> Canonicalizer<'a, 'tcx> {
             if let Some(&index) = self.state.variable_lookup_table.get(&arg) { index }
             else {
                 let index = self.state.variables.len();
-                self.state.variables.push(arg); self.state.var_kinds.push(kind);
+                self.state.variables.push(arg); self.state.var_kinds.push(PackedCanonicalVarKind::pack(kind));
                 self.state.variable_lookup_table.insert(arg, index);
                 index
             }
         } else if let Some(index) = self.state.variables.iter().position(|&v| v == arg) { index }
         else {
             let index = self.state.variables.len();
-            self.state.variables.push(arg); self.state.var_kinds.push(kind); index
+            self.state.variables.push(arg); self.state.var_kinds.push(PackedCanonicalVarKind::pack(kind)); index
         };
         BoundVar(index as u32)
     }
@@ -143,7 +275,7 @@ impl<'a, 'tcx> Canonicalizer<'a, 'tcx> {
     fn placeholder_index(&self, original: BoundVar) -> BoundVar {
         match self.mode { CanonicalizeMode::Input { .. } => BoundVar(self.state.variables.len() as u32), CanonicalizeMode::Response { .. } | CanonicalizeMode::UserType => original }
     }
-    fn finalize(mut self) -> (UniverseIndex, Vec<GenericArg>, Vec<CanonicalVarKind>) {
+    fn finalize(mut self) -> (UniverseIndex, Vec<GenericArg>, List<PackedCanonicalVarKind>) {
         let mut max = UniverseIndex::ROOT;
         if let CanonicalizeMode::Response { max_input_universe } = self.mode {
             for kind in &mut self.state.var_kinds {
@@ -153,7 +285,7 @@ impl<'a, 'tcx> Canonicalizer<'a, 'tcx> {
             }
         }
         let values = self.state.variables.clone();
-        let kinds = self.state.var_kinds.clone();
+        let kinds = self.delegate.tcx.tys.mk_list(&self.state.var_kinds);
         self.state.clear();
         *self.delegate.canonicalizer_state.borrow_mut() = self.state;
         (max, values, kinds)
@@ -265,12 +397,27 @@ impl TypeFolder for Canonicalizer<'_, '_> {
 }
 
 
+pub(super) fn can_strip_env(infcx: &InferCtxt<'_>, goal: &Goal, typing_mode: TypingMode) -> bool {
+    if goal.param_env == ParamEnvId::EMPTY || !typing_mode.is_erased_not_coherence()
+        || !goal.predicate.bound_vars.is_empty() {
+        return false;
+    }
+    let disqual = TypeFlags::HAS_PARAM | TypeFlags::HAS_PLACEHOLDER | TypeFlags::HAS_ANY_INFER
+        | TypeFlags::HAS_FREE_REGIONS | TypeFlags::HAS_TY_OPAQUE | TypeFlags::HAS_ALIAS
+        | TypeFlags::HAS_BOUND_VARS | TypeFlags::HAS_ERROR;
+    infcx.tcx.param_env_meta(goal.param_env).0 & ParamEnvId::ENV_GROUND_SAFE != 0
+        && goal.predicate.flags(&infcx.tcx.tys) & disqual.bits() == 0
+}
+
 pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(OpaqueTypeKey, TyId)], typing_mode: TypingMode) -> (Vec<GenericArg>, CanonicalQueryInput) {
     crate::solver_work::count(crate::solver_work::CANON_GOALS);
     let tcx = infcx.tcx;
     let tys = &tcx.tys;
     let mut c = Canonicalizer::new(infcx, CanonicalizeMode::Input { in_param_env: true });
-    let mut resolved = goal.param_env;
+    let mut resolved = if opaque_types.is_empty() && can_strip_env(infcx, goal, typing_mode)
+        && !super::adt_summary::in_verifier() && infcx.inner.borrow_mut().opaque_types().is_empty() {
+        ParamEnvId::EMPTY
+    } else { goal.param_env };
     if tcx.param_env_flags(resolved) & TypeFlags::HAS_ANY_INFER.bits() != 0 {
         crate::solver_work::add(crate::solver_work::ENV_RESOLVE_CLAUSES, tcx.param_env_by_id(resolved).clauses.len() as u64);
         resolved = super::fold::fold_param_env(tcx, resolved, &mut DeepVariableResolver { infcx });
@@ -308,18 +455,20 @@ pub fn canonicalize_goal(infcx: &InferCtxt<'_>, goal: &Goal, opaque_types: &[(Op
     c.mode = CanonicalizeMode::Input { in_param_env: false };
     let predicate = if goal.predicate.flags(tys) & TypeFlags::NEEDS_CANONICAL.bits() == 0 {
         crate::solver_work::count(crate::solver_work::CANON_PRED_SKIPPED);
-        goal.predicate.clone()
+        goal.predicate
     } else { fold_predicate(tys, &goal.predicate, &mut c) };
-    let mut predefined_opaques_in_body = Vec::with_capacity(opaque_types.len());
-    for (key, ty) in opaque_types {
-        let mut args = Vec::with_capacity(key.args.len());
-        for &arg in &*key.args { args.push(super::fold::fold_arg(tys, arg, &mut c, 0)); }
-        predefined_opaques_in_body.push((OpaqueTypeKey { def_id: key.def_id, args: args.into() }, c.fold_ty(tys, *ty, 0)));
-    }
+    let predefined_opaques_in_body = if opaque_types.is_empty() { List::EMPTY } else {
+        let mut opaques = Vec::with_capacity(opaque_types.len());
+        for &(key, ty) in opaque_types {
+            let args = super::fold::fold_generic_args(tys, key.args, &mut c, 0);
+            opaques.push(PredefinedOpaque::new(OpaqueTypeKey { def_id: key.def_id, args }, c.fold_ty(tys, ty, 0)));
+        }
+        tys.mk_list(&opaques)
+    };
     let impl_view = infcx.impl_view.filter(|_| goal.predicate.flags(tys) & TypeFlags::HAS_NON_REGION_INFER.bits() != 0);
     let value = QueryInput { goal: Goal { param_env, predicate }, predefined_opaques_in_body };
     let (max_universe, originals, var_kinds) = c.finalize();
-    (originals, CanonicalQueryInput { canonical: Canonical { value, max_universe, var_kinds }, typing_mode: TypingModeEqWrapper(typing_mode), coherence_crate: infcx.coherence_crate, impl_view })
+    (originals, CanonicalQueryInput::new(Canonical { value, max_universe, var_kinds }, TypingModeEqWrapper(typing_mode), infcx.coherence_crate, impl_view))
 }
 
 #[cfg(test)]
@@ -331,12 +480,13 @@ pub fn canonicalize_response(infcx: &InferCtxt<'_>, max_input_universe: Universe
     Canonical { value, max_universe, var_kinds }
 }
 
-pub fn instantiate_canonical_vars(infcx: &InferCtxt<'_>, max_universe: UniverseIndex, kinds: &[CanonicalVarKind]) -> Vec<GenericArg> {
+pub fn instantiate_canonical_vars(infcx: &InferCtxt<'_>, max_universe: UniverseIndex, kinds: &[PackedCanonicalVarKind]) -> Vec<GenericArg> {
     let mut universes = vec![infcx.universe()];
     for _ in 0..max_universe.0 { universes.push(infcx.create_next_universe()); }
     let tys = &infcx.tcx.tys;
     let mut values = Vec::with_capacity(kinds.len());
     for &kind in kinds {
+        let kind = kind.unpack();
         let universe = universes[kind.universe().0 as usize];
         values.push(match kind {
             CanonicalVarKind::Int => GenericArg::Type(infcx.next_int_var()),
@@ -350,7 +500,7 @@ pub fn instantiate_canonical_vars(infcx: &InferCtxt<'_>, max_universe: UniverseI
         });
     }
     for (index, kind) in kinds.iter().enumerate() {
-        if let CanonicalVarKind::Ty { sub_root, .. } = kind {
+        if let CanonicalVarKind::Ty { sub_root, .. } = kind.unpack() {
             let GenericArg::Type(a) = values[index] else { unreachable!() };
             let GenericArg::Type(b) = values[sub_root.0 as usize] else { panic!("invalid sub-root") };
             let (TyKind::Infer(a), TyKind::Infer(b)) = (tys.kind(a), tys.kind(b)) else { unreachable!() };
@@ -426,12 +576,13 @@ pub fn instantiate_query_input(tcx: &crate::tcx::Tcx, input: &QueryInput, values
     let mut f = CanonicalInstantiator { values };
     let param_env = super::fold::fold_param_env(tcx, input.goal.param_env, &mut f);
     let predicate = fold_predicate(tys, &input.goal.predicate, &mut f);
-    let mut predefined_opaques_in_body = Vec::with_capacity(input.predefined_opaques_in_body.len());
-    for (key, ty) in &input.predefined_opaques_in_body {
-        let mut args = Vec::with_capacity(key.args.len());
-        for &arg in &*key.args { args.push(super::fold::fold_arg(tys, arg, &mut f, 0)); }
-        predefined_opaques_in_body.push((OpaqueTypeKey { def_id: key.def_id, args: args.into() }, f.fold_ty(tys, *ty, 0)));
-    }
+    let predefined_opaques_in_body = if input.predefined_opaques_in_body.is_empty() { List::EMPTY } else {
+        let opaques: Vec<PredefinedOpaque> = tys.list(input.predefined_opaques_in_body).iter().map(|o| {
+            let args = super::fold::fold_generic_args(tys, o.key.args, &mut f, 0);
+            PredefinedOpaque::new(OpaqueTypeKey { def_id: o.key.def_id, args }, f.fold_ty(tys, o.ty, 0))
+        }).collect();
+        tys.mk_list(&opaques)
+    };
     QueryInput { goal: Goal { param_env, predicate }, predefined_opaques_in_body }
 }
 
@@ -472,7 +623,7 @@ pub fn instantiate_canonical_state(infcx: &InferCtxt<'_>, prog: &crate::program:
             GenericArg::Const(_) => GenericArg::Const(infcx.next_const_var_in_universe(universe)),
         });
     }
-    let response = Canonical { value: Response { var_values: state.value.var_values.clone(), certainty: Certainty::Yes, external_constraints: Default::default() }, max_universe: state.max_universe, var_kinds: state.var_kinds.clone() };
+    let response = Canonical { value: Response { var_values: state.value.var_values.clone(), certainty: Certainty::Yes, external_constraints: Default::default() }, max_universe: state.max_universe, var_kinds: state.var_kinds };
     let values = response::compute_query_response_instantiation_values_in_universe(infcx, original, &response, previous);
     let state = fold_state(infcx.tcx, &state.value, &mut CanonicalInstantiator { values: &values });
     crate::infer::relate::relate_args(&mut response::ResponseRelating { infcx, prog }, original, &state.var_values).expect("invalid canonical state");
@@ -481,15 +632,16 @@ pub fn instantiate_canonical_state(infcx: &InferCtxt<'_>, prog: &crate::program:
 
 /// rustc_next_trait_solver/src/canonical/mod.rs:611-629 and
 /// rustc_type_ir/src/canonical.rs:284-304: identity without inference allocation.
-pub fn response_no_constraints_raw(tys: &Types, max_universe: UniverseIndex, var_kinds: &[CanonicalVarKind], certainty: Certainty) -> Canonical<Response> {
-    let mut var_values = Vec::with_capacity(var_kinds.len());
-    for (i, kind) in var_kinds.iter().enumerate() {
+pub fn response_no_constraints_raw(tys: &Types, max_universe: UniverseIndex, var_kinds: List<PackedCanonicalVarKind>, certainty: Certainty) -> Canonical<Response> {
+    let kinds = tys.list(var_kinds);
+    let mut var_values = Vec::with_capacity(kinds.len());
+    for (i, kind) in kinds.iter().enumerate() {
         let var = BoundVar(i as u32);
-        var_values.push(match kind {
+        var_values.push(match kind.unpack() {
             CanonicalVarKind::Ty { .. } | CanonicalVarKind::Int | CanonicalVarKind::Float | CanonicalVarKind::PlaceholderTy(_) => GenericArg::Type(tys.intern(TyKind::Bound(0, BoundTy { var, kind: BoundTyKind::Anon }))),
             CanonicalVarKind::Region(_) | CanonicalVarKind::PlaceholderRegion { .. } => GenericArg::Lifetime(tys.intern_region(RegionKind::ReBound(0, var))),
             CanonicalVarKind::Const(_) | CanonicalVarKind::PlaceholderConst(_) => GenericArg::Const(tys.intern_const(ConstKind::Bound(0, BoundConst { var }))),
         });
     }
-    Canonical { max_universe, var_kinds: var_kinds.to_vec(), value: Response { certainty, var_values, external_constraints: Default::default() } }
+    Canonical { max_universe, var_kinds, value: Response { certainty, var_values, external_constraints: Default::default() } }
 }

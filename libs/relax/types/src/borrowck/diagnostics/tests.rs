@@ -6,7 +6,7 @@ use super::{render_errors, DiagCx};
 use crate::borrowck::borrow_set::BorrowSet;
 use crate::borrowck::borrowck_errors::{AccessKind, BorrowInfo, BorrowckError, Detail, ErrorKind, InitAction};
 use crate::borrowck::check::{mir_borrowck, MirBorrowckResult};
-use crate::borrowck::constraints::{ConstraintCategory, OutlivesConstraint, OutlivesConstraintSet, ReturnConstraint};
+use crate::borrowck::constraints::{ConstraintCategory, OutlivesConstraint, OutlivesConstraintSet, RegionVid, ReturnConstraint};
 use crate::borrowck::event::BorrowError;
 use crate::borrowck::mir_nll::{compute_regions, LocationMap, RegionInput};
 use crate::borrowck::region_infer::values::LivenessValues;
@@ -50,7 +50,7 @@ impl Fx {
 }
 
 fn p(i: u32) -> Place { Place::local(Local(i)) }
-fn deref(i: u32) -> Place { Place { local: Local(i), projection: vec![PlaceElem::Deref] } }
+fn deref(i: u32) -> Place { crate::mir::place_table::fixture::place(Local(i), &[PlaceElem::Deref]) }
 fn at(b: u32, s: usize) -> Location { Location { block: BasicBlock(b), statement_index: s } }
 fn st(kind: StatementKind, span: Span) -> Statement { Statement { kind, source_info: SourceInfo { span, ..SourceInfo::default() } } }
 fn blk(stmts: Vec<Statement>, term: TerminatorKind, span: Span) -> BasicBlockData {
@@ -73,7 +73,7 @@ fn body(f: &Fx, locals: Vec<(TyId, Option<&str>, Span)>, arg_count: u32, blocks:
     }).collect();
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: f.def("f"), kind: BodyKind::Fn },
         basic_blocks: blocks, local_decls, source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }],
-        span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info, arg_count, spread_arg: None, promoted: vec![], coroutine: None }
+        span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info, arg_count, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
 }
 
 /// Free regions: 0 is 'static; `locals` are the further local free regions (1..); the existential
@@ -85,10 +85,10 @@ fn regions_of(b: &Body, r: &Regions) -> crate::borrowck::mir_nll::MirRegionResul
     let mut definitions = vec![RegionDefinition { origin: Origin::FreeRegion, universe: UniverseIndex(0), external_name: None }; nfree];
     definitions.extend(r.scopes.iter().map(|_| RegionDefinition { origin: Origin::Existential, universe: UniverseIndex(0), external_name: None }));
     let mut liveness = LivenessValues::new(definitions.len(), map.num_points());
-    for f in 0..nfree { liveness.add_all_points(f); }
-    for (i, points) in r.scopes.iter().enumerate() { for &l in points { liveness.add_point(nfree + i, map.point(l)); } }
-    let mut universal = vec![(0usize, Class::Global)];
-    universal.extend((1..nfree).map(|i| (i, Class::Local)));
+    for f in 0..nfree { liveness.add_all_points(f as RegionVid); }
+    for (i, points) in r.scopes.iter().enumerate() { for &l in points { liveness.add_point((nfree + i) as RegionVid, map.point(l)); } }
+    let mut universal = vec![(0 as RegionVid, Class::Global)];
+    universal.extend((1..nfree).map(|i| (i as RegionVid, Class::Local)));
     let mut outlives = OutlivesConstraintSet::default();
     for c in &r.constraints { outlives.push(*c); }
     let input = RegionInput { universe_causes: vec![], polonius: Default::default(), tainted_by_errors: false,
@@ -98,14 +98,17 @@ fn regions_of(b: &Body, r: &Regions) -> crate::borrowck::mir_nll::MirRegionResul
     let tcx = Tcx::new();
     compute_regions(&tcx, &prog, b, input, false)
 }
-fn constraint(sup: usize, sub: usize, span: Span, category: ConstraintCategory) -> OutlivesConstraint {
+fn constraint(sup: RegionVid, sub: RegionVid, span: Span, category: ConstraintCategory) -> OutlivesConstraint {
     OutlivesConstraint { sup, sub, location: None, span, category, from_closure: false }
 }
 
-fn gather(f: &Fx, b: &Body) -> MoveData { MoveData::gather_moves(b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true) }
+fn gather(f: &Fx, b: &mut Body) -> MoveData { crate::mir::place_table::fixture::gather_moves(b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true) }
 
 fn run(f: &Fx, b: &Body, r: &Regions, names: &UniversalNames) -> (MirBorrowckResult, Vec<BorrowError>) {
-    let moves = gather(f, b);
+    // gathering interns the body's move paths: check a copy
+    let mut b = b.clone();
+    let moves = gather(f, &mut b);
+    let b = &b;
     let mut regions = regions_of(b, r);
     let result = mir_borrowck(&f.tcx, &f.prog, b, &mut regions, &moves);
     assert!(result.unsupported.is_empty(), "{:?}", result.unsupported);
@@ -205,7 +208,7 @@ fn e0384_assign_twice_and_e0596_e0594() {
     let i = f.tcx.tys.i32_;
     let mut b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (i, Some("x"), f.sp("x"))], 0, vec![
         blk(vec![st(assign(1, val(i)), f.sp("1;")), st(assign(1, val(i)), f.sp("x = 2"))], TerminatorKind::Return, f.sp("}"))]);
-    b.local_decls[1].mutability = Mutability::Not;
+    b.local_decls.set_mutability(Local(1), Mutability::Not);
     let (_, out) = run(&f, &b, &nr(), &UniversalNames::default());
     assert_eq!((out[0].code, out[0].line), ("E0384", 3), "{}", out[0].render());
     assert_eq!(out[0].message, "cannot assign twice to immutable variable `x`");
@@ -215,7 +218,7 @@ fn e0384_assign_twice_and_e0596_e0594() {
     let i = f.tcx.tys.i32_;
     let mut b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (i, Some("x"), f.sp("x")), (f.rf(true, i, 1), Some("r"), f.sp("r"))], 0, vec![
         blk(vec![st(assign(1, val(i)), f.sp("1;")), st(borrow(2, p(1), 1, mutable()), f.sp("&mut x"))], TerminatorKind::Return, f.sp("}"))]);
-    b.local_decls[1].mutability = Mutability::Not;
+    b.local_decls.set_mutability(Local(1), Mutability::Not);
     let (_, out) = run(&f, &b, &Regions { locals: 0, scopes: vec![vec![]], constraints: vec![] }, &UniversalNames::default());
     assert_eq!((out[0].code, out[0].line), ("E0596", 3), "{}", out[0].render());
     assert_eq!(out[0].message, "cannot borrow `x` as mutable, as it is not declared as mutable");
@@ -243,7 +246,7 @@ fn e0507_e0508_e0509_illegal_moves() {
     let f = fx("fn f(a: [D; 2]) {\n    let t = a[0];\n}\nstruct D;\n");
     let d = f.adt("D");
     let arr = f.tcx.tys.intern(TyKind::Array(d, f.tcx.tys.const_usize(2)));
-    let idx = Place { local: Local(1), projection: vec![PlaceElem::Index(Local(3))] };
+    let idx = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Index(Local(3))]);
     let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (arr, Some("a"), f.sp("a")), (d, Some("t"), f.sp("t")), (f.tcx.tys.usize_, None, Span::default())], 1, vec![
         blk(vec![st(assign(3, val(f.tcx.tys.usize_)), f.sp("0]")), st(assign(2, Operand::Move(idx)), f.sp("a[0]"))], TerminatorKind::Return, f.sp("}"))]);
     let (_, out) = run(&f, &b, &nr(), &UniversalNames::default());
@@ -252,7 +255,7 @@ fn e0507_e0508_e0509_illegal_moves() {
 
     let f = fx("#[lang = \"drop\"] trait Cleanup { fn release(&mut self); }\nstruct W { v: D }\nimpl Cleanup for W { fn release(&mut self) {} }\nfn f(w: W) {\n    let t = w.v;\n}\nstruct D;\n");
     let (w, d) = (f.adt("W"), f.adt("D"));
-    let field = Place { local: Local(1), projection: vec![PlaceElem::Field(FieldIdx(0), d)] };
+    let field = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(0), d)]);
     let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (w, Some("w"), f.sp("w")), (d, Some("t"), f.sp("t"))], 1, vec![
         blk(vec![st(assign(2, Operand::Move(field)), f.sp("w.v"))], TerminatorKind::Return, f.sp("}"))]);
     let (_, out) = run(&f, &b, &nr(), &UniversalNames::default());
@@ -268,7 +271,7 @@ fn e0597_borrowed_value_does_not_live_long_enough() {
         blk(vec![st(StatementKind::StorageLive(Local(2)), Span::default()), st(assign(2, val(i)), f.sp("5;")), st(borrow(1, p(2), 1, BorrowKind::Shared), f.sp("&x")),
             st(StatementKind::StorageDead(Local(2)), f.sp_n("}", 0)), st(assign(3, Operand::Copy(p(1))), f.sp("g(r)"))], TerminatorKind::Return, f.sp_n("}", 1))]);
     let mut b = b;
-    b.local_decls[2].source_info.span = f.sp("x = 5");
+    b.local_decls.source_info_mut(Local(2)).span = f.sp("x = 5");
     let (_, out) = run(&f, &b, &Regions { locals: 0, scopes: vec![pts(&[(0, 2), (0, 3), (0, 4)]), vec![]], constraints: vec![] }, &UniversalNames::default());
     assert_eq!((out[0].code, out[0].line), ("E0597", 5), "{}", out[0].render());
     assert_eq!(out[0].message, "`x` does not live long enough");
@@ -310,13 +313,13 @@ fn e0373_closure_may_outlive_the_function() {
     let f = fx("fn f() -> &'static dyn Fn() {\n    let x = 5;\n    Box::new(|| x)\n}\n");
     let i = f.tcx.tys.i32_;
     let closure = f.tcx.tys.i32_;
-    let b = body(&f, vec![(f.rf(false, closure, 0), None, Span::default()), (i, Some("x"), f.sp("x")), (f.rf(false, i, 1), None, Span::default()), (closure, None, Span::default())], 0, vec![
+    let mut b = body(&f, vec![(f.rf(false, closure, 0), None, Span::default()), (i, Some("x"), f.sp("x")), (f.rf(false, i, 1), None, Span::default()), (closure, None, Span::default())], 0, vec![
         blk(vec![st(StatementKind::StorageLive(Local(1)), Span::default()), st(assign(1, val(i)), f.sp("5;")), st(borrow(2, p(1), 1, BorrowKind::Shared), f.sp("x)")),
             st(StatementKind::Assign(p(3), Rvalue::Aggregate(Box::new(AggregateKind::Closure(ClosureId { file: 0, expr: 0 }, vec![])), vec![Operand::Move(p(2))])), f.sp("|| x")),
             st(assign(0, Operand::Move(p(3))), f.sp("Box::new(|| x)")), st(StatementKind::StorageDead(Local(1)), f.sp_n("}", 0))], TerminatorKind::Return, f.sp_n("}", 0))]);
     let names = UniversalNames { regions: vec![(0, ExternalName::Static)], def_descr: "function", is_fn_def: true, ..Default::default() };
     let r = Regions { locals: 0, scopes: vec![pts(&[(0, 2), (0, 3), (0, 4), (0, 5)])], constraints: vec![constraint(1, 0, f.sp("Box::new(|| x)"), ConstraintCategory::Return(ReturnConstraint::Normal))] };
-    let moves = gather(&f, &b);
+    let moves = gather(&f, &mut b);
     let regions = regions_of(&b, &r);
     let borrows = BorrowSet::build(&f.tcx, &b, true, &moves);
     let borrow = BorrowInfo::from(&borrows[0]);
@@ -332,9 +335,9 @@ fn e0713_e0712_e0626_rendered_from_checker_details() {
     let f = fx("fn f(d: D) {\n    let r = &d.v;\n}\nstruct D { v: i32 }\n");
     let i = f.tcx.tys.i32_;
     let d = f.adt("D");
-    let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (d, Some("d"), f.sp("d")), (f.rf(false, i, 1), Some("r"), f.sp("r"))], 1, vec![
-        blk(vec![st(borrow(2, Place { local: Local(1), projection: vec![PlaceElem::Field(FieldIdx(0), i)] }, 1, BorrowKind::Shared), f.sp("&d.v"))], TerminatorKind::Return, f.sp_n("}", 0))]);
-    let moves = gather(&f, &b);
+    let mut b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (d, Some("d"), f.sp("d")), (f.rf(false, i, 1), Some("r"), f.sp("r"))], 1, vec![
+        blk(vec![st(borrow(2, crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(0), i)]), 1, BorrowKind::Shared), f.sp("&d.v"))], TerminatorKind::Return, f.sp_n("}", 0))]);
+    let moves = gather(&f, &mut b);
     let regions = regions_of(&b, &Regions { locals: 0, scopes: vec![pts(&[(0, 0), (0, 1)])], constraints: vec![] });
     let borrows = BorrowSet::build(&f.tcx, &b, true, &moves);
     let info = BorrowInfo::from(&borrows[0]);
@@ -375,13 +378,13 @@ fn e0521_borrowed_data_escapes_and_e0621_explicit_lifetime_required() {
     // fn f(x: &i32) { g(x) } where g needs 'static
     let f = fx("fn f(x: &i32) {\n    g(x);\n}\n");
     let i = f.tcx.tys.i32_;
-    let b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (f.rf(false, i, 1), Some("x"), f.sp("x"))], 1, vec![
+    let mut b = body(&f, vec![(f.tcx.tys.unit, None, Span::default()), (f.rf(false, i, 1), Some("x"), f.sp("x"))], 1, vec![
         blk(vec![st(StatementKind::Nop, Span::default())], TerminatorKind::Return, f.sp_n("}", 0))]);
     let names = UniversalNames { regions: vec![(0, ExternalName::Static), (1, ExternalName::Anon)],
         inputs: vec![InputInfo { ty: f.rf(false, i, 1), ty_span: f.sp("&i32"), ref_span: Some(f.sp("&i32")) }],
         def_descr: "function", is_fn_def: true, ..Default::default() };
     let r = Regions { locals: 1, scopes: vec![], constraints: vec![constraint(1, 0, f.sp("g(x)"), ConstraintCategory::CallArgument(None))] };
-    let moves = gather(&f, &b);
+    let moves = gather(&f, &mut b);
     let regions = regions_of(&b, &r);
     let result = MirBorrowckResult { errors: vec![], used_mut: crate::mir::dataflow::BitSet::new_empty(2), unsupported: vec![], used_mut_upvars: vec![],
         region_errors: regions.regioncx.errors.clone(), tainted_by_errors: false, fv_only: vec![], fv_records: vec![], relaxed_records: vec![] };

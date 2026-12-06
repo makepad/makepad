@@ -38,7 +38,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     let mut by_crate: Vec<u64> = vec![0; p.crates.len()];
     for (fi, f) in p.files.iter().enumerate() {
         let a = &f.ast;
-        let ab = vbytes(&a.exprs) + vbytes(&a.pats) + vbytes(&a.tys) + vbytes(&a.items) + vbytes(&a.blocks) + vbytes(&a.mac_args);
+        let (hot, cold) = a.heap_bytes();
+        let ab = hot + cold;
         let sb = (f.exp_map.heap_bytes() as u64) + (f.tok_origin.heap_bytes() as u64) + (f.token_origins.heap_bytes() as u64) + (f.rules_exp.heap_bytes() as u64) + (f.body_origin.heap_bytes() as u64) + (f.meta_origin.heap_bytes() as u64) + (f.pm_editions.heap_bytes() as u64) + f.line_starts.get().map_or(0, |l| vbytes(l));
         src += f.src.heap_bytes() as u64;
         toks += f.toks.heap_bytes() as u64;
@@ -78,7 +79,7 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("defs ({})", p.defs.len()), vbytes(&p.defs)));
     let mut mods = vbytes(&p.mods);
     for m in &p.mods {
-        mods += ((m.types.capacity() + m.values.capacity() + m.macros.capacity()) * 9 + m.import_pub.capacity() * 10) as u64 + vbytes(&m.globs) + vbytes(&m.anon_traits);
+        mods += m.heap_bytes();
     }
     out.push((format!("modules ({})", p.mods.len()), mods));
     out.push((format!("imports ({})", p.imports.len()), vbytes(&p.imports)));
@@ -86,6 +87,7 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("fn sigs ({})", u.tcx.signature_count()), u.tcx.signature_bytes() as u64));
     let (mut n_rir, mut rir, mut spec, mut pcm, mut names) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut history = 0u64;
+    let (mut copies, mut copy_hosts) = (0u64, 0u64);
     let mut n_fns = 0u64;
     let (mut rir_by, mut rir_n) = ([0u64; 3], [0u64; 3]);
     let mut parts = [0u64; 4];
@@ -100,7 +102,9 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
         names += f.name.len() as u64;
         pcm += f.pc_map.bytes() as u64;
         if let Some(h) = &f.history {
-            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + vbytes(&h.inlined_into);
+            history += std::mem::size_of::<crate::jit::SlotHistory>() as u64 + vbytes(&h.prev) + vbytes(&h.retired) + vbytes(&h.inlined_into) + vbytes(&h.copy_hosts);
+            copies += vbytes(&h.inlined_into);
+            copy_hosts += vbytes(&h.copy_hosts);
             pcm += h.prev.iter().map(|p| p.2.bytes() as u64).sum::<u64>() + h.retired.iter().map(|p| p.2.bytes() as u64).sum::<u64>();
         }
         if let Some(r) = &f.rir {
@@ -181,6 +185,8 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     out.push((format!("slots ({}; FnEntry)", n_fns), n_fns * std::mem::size_of::<crate::jit::FnEntry>() as u64));
     out.push(("slot names".to_string(), names));
     out.push(("slot histories".to_string(), history));
+    out.push(("slot histories: of which copy records (inlined_into)".to_string(), copies));
+    out.push(("slot histories: of which copy hosts (copy_hosts)".to_string(), copy_hosts));
     out.push(("slot pc maps".to_string(), pcm));
     // the variable tables in the installed bodies' pc maps (makepad inspect `locals`) and the
     // debug tables the retained RIR carries
@@ -228,6 +234,16 @@ pub fn unit_sizes(u: &crate::jit::Unit) -> Vec<(String, u64)> {
     {
         let t = u.code.read().unwrap_or_else(|e| e.into_inner());
         out.push((format!("code index ({})", t.index.len()), vbytes(&t.index)));
+        out.extend(t.mem_lines());
+    }
+    {
+        let lists = |m: &crate::fxhash::HashMap<u32, Vec<u32>>| (m.capacity() * (std::mem::size_of::<(u32, Vec<u32>)>() + 1)) as u64 + m.values().map(vbytes).sum::<u64>();
+        out.push((format!("unit body_deps ({} slots)", u.body_deps.len()), lists(&u.body_deps)));
+        let (inlined, nounwind, nocapture, files) = u.fact_deps.mem_bytes();
+        out.push((format!("unit fact_deps.inlined ({} slots)", u.fact_deps.inlined.len()), inlined as u64));
+        out.push((format!("unit fact_deps.nounwind ({} slots)", u.fact_deps.nounwind.len()), nounwind as u64));
+        out.push((format!("unit fact_deps.nocapture ({} slots)", u.fact_deps.nocapture.len()), nocapture as u64));
+        out.push((format!("unit fact_deps.summary_file_hosts ({} files)", u.fact_deps.summary_file_hosts.len()), files as u64));
     }
     if std::env::var_os("RELAX_AST_STATS").is_some() {
         out.extend(ast_nested(&u.prog));
@@ -281,12 +297,18 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
         let mut a = Some(&f.ast);
         let mut prefix = "main.ast.";
         while let Some(ast) = a {
-            arrays!(prefix, ast, exprs, pats, tys, blocks, root_attrs, root_items,
-                mac_args, path_segs, stmts, expr_lists, pat_lists, ty_lists, field_exprs,
-                arms, closure_params, field_pats, qselfs, generic_args, fn_ptrs,
-                generic_arg_lists, bounds, generic_params, ident_lists, attrs,
-                asm_ops, items, fn_sigs, params, field_defs, variants, use_trees,
-                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow);
+            arrays!(prefix, ast, exprs, pats, tys, blocks, root_attrs, root_items, path_segs, stmts,
+                expr_lists, pat_lists, ty_lists, attrs, items, fn_sigs);
+            if let Some(c) = ast.cold() {
+                arrays!(prefix, c, mac_args, field_exprs, arms, closure_params, field_pats, qselfs,
+                    generic_args, fn_ptrs, generic_arg_lists, bounds, generic_params, ident_lists,
+                    asm_ops, params, field_defs, variants, use_trees, item_lists, where_preds,
+                    method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs,
+                    let_stmts, attrs_stmts, stmt_attrs, use_items, struct_items, union_items, enum_items,
+                    alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths,
+                    generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats,
+                    struct_pats, path_seg_overflow, expr_hi_overflow);
+            }
             a = ast.part.get().map(|a| &**a);
             prefix = "part.ast.";
         }
@@ -378,7 +400,7 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
     };
     let visit = |a: &Ast, add: &mut dyn FnMut(&'static str, u64)| {
         for e in &a.exprs {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Path(p) => add("expr Path/Struct qself", path(p)),
                 ExprKind::Struct(r) => add("expr Path/Struct qself", path(&a.row(*r).path)),
                 ExprKind::Mac(m) => add("expr Mac qself", path(&a.row(*m).path)),
@@ -399,13 +421,9 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
                 _ => add("ty (no nested)", 0),
             }
         }
-        fn cap<V: HeapBytes>(v: &V) -> usize {
-            v.heap_bytes_u64() as usize
-        }
-        add(
-            "flat arrays (segments, statements, lists, generic args, bounds, params, attrs, ..)",
-            (cap(&a.path_segs) + cap(&a.stmts) + cap(&a.expr_lists) + cap(&a.pat_lists) + cap(&a.ty_lists) + cap(&a.field_exprs) + cap(&a.arms) + cap(&a.closure_params) + cap(&a.field_pats) + cap(&a.qselfs) + cap(&a.generic_args) + cap(&a.fn_ptrs) + cap(&a.generic_arg_lists) + cap(&a.bounds) + cap(&a.generic_params) + cap(&a.ident_lists) + cap(&a.attrs) + cap(&a.asm_ops) + cap(&a.mac_args) + cap(&a.fn_sigs) + cap(&a.params) + cap(&a.field_defs) + cap(&a.variants) + cap(&a.use_trees) + cap(&a.item_lists) + cap(&a.where_preds)) as u64,
-        );
+        let (hot, cold) = a.heap_bytes();
+        add("hot AST arenas", hot);
+        add("cold AST storage and part bases", cold);
     };
     for f in &p.files {
         visit(&f.ast, &mut add);

@@ -40,6 +40,8 @@ struct TestFront {
     block_call: u64, entered: Barrier, release: Barrier,
     /// the next stored-verdict lookup panics (under the worker, outside the body's own check)
     panic_stored: AtomicBool,
+    /// the front acquisition (1-based) during which a front-end writer waits (0: none)
+    writer_call: AtomicU64,
     /// the front end's lock: checks read under it, a live patch writes (lazy::carry_epoch)
     lock: std::sync::RwLock<()>,
 }
@@ -48,7 +50,8 @@ impl TestFront {
     fn of(source: &str, block_call: u64) -> Arc<Self> {
         let (prog, tcx) = fixture("app", source);
         Arc::new(Self { prog, tcx, quiet: AtomicU64::new(0), calls: AtomicU64::new(0), block_call,
-            entered: Barrier::new(2), release: Barrier::new(2), panic_stored: AtomicBool::new(false), lock: std::sync::RwLock::new(()) })
+            entered: Barrier::new(2), release: Barrier::new(2), panic_stored: AtomicBool::new(false), writer_call: AtomicU64::new(0),
+            lock: std::sync::RwLock::new(()) })
     }
     /// A live patch: the next collect epoch, each owner carried as `owner` says, under the front
     /// end's write lock as the driver does it (no check runs meanwhile, none sees the new epoch early).
@@ -64,12 +67,14 @@ impl TestFront {
         note_compiled(&self.prog.session.options, &src, NoteFn { def, args: Vec::new(), cache_key: None, epoch: self.epoch(), rank: None, cached: cached_clean.then_some(StoredVerdict::Clean) });
         def
     }
-    fn ungate(&self) { self.quiet.store(u64::MAX, Ordering::SeqCst); WAKE.notify_one(); }
+    fn ungate(&self) { self.quiet.store(u64::MAX, Ordering::SeqCst); WAKE.notify_all(); }
 }
 impl FrontSource for TestFront {
     fn with_front(&self, f: &mut dyn FnMut(&Program, &Tcx, &crate::tcx::EvalCx<'_>)) -> bool {
         let _r = self.lock.read().unwrap();
-        if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.block_call { self.entered.wait(); self.release.wait(); }
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.block_call { self.entered.wait(); self.release.wait(); }
+        let _writer = (call == self.writer_call.load(Ordering::SeqCst)).then(crate::preempt::WriterWaiting::new);
         let state = crate::tcx::EvalState::new();
         f(&self.prog, &self.tcx, &crate::tcx::EvalCx::new(&self.prog, &self.tcx, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), &state));
         true
@@ -376,32 +381,126 @@ fn render_matches_old() {
     assert!(e.mentions("x")); assert!(!e.mentions("y"));
 }
 
+/// `SOURCE` and `n` more clean owners (`owner0`..): more than discovery queues per front read.
+fn many_owners(n: usize) -> String {
+    let mut source = SOURCE.to_string();
+    for i in 0..n { source.push_str(&format!("fn owner{i}() {{}}\n")); }
+    source
+}
+/// The owners discovery has queued so far.
+fn discovered(front: &TestFront) -> usize {
+    QUEUE.lock().unwrap().as_ref().unwrap().seen.keys().filter(|key| key.0 == front.identity() && key.1 != crate::program::NO_DEF).count()
+}
+/// Discovery's pass ends with every owner checked: the four with errors reported, the others clean.
+fn discovery_checks_every_owner(front: &TestFront, rx: &Receiver<GandalfEvent>, extra: usize) {
+    let mut checked: Vec<_> = (0..4).map(|_| event(rx).error.owner).collect();
+    checked.sort_unstable_by_key(|d| d.0);
+    let mut expected: Vec<_> = ["a", "b", "c", "bad"].iter().map(|name| named(&front.prog, name)).collect();
+    expected.sort_unstable_by_key(|d| d.0);
+    assert_eq!(checked, expected);
+    for name in ["clean".to_string()].into_iter().chain((0..extra).map(|i| format!("owner{i}"))) {
+        assert_eq!(wait_verdict(front, named(&front.prog, &name)), FnVerdict::Clean, "`{name}`");
+    }
+}
+
+/// Discovery queues a batch of owners per front read (one QUEUE lock for the batch, none under the
+/// read) and releases the read between batches; the pass goes on until every owner is checked.
 #[test]
 fn discovery_releases_front_between_definitions_and_checks_all_owners() {
     if child("discovery_releases_front_between_definitions_and_checks_all_owners") { return; }
-    let front = TestFront::new(2);
+    let front = TestFront::of(&many_owners(80), 2);
     let src: Arc<dyn FrontSource> = front.clone();
     let (subscription, rx) = subscribe();
     note_program(&front.prog.session.options, &src, front.epoch());
     front.ungate();
     front.entered.wait();
-    // At the second front acquisition, discovery has examined exactly one definition.
-    // The old whole-program critical section would already have queued all six owners.
-    let owners = QUEUE.lock().unwrap().as_ref().unwrap().seen.keys()
-        .filter(|key| key.0 == front.identity() && key.1 != crate::program::NO_DEF).count();
-    assert!(owners <= 1, "discovery held the front across {owners} owners");
+    // At the second front acquisition the first batch is queued: more than one owner (the one
+    // owner per read of before), at most a chunk, of the 86.
+    let owners = discovered(&front);
+    assert!(owners > 1 && owners <= DISCOVERY_ENQUEUE_CHUNK, "discovery queued {owners} owners in its first front read");
     front.release.wait();
-    let mut checked: Vec<_> = (0..4).map(|_| event(&rx).error.owner).collect();
-    checked.sort_unstable_by_key(|d| d.0);
-    let mut expected: Vec<_> = ["a", "b", "c", "bad"].iter().map(|name| named(&front.prog, name)).collect();
-    expected.sort_unstable_by_key(|d| d.0);
-    assert_eq!(checked, expected);
-    let clean = named(&front.prog, "clean");
-    while verdict(front.identity(), clean, &[], front.epoch()) != FnVerdict::Clean {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    discovery_checks_every_owner(&front, &rx, 80);
     unsubscribe(subscription);
     stop();
+}
+
+/// A front-end writer that waits during a discovery batch ends it after the first owner: the read
+/// is released for the writer, and the pass resumes after it.
+#[test]
+fn discovery_stops_batch_when_writer_waiting() {
+    if child("discovery_stops_batch_when_writer_waiting") { return; }
+    let front = TestFront::of(&many_owners(80), 2);
+    front.writer_call.store(1, Ordering::SeqCst);
+    let src: Arc<dyn FrontSource> = front.clone();
+    let (subscription, rx) = subscribe();
+    note_program(&front.prog.session.options, &src, front.epoch());
+    front.ungate();
+    front.entered.wait();
+    assert_eq!(discovered(&front), 1, "a waiting writer ends the batch after its first owner");
+    front.release.wait();
+    discovery_checks_every_owner(&front, &rx, 80);
+    unsubscribe(subscription);
+    stop();
+}
+
+/// Four workers check 64 queued bodies in parallel: each exactly once (a check in flight is never
+/// taken again, nor queued again by a verdict wait), a settle answers once none is under way, the
+/// workers park, and a run's end leaves the pool as a fresh process has it.
+#[test]
+fn gandalf_parallel_workers_dedup_in_flight_and_reset_cleanly() {
+    if child("gandalf_parallel_workers_dedup_in_flight_and_reset_cleanly") { return; }
+    let mut source = SOURCE.to_string();
+    for i in 0..64 { source.push_str(&format!("fn e{i}(x: &mut i32) {{ let p = &mut *x; let q = &mut *x; *p = 1; *q = 2; }}\n")); }
+    // the 10th check stops in its front read until released
+    let front = TestFront::of(&source, 10);
+    WORKER_TARGET.store(4, Ordering::SeqCst);
+    let (subscription, rx) = subscribe();
+    let defs: Vec<DefId> = (0..64).map(|i| front.enqueue(&format!("e{i}"), false)).collect();
+    front.ungate();
+    front.entered.wait();
+    let mut owners: Vec<DefId> = (0..63).map(|_| event(&rx).error.owner).collect();
+    // the other 63 are checked; the held one is the only check in flight
+    while queued() != 0 || RUNNING.lock().unwrap().len() != 1 { std::thread::sleep(Duration::from_millis(5)); }
+    let held = RUNNING.lock().unwrap()[0].2;
+    let key = (front.identity(), held, front.epoch());
+    assert!(!owners.contains(&held) && QUEUE.lock().unwrap().as_ref().unwrap().in_flight.contains(&key));
+    // a verdict wait asks for it: it runs, so nothing is queued again
+    let src: Arc<dyn FrontSource> = front.clone();
+    assert_eq!(ask(&front.prog.session.options, &src, held, Vec::new(), front.epoch(), 7), None, "the held check is under way");
+    assert_eq!(queued(), 0, "a check in flight is not queued again by a verdict wait");
+    unwant(front.identity(), 7);
+    // a check of the same key queued meanwhile is not taken while it is in flight
+    {
+        let mut guard = QUEUE.lock().unwrap();
+        let q = guard.as_mut().unwrap();
+        q.insert(Item { key, args: Some(Vec::new()), cache_key: None, src: src.clone(), discovery: 0 }, RANK_DEFAULT);
+        assert!(q.pop().is_none(), "the queue gives no worker a key in flight");
+        let at = q.rank_of.remove(&key).unwrap();
+        q.order.remove(&at);
+        q.items.remove(&at);
+    }
+    front.release.wait();
+    owners.push(event(&rx).error.owner);
+    owners.sort_unstable_by_key(|d| d.0);
+    owners.dedup();
+    let mut expected = defs.clone();
+    expected.sort_unstable_by_key(|d| d.0);
+    assert_eq!(owners, expected, "every body checked once");
+    settle().recv().unwrap();
+    assert_eq!((WORKERS_ACTIVE.load(Ordering::SeqCst), queued(), CHECKED.load(Ordering::SeqCst)), (0, 0, 64), "settled: none active, none queued, 64 checked");
+    assert_eq!(WORKERS_SPAWNED.load(Ordering::SeqCst), 4, "the deep queue started the whole pool");
+    while !worker_parked() { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(rx.try_recv().is_err(), "no body was checked twice");
+    for def in &defs { assert!(matches!(verdict(front.identity(), *def, &[], front.epoch()), FnVerdict::Errors(_))); }
+    unsubscribe(subscription);
+    stop();
+    // every worker leaves (none touches the statics while they are reset)
+    while crate::run_threads::live_stacks().iter().any(|(name, _)| name.starts_with("gandalf")) { std::thread::sleep(Duration::from_millis(5)); }
+    unsafe { reset_statics() };
+    assert_eq!((WORKERS_SPAWNED.load(Ordering::SeqCst), WORKERS_PARKED.load(Ordering::SeqCst), WORKERS_ACTIVE.load(Ordering::SeqCst), WORKER_TARGET.load(Ordering::SeqCst)), (0, 0, 0, 0));
+    assert!(running().is_none() && queued() == 0 && !worker_parked() && QUEUE.lock().unwrap().is_none());
+    assert!(VERDICTS.iter().all(|shard| shard.lock().unwrap().is_empty()), "no verdict left");
+    assert_eq!(verdict(front.identity(), defs[0], &[], front.epoch()), FnVerdict::Unchecked("not queued".into()));
 }
 
 #[test]

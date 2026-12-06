@@ -179,8 +179,8 @@ pub(crate) fn const_body_refusal(prog: &crate::program::Program, tcx: &crate::tc
         if !out.is_empty() {
             return out;
         }
-        let errors = match (def.kind, prog.def_id_to_node_id.get(&d)) {
-            (DefKind::AnonConst, Some((_, relax_front::def_collector::NodeId::AnonConst(expr)))) => crate::borrowck::check_anon_const(&cx, prog, tcx, &body, *expr),
+        let errors = match (def.kind, prog.def_node(d)) {
+            (DefKind::AnonConst, Some((_, relax_front::def_collector::NodeId::AnonConst(expr)))) => crate::borrowck::check_anon_const(&cx, prog, tcx, &body, expr),
             (DefKind::AnonConst, _) => Vec::new(),
             _ => {
                 let v = crate::borrowck::check_body(&cx, prog, tcx, &body);
@@ -276,7 +276,7 @@ fn sandbox_syntax(prog: &crate::program::Program, krate: u32) -> Vec<String> {
             }
         }
         for e in trees.iter().flat_map(|t| &t.exprs) {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Unsafe(_) => out.push(format!("{}: `unsafe` is not allowed in a sandboxed module -- use safe code and the host's API", at(f, e.lo))),
                 ExprKind::Mac(m) if ast.row(*m).args != crate::ast::NO_MAC_ARGS && ast.mac_arg(ast.row(*m).args).asm.is_some() => {
                     out.push(format!("{}: `asm!` is not allowed in a sandboxed module", at(f, e.lo)))
@@ -323,8 +323,8 @@ fn sandbox_paths(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, bodies: 
             // an associated item is named through its impl's self type (`std::time::Instant::now`)
             let def = prog.def(d);
             let path = if def.parent.0 != u32::MAX && (def.parent.0 as usize) < prog.defs.len() && prog.def(def.parent).kind == DefKind::Impl {
-                match tcx.impl_self.get(&def.parent) {
-                    Some(&st) => format!("{}::{}", crate::typeck::type_name(prog, tcx, st), prog.syms.str(def.name)),
+                match tcx.impl_self(prog, def.parent) {
+                    Some(st) => format!("{}::{}", crate::typeck::type_name(prog, tcx, st), prog.syms.str(def.name)),
                     None => prog.def_path(d),
                 }
             } else {
@@ -631,6 +631,78 @@ unsafe fn load(up: *mut Unit, name: &str, path: &str, deps: &[String], sandbox: 
     Ok((krate, root_file, defs))
 }
 
+/// A trusted crate an embedder added to its running unit (`load_trusted_crate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedModuleHandle {
+    /// Its number among the unit's trusted loads (never reused).
+    pub handle: u64,
+    /// Its crate index.
+    pub krate: u32,
+    /// Its root fns without generics: the roots an ahead-of-time compile starts from.
+    pub root_defs: Vec<DefId>,
+}
+
+static TRUSTED_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Adds crate `name` (root file `path`, depending on the running program's crates `deps` besides
+/// std) to unit `up` as trusted host code, the way `--allow-host-modules` loads a module: no
+/// sandbox, so `unsafe`, raw pointers and the host's functions are allowed. It is parsed,
+/// resolved, collected and type-checked (an error refuses it and leaves nothing of it reachable);
+/// its code is not built here: the caller compiles its roots (`jit::precompile_o3_from`), and its
+/// code goes to the crate's own code group, made unreachable by `unload_trusted_crate`. The
+/// sandboxed module loads (`__relax_module_load_src`) are unchanged.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn load_trusted_crate(up: *mut Unit, name: &str, path: &str, deps: &[String]) -> Result<TrustedModuleHandle, String> {
+    let _kept = crate::zone_alloc::kept();
+    let r = crate::owner::call(crate::owner::Class::Program, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(u32, Vec<DefId>), Vec<String>> {
+            let (krate, _root_file, defs) = front(up, name, path, deps, false)?;
+            note_module_crate(krate);
+            let u = &*up;
+            Ok((krate, root_fns(u, &defs)))
+        }))
+    });
+    match r {
+        Ok(Ok((krate, root_defs))) => Ok(TrustedModuleHandle { handle: TRUSTED_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), krate, root_defs }),
+        Ok(Err(errs)) => Err(errs.join("\n")),
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
+            Err(format!("internal compiler error loading {name}: {msg}{} -- Relax bug, report it", jit::take_ice_location()))
+        }
+    }
+}
+
+/// Takes the trusted crate of `handle` out of unit `up`: its code never runs again (a stored fn
+/// pointer, a return into it, a frame still in it is a stale access: invalid.rs) and its
+/// definitions leave the program. Nothing else's code is touched.
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread, with no thread in the crate's code.
+pub unsafe fn unload_trusted_crate(up: *mut Unit, handle: TrustedModuleHandle) {
+    let _kept = crate::zone_alloc::kept();
+    let krate = handle.krate;
+    crate::owner::call(crate::owner::Class::Program, || {
+        let u = &mut *up;
+        let name = u.prog.syms.str(u.prog.crates[krate as usize].name).to_string();
+        crate::invalid::invalidate(
+            u,
+            |g| matches!(g, crate::invalid::Group::Module { krate: k, .. } if k == krate),
+            0,
+            "unloaded module",
+            Some(&name),
+            &format!("unload of trusted crate `{}`: its code never runs again", name),
+        );
+        let mut defs: Vec<DefId> = (0..u.prog.defs.len()).filter(|&i| u.prog.defs[i].krate == krate).map(|i| DefId(i as u32)).collect();
+        defs.extend(handle.root_defs.iter().copied());
+        defs.sort_unstable_by_key(|d| d.0);
+        defs.dedup();
+        let _fw = jit::front_write();
+        drop_defs_held(up, &defs);
+    });
+}
+
 /// Why `load_in_module` loaded nothing.
 pub(crate) enum InModuleErr {
     /// the front end is read now (type checks, lowering off the owner): nothing was changed, and
@@ -820,8 +892,8 @@ pub(crate) fn check_orphans(u: &Unit, krate: u32, defs: &[DefId]) -> Vec<String>
     let mut errs = Vec::new();
     for &d in defs {
         if u.prog.def(d).krate != krate || u.prog.def(d).kind != DefKind::Impl { continue; }
-        let Some(&st) = u.tcx.impl_self.get(&d) else { continue };
-        let trait_local = u.tcx.impl_trait.get(&d).map(|&td| u.prog.def(td).krate == krate);
+        let Some(st) = u.tcx.impl_self(&u.prog, d) else { continue };
+        let trait_local = u.tcx.impl_trait(&u.prog, d).map(|td| u.prog.def(td).krate == krate);
         if trait_local != Some(true) && !mentions_crate(u, st, krate, 0) {
             let def = u.prog.def(d);
             let pf = &u.prog.files[def.file as usize];
@@ -929,7 +1001,7 @@ fn wrapper_source(u: &Unit, krate: u32, modname: &str, idx: u32, defs: &[DefId])
         let mut args = Vec::new();
         let mut post = String::new();
         let mut ok = true;
-        for (k, &t) in sig.params.iter().enumerate() {
+        for (k, &t) in sig.params(&u.tcx.tys).iter().enumerate() {
             let a = format!("a{}", k);
             match classify_param(u, krate, t) {
                 Some(Pass::Plain(ts)) => {
@@ -1131,7 +1203,7 @@ fn export(u: &mut Unit, m: &Module, name: &str) -> Result<(DefId, String), Strin
     if sig.n_generics != 0 {
         return Err(format!("`{}` of module `{}` is generic: exports are concrete fns", name, m.name));
     }
-    let t = u.tcx.tys.intern(TyKind::FnPtr(u.tcx.tys.mk_list(&sig.params), sig.ret, sig.header, 0));
+    let t = u.tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, 0));
     Ok((d, crate::typeck::type_name(&u.prog, &u.tcx, t)))
 }
 

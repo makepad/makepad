@@ -2,9 +2,10 @@
 //! The shared context of a typeck root and all its nested bodies (closures, coroutines, inline
 //! consts): the two-phase schedule that applies nested bodies' region and type requirements and
 //! the root-wide handling of opaque type uses, then solves and checks every body.
-use super::check::{mir_borrowck_nested, MirBorrowckResult, NestedUsedMut};
+use super::check::{mir_borrowck_nested_with_phases, MirBorrowckResult, NestedUsedMut};
 use super::constraints::{OutlivesConstraint, RegionVid};
-use super::mir_nll::{compute_regions, free_regions_in_order, LocationMap, MirRegionResult, MirTypeck, RegionDriverOps};
+use super::fast_path::{CpuTimer, NllPhaseNs};
+use super::mir_nll::{compute_regions_with_locations, free_regions_in_order, MirRegionResult, MirTypeck, RegionDriverOps};
 use super::region_infer::opaque_types::{self, DeferredOpaqueTypeError, HiddenTypes, OpaqueOps};
 use super::region_infer::ClosureTypeRequirement;
 use super::type_check::{ClauseOwner, DeferredClosureRequirement};
@@ -75,6 +76,11 @@ impl BorrowCheckRootCtxt<'_> {
 
     /// `do_mir_borrowck` with relaxed-Rust field views (S15) applied to every body's conflict check.
     pub fn do_mir_borrowck_fv(&self, bodies: Vec<RootBody<'_>>, fv: Option<&super::field_views::FieldViews<'_>>) -> RootResult {
+        self.do_mir_borrowck_with_phases::<false>(bodies, fv, None)
+    }
+
+    pub(super) fn do_mir_borrowck_with_phases<const PHASES: bool>(&self, bodies: Vec<RootBody<'_>>,
+        fv: Option<&super::field_views::FieldViews<'_>>, phases: Option<&NllPhaseNs>) -> RootResult {
         let n = bodies.len();
         let info: Vec<NestedInfo> = bodies.iter().map(|b| NestedInfo { universals: b.typeck.universals.clone(), closure_slots: b.typeck.closure_slots.clone(), closure_sig_erased_offset: b.typeck.closure_sig_erased_offset }).collect();
         let keys: Vec<ClauseOwner> = bodies.iter().map(|b| b.key).collect();
@@ -101,6 +107,7 @@ impl BorrowCheckRootCtxt<'_> {
         // apply_closure_requirements_modulo_opaques
         for i in 0..n {
             let mut body = bodies[i].take().unwrap();
+            let requirements_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
             // A body depends on opaque types if it has opaque type uses itself or a nested body which does.
             let mut depends_on_opaques = body.infcx.has_opaque_types_in_storage();
             let mut kept = vec![];
@@ -126,8 +133,10 @@ impl BorrowCheckRootCtxt<'_> {
                 if i + 1 != n { modulo_opaques[i] = Some(self.requirements_modulo_opaques(&body)); }
                 bodies[i] = Some(body);
             } else {
+                drop(requirements_timer);
                 assert!(body.typeck.summary.deferred_closure_requirements.is_empty());
-                { let nested = nested_info(i, &finished); finished[i] = Some(self.check_region_constraints(body, vec![], nested, fv)); }
+                let nested = nested_info(i, &finished);
+                finished[i] = Some(self.check_region_constraints::<PHASES>(body, vec![], nested, fv, phases));
             }
         }
 
@@ -139,6 +148,8 @@ impl BorrowCheckRootCtxt<'_> {
             let n_vars = body.infcx.num_region_vars();
             let relations = body.typeck.relations(n_vars);
             let (entries, opaque_types) = opaque_types::clone_and_resolve_opaque_types(self.tcx, &mut *body.infcx, &relations, &mut body.typeck.constraints);
+            // Hidden types have a separate SCC graph for their region member constraints.
+            let _solve_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
             let definitions = body.typeck.definitions(&*body.infcx);
             let relations = body.typeck.relations(definitions.len());
             deferred_errors[i] = opaque_types::compute_definition_site_hidden_types(self.tcx, self.prog, i, &mut *body.infcx, definitions, &relations,
@@ -161,12 +172,15 @@ impl BorrowCheckRootCtxt<'_> {
         // Finish the bodies which depend on opaque types: first the final requirements of nested bodies.
         for i in 0..n {
             let Some(mut body) = bodies[i].take() else { continue };
+            let requirements_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
             for use_ in std::mem::take(&mut body.typeck.summary.deferred_closure_requirements) {
                 let Some(j) = keys.iter().position(|k| *k == use_.def) else { continue };
                 let requirements = finished[j].as_ref().expect("nested bodies are finished before their parent").requirements.clone();
                 self.apply_closure_requirements(&mut body, &info[j], requirements.as_ref(), &use_);
             }
-            { let nested = nested_info(i, &finished); finished[i] = Some(self.check_region_constraints(body, std::mem::take(&mut deferred_errors[i]), nested, fv)); }
+            drop(requirements_timer);
+            let nested = nested_info(i, &finished);
+            finished[i] = Some(self.check_region_constraints::<PHASES>(body, std::mem::take(&mut deferred_errors[i]), nested, fv, phases));
         }
 
         let mut bodies: Vec<CheckedBody> = finished.into_iter().map(|b| b.expect("every body is checked")).collect();
@@ -182,20 +196,28 @@ impl BorrowCheckRootCtxt<'_> {
     /// opaque uses have been handled. Everything else of this solve is discarded.
     fn requirements_modulo_opaques(&self, body: &RootBody<'_>) -> Option<ClosureRequirements> {
         let input = body.typeck.region_input(&*body.infcx);
-        let regions = compute_regions(self.tcx, self.prog, body.body, input, body.nested);
+        let regions = compute_regions_with_locations(self.tcx, self.prog, body.body, body.typeck.locations.clone(), input, body.nested);
         requirements_of(&regions)
     }
 
     /// `borrowck_check_region_constraints`: solve the regions and check the body.
-    fn check_region_constraints(&self, body: RootBody<'_>, deferred_opaque_type_errors: Vec<DeferredOpaqueTypeError>,
-        (nested_used_mut, coroutine_kinds): (NestedUsedMut, Vec<(u32, crate::mir::CoroutineKind)>), fv: Option<&super::field_views::FieldViews<'_>>) -> CheckedBody {
+    fn check_region_constraints<const PHASES: bool>(&self, body: RootBody<'_>, deferred_opaque_type_errors: Vec<DeferredOpaqueTypeError>,
+        (nested_used_mut, coroutine_kinds): (NestedUsedMut, Vec<(u32, crate::mir::CoroutineKind)>),
+        fv: Option<&super::field_views::FieldViews<'_>>, phases: Option<&NllPhaseNs>) -> CheckedBody {
         assert!(body.typeck.summary.deferred_closure_requirements.is_empty());
-        let RootBody { body: mir, moves, infcx, typeck, nested, .. } = body;
-        let input = typeck.into_region_input(&*infcx);
-        let mut regions = compute_regions(self.tcx, self.prog, mir, input, nested);
-        let mut result = mir_borrowck_nested(self.tcx, self.prog, mir, &mut regions, moves, fv, &nested_used_mut);
+        let RootBody { body: mir, moves, infcx, mut typeck, nested, .. } = body;
+        let mut regions = {
+            let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
+            let locations = std::mem::take(&mut typeck.locations);
+            let input = typeck.into_region_input(&*infcx);
+            compute_regions_with_locations(self.tcx, self.prog, mir, locations, input, nested)
+        };
+        let mut result = mir_borrowck_nested_with_phases::<PHASES>(self.tcx, self.prog, mir, &mut regions, moves, fv, &nested_used_mut, phases);
         if regions.regioncx.errors.is_empty() && !deferred_opaque_type_errors.is_empty() { result.tainted_by_errors = true; }
-        let requirements = requirements_of(&regions);
+        let requirements = {
+            let _timer = CpuTimer::phase::<PHASES>(phases, |p| &p.region_solve_ns);
+            requirements_of(&regions)
+        };
         CheckedBody { regions, result, requirements, deferred_opaque_type_errors, coroutine_kinds }
     }
 
@@ -206,27 +228,27 @@ impl BorrowCheckRootCtxt<'_> {
         let Some(requirements) = requirements else { return };
         let mapping = self.closure_mapping(parent, child, requirements.num_external_vids, use_);
         let tys = &self.tcx.tys;
-        let point = use_.locations.from_location().map(|l| LocationMap::new(parent.body).point(l));
+        let point = use_.locations.from_location().map(|l| parent.typeck.locations.point(l));
         for c in &requirements.outlives {
             parent.typeck.constraints.outlives_constraints.push(OutlivesConstraint {
-                sup: mapping[c.sup], sub: mapping[c.sub], location: point, from_closure: true, ..*c });
+                sup: mapping[c.sup as usize], sub: mapping[c.sub as usize], location: point, from_closure: true, ..*c });
         }
         // Type subjects are outlives obligations converted by the parent's inference context, like any other.
         let file = use_.locations.span(parent.body).file;
         for t in &requirements.types {
             let subject = tys.map_regions(t.subject, &|r, depth| match tys.region_kind(r) {
                 RegionKind::ReBound(d, _) if d < depth => r,
-                RegionKind::ReVar(v) => tys.intern_region(RegionKind::ReVar(mapping[v as usize] as u32)),
+                RegionKind::ReVar(v) => tys.intern_region(RegionKind::ReVar(mapping[v as usize])),
                 _ => panic!("closure type requirement over a region that is not an external region variable"),
             }, 0);
-            let outlived = tys.intern_region(RegionKind::ReVar(mapping[t.outlived_free_region] as u32));
+            let outlived = tys.intern_region(RegionKind::ReVar(mapping[t.outlived_free_region as usize]));
             let query = QueryRegionConstraints { constraints: vec![QueryRegionConstraint {
                 constraint: RegionConstraint::Outlives(OutlivesPredicate::Type(subject, outlived)),
                 category: super::constraints::ConstraintCategory::Boring, visible_for_leak_check: false }] };
-            let before = parent.typeck.constraints.outlives_constraints.outlives.len();
+            let before = parent.typeck.constraints.outlives_constraints.len();
             let span = Span { file, lo: t.blame_span.lo, hi: t.blame_span.hi };
             parent.infcx.push_region_constraints(&mut parent.typeck.constraints, use_.locations, span, super::constraints::ConstraintCategory::Boring, &query);
-            for c in &mut parent.typeck.constraints.outlives_constraints.outlives[before..] { c.from_closure = true; }
+            parent.typeck.constraints.outlives_constraints.mark_from_closure(before);
         }
     }
 
@@ -253,7 +275,7 @@ impl BorrowCheckRootCtxt<'_> {
         };
         // the nested body numbers its own placeholders after those it inherits from this body (`UniversalRegionsBuilder::build`)
         let placeholder_base = super::universal_regions::placeholder_base(self.tcx, universals.indices.iter().map(|(r, _)| *r));
-        (0..num_external_vids).map(|vid| {
+        (0..num_external_vids as RegionVid).map(|vid| {
             let identity = child.universals.indices.iter().find(|(_, v)| *v == vid).map(|x| x.0)
                 .unwrap_or_else(|| panic!("external region {vid} of a nested body has no identity"));
             if tys.region_kind(identity) == RegionKind::ReStatic { return universals.fr_static; }

@@ -1,6 +1,7 @@
 // ported from N:rustc_borrowck/src/nll.rs @8d1a764 (compute_regions)
 use super::constraints::OutlivesConstraintSet;
 use super::dataflow::RegionScope;
+use super::fast_path::{CpuTimer, NllPhaseNs};
 use super::handle_placeholders::compute_sccs_applying_placeholder_outlives_constraints;
 use super::region_infer::{Advisory, RegionDefinition, RegionInferenceContext, TypeTest};
 use super::region_infer::values::LivenessValues;
@@ -10,15 +11,15 @@ use crate::program::Program;
 use crate::tcx::Tcx;
 
 /// Dense MIR location numbering, including every terminator. Shared with C-NLL5.
-#[derive(Clone)]
-pub struct LocationMap { offsets: Vec<usize> }
+#[derive(Clone, Default)]
+pub struct LocationMap { offsets: std::sync::Arc<[usize]> }
 impl LocationMap {
     pub fn new(body: &Body) -> Self {
         let mut offsets = vec![0];
         for block in &body.basic_blocks { offsets.push(offsets.last().unwrap() + block.statements.len() + 1); }
-        Self { offsets }
+        Self { offsets: offsets.into() }
     }
-    pub fn num_points(&self) -> usize { *self.offsets.last().unwrap() }
+    pub fn num_points(&self) -> usize { self.offsets.last().copied().unwrap_or(0) }
     pub fn point(&self, at: Location) -> usize {
         let b = at.block.0 as usize;
         let point = self.offsets[b] + at.statement_index;
@@ -42,7 +43,7 @@ impl LocationMap {
             }
         }
         let mut targets = Targets { map: self, points: vec![] };
-        targets.visit_terminator(block.terminator.as_ref().unwrap(), at);
+        targets.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), at);
         targets.points
     }
     /// Each point's predecessors, in point order. Built per block: a statement's successor is the
@@ -65,7 +66,8 @@ impl LocationMap {
         for (q, p) in edges { points[fill[q]] = p; fill[q] += 1; }
         Predecessors { starts, points }
     }
-    pub fn matches(&self, body: &Body) -> bool { self.offsets == Self::new(body).offsets }
+    pub fn matches(&self, body: &Body) -> bool { self.offsets.len() == body.basic_blocks.len() + 1 && self.offsets.windows(2)
+        .zip(&body.basic_blocks).all(|(bounds, block)| bounds[1] - bounds[0] == block.statements.len() + 1) }
 }
 /// The points before each point (`LocationMap::predecessors`): one flat list, a point's own in
 /// point order.
@@ -104,15 +106,25 @@ pub struct MirRegionResult {
     pub universe_causes: Vec<(UniverseIndex, super::type_check::UniverseInfo)>,
 }
 impl RegionScope for MirRegionResult {
+    fn location_map(&self) -> Option<&LocationMap> { Some(&self.locations) }
+    fn uses_loan_liveness(&self) -> bool { self.regioncx.liveness_constraints().live_loans().is_some() }
+    fn contains_all_points(&self, region: Region) -> bool { self.regioncx.region_contains_all_points(region.0 as RegionVid) }
+    fn first_point_not_in_region(&self, region: Region, block: crate::mir::BasicBlock, start: usize, end: usize) -> Option<usize> {
+        let base = self.locations.point(Location { block, statement_index: 0 });
+        self.regioncx.first_point_not_in_region(region.0 as RegionVid, base + start, base + end).map(|p| p - base)
+    }
     fn is_loan_live_at(&self, loan: usize, at: Location) -> Option<bool> {
         self.regioncx.liveness_constraints().live_loans().map(|loans| loans.contains(self.locations.point(at), loan))
     }
     fn contains_point(&self, region: Region, at: Location) -> bool {
-        self.regioncx.region_contains_point(region.0 as usize, self.locations.point(at))
+        self.regioncx.region_contains_point(region.0 as RegionVid, self.locations.point(at))
     }
 }
 pub fn compute_regions(tcx: &Tcx, prog: &Program, body: &Body, input: RegionInput, nested: bool) -> MirRegionResult {
-    let locations = LocationMap::new(body);
+    compute_regions_with_locations(tcx, prog, body, LocationMap::new(body), input, nested)
+}
+pub fn compute_regions_with_locations(tcx: &Tcx, prog: &Program, body: &Body, locations: LocationMap, input: RegionInput, nested: bool) -> MirRegionResult {
+    debug_assert!(locations.matches(body));
     let lowered = compute_sccs_applying_placeholder_outlives_constraints(
         input.definitions, input.outlives, input.relations.universal_regions.fr_static);
     let regioncx = RegionInferenceContext::solve(tcx, prog, lowered, input.relations, input.liveness,
@@ -141,6 +153,13 @@ use crate::types::{RegionId, RegionKind, TyId, TyKind, UniverseIndex};
 pub trait RegionDriverOps: BorrowckTypeOps {
     /// The origin and universe `next_nll_region_var*` recorded for `vid`.
     fn region_var_info(&self, vid: RegionVid) -> (NllRegionVariableOrigin, UniverseIndex);
+    fn all_region_var_infos(&self) -> Vec<(NllRegionVariableOrigin, UniverseIndex)> {
+        (0..self.num_region_vars() as RegionVid).map(|vid| self.region_var_info(vid)).collect()
+    }
+    /// True when the context holds no opaque-type entries (conservative `false` by default).
+    fn has_no_opaque_types(&self) -> bool { false }
+    /// Returns Some after marking every vid in the subject, lower bound and verify bound.
+    fn mark_type_test_region_vars(&self, _test: &TypeTest, _mark: &mut dyn FnMut(RegionVid)) -> Option<()> { None }
     /// `renumber_mir`: every free region of the body and of its promoted bodies becomes a fresh variable.
     fn renumber(&mut self, body: &mut Body);
     /// Called with the renumbered body before the type check: location-aware ops read its numbering,
@@ -178,6 +197,7 @@ pub struct MirTypeckSummary {
 /// before its region constraints are solved. The root applies nested bodies' requirements and
 /// defining opaque uses to `constraints` first.
 pub struct MirTypeck {
+    pub locations: LocationMap,
     pub universals: UniversalRegions,
     /// Relations known to hold between universals, as variables.
     pub known: Vec<(RegionVid, RegionVid)>,
@@ -199,22 +219,39 @@ impl MirTypeck {
     /// The inputs of region inference: the definitions of every variable that exists now.
     pub fn region_input(&self, infcx: &dyn RegionDriverOps) -> RegionInput { self.clone_for_regions().into_region_input(infcx) }
     fn clone_for_regions(&self) -> MirTypeck {
-        MirTypeck { universals: self.universals.clone(), known: self.known.clone(), n_explicit_known: self.n_explicit_known, constraints: self.constraints.clone(),
+        MirTypeck { locations: self.locations.clone(), universals: self.universals.clone(), known: self.known.clone(), n_explicit_known: self.n_explicit_known, constraints: self.constraints.clone(),
             polonius: self.polonius.clone(), tainted_by_errors: self.tainted_by_errors,
             summary: MirTypeckSummary { errors: vec![], mir_bugs: vec![], dropck_overflows: vec![], deferred_closure_requirements: vec![] },
             closure_slots: vec![], closure_sig_erased_offset: 0 }
     }
     /// The definition of every region variable that exists now.
     pub fn definitions(&self, infcx: &dyn RegionDriverOps) -> Vec<RegionDefinition> {
-        (0..infcx.num_region_vars()).map(|vid| {
-            let (origin, universe) = infcx.region_var_info(vid);
+        let mut defs: Vec<_> = infcx.all_region_var_infos().into_iter().enumerate().map(|(vid, (origin, universe))| {
             let external_name = match origin {
-                NllRegionVariableOrigin::FreeRegion => self.universals.indices.iter().find(|(_, v)| *v == vid).map(|x| x.0),
+                NllRegionVariableOrigin::FreeRegion => self.universals.external_name(vid as RegionVid),
                 NllRegionVariableOrigin::Placeholder(p) => Some(p),
                 NllRegionVariableOrigin::Existential => None,
             };
             RegionDefinition { origin, universe, external_name }
-        }).collect()
+        }).collect();
+        if self.constraints.eliminated_placeholders.is_empty() || !infcx.has_no_opaque_types() {
+            return defs;
+        }
+        let mut referenced = crate::mir::dataflow::bitset::BitSet::new_empty(defs.len());
+        // Hot: the edges alone, never the blame.
+        for e in &self.constraints.outlives_constraints.edges { referenced.insert(e.sup as usize); referenced.insert(e.sub as usize); }
+        for a in &self.constraints.advisories { referenced.insert(a.sup as usize); referenced.insert(a.sub as usize); }
+        for vid in self.constraints.liveness_constraints.live_regions() { referenced.insert(vid as usize); }
+        for t in &self.constraints.type_tests {
+            if infcx.mark_type_test_region_vars(t, &mut |v| { referenced.insert(v as usize); }).is_none() { return defs; }
+        }
+        for &vid in &self.constraints.eliminated_placeholders {
+            let vid = vid as usize;
+            if vid < defs.len() && !referenced.contains(vid) && matches!(defs[vid].origin, NllRegionVariableOrigin::Placeholder(_)) {
+                defs[vid] = RegionDefinition { origin: NllRegionVariableOrigin::Existential, universe: UniverseIndex::ROOT, external_name: None };
+            }
+        }
+        defs
     }
     /// The relations known between the universal regions, for `num_regions` variables.
     pub fn relations(&self, num_regions: usize) -> super::type_check::free_region_relations::UniversalRegionRelations {
@@ -265,6 +302,12 @@ fn map_to_vids(tcx: &Tcx, universals: &UniversalRegions, infcx: &mut dyn Borrowc
 /// `free_region_relations::create`, `renumber_mir`, and `type_check` with its liveness.
 /// `body` is renumbered in place.
 pub fn type_check_body(tcx: &Tcx, prog: &Program, infcx: &mut dyn RegionDriverOps, body: &mut Body, input: &MirNllInput<'_>) -> MirTypeck {
+    type_check_body_with_phases::<false>(tcx, prog, infcx, body, input, None)
+}
+
+pub(super) fn type_check_body_with_phases<const PHASES: bool>(tcx: &Tcx, prog: &Program, infcx: &mut dyn RegionDriverOps,
+    body: &mut Body, input: &MirNllInput<'_>, phases: Option<&NllPhaseNs>) -> MirTypeck {
+    let setup_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.setup_renumber_ns);
     let sig = input.sig;
     // Universal regions precede every other region variable.
     let universals = UniversalRegions::from_signature(tcx, sig, || {
@@ -282,7 +325,8 @@ pub fn type_check_body(tcx: &Tcx, prog: &Program, infcx: &mut dyn RegionDriverOp
         (tcx.tys.map_regions(t, &|r, _| known(r).unwrap_or(r), 0), known(r).unwrap_or(r))
     }).collect();
     infcx.install_universals(&universals, &region_bound_pairs);
-    let mut constraints = MirTypeckRegionConstraints::new(LocationMap::new(body).num_points());
+    let locations = LocationMap::new(body);
+    let mut constraints = MirTypeckRegionConstraints::new(locations.num_points());
     let mut fresh = vec![];
     let mut normalized_inputs_and_output = vec![];
     for &ty in &raw {
@@ -300,16 +344,16 @@ pub fn type_check_body(tcx: &Tcx, prog: &Program, infcx: &mut dyn RegionDriverOp
         if i < implied.explicit_outlives { n_explicit_known += 1; }
         Some(pair)
     }).collect();
-    let closure_slots = if matches!(body.source.kind, BodyKind::Closure(_)) { body.local_decls.get(1).map_or(vec![], |env| {
-        let env = match tcx.tys.kind(env.ty) { TyKind::Ref(_, t, _) => *t, _ => env.ty };
+    let closure_slots = if matches!(body.source.kind, BodyKind::Closure(_)) { body.local_decls.get_ty(1).map_or(vec![], |env| {
+        let env = match tcx.tys.kind(env) { TyKind::Ref(_, t, _) => *t, _ => env };
         free_regions_in_order(tcx, env)
     }) } else if matches!(body.source.kind, BodyKind::InlineConst) {
         // an inline constant's own argument is its type (InlineConstArgs `ty`): the creator instantiates it
-        free_regions_in_order(tcx, body.local_decls[0].ty)
+        free_regions_in_order(tcx, body.local_decls.ty_at(0))
     } else { vec![] };
 
-    let closure_sig_erased_offset = if matches!(body.source.kind, BodyKind::Closure(_)) { body.local_decls.get(1).map_or(0, |env| {
-        let env = match tcx.tys.kind(env.ty) { TyKind::Ref(_, t, _) => *t, _ => env.ty };
+    let closure_sig_erased_offset = if matches!(body.source.kind, BodyKind::Closure(_)) { body.local_decls.get_ty(1).map_or(0, |env| {
+        let env = match tcx.tys.kind(env) { TyKind::Ref(_, t, _) => *t, _ => env };
         match tcx.tys.kind(env) {
             TyKind::Closure(_, _, args) => [args.parent_args, args.closure_kind_ty].iter().flat_map(|&t| free_regions_in_order(tcx, t)).filter(|&r| r == RegionId::ERASED).count(),
             _ => 0,
@@ -318,11 +362,12 @@ pub fn type_check_body(tcx: &Tcx, prog: &Program, infcx: &mut dyn RegionDriverOp
 
     infcx.renumber(body);
     infcx.observe_body(body);
-    let results = type_check::type_check(tcx, prog, infcx, body, TypeckInputs {
+    drop(setup_timer);
+    let results = type_check::type_check_with_phases::<PHASES>(tcx, prog, infcx, body, locations.clone(), TypeckInputs {
         normalized_inputs_and_output: &normalized_inputs_and_output, universal_yield_resume,
-        universals: &universals, moves: input.moves, has_loans: input.has_loans, constraints });
+        universals: &universals, moves: input.moves, has_loans: input.has_loans, constraints }, phases);
     let MirTypeckResults { constraints, polonius, tainted_by_errors, errors, mir_bugs, dropck_overflows, deferred_closure_requirements } = results;
-    MirTypeck { universals, known, n_explicit_known, constraints, polonius, tainted_by_errors,
+    MirTypeck { locations, universals, known, n_explicit_known, constraints, polonius, tainted_by_errors,
         summary: MirTypeckSummary { errors, mir_bugs, dropck_overflows, deferred_closure_requirements }, closure_slots, closure_sig_erased_offset }
 }
 
@@ -335,6 +380,39 @@ pub fn free_regions_in_order(tcx: &Tcx, ty: TyId) -> Vec<RegionId> {
 }
 
 impl RegionDriverOps for super::infer_ctxt::BorrowckInferCtxt<'_> {
+    fn has_no_opaque_types(&self) -> bool {
+        self.infcx.inner.borrow_mut().opaque_types().is_empty()
+    }
+    fn all_region_var_infos(&self) -> Vec<(NllRegionVariableOrigin, UniverseIndex)> {
+        self.infcx.inner.borrow_mut().unwrap_region_constraints().all_var_infos(&self.tcx.tys)
+            .into_iter().map(|(origin, universe)| (match origin {
+                crate::infer::region_constraints::RegionVariableOrigin::Nll(nll) => nll,
+                crate::infer::region_constraints::RegionVariableOrigin::Misc => NllRegionVariableOrigin::Existential,
+            }, universe)).collect()
+    }
+    fn mark_type_test_region_vars(&self, test: &TypeTest, mark: &mut dyn FnMut(RegionVid)) -> Option<()> {
+        use super::region_infer::VerifyBound;
+        use crate::types::Types;
+        fn region(tys: &Types, r: RegionId, mark: &mut dyn FnMut(RegionVid)) {
+            if let RegionKind::ReVar(v) = tys.region_kind(r) { mark(v); }
+        }
+        fn subject(tys: &Types, t: TyId, mark: &mut dyn FnMut(RegionVid)) {
+            let mark = std::cell::RefCell::new(mark);
+            tys.map_regions(t, &|r, _| { region(tys, r, *mark.borrow_mut()); r }, 0);
+        }
+        fn bound(tys: &Types, b: &VerifyBound, mark: &mut dyn FnMut(RegionVid)) {
+            match b {
+                VerifyBound::IfEq { ty, bound } => { subject(tys, *ty, mark); region(tys, *bound, mark); }
+                VerifyBound::OutlivedBy(v) => mark(*v),
+                VerifyBound::AnyBound(bs) | VerifyBound::AllBounds(bs) => for b in bs { bound(tys, b, mark); },
+                VerifyBound::IsEmpty => {}
+            }
+        }
+        mark(test.lower_bound);
+        subject(&self.tcx.tys, test.generic_kind, mark);
+        bound(&self.tcx.tys, &test.verify_bound, mark);
+        Some(())
+    }
     fn region_var_info(&self, vid: RegionVid) -> (NllRegionVariableOrigin, UniverseIndex) {
         use crate::infer::region_constraints::RegionVariableOrigin;
         let origin = match self.infcx.region_var_origin(vid as u32) {
@@ -381,5 +459,105 @@ impl RegionDriverOps for super::infer_ctxt::BorrowckInferCtxt<'_> {
                 self.tcx.tys.error
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod scope_tests {
+    use super::*;
+    use crate::borrowck::check::chk1_tests::def;
+    use crate::borrowck::infer_ctxt::BorrowckInferCtxt;
+    use crate::borrowck::region_infer::VerifyBound;
+    use crate::borrowck::type_check_tests::collect;
+    use crate::types::BoundVar;
+
+    /// Run the front half on a real item; callers can add constraints before the final solve.
+    pub(crate) fn item<'a>(tcx: &'a Tcx, prog: &'a Program, name: &str) -> (BorrowckInferCtxt<'a>, Body, MirTypeck) {
+        use crate::mir::build::{build_mir, BuildCx, BuildRoot};
+        use crate::tcx::{EvalCx, EvalState, TypingEnv};
+        let owner = def(prog, name);
+        let env = TypingEnv::fully_monomorphized(prog);
+        let state = EvalState::new();
+        let eval = EvalCx::new(prog, tcx, env, &state);
+        let typed = tcx.typeck(prog, owner);
+        assert!(typed.errors.is_empty(), "{name}: {:?}", typed.errors);
+        let root = BuildRoot::new(BuildCx { tcx, prog, env, eval: &eval }, &typed).unwrap();
+        let mut body = build_mir(&root, crate::borrowck::body::CheckedBody::item(prog, owner).unwrap()).unwrap();
+        let mut infcx = BorrowckInferCtxt::new(tcx, prog, owner, owner, &[]);
+        let sig = SignatureRegions::function(tcx, prog, owner).unwrap();
+        let moves = MoveData::gather_moves(&mut body, prog, tcx, env, &|_| true);
+        let input = MirNllInput { sig: &sig, moves: &moves, def_span: body.span, has_loans: false, nested: false };
+        let mir = type_check_body(tcx, prog, &mut infcx, &mut body, &input);
+        assert!(mir.summary.mir_bugs.is_empty(), "{name}: {:?}", mir.summary.mir_bugs);
+        (infcx, body, mir)
+    }
+
+    pub(crate) fn placeholder(tcx: &Tcx, infcx: &mut dyn BorrowckTypeOps, constraints: &mut MirTypeckRegionConstraints) -> RegionVid {
+        let universe = infcx.create_next_universe();
+        let p = tcx.tys.intern_region(RegionKind::RePlaceholder { universe, var: BoundVar(0) });
+        let r = constraints.placeholder_region(infcx, tcx, p);
+        infcx.to_region_vid(r)
+    }
+
+    #[test]
+    fn opaque_entry_preserves_placeholders_in_key_and_hidden_type() {
+        use crate::consts::GenericArg;
+        use crate::infer::opaque_types::{OpaqueTypeKey, ProvisionalHiddenType};
+        let (prog, tcx) = collect("trait Bound<'a> {} fn opaque<'a: 'a>(x: &'a u32) -> impl Bound<'a> { loop {} } fn f() {}");
+        let (mut infcx, _, mut mir) = item(&tcx, &prog, "f");
+        let vids = std::array::from_fn(|_| placeholder(&tcx, &mut infcx, &mut mir.constraints));
+        let original = mir.definitions(&infcx);
+        mir.constraints.eliminated_placeholders.extend(vids);
+        let empty = mir.definitions(&infcx);
+        for v in vids { assert_eq!(empty[v as usize].origin, NllRegionVariableOrigin::Existential); }
+
+        let [arg, hidden] = vids.map(|v| tcx.tys.intern_region(RegionKind::ReVar(v as u32)));
+        let opaque = prog.opaque_types_defined_by[&def(&prog, "opaque")][0];
+        let key = OpaqueTypeKey { def_id: opaque, args: tcx.tys.mk_list(&[GenericArg::Lifetime(arg); 2]) };
+        let ty = tcx.tys.intern(TyKind::Ref(false, tcx.tys.u32_, hidden));
+        infcx.infcx.inner.borrow_mut().opaque_types().register(key, ProvisionalHiddenType::new(ty));
+
+        let defs = mir.definitions(&infcx);
+        for v in vids {
+            let v = v as usize;
+            assert_eq!((defs[v].origin, defs[v].universe, defs[v].external_name),
+                (original[v].origin, original[v].universe, original[v].external_name), "opaque capture of region {v}");
+        }
+    }
+
+    #[test]
+    fn downgrade_preserves_referenced_placeholder_in_all_builds() {
+        use crate::borrowck::constraints::{ConstraintCategory, OutlivesConstraint};
+        let (prog, tcx) = collect("fn f() {}");
+        let (mut infcx, _, mut mir) = item(&tcx, &prog, "f");
+        let first = infcx.num_region_vars();
+        let mut candidates = Vec::new();
+        for _ in 0..11 { candidates.push(placeholder(&tcx, &mut infcx, &mut mir.constraints)); }
+        let original = mir.definitions(&infcx);
+        let c = &mut mir.constraints;
+        c.eliminated_placeholders = candidates.clone();
+        let reg = |i: usize| tcx.tys.intern_region(RegionKind::ReVar(candidates[i] as u32));
+        let ty = |i| tcx.tys.intern(TyKind::Ref(false, tcx.tys.i32_, reg(i)));
+        c.outlives_constraints.push(OutlivesConstraint { sup: candidates[0], sub: candidates[1], location: None,
+            span: Default::default(), category: ConstraintCategory::Usage, from_closure: false });
+        c.type_tests.push(TypeTest { lower_bound: candidates[2], generic_kind: ty(3), span: Default::default(),
+            verify_bound: VerifyBound::AllBounds(vec![VerifyBound::OutlivedBy(candidates[4]),
+                VerifyBound::AnyBound(vec![VerifyBound::IfEq { ty: ty(5), bound: reg(6) }])]) });
+        c.advisories.push(Advisory { sup: candidates[7], sub: candidates[8], span: Default::default(),
+            category: ConstraintCategory::Usage, callable: crate::infer::outlives::components::Callable::Closure });
+        c.liveness_constraints.add_point(candidates[9], 0);
+        let defs = mir.definitions(&infcx);
+        for &v in &candidates[..10] {
+            let v = v as usize;
+            assert_eq!((defs[v].origin, defs[v].universe, defs[v].external_name),
+                (original[v].origin, original[v].universe, original[v].external_name), "referenced placeholder {}", v - first);
+        }
+        let mut fake = crate::borrowck::type_check_tests::Fake::new(&tcx, 0);
+        fake.regions = infcx.all_region_var_infos();
+        let conservative = mir.definitions(&fake);
+        for &v in &candidates { assert_eq!(conservative[v as usize].origin, original[v as usize].origin, "driver cannot inspect the type test"); }
+
+        let dead = defs[candidates[10] as usize];
+        assert_eq!((dead.origin, dead.universe, dead.external_name), (NllRegionVariableOrigin::Existential, UniverseIndex::ROOT, None));
     }
 }

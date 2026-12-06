@@ -4,40 +4,36 @@ use super::*;
 use crate::mir::visit::{Visitor, PlaceContext, MutatingUseContext as W, NonMutatingUseContext as R};
 use PlaceContext::{MutatingUse as Write, NonMutatingUse as Read, NonUse};
 
-/// rustc_middle/src/mir/statement.rs:505; any dereference makes the place indirect.
-fn is_indirect(place: &Place) -> bool {
-    for elem in &place.projection {
-        if matches!(elem, PlaceElem::Deref) { return true; }
-    }
-    false
-}
-
 /// rustc_mir_dataflow/src/impls/borrowed_locals.rs:21,64. Fake borrows are
 /// excluded, so this is a limited alias analysis, not borrowck's borrow tracking.
-pub struct MaybeBorrowedLocals;
+/// Holds the analysed body's projection table.
+pub struct MaybeBorrowedLocals<'a> { pub projs: &'a ProjTable }
+impl<'a> MaybeBorrowedLocals<'a> {
+    pub fn new(body: &'a Body) -> Self { Self { projs: &body.projs } }
+}
 
-impl Analysis for MaybeBorrowedLocals {
+impl Analysis for MaybeBorrowedLocals<'_> {
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
-        BorrowTransfer(state).visit_statement(stmt, at);
+        BorrowTransfer(state).visit_statement(self.projs, stmt, at);
     }
     fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
-        BorrowTransfer(state).visit_terminator(term, at);
+        BorrowTransfer(state).visit_terminator(self.projs, term, at);
         TerminatorEdges::for_terminator(term)
     }
 }
 
 struct BorrowTransfer<'a>(&'a mut BitSet);
 impl Visitor for BorrowTransfer<'_> {
-    fn visit_statement(&mut self, stmt: &Statement, at: Location) {
-        self.super_statement(stmt, at);
+    fn visit_statement(&mut self, projs: &ProjTable, stmt: &Statement, at: Location) {
+        self.super_statement(projs, stmt, at);
         if let StatementKind::StorageDead(local) = stmt.kind { self.0.remove(local.0 as usize); }
     }
-    fn visit_rvalue(&mut self, rv: &Rvalue, at: Location) {
-        self.super_rvalue(rv, at);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
+        self.super_rvalue(projs, rv, at);
         match rv {
             Rvalue::RawPtr(_, place) | Rvalue::Ref(_, BorrowKind::Shared | BorrowKind::Mut { .. }, place) => {
-                if !is_indirect(place) { self.0.insert(place.local.0 as usize); }
+                if !projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
             }
             Rvalue::Ref(_, BorrowKind::Fake(_), _) | Rvalue::Use(_) | Rvalue::Repeat(..)
             | Rvalue::ThreadLocalRef(_) | Rvalue::Cast(..) | Rvalue::BinaryOp(..)
@@ -45,60 +41,64 @@ impl Visitor for BorrowTransfer<'_> {
             | Rvalue::CopyForDeref(_) => {}
         }
     }
-    fn visit_terminator(&mut self, term: &Terminator, at: Location) {
-        self.super_terminator(term, at);
+    fn visit_terminator(&mut self, projs: &ProjTable, term: &Terminator, at: Location) {
+        self.super_terminator(projs, term, at);
         // Drop glue can expose &mut self through a raw pointer (rustc borrowed_locals.rs:106).
         if let TerminatorKind::Drop { place, .. } = &term.kind {
-            if !is_indirect(place) { self.0.insert(place.local.0 as usize); }
+            if !projs.is_indirect(place.proj) { self.0.insert(place.local.0 as usize); }
         }
     }
 }
 
 /// rustc_mir_dataflow/src/impls/liveness.rs:34,96,163. Tracks direct uses, not
 /// accesses via existing references; pair with MaybeBorrowedLocals when needed.
-pub struct MaybeLiveLocals;
-impl Analysis for MaybeLiveLocals {
+/// Holds the analysed body's projection table.
+pub struct MaybeLiveLocals<'a> { pub projs: &'a ProjTable }
+impl<'a> MaybeLiveLocals<'a> {
+    pub fn new(body: &'a Body) -> Self { Self { projs: &body.projs } }
+}
+impl Analysis for MaybeLiveLocals<'_> {
     fn direction(&self) -> Direction { Direction::Backward }
     fn bottom_value(&self, body: &Body) -> BitSet { BitSet::new_empty(body.local_decls.len()) }
     fn apply_primary_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
-        LiveTransfer(state).visit_statement(stmt, at);
+        LiveTransfer(state).visit_statement(self.projs, stmt, at);
     }
     fn apply_primary_terminator_effect<'a>(&self, state: &mut BitSet, term: &'a Terminator, at: Location) -> TerminatorEdges<'a> {
-        LiveTransfer(state).visit_terminator(term, at);
+        LiveTransfer(state).visit_terminator(self.projs, term, at);
         TerminatorEdges::for_terminator(term)
     }
     fn apply_call_return_effect(&self, state: &mut BitSet, _block: BasicBlock, places: CallReturnPlaces<'_>) {
         match places {
             CallReturnPlaces::Call(place) => {
-                if place.projection.is_empty() { state.remove(place.local.0 as usize); }
+                if place.proj.is_empty() { state.remove(place.local.0 as usize); }
             }
             CallReturnPlaces::Yield(place) => {
-                apply_def_use(state, place, Write(W::Yield));
-                LiveTransfer(state).projection(place, Write(W::Yield), Location::default());
+                apply_def_use(self.projs, state, place, Write(W::Yield));
+                LiveTransfer(state).projection(self.projs, place, Write(W::Yield), Location::default());
             }
         }
     }
 }
 
 enum DefUse { Def, Use, PartialWrite, NonUse }
-fn def_use(place: &Place, context: PlaceContext) -> DefUse {
+fn def_use(projs: &ProjTable, place: &Place, context: PlaceContext) -> DefUse {
     match context {
         NonUse(_) => DefUse::NonUse,
         Write(W::Call | W::Yield | W::AsmOutput | W::Store) => {
-            if is_indirect(place) { DefUse::Use }
-            else if place.projection.is_empty() { DefUse::Def }
+            if projs.is_indirect(place.proj) { DefUse::Use }
+            else if place.proj.is_empty() { DefUse::Def }
             else { DefUse::PartialWrite }
         }
         Write(W::SetDiscriminant) => {
-            if is_indirect(place) { DefUse::Use } else { DefUse::PartialWrite }
+            if projs.is_indirect(place.proj) { DefUse::Use } else { DefUse::PartialWrite }
         }
         Write(W::RawBorrow | W::Borrow | W::Drop | W::Retag)
         | Read(R::RawBorrow | R::Copy | R::Inspect | R::Move | R::PlaceMention | R::FakeBorrow | R::SharedBorrow) => DefUse::Use,
         Write(W::Projection) | Read(R::Projection) => unreachable!("projection base must be handled as a place"),
     }
 }
-fn apply_def_use(state: &mut BitSet, place: &Place, context: PlaceContext) {
-    match def_use(place, context) {
+fn apply_def_use(projs: &ProjTable, state: &mut BitSet, place: &Place, context: PlaceContext) {
+    match def_use(projs, place, context) {
         DefUse::Def => { state.remove(place.local.0 as usize); }
         DefUse::Use => { state.insert(place.local.0 as usize); }
         DefUse::PartialWrite | DefUse::NonUse => {}
@@ -107,28 +107,28 @@ fn apply_def_use(state: &mut BitSet, place: &Place, context: PlaceContext) {
 
 struct LiveTransfer<'a>(&'a mut BitSet);
 impl LiveTransfer<'_> {
-    fn projection(&mut self, place: &Place, context: PlaceContext, at: Location) {
-        let mut i = place.projection.len();
-        while i != 0 {
-            i -= 1;
-            self.visit_projection_elem(&place.projection[i], context, at);
+    /// Only an `Index` projection names a local; any other place has nothing to visit (O(1)).
+    fn projection(&mut self, projs: &ProjTable, place: &Place, context: PlaceContext, at: Location) {
+        if projs.flags(place.proj) & PROJ_HAS_INDEX == 0 { return; }
+        for elem in projs.elems(place.proj).iter().rev() {
+            self.visit_projection_elem(elem, context, at);
         }
     }
 }
 impl Visitor for LiveTransfer<'_> {
-    fn visit_place(&mut self, place: &Place, context: PlaceContext, at: Location) {
+    fn visit_place(&mut self, projs: &ProjTable, place: &Place, context: PlaceContext, at: Location) {
         if context == Write(W::Yield) { return; }
-        match def_use(place, context) {
+        match def_use(projs, place, context) {
             DefUse::Def => {
                 if !matches!(context, Write(W::Call | W::AsmOutput)) { self.0.remove(place.local.0 as usize); }
             }
             DefUse::Use => { self.0.insert(place.local.0 as usize); }
             DefUse::PartialWrite | DefUse::NonUse => {}
         }
-        self.projection(place, context, at);
+        self.projection(projs, place, context, at);
     }
     fn visit_local(&mut self, local: &Local, context: PlaceContext, _at: Location) {
-        apply_def_use(self.0, &Place::local(*local), context);
+        apply_def_use(&ProjTable::new(), self.0, &Place::local(*local), context);
     }
 }
 
@@ -191,9 +191,12 @@ impl Analysis for MaybeStorageDead {
 
 /// rustc_mir_dataflow/src/impls/storage_liveness.rs:109. Whether each local requires storage at a
 /// location, i.e. whether its storage can go away without being observed.
-pub struct MaybeRequiresStorage<'r, 'a> { borrowed_locals: std::cell::RefCell<ResultsCursor<'r, 'a>> }
+pub struct MaybeRequiresStorage<'r, 'a> { borrowed_locals: std::cell::RefCell<ResultsCursor<'r, 'a>>, projs: &'a ProjTable }
 impl<'r, 'a> MaybeRequiresStorage<'r, 'a> {
-    pub fn new(borrowed_locals: ResultsCursor<'r, 'a>) -> Self { Self { borrowed_locals: std::cell::RefCell::new(borrowed_locals) } }
+    pub fn new(borrowed_locals: ResultsCursor<'r, 'a>) -> Self {
+        let projs = &borrowed_locals.body().projs;
+        Self { borrowed_locals: std::cell::RefCell::new(borrowed_locals), projs }
+    }
     /// Kill locals that are fully moved and have not been borrowed.
     fn check_for_move(&self, state: &mut BitSet, at: Location) {
         let mut borrowed = self.borrowed_locals.borrow_mut();
@@ -201,8 +204,8 @@ impl<'r, 'a> MaybeRequiresStorage<'r, 'a> {
         let mut visitor = MoveVisitor { state, borrowed_locals: &mut borrowed };
         let block = &body.basic_blocks[at.block.0 as usize];
         match block.statements.get(at.statement_index) {
-            Some(stmt) => visitor.visit_statement(stmt, at),
-            None => visitor.visit_terminator(block.terminator.as_ref().expect("terminator"), at),
+            Some(stmt) => visitor.visit_statement(&body.projs, stmt, at),
+            None => visitor.visit_terminator(&body.projs, block.terminator.as_ref().expect("terminator"), at),
         }
     }
 }
@@ -223,7 +226,7 @@ impl Analysis for MaybeRequiresStorage<'_, '_> {
     }
     fn apply_early_statement_effect(&self, state: &mut BitSet, stmt: &Statement, at: Location) {
         // If a place is borrowed in a statement, it needs storage for that statement.
-        BorrowTransfer(state).visit_statement(stmt, at);
+        BorrowTransfer(state).visit_statement(self.projs, stmt, at);
         match &stmt.kind {
             StatementKind::StorageDead(l) => { state.remove(l.0 as usize); }
             // If a place is assigned to in a statement, it needs storage for that statement.
@@ -237,7 +240,7 @@ impl Analysis for MaybeRequiresStorage<'_, '_> {
     }
     fn apply_early_terminator_effect(&self, state: &mut BitSet, term: &Terminator, at: Location) {
         // If a place is borrowed in a terminator, it needs storage for that terminator.
-        BorrowTransfer(state).visit_terminator(term, at);
+        BorrowTransfer(state).visit_terminator(self.projs, term, at);
         // (a `Yield`'s resume argument is not generated: it is written only when the coroutine is
         // resumed, so it needs storage after the yield, not before)
         if let TerminatorKind::Call { destination, .. } = &term.kind { state.insert(destination.local.0 as usize); }

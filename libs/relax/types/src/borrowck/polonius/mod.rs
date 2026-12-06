@@ -5,7 +5,7 @@ mod liveness_constraints;
 
 pub use liveness::DeferredRegionLiveness;
 pub use liveness_constraints::record_live_region_variance;
-pub(crate) use liveness_constraints::{region_vid, regions_in, record_variance, record_region_variance};
+pub(crate) use liveness_constraints::{region_vid, for_each_region_in, record_variance, record_region_variance};
 use super::borrow_set::BorrowSet;
 use super::mir_nll::LocationMap;
 use super::region_infer::RegionInferenceContext;

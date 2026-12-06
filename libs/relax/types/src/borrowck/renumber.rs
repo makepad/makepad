@@ -77,3 +77,53 @@ impl MutVisitor for RegionRenumberer<'_, '_> {
         *region = Region(vid);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::place_table::fixture;
+    use crate::mir::transform::fixtures::{assign, block, body};
+    use crate::mir::{BodyKind, FieldIdx, Local, Operand, PlaceElem, Rvalue, Statement, StatementKind, TerminatorKind};
+    use crate::types::{RegionId, TyKind};
+
+    /// Places share a `ProjId` while they are equal; renumbering gives each occurrence's field type its
+    /// own region variable, so the occurrences part (each re-interned), and a ground projection keeps its id.
+    #[test]
+    fn renumber_preserves_distinct_region_vars_on_shared_proj_id() {
+        let (prog, tcx) = crate::borrowck::type_check_tests::collect("#![no_std]\nfn f() {}");
+        let f = (0..prog.defs.len() as u32).map(crate::program::DefId).find(|&d| prog.name(d) == "f").unwrap();
+        let tys = &tcx.tys;
+        let u8_ref = tys.intern(TyKind::Ref(false, tys.u8_, RegionId::ERASED));
+        let (ref_tuple, u32_tuple) = (tys.intern(TyKind::Tuple(tys.mk_list(&[u8_ref]))), tys.intern(TyKind::Tuple(tys.mk_list(&[tys.u32_]))));
+        // _3 = _1.0; _4 = _1.0; _5 = _2.0 with _1: (&'erased u8,), _2: (u32,)
+        let shared = fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(0), u8_ref)]);
+        let ground = fixture::place(Local(2), &[PlaceElem::Field(FieldIdx(0), tys.u32_)]);
+        let copy = |dst: u32, src| assign(crate::mir::Place::local(Local(dst)), Rvalue::Use(Operand::Copy(src)));
+        let mut b = body(f, BodyKind::Fn, tys.unit, &[], &[ref_tuple, u32_tuple, u8_ref, u8_ref, tys.u32_],
+            vec![block(vec![copy(3, shared), copy(4, shared), copy(5, ground)], TerminatorKind::Return)]);
+        let before = b.projs.num_projections();
+        let infcx = crate::borrowck::infer_ctxt::BorrowckInferCtxt::new(&tcx, &prog, f, f, &[]);
+        renumber_mir(&infcx, &mut b, &mut []);
+        let read = |s: &Statement| match &s.kind {
+            StatementKind::Assign(_, Rvalue::Use(Operand::Copy(p))) => *p,
+            other => panic!("{other:?}"),
+        };
+        let stmts = &b.basic_blocks[0].statements;
+        let (a, c, g) = (read(&stmts[0]), read(&stmts[1]), read(&stmts[2]));
+        let region = |p: crate::mir::Place| match b.projs.elems(p.proj) {
+            [PlaceElem::Field(_, ty)] => match tys.kind(*ty) {
+                TyKind::Ref(_, _, r) => tys.region_kind(*r),
+                _ => panic!("the field type is a reference"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let (ra, rc) = (region(a), region(c));
+        assert!(matches!(ra, RegionKind::ReVar(_)) && matches!(rc, RegionKind::ReVar(_)), "field types renumbered: {ra:?} {rc:?}");
+        assert_ne!(ra, rc, "each occurrence has its own region variable");
+        assert!(a.proj != c.proj && a.proj != shared.proj && c.proj != shared.proj, "renumbered occurrences are re-interned apart");
+        assert_eq!(g.proj, ground.proj, "a ground projection keeps its id");
+        // append-only: every id made before renumbering still names what it named
+        assert_eq!(b.projs.elems(shared.proj), [PlaceElem::Field(FieldIdx(0), u8_ref)]);
+        assert_eq!(b.projs.num_projections(), before + 2, "one new projection per renumbered occurrence");
+    }
+}

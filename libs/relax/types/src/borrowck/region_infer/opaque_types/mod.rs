@@ -4,6 +4,7 @@ mod member_constraints;
 mod region_ctxt;
 use region_ctxt::RegionCtxt;
 use super::{NllRegionVariableOrigin, RegionDefinition};
+use crate::borrowck::constraints::RegionVid;
 use crate::borrowck::type_check::free_region_relations::UniversalRegionRelations;
 use crate::borrowck::universal_regions::RegionClassification;
 use crate::types::{RegionId, RegionKind, TyId, TyKind};
@@ -21,7 +22,7 @@ pub struct DefiningUse {
     /// code outside of borrowck sees them.
     pub key: OpaqueTypeKey,
     /// 'static, then the NLL variables of the key's captured lifetime arguments.
-    pub arg_regions: Vec<usize>,
+    pub arg_regions: Vec<RegionVid>,
     pub hidden_type: TyId,
     /// Where the use was registered (source range of the location being type-checked).
     pub span: (u32, u32),
@@ -83,16 +84,16 @@ pub trait OpaqueOps: BorrowckTypeOps {
 /// Maps an NLL var to a deterministically chosen equal universal region. This ignores changes to
 /// the region values due to member constraints: applying member constraints does not impact the
 /// result of this function.
-fn nll_var_to_universal_region(rcx: &RegionCtxt<'_>, r: usize) -> Option<RegionId> {
+fn nll_var_to_universal_region(rcx: &RegionCtxt<'_>, r: RegionVid) -> Option<RegionId> {
     // The SCC representative, not `r` itself ("strict lifetime equality").
     let vid = rcx.representative(r).rvid();
-    match rcx.definitions[vid].origin {
+    match rcx.definitions[vid as usize].origin {
         // Iterate over all universal regions in a consistent order and find the *first* equal
         // region: equal lifetimes get the same name. Closure restrictions: external regions are skipped.
         NllRegionVariableOrigin::FreeRegion => rcx.universal_region_relations.universal_regions.universal_regions_iter()
             .filter(|&ur| rcx.universal_region_relations.universal_regions.region_classification(ur) != Some(RegionClassification::External))
             .find(|&ur| rcx.universal_region_relations.equal(vid,ur))
-            .and_then(|ur| rcx.definitions[ur].external_name),
+            .and_then(|ur| rcx.definitions[ur as usize].external_name),
         NllRegionVariableOrigin::Placeholder(p) => Some(p),
         // Were `r` equal to any universal region, its SCC representative would be a free region.
         NllRegionVariableOrigin::Existential => None,
@@ -124,12 +125,12 @@ pub fn clone_and_resolve_opaque_types(tcx: &Tcx, infcx: &mut dyn OpaqueOps, rela
     let mut result = vec![];
     for (key, hidden) in opaque_types {
         let resolve = |ty: TyId| { let mut guard = regions.borrow_mut(); guard.0.resolve_vars_if_possible(ty) };
-        let args: Vec<GenericArg> = key.args.iter().map(|&arg| match arg {
+        let args: Vec<GenericArg> = tys.list(key.args).iter().map(|&arg| match arg {
             GenericArg::Lifetime(r) => GenericArg::Lifetime(to_var(r)),
             GenericArg::Type(t) => GenericArg::Type(fold(t, &resolve)),
             GenericArg::Const(c) => GenericArg::Const(tys.expect_const(fold(tys.intern(TyKind::Const(c)), &resolve))),
         }).collect();
-        result.push((OpaqueTypeKey { def_id: key.def_id, args: args.into() }, ProvisionalHiddenType { ty: fold(hidden.ty, &resolve), span: hidden.span }));
+        result.push((OpaqueTypeKey { def_id: key.def_id, args: tys.mk_list(&args) }, ProvisionalHiddenType { ty: fold(hidden.ty, &resolve), span: hidden.span }));
     }
     (entries, result)
 }
@@ -181,9 +182,9 @@ fn collect_defining_uses(tcx: &Tcx, prog: &Program, infcx: &mut dyn OpaqueOps, r
     let mut defining_uses = vec![];
     for (key, hidden_type) in opaque_types {
         let variances = tcx.variances_of(prog, key.def_id);
-        let non_nll_key = fold_captured_lifetime_args(&variances, key, |r| {
+        let non_nll_key = fold_captured_lifetime_args(&tcx.tys, &variances, key, |r| {
             match tys.region_kind(r) {
-                RegionKind::ReVar(v) => nll_var_to_universal_region(rcx, v as usize).unwrap_or(r),
+                RegionKind::ReVar(v) => nll_var_to_universal_region(rcx, v).unwrap_or(r),
                 _ => r,
             }
         });
@@ -194,14 +195,14 @@ fn collect_defining_uses(tcx: &Tcx, prog: &Program, infcx: &mut dyn OpaqueOps, r
             // the hidden type: a use at an inference region is then no use the program wrote down, and is ignored
             // as the next solver does.)
             let inferred_lifetime = matches!(&err, NonDefiningUseReason::NotAParam { opaque_type_key, param_index }
-                if matches!(opaque_type_key.args[*param_index], GenericArg::Lifetime(r) if matches!(tys.region_kind(r), RegionKind::ReVar(_))));
+                if matches!(tys.list(opaque_type_key.args)[*param_index], GenericArg::Lifetime(r) if matches!(tys.region_kind(r), RegionKind::ReVar(_))));
             if !inferred_lifetime { errors.push(DeferredOpaqueTypeError::InvalidOpaqueTypeArgs(err, hidden_type.span)); }
             continue;
         }
         // The original key, with its NLL variables, supplies the arg regions.
         let arg_regions = std::iter::once(rcx.universal_region_relations.universal_regions.fr_static).chain(
-            iter_captured_args(&variances, key).filter_map(|(_, arg)| match arg {
-                GenericArg::Lifetime(r) => match tys.region_kind(r) { RegionKind::ReVar(v) => Some(v as usize), _ => panic!("opaque argument was not renumbered") },
+            iter_captured_args(&tcx.tys, &variances, key).filter_map(|(_, arg)| match arg {
+                GenericArg::Lifetime(r) => match tys.region_kind(r) { RegionKind::ReVar(v) => Some(v), _ => panic!("opaque argument was not renumbered") },
                 _ => None,
             })).collect();
         defining_uses.push(DefiningUse { key: non_nll_key, arg_regions, hidden_type: hidden_type.ty, span: hidden_type.span });
@@ -236,8 +237,8 @@ fn compute_definition_site_hidden_types_from_defining_uses(tcx: &Tcx, prog: &Pro
         if let Some(pos) = decls_modulo_regions.iter().position(|(m, _)| *m == modulo) {
             let (prev, prev_span) = std::mem::replace(&mut decls_modulo_regions[pos].1, (key.clone(), *span));
             let variances = tcx.variances_of(prog, key.def_id);
-            let captured: Vec<_> = iter_captured_args(&variances, &prev).map(|(_, a)| a)
-                .zip(iter_captured_args(&variances, key).map(|(_, a)| a)).collect();
+            let captured: Vec<_> = iter_captured_args(&tcx.tys, &variances, &prev).map(|(_, a)| a)
+                .zip(iter_captured_args(&tcx.tys, &variances, key).map(|(_, a)| a)).collect();
             if let Some((arg1, arg2)) = captured.into_iter().find(|(a, b)| a != b) {
                 errors.push(DeferredOpaqueTypeError::LifetimeMismatchOpaqueParam { arg: arg1, prev: arg2, span: prev_span, prev_span: *span });
             }
@@ -248,12 +249,12 @@ fn compute_definition_site_hidden_types_from_defining_uses(tcx: &Tcx, prog: &Pro
 
 fn erase_key_regions(tcx: &Tcx, key: &OpaqueTypeKey) -> OpaqueTypeKey {
     let tys = &tcx.tys;
-    let args: Vec<GenericArg> = key.args.iter().map(|&arg| match arg {
+    let args: Vec<GenericArg> = tys.list(key.args).iter().map(|&arg| match arg {
         GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
         GenericArg::Type(t) => GenericArg::Type(tys.erase_all_regions(t)),
         GenericArg::Const(c) => GenericArg::Const(tys.expect_const(tys.erase_all_regions(tys.intern(TyKind::Const(c))))),
     }).collect();
-    OpaqueTypeKey { def_id: key.def_id, args: args.into() }
+    OpaqueTypeKey { def_id: key.def_id, args: tys.mk_list(&args) }
 }
 
 fn has_error(tcx: &Tcx, ty: TyId) -> bool { tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_ERROR) }
@@ -289,7 +290,7 @@ pub fn apply_definition_site_hidden_types(tcx: &Tcx, prog: &Program, infcx: &mut
 
 /// `DefinitionSiteHiddenType::ty.instantiate(tcx, key.args)`: the declaration's parameters take the key's arguments.
 fn instantiate_hidden_type(tcx: &Tcx, prog: &Program, key: &OpaqueTypeKey, ty: TyId) -> TyId {
-    tcx.instantiate_ty(prog, key.def_id, &key.args, ty)
+    tcx.instantiate_ty(prog, key.def_id, tcx.tys.list(key.args), ty)
 }
 
 /// We handle `UnexpectedHiddenRegion` errors lazily with the next solver: there may be a fully
@@ -318,8 +319,8 @@ pub fn detect_opaque_types_added_while_handling_opaque_types(tcx: &Tcx, prog: &P
 
 /// `OpaqueTypeKey::iter_captured_args`: the arguments of the opaque that its hidden type may
 /// mention; an uncaptured lifetime is bivariant.
-pub fn iter_captured_args<'a>(variances: &'a [crate::types::variance::V], key: &'a OpaqueTypeKey) -> impl Iterator<Item = (usize, GenericArg)> + 'a {
-    key.args.iter().copied().zip(variances.iter()).enumerate().filter_map(|(i, (arg, v))| match (arg, v) {
+pub fn iter_captured_args<'a>(tys: &'a crate::types::Types, variances: &'a [crate::types::variance::V], key: &'a OpaqueTypeKey) -> impl Iterator<Item = (usize, GenericArg)> + 'a {
+    tys.list(key.args).iter().copied().zip(variances.iter()).enumerate().filter_map(|(i, (arg, v))| match (arg, v) {
         (_, crate::types::variance::V::Inv) => Some((i, arg)),
         (GenericArg::Lifetime(_), crate::types::variance::V::Bi) => None,
         _ => panic!("unexpected opaque type arg variance"),
@@ -327,13 +328,13 @@ pub fn iter_captured_args<'a>(variances: &'a [crate::types::variance::V], key: &
 }
 
 /// `OpaqueTypeKey::fold_captured_lifetime_args`.
-pub fn fold_captured_lifetime_args(variances: &[crate::types::variance::V], key: &OpaqueTypeKey, mut f: impl FnMut(RegionId) -> RegionId) -> OpaqueTypeKey {
-    let args: Vec<GenericArg> = key.args.iter().copied().zip(variances.iter()).map(|(arg, v)| match (arg, v) {
+pub fn fold_captured_lifetime_args(tys: &crate::types::Types, variances: &[crate::types::variance::V], key: &OpaqueTypeKey, mut f: impl FnMut(RegionId) -> RegionId) -> OpaqueTypeKey {
+    let args: Vec<GenericArg> = tys.list(key.args).iter().copied().zip(variances.iter()).map(|(arg, v)| match (arg, v) {
         (GenericArg::Lifetime(_), crate::types::variance::V::Bi) => arg,
         (GenericArg::Lifetime(r), _) => GenericArg::Lifetime(f(r)),
         _ => arg,
     }).collect();
-    OpaqueTypeKey { def_id: key.def_id, args: args.into() }
+    OpaqueTypeKey { def_id: key.def_id, args: tys.mk_list(&args) }
 }
 
 type AliasVariances = Option<(crate::types::variance::GenericIndices, Vec<crate::types::variance::V>)>;
@@ -344,19 +345,19 @@ fn bivariant(variance: &AliasVariances, region: bool, index: usize) -> bool {
     })
 }
 struct ToArgRegionsFolder<'a,'b> {
-    tcx: &'a Tcx, prog: &'a Program, rcx: &'a RegionCtxt<'b>, arg_regions: &'a [usize], erase_unknown_regions: bool,
+    tcx: &'a Tcx, prog: &'a Program, rcx: &'a RegionCtxt<'b>, arg_regions: &'a [RegionVid], erase_unknown_regions: bool,
 }
 impl ToArgRegionsFolder<'_, '_> {
     fn fold_region(&self, r: RegionId) -> Result<RegionId, usize> {
         let vid = match self.tcx.tys.region_kind(r) {
             RegionKind::ReBound(..) => return Ok(r),
-            RegionKind::ReVar(v) => v as usize,
+            RegionKind::ReVar(v) => v,
             _ => panic!("opaque hidden type was not renumbered"),
         };
         if let Some(region) = self.arg_regions.iter().copied().find(|&a| self.rcx.eval_equal(vid,a))
             .and_then(|a| nll_var_to_universal_region(self.rcx,a)) { Ok(region) }
         else if self.erase_unknown_regions { Ok(RegionId::ERASED) }
-        else { Err(vid) }
+        else { Err(vid as usize) }
     }
     fn list(&mut self, ts: &[TyId]) -> Result<Vec<TyId>, usize> {
         ts.iter().map(|&t| self.fold_ty(t)).collect()
@@ -366,8 +367,8 @@ impl ToArgRegionsFolder<'_, '_> {
         let tys = &self.tcx.tys;
         let original_regions = tys.region_args(rs);
         let indices = variance.as_ref().map(|p| p.0.clone())
-            .or_else(|| self.tcx.adts.get(&def).map(|d| d.generic_indices.clone()))
-            .or_else(|| self.tcx.fn_item_sig(self.prog, def).map(|d| d.generic_indices.clone()))
+            .or_else(|| self.tcx.adts.get(&def).map(|d| d.generic_indices().clone()))
+            .or_else(|| self.tcx.fn_item_sig(self.prog, def).map(|d| d.generic_indices().clone()))
             .or_else(|| self.tcx.nominal_region_contracts.get(&def).map(|c| {
                 let lifetimes: Vec<_> = c.regions.iter().filter_map(|p| match tys.region_kind(p.1) {
                     RegionKind::ReEarlyParam(i) => Some(i), _ => None,
@@ -424,14 +425,14 @@ impl ToArgRegionsFolder<'_, '_> {
                 let kind = match tys.const_kind(*ct) {
                     ConstKind::Alias(rigid, mut alias) => {
                         let mut args = Vec::new();
-                        for arg in &*alias.args {
+                        for arg in tys.list(alias.args) {
                             args.push(match *arg {
                                 GenericArg::Lifetime(r) => GenericArg::Lifetime(self.fold_region(r)?),
                                 GenericArg::Type(t) => GenericArg::Type(self.fold_ty(t)?),
                                 GenericArg::Const(c) => GenericArg::Const(tys.expect_const(self.fold_ty(tys.intern(TyKind::Const(c)))?)),
                             });
                         }
-                        alias.args = args.into(); ConstKind::Alias(rigid,alias)
+                        alias.args = tys.mk_list(&args); ConstKind::Alias(rigid,alias)
                     }
                     ConstKind::Value(v) => {
                         let ty = self.fold_ty(v.ty)?;
@@ -517,7 +518,7 @@ impl OpaqueOps for BorrowckInferCtxt<'_> {
         impl Lazy<'_> { fn get(&mut self) -> &Vec<GenericArg> { self.args.get_or_insert_with(|| canonical_opaque_args(self.tcx, self.prog, self.def)) } }
         let mut canonical = Lazy { tcx, prog, def: key.def_id, args: None };
         let mut seen_params: Vec<(GenericArg, Vec<usize>)> = vec![];
-        for (i, arg) in iter_captured_args(&variances, key) {
+        for (i, arg) in iter_captured_args(&tcx.tys, &variances, key) {
             let arg_is_param = match arg {
                 GenericArg::Lifetime(lt) => matches!(tys.region_kind(lt), RegionKind::ReEarlyParam(_) | RegionKind::ReLateParam(..))
                     || (tys.region_kind(lt) == RegionKind::ReStatic && matches!(canonical.get()[i], GenericArg::Lifetime(r) if tys.region_kind(r) == RegionKind::ReStatic)),
@@ -552,7 +553,7 @@ impl OpaqueOps for BorrowckInferCtxt<'_> {
         // identity lifetimes; the last one is the one introduced by the desugaring.
         let identity = tcx.generic_indices_of(prog, key.def_id).identity_args(&tcx.tys);
         let mut map: Vec<(GenericArg, GenericArg)> = vec![];
-        for (from, to) in key.args.iter().copied().zip(identity) {
+        for (from, to) in self.tcx.tys.list(key.args).iter().copied().zip(identity) {
             match map.iter_mut().find(|(f, _)| *f == from) { Some(entry) => entry.1 = to, None => map.push((from, to)) }
         }
         let mut mapper = ReverseMapper { tcx, map, do_not_error: false, def: key.def_id };
@@ -688,7 +689,7 @@ impl crate::types::fold::TypeFolder for ReverseMapper<'_> {
 
 /// A key without arguments, for fixtures of prevalidated defining uses.
 #[cfg(test)]
-pub(super) fn test_key(def_id: DefId) -> OpaqueTypeKey { OpaqueTypeKey { def_id, args: Vec::new().into() } }
+pub(super) fn test_key(def_id: DefId) -> OpaqueTypeKey { OpaqueTypeKey { def_id, args: crate::types::List::EMPTY } }
 /// The hidden types of prevalidated defining uses (collection and validation are the producer's).
 #[cfg(test)]
 pub(super) fn hidden_types_from_uses(tcx: &Tcx, prog: &Program, infcx: &mut dyn OpaqueOps, definitions: Vec<RegionDefinition>,

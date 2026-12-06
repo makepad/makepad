@@ -439,15 +439,18 @@ pub(crate) fn invalidate_first(u: &mut Unit, gen: u32, why: &str) -> FirstFill {
             affected.contains(&slot) && start != u.fns[slot as usize].code && crate::stale::lookup(start).is_none()
         }).collect()
     };
-    // A borrowed SPEC-V word can address its twin's code. Check all the relevant words against
-    // every candidate body, including an address in its interior, before publishing any of them.
+    // A borrowed SPEC-V word can address its twin's code, and an SPCS alias's its exemplar's (in
+    // either direction: an alias of a replaced body, or the exemplar a rebuilt alias ran). Check
+    // all the relevant words against every candidate body, including an address in its interior,
+    // before publishing any of them.
     let mut words = Vec::new();
     for &id in &affected {
         let partner = match u.fns[id as usize].key {
             FnKey::Plain(base) => Some(base).filter(|&b| (b as usize) < u.fns.len()),
             _ => u.plain_twin_of(id),
         };
-        for slot in [Some(id), partner].into_iter().flatten() {
+        let aliases = u.aliased_by.get(&id).map_or(&[][..], |v| v.as_slice());
+        for slot in [Some(id), partner, u.fns[id as usize].alias_of].into_iter().flatten().chain(aliases.iter().copied()) {
             words.push((SlotWord::of(&u.slots, slot).load(Ordering::SeqCst), slot));
         }
     }

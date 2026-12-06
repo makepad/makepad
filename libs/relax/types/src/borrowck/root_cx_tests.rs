@@ -11,7 +11,6 @@ use super::universal_regions::{RegionClassification as Class, UniversalRegions};
 use crate::consts::GenericArg;
 use crate::infer::opaque_types::{OpaqueTypeKey, ProvisionalHiddenType};
 use crate::mir::*;
-use crate::mir::move_paths::MoveData;
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
 use crate::types::{RegionId, RegionKind, TyKind};
@@ -22,25 +21,25 @@ fn test_prog() -> Program { Program::new(&std::sync::Arc::new(crate::Session::de
 fn empty_body(tcx: &Tcx) -> Body {
     let block = BasicBlockData { statements: vec![], terminator: Some(Terminator { kind: TerminatorKind::Return, source_info: SourceInfo { span: span(99), ..SourceInfo::default() } }), is_cleanup: false };
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: DefId(0), kind: BodyKind::Fn }, basic_blocks: vec![block],
-        local_decls: vec![LocalDecl { ty: tcx.tys.unit, mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }],
+        local_decls: vec![LocalDecl { ty: tcx.tys.unit, mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring, kind: LocalKind::Return }].into(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], user_type_annotations: vec![], var_debug_info: vec![], span: Span::default(), upvars: Vec::new(), allocs: AllocMap::default(),
-        arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None }
+        arg_count: 0, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
 }
 fn region(tcx: &Tcx, i: u32) -> RegionId { tcx.tys.intern_region(RegionKind::ReEarlyParam(i)) }
 /// A type-checked body whose universal regions are `names` (global first) with their classes; its
 /// variables 0.. are exactly those.
 fn typeck(tcx: &Tcx, b: &Body, names: &[(RegionId, Class)], outlives: Vec<OutlivesConstraint>) -> (MirTypeck, Fake<'static>) {
-    let mut universals = UniversalRegions::new(0, None, names.iter().enumerate().map(|(i, (_, c))| (i, *c)).collect());
-    universals.indices = names.iter().enumerate().map(|(i, (r, _))| (*r, i)).collect();
+    let mut universals = UniversalRegions::new(0, None, names.iter().enumerate().map(|(i, (_, c))| (i as crate::borrowck::constraints::RegionVid, *c)).collect());
+    universals.indices = names.iter().enumerate().map(|(i, (r, _))| (*r, i as crate::borrowck::constraints::RegionVid)).collect();
     let mut constraints = MirTypeckRegionConstraints::new(LocationMap::new(b).num_points());
     for c in outlives { constraints.outlives_constraints.push(c); }
     let tcx: &'static Tcx = unsafe { &*(tcx as *const Tcx) };
     let mut fake = Fake::new(tcx, names.len());
     for (i, _) in names.iter().enumerate() { fake.regions[i].0 = Origin::FreeRegion; }
-    (MirTypeck { universals, known: vec![], n_explicit_known: 0, constraints, polonius: PoloniusContext::default(), tainted_by_errors: false,
+    (MirTypeck { locations: LocationMap::new(b), universals, known: vec![], n_explicit_known: 0, constraints, polonius: PoloniusContext::default(), tainted_by_errors: false,
         summary: MirTypeckSummary { errors: vec![], mir_bugs: vec![], dropck_overflows: vec![], deferred_closure_requirements: vec![] }, closure_slots: vec![], closure_sig_erased_offset: 0 }, fake)
 }
-fn edge(sup: usize, sub: usize, line: u32, category: Cat) -> OutlivesConstraint {
+fn edge(sup: crate::borrowck::constraints::RegionVid, sub: crate::borrowck::constraints::RegionVid, line: u32, category: Cat) -> OutlivesConstraint {
     OutlivesConstraint { sup, sub, location: Some(0), span: span(line), category, from_closure: false }
 }
 fn uses(id: ClosureId, point: Location) -> DeferredClosureRequirement {
@@ -51,7 +50,7 @@ const CHILD: ClosureId = ClosureId { file: 7, expr: 1 };
 #[test]
 fn nested_region_requirements_reach_the_parent_before_it_is_solved() {
     let tcx = Tcx::new(); let (a, b_) = (region(&tcx, 0), region(&tcx, 1));
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
     let stat = tcx.tys.intern_region(RegionKind::ReStatic);
     // The child's `'a: 'b` is not provable there; its external regions are the parent's, in the other order.
     let (child, mut cf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External), (b_, Class::External)], vec![edge(1, 2, 13, Cat::Return(ReturnConstraint::Normal))]);
@@ -81,7 +80,7 @@ fn nested_region_requirements_reach_the_parent_before_it_is_solved() {
 fn nested_type_requirements_are_converted_by_the_parents_context() {
     use super::region_infer::{TypeTest, VerifyBound};
     let tcx = Tcx::new();
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
     let (stat, a) = (tcx.tys.intern_region(RegionKind::ReStatic), region(&tcx, 0));
     let (mut child, mut cf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
     // `T: 'a` for a type parameter: unprovable in the child, so promoted to its creator.
@@ -108,14 +107,14 @@ fn bodies_depending_on_opaques_get_requirements_twice_and_hidden_types_are_share
     let tcx = Tcx::new(); let (prog, tcx2, opaque) = (|| { let (p, t, o) = super::type_check_tests::opaque_fixture(); (p, t, o) })();
     let _ = tcx;
     let tcx = tcx2;
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
     let (stat, a) = (tcx.tys.intern_region(RegionKind::ReStatic), region(&tcx, 0));
     let (child, mut cf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![edge(1, 0, 13, Cat::Assignment)]);
     let (mut parent, mut pf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
     parent.summary.deferred_closure_requirements = vec![uses(CHILD, at(0, 0))];
     pf.query_ty = Some(tcx.tys.i32_);
     // The parent defines the opaque `Opaque<'static, 'static> := i32`; the child has no opaque use.
-    let key = OpaqueTypeKey { def_id: opaque, args: vec![GenericArg::Lifetime(stat), GenericArg::Lifetime(stat)].into() };
+    let key = OpaqueTypeKey { def_id: opaque, args: tcx.tys.mk_list(&[GenericArg::Lifetime(stat), GenericArg::Lifetime(stat)]) };
     pf.opaques = vec![(key.clone(), ProvisionalHiddenType::new(tcx.tys.i32_))];
     let result = BorrowCheckRootCtxt { tcx: &tcx, prog: &prog }.do_mir_borrowck(vec![
         RootBody { key: ClauseOwner::Closure(CHILD), body: &body, moves: &moves, infcx: &mut cf, typeck: child, nested: true },
@@ -128,20 +127,20 @@ fn bodies_depending_on_opaques_get_requirements_twice_and_hidden_types_are_share
     // requirements exactly once.
     let parent = &result.bodies[1];
     assert!(parent.deferred_opaque_type_errors.is_empty());
-    assert_eq!(parent.regions.regioncx.outlives_constraints().outlives.iter().filter(|c| c.from_closure).count(), 1);
+    assert_eq!(parent.regions.regioncx.outlives_constraints().iter().filter(|c| c.from_closure).count(), 1);
 }
 
 #[test]
 fn a_nested_body_with_opaque_uses_applies_its_requirements_modulo_opaques_and_then_finally() {
     let (prog, tcx, opaque) = super::type_check_tests::opaque_fixture();
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &|_| true);
     let (stat, a) = (tcx.tys.intern_region(RegionKind::ReStatic), region(&tcx, 0));
     let (child, mut cf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![edge(1, 0, 13, Cat::Assignment)]);
     let (mut parent, mut pf) = typeck(&tcx, &body, &[(stat, Class::Global), (a, Class::External)], vec![]);
     parent.summary.deferred_closure_requirements = vec![uses(CHILD, at(0, 0))];
     pf.query_ty = Some(tcx.tys.i32_);
     // The child uses the opaque (a non-defining use there); the parent has the defining use.
-    let key = OpaqueTypeKey { def_id: opaque, args: vec![GenericArg::Lifetime(stat), GenericArg::Lifetime(stat)].into() };
+    let key = OpaqueTypeKey { def_id: opaque, args: tcx.tys.mk_list(&[GenericArg::Lifetime(stat), GenericArg::Lifetime(stat)]) };
     cf.opaques = vec![(key.clone(), ProvisionalHiddenType::new(tcx.tys.i32_))];
     cf.non_defining = vec![key.clone()];
     pf.opaques = vec![(key, ProvisionalHiddenType::new(tcx.tys.i32_))];
@@ -153,13 +152,13 @@ fn a_nested_body_with_opaque_uses_applies_its_requirements_modulo_opaques_and_th
     // The child's use is checked against the parent's definition, though it is not a defining use itself.
     assert_eq!(cf.equated, vec![(tcx.tys.i32_, tcx.tys.i32_)]);
     // Requirements modulo opaques, then the final ones: both reach the parent.
-    assert_eq!(result.bodies[1].regions.regioncx.outlives_constraints().outlives.iter().filter(|c| c.from_closure).count(), 2);
+    assert_eq!(result.bodies[1].regions.regioncx.outlives_constraints().iter().filter(|c| c.from_closure).count(), 2);
 }
 
 #[test]
 fn a_failed_body_taints_the_whole_root() {
     let tcx = Tcx::new();
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
     let stat = tcx.tys.intern_region(RegionKind::ReStatic);
     let (ok, mut okf) = typeck(&tcx, &body, &[(stat, Class::Global)], vec![]);
     let (mut failed, mut ff) = typeck(&tcx, &body, &[(stat, Class::Global)], vec![]);
@@ -178,7 +177,7 @@ fn the_creator_learns_what_its_nested_bodies_were_written_as() {
     let mut child_body = empty_body(&tcx);
     let kind = CoroutineKind::Desugared(CoroutineDesugaring::Async, CoroutineSource::Block);
     child_body.coroutine = Some(CoroutineInfo { yield_ty: tcx.tys.unit, resume_ty: tcx.tys.unit, kind });
-    let body = empty_body(&tcx); let moves = MoveData::gather_moves(&body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
+    let mut body = empty_body(&tcx); let moves = crate::mir::place_table::fixture::gather_moves(&mut body, &test_prog(), &tcx, crate::tcx::TypingEnv::fully_monomorphized(&test_prog()), &|_| true);
     let stat = tcx.tys.intern_region(RegionKind::ReStatic);
     let (child, mut cf) = typeck(&tcx, &child_body, &[(stat, Class::Global)], vec![]);
     let (mut parent, mut pf) = typeck(&tcx, &body, &[(stat, Class::Global)], vec![]);

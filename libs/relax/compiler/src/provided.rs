@@ -1130,7 +1130,7 @@ pub(crate) fn option_entry_rows(prog: &Program, tcx: &Tcx, krate: u32, covered: 
                     types.push(match receiver { SelfParam::Typed(_, t) => Some(t), _ => None });
                 }
                 types.extend(ast.list(written.params).iter().map(|p| Some(p.ty)));
-                for (j, &t) in sig.params.iter().enumerate() {
+                for (j, &t) in sig.params(&tcx.tys).iter().enumerate() {
                     roots.push((t, types.get(j).copied().flatten(), item.lo));
                 }
                 roots.push((sig.ret, written.ret.get(), item.lo));
@@ -1357,12 +1357,12 @@ pub fn key(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     let def = prog.def(d);
     let name = prog.syms.str(def.name);
     if def.parent != crate::program::NO_DEF && prog.def(def.parent).kind == DefKind::Impl {
-        if let Some(&st) = tcx.impl_self.get(&def.parent) {
+        if let Some(st) = tcx.impl_self(prog, def.parent) {
             let ty = crate::typeck::type_name(prog, tcx, st);
-            return norm(&match tcx.impl_trait.get(&def.parent) {
-                Some(&tr) => {
+            return norm(&match tcx.impl_trait(prog, def.parent) {
+                Some(tr) => {
                     let mut t = crate::typeck::item_path(prog, tcx, tr);
-                    if let Some(a) = tcx.impl_trait_args.get(&def.parent).filter(|a| !a.is_empty()) {
+                    if let Some(a) = Some(tcx.impl_trait_args(prog, def.parent)).filter(|a| !a.is_empty()) {
                         t.push_str(&format!("<{}>", a.iter().map(|x| crate::typeck::type_name(prog, tcx, *x)).collect::<Vec<_>>().join(", ")));
                     }
                     format!("<{} as {}>::{}", ty, t, name)
@@ -1468,7 +1468,7 @@ pub fn opaque_method_key(prog: &Program, d: DefId, method: &str) -> String {
 /// source, lifetimes and spacing dropped (rustc's side: the same of `#[relax_api]`'s record).
 pub fn sig(prog: &Program, tcx: &Tcx, d: DefId) -> String {
     let Some(s) = tcx.fn_sig(prog, d) else { return String::new() };
-    let params: Vec<String> = s.params.iter().map(|p| crate::typeck::type_name(prog, tcx, *p)).collect();
+    let params: Vec<String> = s.params(&tcx.tys).iter().map(|p| crate::typeck::type_name(prog, tcx, *p)).collect();
     let unit = matches!(tcx.tys.kind(s.ret), TyKind::Tuple(v) if v.is_empty());
     let unsafe_ = if s.header.safety == crate::types::Safety::Unsafe { "unsafe " } else { "" };
     let text = if unit { format!("{unsafe_}fn({})", params.join(", ")) } else { format!("{unsafe_}fn({}) -> {}", params.join(", "), crate::typeck::type_name(prog, tcx, s.ret)) };
@@ -1500,7 +1500,7 @@ pub fn sig_norm(s: &str) -> String {
 pub fn first_untrusted_signature_type(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &dyn Fn(DefId) -> bool) -> Option<TyId> {
     let s = tcx.fn_sig(prog, d)?;
     let crosses = |t: TyId| trusted(prog, tcx, krate, t, 0) || matches!(tcx.tys.kind(t), TyKind::Adt(d, a, _) if a.is_empty() && opaque(*d));
-    s.params.iter().chain(std::iter::once(&s.ret)).copied().find(|t| !crosses(*t))
+    s.params(&tcx.tys).iter().chain(std::iter::once(&s.ret)).copied().find(|t| !crosses(*t))
 }
 
 /// Why `d` (a fn of provided crate `krate`) is compiled from source instead of bound to a shim;
@@ -1514,7 +1514,7 @@ pub fn unbound_reason(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &
     if s.n_generics > 0 {
         return Some("generic");
     }
-    if s.header.abi.is_c_like() || s.header.c_variadic || s.track_caller {
+    if s.header.abi.is_c_like() || s.header.c_variadic || s.track_caller() {
         return Some("abi");
     }
     if crate::jit::inline_attrs(prog, d) & relax_codegen::opt::ATTR_ALWAYS != 0 {
@@ -1527,12 +1527,12 @@ pub fn unbound_reason(prog: &Program, tcx: &Tcx, krate: u32, d: DefId, opaque: &
     // Eq's derived assertion is a rustc-internal type-check helper, not a callable API.
     if parent.kind == DefKind::Impl
         && prog.syms.str(def.name) == "assert_fields_are_eq"
-        && tcx.impl_trait.get(&def.parent).is_some_and(|t| prog.def_path(*t) == "core::cmp::Eq")
+        && tcx.impl_trait(prog, def.parent).is_some_and(|t| prog.def_path(t) == "core::cmp::Eq")
     {
         return Some("Eq assertion (compiler internal)");
     }
     // `Drop::drop` runs inside the type's drop shim (rustc refuses an explicit call, E0040)
-    if parent.kind == DefKind::Impl && tcx.impl_trait.get(&def.parent).is_some_and(|t| tcx.lang_items.get(LangItem::Drop) == Some(*t)) {
+    if parent.kind == DefKind::Impl && tcx.impl_trait(prog, def.parent).is_some_and(|t| tcx.lang_items.get(LangItem::Drop) == Some(t)) {
         return Some("Drop::drop (in the drop shim)");
     }
     if let Some(t) = first_untrusted_signature_type(prog, tcx, krate, d, opaque) {
@@ -1568,7 +1568,7 @@ pub fn crossing_types(prog: &Program, tcx: &Tcx, krates: &[u32], bound: &dyn Fn(
             continue;
         }
         if let Some(sg) = tcx.fn_sig(prog, d) {
-            stack.extend(sg.params.iter().copied());
+            stack.extend(sg.params(&tcx.tys).iter().copied());
             stack.push(sg.ret);
         }
     }

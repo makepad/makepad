@@ -9,6 +9,11 @@ pub(super) fn publish_reload(u: &mut Unit, versions: &[(u32, u32)], full: bool, 
     } else {
         let mut files = Vec::new();
         for &(old, new) in versions { files.push(old); files.push(new); }
+        // the edited files' owners: their bodies open again to new body-local definitions under
+        // the same ids, so the old definitions' declaration cells go (a full edit's collection
+        // drops them with their owners)
+        let owners: Vec<DefId> = files.iter().flat_map(|&f| u.prog.defs_in_file(f).iter().map(|&d| DefId(d))).collect();
+        u.tcx.clear_body_owner_declarations(&owners);
         u.tcx.publish_file_bodies(&files);
     }
 }
@@ -46,7 +51,7 @@ pub(super) fn recollect_impls(u: &mut Unit, removed: &[DefId], scope: Option<&[b
     }
     // a trait impl's fn back in its impl is linked to the trait's item again (the edit linked the
     // impl's items without it: a fn replaced for a new signature left before its new one came)
-    if removed.iter().any(|&d| u.prog.def(d).kind == DefKind::AssocFn && u.tcx.impl_trait.contains_key(&u.prog.def(d).parent) && !u.prog.trait_item_def_id.contains_key(&d)) {
+    if removed.iter().any(|&d| u.prog.def(d).kind == DefKind::AssocFn && u.tcx.impl_trait(&u.prog, u.prog.def(d).parent).is_some() && !u.prog.trait_item_def_id.contains_key(&d)) {
         relax_front::assoc::collect_in(&mut u.prog, scope);
     }
 }
@@ -95,6 +100,15 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
         }
         u.flush_cache_records();
         jit::bump_patch_epoch();
+        // (no callee summary made from the bodies rolled back stays)
+        u.ip_summaries.clear_all();
+        // SPCS: nor a parameter summary or an exemplar of their text; the slots the group made
+        // that ran another instance's code go back to their stubs
+        u.param_summaries.clear();
+        u.shape_pool = Default::default();
+        for &l in &undo.attached_aliases {
+            u.detach_alias(l);
+        }
         let ids = u.rollback_gen(undo.group);
         let group = undo.group;
         u.layout_groups.retain(|&l| l != group);
@@ -167,6 +181,20 @@ pub unsafe fn rollback(up: *mut Unit, undo: Undo, why: &str) -> Result<Vec<Strin
                 if f.rir.as_ref().map_or(false, |r| r.file == n) {
                     f.rir = None;
                 }
+            }
+        }
+        // SPCS: the aliases the group built their own code run their exemplars' again, where that
+        // code may still run (a version a layout patch invalidated never runs again: the slot
+        // builds from the restored text at its next call)
+        let u = &mut *up;
+        // A pre-existing cold slot may have joined an exemplar at any time since commit.
+        for p in u.aliased_by.keys().copied().collect::<Vec<_>>() {
+            u.detach_all_aliases_of(p);
+        }
+        for &(l, p) in &undo.detached_aliases {
+            let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
+            if lf.alias_of.is_none() && !lf.compiled && pf.compiled && pf.alias_of.is_none() && pf.build_err.is_none() && pf.code_len > 0 && u.forward_of(p).is_none() && pf.patch_gen < undo.group && crate::stale::lookup(pf.code).is_none() {
+                u.attach_alias(l, p);
             }
         }
         // (the versions before the patch's: the boot text again, for a first edit)

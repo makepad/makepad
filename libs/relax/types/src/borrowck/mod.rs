@@ -2,6 +2,7 @@
 //! rules on a MIR-like IR (BIR) built from typeck::Body, run lazily.
 
 pub mod driver;
+pub mod fast_path;
 pub mod borrowck_errors;
 pub mod check;
 pub mod diagnostics;
@@ -66,7 +67,7 @@ pub fn enabled(options: &crate::options::Options) -> bool {
 
 /// The identity args of a generic fn (its own params): a polymorphic check.
 pub fn identity_args(tcx: &Tcx, prog: &Program, def: crate::program::DefId) -> Option<Vec<crate::types::TyId>> {
-    Some(tcx.fn_sig(prog, def)?.generic_indices.identity_types_consts(&tcx.tys))
+    Some(tcx.fn_sig(prog, def)?.generic_indices().identity_types_consts(&tcx.tys))
 }
 
 /// Completed checks release their body-owned caches before acknowledging settlement.
@@ -185,8 +186,19 @@ pub fn check_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
             eprintln!("relax borrowck: unchecked {:>6}  {}   e.g. {}", n, k, unchecked_ex.get(k).map_or("", |s| s.as_str()));
         }
     }
+    if fast_path::stats_enabled() { eprintln!("{}", fast_path::format_stats()); }
+    if fast_path::verify_enabled() {
+        eprintln!("{}", fast_path::verify_summary());
+        errors += fast_path::FAST_PATH_VERIFY_FAILS.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    }
     finish_check(prog);
     errors
+}
+
+pub fn clear_verdict_notes() {
+    FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FV_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 static FV_ONLY: relax_session::sync::Mutex<Vec<event::BorrowError>> = relax_session::sync::Mutex::new(Vec::new());
@@ -296,6 +308,7 @@ mod lint_scope_tests;
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
+    fast_path::reset_statics();
     event::reset_statics();
     lazy::reset_statics();
     reset(&FV_ONLY, relax_session::sync::Mutex::new(Vec::new()));

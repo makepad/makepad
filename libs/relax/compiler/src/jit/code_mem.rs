@@ -36,6 +36,48 @@ pub(crate) struct CodeRefs {
     pub(super) ends: [u32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Span { pub off: u32, pub len: u32 }
+
+impl Span {
+    const ABSENT: Self = Self { off: u32::MAX, len: 0 };
+    const EMPTY: Self = Self { off: 0, len: 0 };
+
+    fn is_present(self) -> bool { self.off != u32::MAX }
+
+    fn append(pool: &mut Vec<u32>, ids: &[u32]) -> Option<Self> {
+        if ids.is_empty() { return Some(Self::EMPTY); }
+        if pool.len().checked_add(ids.len())? >= u32::MAX as usize { return None; }
+        let span = Self { off: pool.len() as u32, len: ids.len() as u32 };
+        pool.extend_from_slice(ids);
+        Some(span)
+    }
+
+    fn slice(self, pool: &[u32]) -> &[u32] {
+        &pool[self.off as usize..self.off as usize + self.len as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RefsMeta { pub off: u32, pub len: u32, pub ends: [u32; 4] }
+
+impl RefsMeta {
+    const ABSENT: Self = Self { off: u32::MAX, len: 0, ends: [0; 4] };
+    pub(crate) const EMPTY: Self = Self { off: 0, len: 0, ends: [0; 4] };
+
+    fn is_present(self) -> bool { self.off != u32::MAX }
+
+    pub(crate) fn view(self, pool: &[u32]) -> CodeRefsRef<'_> {
+        CodeRefsRef { ids: Span { off: self.off, len: self.len }.slice(pool), ends: self.ends }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CodeRefsRef<'a> {
+    ids: &'a [u32],
+    ends: [u32; 4],
+}
+
 /// The parts of a CodeRefs as they are collected (CodeRefs::new sorts them).
 #[derive(Default)]
 pub(crate) struct RefList {
@@ -57,15 +99,41 @@ impl RefList {
     }
 
     /// A relocation naming a symbol of kind `k`.
-    pub(crate) fn sym(&mut self, id: u32, k: Option<crate::syms::SymKind>) {
+    pub(crate) fn sym_ref(&mut self, id: u32, k: Option<&crate::syms::SymKind>) {
         use crate::syms::SymKind;
         match k {
-            Some(SymKind::Thunk(c)) => self.slot(c, true),
-            Some(SymKind::Data(i)) => self.data.push(i),
+            Some(SymKind::Thunk(c)) => self.slot(*c, true),
+            Some(SymKind::Data(i)) => self.data.push(*i),
             Some(SymKind::Static(d) | SymKind::StaticAddr(d) | SymKind::ThreadLocal(d)) => self.statics.push(d.0),
             Some(SymKind::Note(_)) => self.notes.push(id),
             _ => {}
         }
+    }
+
+    /// Append the five sorted sets and keep the scratch buffers for the next body.
+    pub(crate) fn append_to(&mut self, ids: &mut Vec<u32>) -> Option<RefsMeta> {
+        let start = ids.len();
+        let mut ends = [0; 4];
+        for (k, part) in [&mut self.slots, &mut self.taken, &mut self.data, &mut self.statics, &mut self.notes].into_iter().enumerate() {
+            if k > 0 { ends[k - 1] = (ids.len() - start) as u32; }
+            part.sort_unstable();
+            part.dedup();
+            if !ids.len().checked_add(part.len()).is_some_and(|n| n < u32::MAX as usize) {
+                ids.truncate(start);
+                return None;
+            }
+            ids.append(part);
+        }
+        let len = (ids.len() - start) as u32;
+        Some(if len == 0 { RefsMeta::EMPTY } else { RefsMeta { off: start as u32, len, ends } })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.taken.clear();
+        self.data.clear();
+        self.statics.clear();
+        self.notes.clear();
     }
 }
 
@@ -77,7 +145,7 @@ impl CodeRefs {
             match r.target {
                 Reloc::Call(c) | Reloc::Body(c) | Reloc::Slot(c) => l.slot(c, false),
                 Reloc::Thunk(c) => l.slot(c, true),
-                Reloc::Sym(s) => l.sym(s.id, u.syms.kind(s.id)),
+                Reloc::Sym(s) => l.sym_ref(s.id, u.syms.kind_ref(s.id)),
                 _ => {}
             }
         }
@@ -98,28 +166,34 @@ impl CodeRefs {
         CodeRefs { ids: ids.into_boxed_slice(), ends }
     }
 
+    pub(super) fn as_ref(&self) -> CodeRefsRef<'_> {
+        CodeRefsRef { ids: &self.ids, ends: self.ends }
+    }
+}
+
+impl<'a> CodeRefsRef<'a> {
     /// The slots the code calls or names.
-    pub(crate) fn slots(&self) -> &[u32] {
+    pub(crate) fn slots(self) -> &'a [u32] {
         &self.ids[..self.ends[0] as usize]
     }
 
     /// The slots whose callable address the code takes (fn pointers it makes: also in `slots`).
-    pub(crate) fn taken(&self) -> &[u32] {
+    pub(crate) fn taken(self) -> &'a [u32] {
         &self.ids[self.ends[0] as usize..self.ends[1] as usize]
     }
 
     /// The data objects the code names (`syms` data indices).
-    pub(crate) fn data(&self) -> &[u32] {
+    pub(crate) fn data(self) -> &'a [u32] {
         &self.ids[self.ends[1] as usize..self.ends[2] as usize]
     }
 
     /// The statics and thread-locals the code names (DefId).
-    pub(crate) fn statics(&self) -> &[u32] {
+    pub(crate) fn statics(self) -> &'a [u32] {
         &self.ids[self.ends[2] as usize..self.ends[3] as usize]
     }
 
     /// The note symbols the code names.
-    pub(crate) fn notes(&self) -> &[u32] {
+    pub(crate) fn notes(self) -> &'a [u32] {
         &self.ids[self.ends[3] as usize..]
     }
 }
@@ -139,33 +213,50 @@ pub struct CodeTables {
     pub(super) next_install: u32,
     /// the slots an O3 body inlined (fresh or from the cache), by code start: an inlined frame
     /// names its fn, `versions` its inliners
-    pub(super) inlined: HashMap<u64, Box<[u32]>>,
+    inlined_spans: Vec<Span>,
+    inlined_pool: Vec<u32>,
+    inlined_unindexed: crate::fxhash::HashMap<u64, Box<[u32]>>,
     /// the digest gate (gate.rs): what each code body was built from, by code start -- its own
     /// lowering's digest and its inline contexts' (built, linked from the cache or the image)
-    pub(super) digests: HashMap<u64, std::sync::Arc<crate::gate::CodeDigest>>,
+    pub(super) digests: crate::fxhash::HashMap<u64, std::sync::Arc<crate::gate::CodeDigest>>,
     /// the install path, even when that path had no digest to keep
-    pub(super) digest_origin: HashMap<u64, crate::gate::DigestOrigin>,
+    pub(super) digest_origin: crate::fxhash::HashMap<u64, crate::gate::DigestOrigin>,
     /// what each code body references, by code start, recorded at its install whatever made it
     /// (a build, the disk cache, the startup image, a forwarder): the real-time walk reads these
-    pub(super) refs: HashMap<u64, CodeRefs>,
+    refs_meta: Vec<RefsMeta>,
+    refs_pool: Vec<u32>,
+    refs_unindexed: crate::fxhash::HashMap<u64, CodeRefs>,
     /// unwind info (callee-saved register saves, frame size, landing stubs) by function start
-    pub unwind: HashMap<u64, UnwindInfo>,
+    pub unwind: crate::fxhash::HashMap<u64, UnwindInfo>,
     /// (owner start, part offset), sorted by owner. A joined body has one index entry.
     pub(super) parts: Vec<(u64, u32)>,
     /// unwind trailers of code installed from the startup image, read in place there (code
     /// start, trailer address and length; ascending): parsed when a frame of that code
-    /// unwinds. `image_keep` keeps the image mapped.
+    /// unwinds. `image_keeps` pins every contributing mapping.
     pub(super) image_unwind: Vec<(u64, u64, u32)>,
-    pub(super) image_keep: Option<std::sync::Arc<PcFiles>>,
+    pub(super) image_keeps: Vec<std::sync::Arc<PcFiles>>,
     /// glue that calls out with a frame record (lazy and hot entries, `enter`, the TLS slow path,
     /// register-block trampolines): (start, len, fp - sp at its call, name)
     pub(super) glue: Vec<(u64, u32, u32, &'static str)>,
     /// the code starts of twins' bodies (a sandboxed module's code, `FnKey::Sandbox`): an unwind
     /// cut at a module's edge walks past their landings (unwind_walk)
-    pub(super) twins: std::collections::HashSet<u64>,
+    pub(super) twins: crate::fxhash::HashSet<u64>,
 }
 
 impl CodeTables {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_body(
+        &mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>,
+        part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool, inlined: Option<&[u32]>,
+        digest: Option<(Option<std::sync::Arc<crate::gate::CodeDigest>>, crate::gate::DigestOrigin)>,
+        refs: Option<CodeRefs>,
+    ) {
+        self.add(at, len, id, unwind, part, kind, twin);
+        if let Some(inlined) = inlined { self.note_inlined(at, inlined); }
+        if let Some((digest, origin)) = digest { self.note_digest(at, digest, origin); }
+        if let Some(refs) = refs { self.note_refs(at, refs); }
+    }
+
     pub(super) fn add(&mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>, part: Option<(u32, UnwindInfo)>, kind: CodeKind, twin: bool) {
         // identity state (panics and faults walk it): the tables are the program's
         let _k = crate::zone_alloc::kept();
@@ -181,22 +272,54 @@ impl CodeTables {
         }
         let install = (self.next_install, crate::clock::ms_since_start() as u32);
         self.next_install += 1;
-        if self.index.last().map_or(true, |l| l.0 < at) {
-            self.index.push((at, len, id));
+        let k = self.insertion_point(at);
+        self.insert_entry(k, (at, len, id), kind, install, RefsMeta::ABSENT, Span::ABSENT);
+        if let Some(inlined) = self.inlined_unindexed.remove(&at) {
+            self.set_inlined(k, at, &inlined);
+        }
+        if let Some(refs) = self.refs_unindexed.remove(&at) {
+            self.set_refs(k, at, refs);
+        }
+    }
+
+    fn insertion_point(&self, at: u64) -> usize {
+        if self.index.last().is_none_or(|l| l.0 < at) { self.index.len() }
+        else { self.index.partition_point(|x| x.0 < at) }
+    }
+
+    fn index_of(&self, at: u64) -> Option<usize> {
+        let k = self.index.partition_point(|x| x.0 < at);
+        self.index.get(k).filter(|x| x.0 == at).map(|_| k)
+    }
+
+    fn insert_entry(&mut self, k: usize, entry: (u64, u32, u32), kind: CodeKind, install: (u32, u32), refs: RefsMeta, inlined: Span) {
+        if k == self.index.len() {
+            self.index.push(entry);
             self.kinds.push(kind.pack());
             self.installs.push(install);
+            self.refs_meta.push(refs);
+            self.inlined_spans.push(inlined);
         } else {
-            let k = self.index.partition_point(|x| x.0 < at);
-            self.index.insert(k, (at, len, id));
+            self.index.insert(k, entry);
             self.kinds.insert(k, kind.pack());
             self.installs.insert(k, install);
+            self.refs_meta.insert(k, refs);
+            self.inlined_spans.insert(k, inlined);
         }
     }
 
     pub(super) fn note_part(&mut self, start: u64, off: u32) {
         let _k = crate::zone_alloc::kept();
-        let k = self.parts.partition_point(|p| p.0 < start);
-        self.parts.insert(k, (start, off));
+        self.note_part_in_kept(start, off);
+    }
+
+    fn note_part_in_kept(&mut self, start: u64, off: u32) {
+        if self.parts.last().is_none_or(|p| p.0 < start) {
+            self.parts.push((start, off));
+        } else {
+            let k = self.parts.partition_point(|p| p.0 < start);
+            self.parts.insert(k, (start, off));
+        }
     }
 
     /// The function whose frame holds `pc` in the body at `start`.
@@ -208,12 +331,107 @@ impl CodeTables {
         start
     }
 
-    pub(super) fn reserve(&mut self, n: usize) {
+    /// The small second install should fit after the first without doubling the kept arrays.
+    fn reserve_batch<T>(v: &mut Vec<T>, add: usize, min_spare: usize) {
+        if v.capacity() - v.len() < add {
+            v.reserve_exact(add + (add / 16).max(min_spare));
+        }
+    }
+
+    /// If the whole batch cannot use u32 offsets, reserve only as individual spans fit.
+    fn reserve_batch_pool(pool: &mut Vec<u32>, add: usize) -> bool {
+        if !pool.len().checked_add(add).is_some_and(|end| end < u32::MAX as usize) { return false; }
+        Self::reserve_batch(pool, add, 4096);
+        true
+    }
+
+    pub(super) fn install_prelinked_batch(&mut self, batch: &crate::cache::PrelinkBatch, all_survived: bool, fns: &crate::conc::AppendVec<FnEntry>) {
+        if batch.slots.is_empty() { return; }
+        let now_ms = crate::clock::ms_since_start() as u32;
+        let base_seq = self.next_install;
+        self.next_install += batch.slots.len() as u32;
+        let n = batch.slots.len();
+        let already_sorted = batch.slots.windows(2).all(|w| w[0].at < w[1].at);
+        let mut order = Vec::new();
+        let can_push = if already_sorted {
+            self.index.last().is_none_or(|l| l.0 < batch.slots[0].at)
+        } else {
+            order.reserve(n);
+            order.extend((0..n).filter(|&i| batch.slots[i].o3));
+            order.extend((0..n).filter(|&i| !batch.slots[i].o3));
+            if !order.windows(2).all(|w| batch.slots[w[0]].at < batch.slots[w[1]].at) {
+                order.sort_unstable_by_key(|&i| batch.slots[i].at);
+            }
+            self.index.last().is_none_or(|l| l.0 < batch.slots[order[0]].at)
+                && order.windows(2).all(|w| batch.slots[w[0]].at < batch.slots[w[1]].at)
+        };
         let _k = crate::zone_alloc::kept();
-        self.index.reserve(n);
-        self.kinds.reserve(n);
-        self.installs.reserve(n);
-        self.image_unwind.reserve(n);
+        Self::reserve_batch(&mut self.index, n, 1024);
+        Self::reserve_batch(&mut self.kinds, n, 1024);
+        Self::reserve_batch(&mut self.installs, n, 1024);
+        Self::reserve_batch(&mut self.refs_meta, n, 1024);
+        Self::reserve_batch(&mut self.inlined_spans, n, 1024);
+        let mut refs = if all_survived { batch.refs_pool.len() } else { 0 };
+        let mut inlined = 0;
+        let mut trailers = 0;
+        for s in &batch.slots {
+            if !all_survived { refs += s.refs_meta.len as usize; }
+            if s.o3 { inlined += (s.inlined.1 - s.inlined.0) as usize; }
+            // Ordinary trailers have one entry. A joined trailer ends in the part header.
+            if let Some(&magic) = s.trailer.last() {
+                trailers += 1 + usize::from(magic == relax_backend::rir::UNWIND_MAGIC_PART as u8);
+            }
+        }
+        Self::reserve_batch(&mut self.image_unwind, trailers, 1024);
+        let refs_fit = Self::reserve_batch_pool(&mut self.refs_pool, refs);
+        let inlined_fit = Self::reserve_batch_pool(&mut self.inlined_pool, inlined);
+        let refs_base = if all_survived && refs_fit {
+            Span::append(&mut self.refs_pool, &batch.refs_pool).map(|s| s.off)
+        } else {
+            None
+        };
+        let keeping = crate::gate::keeping();
+        let mut last_keep = std::ptr::null();
+        for i in 0..n {
+            // Duplicate starts have add's insertion precedence, in image order.
+            let img_idx = if can_push && !already_sorted { order[i] } else { i };
+            let s = &batch.slots[img_idx];
+            let k = if can_push { self.index.len() } else { self.insertion_point(s.at) };
+            let mut m = s.refs_meta;
+            if m.len != 0 {
+                if let Some(base) = refs_base {
+                    m.off += base;
+                } else {
+                    let r = batch.refs_of(s);
+                    if !refs_fit { Self::reserve_batch_pool(&mut self.refs_pool, r.ids.len()); }
+                    if let Some(span) = Span::append(&mut self.refs_pool, r.ids) {
+                        m.off = span.off;
+                    } else {
+                        self.refs_unindexed.insert(s.at, CodeRefs { ids: r.ids.into(), ends: r.ends });
+                        m = RefsMeta::ABSENT;
+                    }
+                }
+            }
+            if m.is_present() && !self.refs_unindexed.is_empty() { self.refs_unindexed.remove(&s.at); }
+            let inlined = if s.o3 {
+                let ids = &batch.inlined_pool[s.inlined.0 as usize..s.inlined.1 as usize];
+                if !inlined_fit { Self::reserve_batch_pool(&mut self.inlined_pool, ids.len()); }
+                match Span::append(&mut self.inlined_pool, ids) {
+                    Some(span) => {
+                        if !self.inlined_unindexed.is_empty() { self.inlined_unindexed.remove(&s.at); }
+                        span
+                    }
+                    None => { self.inlined_unindexed.insert(s.at, ids.into()); Span::ABSENT }
+                }
+            } else {
+                Span::ABSENT
+            };
+            self.insert_entry(k, (s.at, s.len, s.id), super::startup::image_code_kind(s),
+                (base_seq + img_idx as u32, now_ms), m, inlined);
+            if !batch.sandbox_free && matches!(fns[s.id as usize].key, FnKey::Sandbox(_)) { self.twins.insert(s.at); }
+            self.add_image_trailers_in_kept(s.at, s.len, s.trailer, &s.pc, &mut last_keep);
+            if keeping { self.note_digest(s.at, s.digest.clone(), crate::gate::DigestOrigin::StartupImage); }
+        }
     }
 
     /// Which code version of its slot the body at `start` is: (its number, counted from 1 in
@@ -261,14 +479,28 @@ impl CodeTables {
 
     /// The slots inlined by the body at `start`: bodies built in this run (from their RIR,
     /// O3 bodies from their own list), or O3 bodies linked from the cache or startup image.
-    /// None: other linked code, or a body that inlined nothing.
+    /// An empty record means the body inlined nothing. Other linked code has no record.
     pub fn inlined_at(&self, start: u64) -> Option<&[u32]> {
-        self.inlined.get(&start).map(|b| &b[..])
+        if let Some(span) = self.index_of(start).map(|k| self.inlined_spans[k]).filter(|s| s.is_present()) {
+            return Some(span.slice(&self.inlined_pool));
+        }
+        self.inlined_unindexed.get(&start).map(|b| &b[..])
     }
 
     pub(super) fn note_inlined(&mut self, start: u64, inlined: &[u32]) {
         let _k = crate::zone_alloc::kept();
-        self.inlined.insert(start, inlined.into());
+        if let Some(k) = self.index_of(start) {
+            self.set_inlined(k, start, inlined);
+        } else {
+            self.inlined_unindexed.insert(start, inlined.into());
+        }
+    }
+
+    fn set_inlined(&mut self, k: usize, start: u64, inlined: &[u32]) {
+        self.inlined_spans[k] = match Span::append(&mut self.inlined_pool, inlined) {
+            Some(span) => { self.inlined_unindexed.remove(&start); span }
+            None => { self.inlined_unindexed.insert(start, inlined.into()); Span::ABSENT }
+        };
     }
 
     /// The digests the code body at `start` was built from (gate.rs).
@@ -292,22 +524,119 @@ impl CodeTables {
         };
     }
 
+    /// The digest gate lets go of the bodies no slot runs and no rollback restores: the digests
+    /// and install paths of every code start outside `active_starts` go. A patch compares only
+    /// the digest of the code a slot runs now (gate::running) or comes back to. Everything a
+    /// frame still in an old body needs stays: its index entry, kind and install, its references
+    /// (the real-time walk reads a replaced body's), its unwind info, parts and inlined slots.
+    /// Returns (entries dropped, their approximate bytes).
+    pub(crate) fn retire_superseded(&mut self, active_starts: &crate::fxhash::HashSet<u64>) -> (usize, usize) {
+        let (mut n, mut bytes) = (0usize, 0usize);
+        self.digests.retain(|at, d| {
+            let keep = active_starts.contains(at);
+            if !keep {
+                n += 1;
+                bytes += std::mem::size_of::<(u64, std::sync::Arc<crate::gate::CodeDigest>)>();
+                if std::sync::Arc::strong_count(d) == 1 { bytes += d.heap_bytes(); }
+            }
+            keep
+        });
+        self.digest_origin.retain(|at, _| {
+            let keep = active_starts.contains(at);
+            if !keep {
+                n += 1;
+                bytes += std::mem::size_of::<(u64, crate::gate::DigestOrigin)>();
+            }
+            keep
+        });
+        let _k = crate::zone_alloc::kept();
+        if self.digests.capacity() > 2 * self.digests.len() + 1024 { self.digests.shrink_to_fit(); }
+        if self.digest_origin.capacity() > 2 * self.digest_origin.len() + 1024 { self.digest_origin.shrink_to_fit(); }
+        (n, bytes)
+    }
+
+    /// (code starts with digests, with install paths): the settle sweep's measure of what
+    /// `retire_superseded` could let go.
+    pub(crate) fn digest_counts(&self) -> (usize, usize) {
+        (self.digests.len(), self.digest_origin.len())
+    }
+
+    /// The code starts whose digests still hold one as taken at lowering (gate::Dg::Taken): the
+    /// work of `gate::compact_taken_digests`.
+    pub(crate) fn taken_digest_starts(&self) -> Vec<u64> {
+        self.digests.iter().filter(|(_, d)| d.holds_taken()).map(|(&at, _)| at).collect()
+    }
+
+    /// The body at `start` keeps `d` in place of its digests (their resolved form); a body whose
+    /// digests went meanwhile takes none.
+    pub(crate) fn replace_digest(&mut self, start: u64, d: std::sync::Arc<crate::gate::CodeDigest>) {
+        if let Some(e) = self.digests.get_mut(&start) {
+            *e = d;
+        }
+    }
+
+    /// The body at `start` holds digests `d` whether or not this run keeps them (gate::keeping).
+    #[cfg(test)]
+    pub(crate) fn set_digest(&mut self, start: u64, d: std::sync::Arc<crate::gate::CodeDigest>, origin: crate::gate::DigestOrigin) {
+        self.digests.insert(start, d);
+        self.digest_origin.insert(start, origin);
+    }
+
+    /// memory report (RELAX_MEM_REPORT): the side tables by code start
+    pub(crate) fn mem_lines(&self) -> Vec<(String, u64)> {
+        use std::mem::size_of;
+        fn table<V>(m: &crate::fxhash::HashMap<u64, V>) -> usize { m.capacity() * (size_of::<(u64, V)>() + 1) }
+        let inlined = self.inlined_spans.capacity() * size_of::<Span>() + self.inlined_pool.capacity() * 4
+            + table(&self.inlined_unindexed) + self.inlined_unindexed.values().map(|v| v.len() * 4).sum::<usize>();
+        let digests = table(&self.digests) + self.digests.values().map(|d| size_of::<crate::gate::CodeDigest>() + 16 + d.heap_bytes()).sum::<usize>();
+        let taken = self.digests.values().filter(|d| d.holds_taken()).count();
+        let refs = self.refs_meta.capacity() * size_of::<RefsMeta>() + self.refs_pool.capacity() * 4
+            + table(&self.refs_unindexed) + self.refs_unindexed.values().map(|r| r.ids.len() * 4).sum::<usize>();
+        let unwind = table(&self.unwind) + self.unwind.values().map(|i| i.saved.len() * 4 + (i.pads.len() + i.staged.len()) * 8).sum::<usize>();
+        vec![
+            (format!("code tables: inlined slots by code start ({})", self.inlined_spans.iter().filter(|s| s.is_present()).count() + self.inlined_unindexed.len()), inlined as u64),
+            (format!("code tables: digests ({}; {} still as taken at lowering)", self.digests.len(), taken), digests as u64),
+            (format!("code tables: digest install paths ({})", self.digest_origin.len()), table(&self.digest_origin) as u64),
+            (format!("code tables: references ({})", self.refs_meta.iter().filter(|m| m.is_present()).count() + self.refs_unindexed.len()), refs as u64),
+            (format!("code tables: unwind info ({})", self.unwind.len()), unwind as u64),
+        ]
+    }
+
     /// The slots whose callable address any code body installed so far takes (CodeRefs::taken).
     pub(crate) fn taken_slots(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.refs.values().flat_map(|r| r.taken().iter().copied()).collect();
+        let indexed = self.refs_meta.iter().filter(|m| m.is_present()).map(|m| m.view(&self.refs_pool));
+        let mut v: Vec<u32> = indexed.chain(self.refs_unindexed.values().map(CodeRefs::as_ref))
+            .flat_map(|r| r.taken().iter().copied()).collect();
         v.sort_unstable();
         v.dedup();
         v
     }
 
     /// What the code body at `start` references (None: no body installed there).
-    pub(crate) fn refs_at(&self, start: u64) -> Option<&CodeRefs> {
-        self.refs.get(&start)
+    pub(crate) fn refs_at(&self, start: u64) -> Option<CodeRefsRef<'_>> {
+        if let Some(m) = self.index_of(start).map(|k| self.refs_meta[k]).filter(|m| m.is_present()) {
+            return Some(m.view(&self.refs_pool));
+        }
+        self.refs_unindexed.get(&start).map(CodeRefs::as_ref)
     }
 
     pub(super) fn note_refs(&mut self, start: u64, refs: CodeRefs) {
         let _k = crate::zone_alloc::kept();
-        self.refs.insert(start, refs);
+        if let Some(k) = self.index_of(start) {
+            self.set_refs(k, start, refs);
+        } else {
+            self.refs_unindexed.insert(start, refs);
+        }
+    }
+
+    fn set_refs(&mut self, k: usize, start: u64, refs: CodeRefs) {
+        self.refs_meta[k] = match Span::append(&mut self.refs_pool, &refs.ids) {
+            Some(span) => {
+                self.refs_unindexed.remove(&start);
+                RefsMeta { off: span.off, len: span.len, ends: refs.ends }
+            }
+            None => { self.refs_unindexed.insert(start, refs); RefsMeta::ABSENT }
+        };
     }
 
     /// The starts of every slot's code bodies in the index, in one pass (for a walk that visits
@@ -325,27 +654,38 @@ impl CodeTables {
         self.index.iter().zip(&self.kinds).filter(|(e, _)| e.2 == id).map(|(e, k)| (e.0, e.1, CodeKind::unpack(*k))).collect()
     }
 
+    #[cfg(test)]
     pub(super) fn add_image_trailers(&mut self, at: u64, len: u32, trailer: &'static [u8], pc_map: &PcMap) {
+        let _k = crate::zone_alloc::kept();
+        self.add_image_trailers_in_kept(at, len, trailer, pc_map, &mut std::ptr::null());
+    }
+
+    fn add_image_trailers_in_kept(&mut self, at: u64, len: u32, trailer: &'static [u8], pc_map: &PcMap, last_keep: &mut *const PcFiles) {
         if let Some((host, part)) = relax_backend::rir::split_unwind_region(trailer, len) {
-            self.add_image_unwind(at, host, pc_map);
+            self.add_image_unwind_in_kept(at, host);
             if let Some((off, p)) = part {
-                self.add_image_unwind(at + off as u64, p, pc_map);
-                self.note_part(at, off);
+                self.add_image_unwind_in_kept(at + off as u64, p);
+                self.note_part_in_kept(at, off);
+            }
+            if let PcBytes::Mapped(_, keep) = &pc_map.0 {
+                let ptr = std::sync::Arc::as_ptr(keep);
+                if ptr != *last_keep {
+                    if !self.image_keeps.iter().any(|old| std::sync::Arc::ptr_eq(old, keep)) {
+                        self.image_keeps.push(keep.clone());
+                    }
+                    *last_keep = ptr;
+                }
             }
         }
     }
 
-    pub(super) fn add_image_unwind(&mut self, at: u64, trailer: &'static [u8], pc_map: &PcMap) {
-        let _k = crate::zone_alloc::kept();
+    fn add_image_unwind_in_kept(&mut self, at: u64, trailer: &'static [u8]) {
         let e = (at, trailer.as_ptr() as u64, trailer.len() as u32);
         if self.image_unwind.last().map_or(true, |l| l.0 < at) {
             self.image_unwind.push(e);
         } else {
             let k = self.image_unwind.partition_point(|x| x.0 < at);
             self.image_unwind.insert(k, e);
-        }
-        if self.image_keep.is_none() {
-            self.image_keep = pc_map.keep();
         }
     }
 
@@ -456,12 +796,20 @@ impl Unit {
         Some(v)
     }
 
-    /// Records code at `at` in the address-ordered index (sandbox code spaces lie below later
-    /// unit code: inserted in order).
+    /// Installs an index entry through the production table writer for the contention test.
+    #[cfg(test)]
     pub(crate) fn index_code(&mut self, at: u64, len: u32, id: u32, unwind: Option<UnwindInfo>, part: Option<(u32, UnwindInfo)>) {
         let kind = code_as_now().unwrap_or_else(|| self.default_code_kind(id));
         let twin = matches!(self.fns[id as usize].key, FnKey::Sandbox(_));
-        self.code.write().unwrap_or_else(|e| e.into_inner()).add(at, len, id, unwind, part, kind, twin);
+        {
+            let mut tables = self.code.write().unwrap_or_else(|e| e.into_inner());
+            tables.install_body(at, len, id, unwind, part, kind, twin, None, None, None);
+        }
+        self.notify_code_indexed(id, len, kind);
+    }
+
+    /// Notifies the flight recorder and any viewing profiler after releasing the code tables.
+    pub(super) fn notify_code_indexed(&self, id: u32, len: u32, kind: CodeKind) {
         crate::inspect::flightrec::jit_install(id, len, kind.tier, kind.origin);
         if crate::inspect::pstream::viewing() {
             let src = crate::inspect::codever::fn_lines(self, id).and_then(|(f, lo, _)| self.prog.file_paths.get(f as usize).map(|p| format!("{}:{}", p, lo))).unwrap_or_default();
@@ -558,9 +906,26 @@ impl Unit {
     pub(super) fn note_first_code(&self, id: u32) {
         let first = &self.fns[id as usize].first_code_ns;
         if first.load(Ordering::Acquire) == 0 {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos().min(u64::MAX as u128) as u64).max(1);
-            let _ = first.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+            self.note_first_code_at(id, Self::first_code_timestamp());
+        }
+    }
+
+    pub(super) fn first_code_timestamp() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos().min(u64::MAX as u128) as u64).max(1)
+    }
+
+    pub(super) fn note_first_code_at(&self, id: u32, now_unix_ns: u64) {
+        let _ = self.fns[id as usize].first_code_ns.compare_exchange(0, now_unix_ns, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// `note_first_code_at` for the startup image's install: the owner publishes the batch
+    /// before the program starts, so no other thread stamps these slots meanwhile.
+    #[inline]
+    pub(super) fn note_first_code_prelink(&self, id: u32, now_unix_ns: u64) {
+        let a = &self.fns[id as usize].first_code_ns;
+        if a.load(Ordering::Relaxed) == 0 {
+            a.store(now_unix_ns, Ordering::Relaxed);
         }
     }
 
@@ -593,6 +958,7 @@ impl Unit {
         self.fns[id as usize].borrowed = true;
         self.note_first_code(id);
         SlotWord::of(&self.slots, id).store(at, Ordering::SeqCst);
+        self.propagate_aliases(id, at);
         let n = SPECV_BORROWS.fetch_add(1, Ordering::Relaxed);
         if n < 4096 && crate::inspect::flightrec::on() {
             crate::inspect::flightrec::event("specv.borrow", &format!("#{} {} runs its twin's code until its own build", id, short_name(&self.fns[id as usize].name)), id as u64, at);
@@ -604,11 +970,16 @@ impl Unit {
         Some(at)
     }
 
+    pub(super) fn twin_linked_from_cache(&self, id: u32) -> bool {
+        self.plain_twin_of(id).is_some_and(|t| self.cache.as_ref().is_some_and(|cache| cache.is_linked(t)))
+    }
+
     /// SPEC-V: the uncompiled callees `callees` of code just installed borrow their twins' code
     /// (borrow_twin): the code's first calls run code, not lazy compiles. Owner thread.
     pub(crate) fn borrow_callees(&mut self, callees: impl Iterator<Item = u32>) {
         for c in callees {
-            if (c as usize) < self.fns.len() && !self.fns[c as usize].compiled && self.fns[c as usize].twin_ran.load(Ordering::Relaxed) {
+            if (c as usize) < self.fns.len() && !self.fns[c as usize].compiled && self.fns[c as usize].twin_ran.load(Ordering::Relaxed)
+                && !self.twin_linked_from_cache(c) {
                 self.borrow_twin(c);
             }
         }
@@ -636,6 +1007,7 @@ impl Unit {
         self.fns[b as usize].borrowed = live;
         if live { self.note_first_code(b); }
         SlotWord::of(&self.slots, b).store(at, Ordering::SeqCst);
+        self.propagate_aliases(b, at);
     }
 
     pub(crate) fn stub_if_invalidated(&mut self, id: u32) {
@@ -654,6 +1026,7 @@ impl Unit {
         f.o3.store(false, Ordering::Relaxed);
         f.version += 1;
         SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
+        self.detach_all_aliases_of(id);
         if matches!(self.fns[id as usize].key, FnKey::Plain(_)) {
             self.follow_twin(id);
         }
@@ -704,6 +1077,7 @@ impl Unit {
             if matches!(f.key, FnKey::Plain(_)) {
                 self.follow_twin(id);
             }
+            self.detach_all_aliases_of(id);
         }
     }
 
@@ -1499,7 +1873,7 @@ pub(super) unsafe fn spec_enqueue_cached(up: *mut Unit, ids: &[u32], depth: u8) 
     let mut add = Vec::new();
     for &id in ids {
         let f = &u.fns[id as usize];
-        if f.compiled || f.spec.is_some() || f.inflight || f.building || f.build_err.is_some() || f.spec_depth <= depth + 1 {
+        if f.compiled || f.spec.is_some() || f.inflight.load(Ordering::Acquire) || f.building || f.build_err.is_some() || f.spec_depth <= depth + 1 {
             continue;
         }
         if matches!(f.key, FnKey::Inst(d, _) if u.prog.def(d).kind == DefKind::ForeignFn) || add.contains(&id) || !c.has(u, id) {
@@ -1823,3 +2197,163 @@ pub(super) fn nc_window_of(g: u32) -> (usize, u32) {
 
 /// bytes per precompiled slot thunk / stub (no-codegen mode)
 pub(super) const NC_STRIDE: usize = 8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::{CodeDigest, Dg, DigestOrigin};
+
+    #[test]
+    fn install_prelinked_batch_o3_hot_first_partition_matches_sorted() {
+        use crate::cache::{PrelinkBatch, PrelinkedSlot, TierVerdict};
+        use relax_backend::rir::{part_trailer_words, unwind_info_words};
+        use std::sync::{Arc, OnceLock};
+
+        fn slot(id: u32, at: u64, o3: bool) -> PrelinkedSlot {
+            PrelinkedSlot {
+                id, at, len: 48, trailer: &[], pc: PcMap::default(), refs_meta: RefsMeta::EMPTY,
+                inlined: (0, 0), kept: (0, 0), guards: Vec::new(), o3, o2: false, base: false,
+                provisional: None, kind: None, verdict: TierVerdict::None, digest: None,
+            }
+        }
+        let mut fns = crate::conc::AppendVec::with_capacity(8);
+        for id in 0..8 {
+            let key = if id == 1 { FnKey::Sandbox(0) } else { FnKey::Plain(0) };
+            fns.push(Unit::new_entry(&key, "", 0, 0, 0));
+        }
+        let mut tables = CodeTables::default();
+        tables.add(0x100, 8, 7, None, None, CodeKind::default(), false);
+        assert!(tables.refs_at(0x100).is_none());
+        assert!(tables.inlined_at(0x100).is_none());
+
+        // O3 is physically first. Sequence numbers and publication still follow image order.
+        let mut batch = PrelinkBatch { slots: vec![slot(0, 0x3000, false), slot(1, 0x1000, true), slot(2, 0x2000, true)], ..Default::default() };
+        batch.slots[2].refs_meta = RefList { taken: vec![5, 5], ..Default::default() }.append_to(&mut batch.refs_pool).unwrap();
+        batch.inlined_pool.push(6);
+        batch.slots[2].inlined = (0, 1);
+        static SPLIT: OnceLock<Vec<u8>> = OnceLock::new();
+        let trailer = SPLIT.get_or_init(|| {
+            let mut words = unwind_info_words(&[3], &[], &[], 32);
+            let part = unwind_info_words(&[4], &[], &[], 64);
+            let footer = part_trailer_words(24, part.len());
+            words.extend(part);
+            words.extend(footer);
+            words.into_iter().flat_map(u32::to_le_bytes).collect()
+        });
+        let file_set = || Arc::new(PcFiles { files: Vec::new(), keep: Box::new(()) });
+        for i in [1, 2] {
+            batch.slots[i].trailer = trailer;
+            batch.slots[i].pc = PcMap::mapped(&[], file_set());
+        }
+        tables.install_prelinked_batch(&batch, true, &fns);
+        assert_eq!(tables.index.iter().map(|e| e.0).collect::<Vec<_>>(), [0x100, 0x1000, 0x2000, 0x3000]);
+        assert_eq!(tables.installs.iter().map(|i| i.0).collect::<Vec<_>>(), [0, 2, 3, 1]);
+        assert_eq!(tables.inlined_at(0x1000), Some(&[][..]), "O3 recorded no inlines");
+        assert_eq!(tables.inlined_at(0x2000), Some(&[6][..]));
+        assert_eq!(tables.inlined_at(0x3000), None, "non-O3 image body uses reload fallback");
+        assert!(tables.refs_at(0x3000).unwrap().ids.is_empty(), "reachable with no outgoing references");
+        assert_eq!(tables.refs_at(0x2000).unwrap().taken(), &[5]);
+        assert!(tables.is_twin(0x1000));
+        assert_eq!(tables.parts, [(0x1000, 24), (0x2000, 24)]);
+        assert_eq!(tables.image_unwind.iter().map(|e| e.0).collect::<Vec<_>>(), [0x1000, 0x1018, 0x2000, 0x2018]);
+        assert_eq!(tables.image_keeps.len(), 2, "each mapping pinned once for both trailers");
+
+        let interleaved = PrelinkBatch { slots: vec![slot(6, 0x1800, false), slot(3, 0x2800, false)], ..Default::default() };
+        tables.install_prelinked_batch(&interleaved, true, &fns);
+        assert_eq!(tables.index.iter().map(|e| e.0).collect::<Vec<_>>(), [0x100, 0x1000, 0x1800, 0x2000, 0x2800, 0x3000]);
+
+        // Even above all prior addresses, sharing an offset requires add's equal-start precedence.
+        let mut later = PrelinkBatch { slots: vec![slot(3, 0x3800, false), slot(4, 0x3900, false), slot(5, 0x3800, true)], ..Default::default() };
+        later.slots[2].len = 0;
+        for (i, s) in later.slots.iter_mut().enumerate() {
+            s.refs_meta = RefList { taken: vec![10 + i as u32], ..Default::default() }.append_to(&mut later.refs_pool).unwrap();
+        }
+        fns[4].compiled = true;
+        later.slots.retain(|s| !fns[s.id as usize].compiled);
+        let before = tables.refs_pool.len();
+        tables.install_prelinked_batch(&later, false, &fns);
+        assert_eq!(&tables.refs_pool[before..], &[10, 12], "only surviving refs copied");
+        assert_eq!(tables.index[6..8], [(0x3800, 0, 5), (0x3800, 48, 3)]);
+        assert_eq!(tables.installs[6..8].iter().map(|i| i.0).collect::<Vec<_>>(), [7, 6]);
+        assert!(tables.refs_at(0x3900).is_none());
+        assert_eq!(tables.refs_at(0x3800).unwrap().taken(), &[12], "latest install wins equal-start lookup");
+        assert_eq!(tables.inlined_at(0x3800), Some(&[][..]));
+
+        let taken = |id| CodeRefs::new(RefList { taken: vec![id], ..Default::default() });
+        tables.note_refs(0x4000, taken(20));
+        tables.note_inlined(0x4000, &[3]);
+        assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[20]);
+        tables.add(0x4000, 16, 6, None, None, CodeKind::default(), false);
+        assert!(tables.refs_unindexed.is_empty() && tables.inlined_unindexed.is_empty());
+        assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[20]);
+        assert_eq!(tables.inlined_at(0x4000), Some(&[3][..]));
+        tables.note_refs(0x4000, taken(21));
+        tables.note_inlined(0x4000, &[]);
+        tables.note_refs(0x5000, taken(22));
+        tables.retire_superseded(&Default::default());
+        assert_eq!(tables.refs_at(0x4000).unwrap().taken(), &[21]);
+        assert_eq!(tables.inlined_at(0x4000), Some(&[][..]));
+        assert_eq!(tables.taken_slots(), [5, 10, 12, 21, 22], "indexed and unindexed, including superseded bodies");
+        assert_eq!((tables.image_unwind.len(), tables.image_keeps.len(), tables.parts.len()), (4, 2, 2));
+
+        // A small second batch of static users fits in the headroom of the main install.
+        let mut large = CodeTables::default();
+        for (start, count) in [(0u32, 10_000u32), (10_000, 300)] {
+            let mut batch = PrelinkBatch::default();
+            for i in 0..count {
+                let mut s = slot(0, 0x1000 + (start + i) as u64 * 64, true);
+                s.refs_meta = RefsMeta { off: i, len: 1, ends: [1; 4] };
+                s.inlined = (i, i + 1);
+                batch.refs_pool.push(i);
+                batch.inlined_pool.push(i);
+                batch.slots.push(s);
+            }
+            // On the filtered path the backing arrays can be much larger than the survivors.
+            let all_survived = start == 0;
+            if !all_survived {
+                batch.refs_pool.resize(15_000, 0);
+                batch.inlined_pool.resize(15_000, 0);
+            }
+            let before = (large.refs_meta.capacity(), large.refs_pool.capacity(), large.inlined_pool.capacity());
+            large.install_prelinked_batch(&batch, all_survived, &fns);
+            if !all_survived {
+                assert_eq!((large.refs_meta.len(), large.refs_pool.len(), large.inlined_pool.len()), (10_300, 10_300, 10_300));
+                assert_eq!((large.refs_meta.capacity(), large.refs_pool.capacity(), large.inlined_pool.capacity()), before,
+                    "the surviving static users fit without growing the first batch's tables");
+            }
+        }
+        assert_eq!(large.image_unwind.capacity(), 0, "bodies without trailers reserve no unwind entries");
+    }
+
+    /// The settle sweep lets go of the digests of code no slot runs or comes back to, and of
+    /// nothing else: a frame still in a replaced body finds its index entry, its unwind info and
+    /// its references (the real-time walk reads a replaced body's), and a fn pointer it took
+    /// still counts as taken. The body a rollback restores keeps its digests, as the running one.
+    #[test]
+    fn retire_superseded_preserves_unwind_and_rollback_digests() {
+        let (retired_at, prev_at, active_at) = (0x1000u64, 0x2000u64, 0x3000u64);
+        let (slot, taken) = (7u32, 42u32);
+        let mut t = CodeTables::default();
+        for (k, at) in [retired_at, prev_at, active_at].into_iter().enumerate() {
+            let unwind = UnwindInfo { saved: vec![19, 20].into(), pads: vec![(4, 8)].into(), sp_off: 32, staged: Vec::new().into() };
+            t.add(at, 64, slot, Some(unwind), None, CodeKind::new(if k == 2 { tier::O3 } else { tier::O1 }, origin::FRESH), false);
+            t.note_refs(at, CodeRefs::new(RefList { taken: if k == 0 { vec![taken] } else { Vec::new() }, ..Default::default() }));
+            t.note_inlined(at, &[3, 4]);
+            t.set_digest(at, std::sync::Arc::new(CodeDigest { own: Dg::Resolved(k as u128 + 1), ctx: Vec::new().into() }), DigestOrigin::Built);
+        }
+        let active: crate::fxhash::HashSet<u64> = [active_at, prev_at].into_iter().collect();
+        let (n, bytes) = t.retire_superseded(&active);
+        assert_eq!(n, 2, "the replaced body's digests and its install path");
+        assert!(bytes > 0);
+        assert!(t.digest_at(retired_at).is_none() && t.digest_origin_at(retired_at).is_none(), "the replaced body's digests went");
+        assert!(t.digest_at(active_at).is_some() && t.digest_origin_at(active_at).is_some(), "the running body's stay");
+        assert!(t.digest_at(prev_at).is_some() && t.digest_origin_at(prev_at).is_some(), "and those of the body a rollback restores");
+        assert!(t.refs_at(retired_at).is_some(), "a replaced body's references stay (a frame may still run it)");
+        assert!(t.taken_slots().contains(&taken), "a fn pointer the replaced body took is still taken");
+        assert_eq!(t.entry_at(retired_at + 8), Some((retired_at, 64, slot)), "its index entry stays");
+        assert!(t.unwind.get(&retired_at).is_some_and(|i| i.sp_off == 32), "and its unwind info");
+        assert_eq!(t.inlined_at(retired_at), Some(&[3u32, 4][..]), "and the slots it inlined");
+        assert_eq!(t.version_of(active_at).map(|v| (v.0, v.1)), Some((3, 3)), "every install is still counted");
+        assert_eq!(t.retire_superseded(&active), (0, 0), "nothing more to let go");
+    }
+}

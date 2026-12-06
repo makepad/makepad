@@ -140,7 +140,7 @@ impl Interp<'_> {
                 let Some(adt) = self.tcx.adts.get(&d) else { return unsupported("adt") };
                 if adt.is_union { return Ok(()); }
                 if adt.is_box() { return unsupported("box validity"); }
-                if adt.valid_start.is_some() || adt.valid_end.is_some() { return unsupported("scalar valid range"); }
+                if adt.valid_start().is_some() || adt.valid_end().is_some() { return unsupported("scalar valid range"); }
                 let lay = self.layout(p.ty)?;
                 // validity.rs visit_value: the layout's uninhabited check comes after the walk of the fields, so
                 // a struct wrapping an uninhabited field reports the field (a variant-less enum has none)

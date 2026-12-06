@@ -271,10 +271,8 @@ impl Builder<'_> {
                     _ => BinOp::MulWithOverflow,
                 };
                 self.cfg.push_assign(block, source_info, result_value.clone(), Rvalue::BinaryOp(op_with_overflow, Box::new((to_copy(&lhs), to_copy(&rhs)))));
-                let mut val = result_value.clone();
-                val.projection.push(PlaceElem::Field(FieldIdx(0), ty));
-                let mut of = result_value;
-                of.projection.push(PlaceElem::Field(FieldIdx(1), bool_ty));
+                let val = self.projs.project_place(result_value, PlaceElem::Field(FieldIdx(0), ty));
+                let of = self.projs.project_place(result_value, PlaceElem::Field(FieldIdx(1), bool_ty));
                 let err = AssertKind::Overflow(op, lhs, rhs);
                 block = self.assert(block, Operand::Move(of), false, err, span)?;
                 Rvalue::Use(Operand::Move(val))
@@ -289,8 +287,7 @@ impl Builder<'_> {
                 // `1 << &n`: the by-reference impls (`Shl<&T> for T`) read the amount through the reference.
                 // rustc keeps an overloaded call; here the amount is copied out of the reference.
                 if let (TyKind::Ref(_, inner, _), Operand::Copy(p) | Operand::Move(p)) = (tcx.tys.kind(rhs_ty).clone(), &rhs) {
-                    let mut q = p.clone();
-                    q.projection.push(PlaceElem::Deref);
+                    let q = self.projs.project_place(*p, PlaceElem::Deref);
                     let amount = self.temp(inner, span);
                     self.cfg.push_assign(block, source_info, amount.clone(), Rvalue::Use(Operand::Copy(q)));
                     rhs = Operand::Move(amount);
@@ -393,12 +390,12 @@ impl Builder<'_> {
         let mutability = match arg_place_builder.base() {
             // We are capturing a path that starts off a local variable in the parent. The mutability
             // of the current capture is the mutability of the local declaration in the parent.
-            PlaceBase::Local(local) => self.local_decls[local.0 as usize].mutability,
+            PlaceBase::Local(local) => self.local_decls.mutability(local),
             // Parent is a closure and we are capturing a path that is captured by the parent itself.
             // The mutability of the current capture is that of the capture in the parent closure.
             PlaceBase::Upvar { .. } => {
                 let resolved = arg_place_builder.to_place(self);
-                match resolved.projection.as_slice() {
+                match self.projs.elems(resolved.proj) {
                     [PlaceElem::Field(idx, _), ..] | [PlaceElem::Deref, PlaceElem::Field(idx, _), ..] => match self.upvars.get(idx.0 as usize) {
                         Some(upvar) => upvar.mutability,
                         None => return Err(self.error(upvar_span, UnsupportedReason::UnresolvedFact("capture of an unknown upvar"))),
@@ -446,7 +443,7 @@ impl Builder<'_> {
         match op {
             Operand::Constant(c) => c.const_.ty(&tcx.tys),
             Operand::Copy(p) | Operand::Move(p) => {
-                p.projection.iter().fold(crate::mir::PlaceTy::from_ty(self.local_decls[p.local.0 as usize].ty), |ty, e| ty.projection_ty(tcx, e).expect("invalid place")).ty
+                self.projs.elems(p.proj).iter().fold(crate::mir::PlaceTy::from_ty(self.local_decls.ty(p.local)), |ty, e| ty.projection_ty(tcx, e).expect("invalid place")).ty
             }
             Operand::RuntimeChecks(_) => tcx.tys.bool_,
         }
@@ -485,7 +482,7 @@ impl Builder<'_> {
         match tcx.tys.kind(t).clone() {
             TyKind::FnDef(d, args, regions) => {
                 let Some(sig) = tcx.fn_item_sig(prog, d).cloned() else { return Err(self.error(span, UnsupportedReason::UnresolvedFact("fn item without a signature"))) };
-                let poly = tcx.tys.intern(TyKind::FnPtr(tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions));
+                let poly = tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
                 let args = tcx.complete_args(prog, d, tcx.tys.list(args), regions);
                 Ok(tcx.instantiate_ty(prog, d, &args, poly))
             }
@@ -592,7 +589,7 @@ pub(super) mod tests {
         for i in 0..pf.ast.exprs.len() {
             let id = AstExprId(i as u32);
             let e = pf.ast.expr(id);
-            if let AstKind::Lit(_) = e.kind { lits.push((String::from_utf8_lossy(pf.bytes(e.lo, e.hi)).into_owned(), id)); }
+            if let AstKind::Lit(_) = e.kind() { lits.push((String::from_utf8_lossy(pf.bytes(e.lo, pf.ast.expr_hi(id))).into_owned(), id)); }
         }
         Fx { thir: Thir::default(), lits, builder_parts: (prog, tcx, root, CheckedBody { owner: f, kind: OwnerKind::Function }) }
     }
@@ -609,7 +606,7 @@ pub(super) mod tests {
             root, thir, owner, source: MirSource { owner: owner.owner, kind: BodyKind::Fn }, body_span: Span::default(), arg_count: 0, coroutine: None,
             cfg: Default::default(), scopes, source_scopes: vec![crate::mir::SourceScopeData { span: Span::default(), parent_scope: None }],
             source_scope: SourceScope(0), guard_context: Vec::new(), fixed_temps: Default::default(), fixed_temps_scope: None, var_indices: Default::default(),
-            local_decls: Vec::new(), canonical_user_type_annotations: Vec::new(), upvars: Vec::new(), upvar_env: None, var_debug_info: Vec::new(), desugaring_let: false,
+            local_decls: crate::mir::LocalDecls::new(), canonical_user_type_annotations: Vec::new(), upvars: Vec::new(), upvar_env: None, var_debug_info: Vec::new(), projs: Default::default(), desugaring_let: false,
             unit_temp: None, allocs: Default::default(), block_context: Vec::new(),
         };
         (b, tcx)
@@ -680,12 +677,12 @@ pub(super) mod tests {
         let BlockAnd(block, op) = b.as_operand(start, b.local_temp_lifetime(), sr, LocalInfo::Boring, true).unwrap();
         assert!(matches!(op, Operand::Constant(ref c) if c.const_.check_static_ptr(&b.allocs) == Some(s)), "a static's address is a constant operand: {op:?}");
         let BlockAnd(block, place) = b.as_place(block, sr_place).unwrap();
-        assert!(place.projection.is_empty() && matches!(b.local_decls[place.local.0 as usize].local_info, LocalInfo::StaticRef { def_id, is_thread_local: false } if def_id == s), "a static's place is a temporary: {place:?}");
+        assert!(place.proj.is_empty() && matches!(b.local_decls.local_info(place.local), LocalInfo::StaticRef { def_id, is_thread_local: false } if *def_id == s), "a static's place is a temporary: {place:?}");
 
         let BlockAnd(block, op) = b.as_operand(block, b.local_temp_lifetime(), tl, LocalInfo::Boring, true).unwrap();
         assert!(matches!(op, Operand::Move(_)), "a thread-local's address is computed into a temporary: {op:?}");
         let BlockAnd(_, place) = b.as_place(block, tl_place).unwrap();
-        assert!(place.projection.is_empty(), "a thread-local's place is a temporary: {place:?}");
+        assert!(place.proj.is_empty(), "a thread-local's place is a temporary: {place:?}");
         let reads = b.cfg.basic_blocks.iter().flat_map(|bb| &bb.statements).filter(|st| matches!(&st.kind, crate::mir::StatementKind::Assign(_, Rvalue::ThreadLocalRef(d)) if *d == s)).count();
         assert_eq!(reads, 2, "each takes the address with Rvalue::ThreadLocalRef");
     }
@@ -711,7 +708,7 @@ pub(super) mod tests {
         let start = b.cfg.start_new_block();
 
         let BlockAnd(after, rv) = b.as_rvalue(start, b.local_temp_lifetime(), add).unwrap();
-        assert!(matches!(rv, Rvalue::Use(Operand::Move(ref p)) if p.projection == [PlaceElem::Field(FieldIdx(0), t)]), "{rv:?}");
+        assert!(matches!(rv, Rvalue::Use(Operand::Move(ref p)) if b.projs.elems(p.proj) == [PlaceElem::Field(FieldIdx(0), t)]), "{rv:?}");
         assert_eq!(terminators(&b), ["assert"]);
         assert_ne!(after, start);
         let first = &b.cfg.block_data(start).statements[0];

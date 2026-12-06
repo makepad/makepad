@@ -160,12 +160,12 @@ impl Cx<'_> {
         let pf = &prog.files[self.root.typeck.file as usize];
         let e = crate::lit::strip_paren(ast, e);
         let ex = ast.expr(e);
-        let (neg, ex) = match ex.kind {
+        let (neg, ex) = match ex.kind() {
             ExprKind::Unary(UnOp::Neg, x) => (true, ast.expr(crate::lit::strip_paren(ast, x))),
             _ => (false, ex),
         };
-        let ExprKind::Lit(lit) = ex.kind else { return self.unresolved(span, "pattern expression is not a literal") };
-        let Ok(text) = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)) else { return self.unresolved(span, "literal is not utf-8") };
+        let ExprKind::Lit(lit) = ex.kind() else { return self.unresolved(span, "pattern expression is not a literal") };
+        let Ok(text) = std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(e))) else { return self.unresolved(span, "literal is not utf-8") };
         let u8_ty = tys.prim(Prim::U8);
         let bytes_tree = |bytes: &[u8]| {
             let items: Vec<consts::Const> = bytes
@@ -223,7 +223,7 @@ impl Cx<'_> {
         let prog = self.root.cx.prog;
         let ast = &prog.files[self.root.typeck.file as usize].ast;
         let e = crate::lit::strip_paren(ast, e);
-        if let ExprKind::Path(_) = ast.expr(e).kind {
+        if let ExprKind::Path(_) = ast.expr(e).kind() {
             use crate::program::DefKind;
             return match self.root.typeck.res.get(&e.0).copied() {
                 Some(crate::typeck::Res::Def(d)) if matches!(prog.def(d).kind, DefKind::Const | DefKind::AssocConst) => {

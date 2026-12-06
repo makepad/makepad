@@ -157,6 +157,63 @@ fn changed(name: &str, files: &[(&str, &str)], before: &[(&str, &str)], change: 
 const LIB: &str = "pub fn f() -> u32 { 1 }\nfn unused_in_lib() {}\n";
 const BIN: &str = "fn main() { let x = pkg::f(); }\nfn unused_in_bin() {}\n";
 
+#[test]
+fn body_facts_nested_typeck_reused_opaque_does_not_leak() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let dep = "mod inner { pub struct Item; } use inner::Item;
+        pub fn make() -> impl Iterator<Item = Item> { core::iter::once(Item) }";
+    let app = "fn needs_send<T: Send>(_: T) {}
+        fn settled() { let it = pkg::make(); needs_send(move || it.count()); }
+        fn main() { settled(); } fn unused_in_bin() {}";
+    let dir = package("nested-opaque", &[("lib.rs", dep), ("bin.rs", app)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.hits, first.code), (0, 0), "{first:?}");
+    // Change the calling body so that it must actually run with the dependency reused.
+    std::fs::write(dir.join("bin.rs"), app.replace("it.count()", "{ let n = it.count(); n }")).unwrap();
+    let (warm, verified) = reused_and_verified(&dir, &[], "opaque Send with a reused dependency");
+    assert_eq!((warm.hits, warm.code), (1, 0), "{warm:?}");
+    assert!(verified.verified > 0, "fresh checks compared the newly stored body facts: {verified:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn places_digest(source: &str) -> (u128, u128) {
+    let pf = crate::parser::parse_owned(&std::sync::Arc::new(crate::Session::default()), source.as_bytes().to_vec(), 2021).unwrap();
+    // The crate fixpoint found a tracked const fn and its imported alias.
+    let places = crate::check_reuse::CratePlaces { coarse: false, names: vec!["alias".into(), "tracked".into()] };
+    (crate::cache::file_digest(&pf).iface, crate::cache::check_extra(&pf, &places))
+}
+
+#[test]
+fn check_extra_ignores_caller_param_and_field_line_shift() {
+    let src = "fn top() {}\nfn f(caller: u32, mut line: u32) { let _ = (caller, line); }
+        struct S { caller: u32 } mod caller { pub struct Req; } fn g(x: crate::caller::Req) {}
+        async fn h(s: &S) -> u32 { s.caller } use dep::tracked as alias; fn calls() { alias(); }";
+    let before = places_digest(src);
+    assert_eq!(before.1, 0, "declarations, fields and imports have no call position");
+    assert_eq!(before, places_digest(&src.replace("top() {}", "top() {\n\n\n}")));
+}
+
+#[test]
+fn check_extra_detects_real_location_caller_and_line_macro_shift() {
+    let cases = [
+        "fn take(caller: [u8; core::panic::Location::caller().line() as usize]) {}",
+        "struct S { caller: [u8; core::panic::Location::caller().line() as usize] }",
+        "const N: usize = { let f = core::panic::Location::caller; f().line() as usize };",
+        "const M: usize = (core::panic::Location::caller)().line() as usize;",
+        "const X: usize = x.tracked();", "const X: usize = tracked::<usize>();",
+        "const X: usize = tracked::<<S as Tr>::A>();",
+        "use dep::tracked as alias; fn take(_: [u8; alias()]) {}",
+        "use dep::tracked as alias; fn take(_: [u8; { let f = alias; f() }]) {}",
+        "const L: u32 = line!(); #[track_caller] fn t() {} const _: () = { core::panic::Location::caller(); };",
+    ];
+    for source in cases {
+        let before = places_digest(&format!("fn pad() {{}}\n{source}"));
+        let after = places_digest(&format!("fn pad() {{\n}}\n{source}"));
+        assert_ne!(before.1, 0, "{source}");
+        assert_ne!(before.1, after.1, "moving the position read in {source}");
+    }
+}
+
 /// A copy of the package in another worktree, over the same store, reuses every verdict and prints
 /// its own paths (check_reuse.rs Stow), and the file it includes is its own: an edit of the copy's
 /// checks the crate that reads it again. A diagnostic that names the first worktree's folder
@@ -232,10 +289,10 @@ fn a_dependency_body_edit_checks_only_that_dependency() {
     assert_eq!((&warm.diags, warm.code), (&first.diags, first.code));
     std::fs::write(dir.join("lib.rs"), lib.replace("pub fn f() -> u32 { 1 }", "pub fn f() -> u32 {\n    2\n}")).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &[], "a body edit");
-    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 3, 5), "a body edit: {reused:?}, {cold:?}");
+    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 4, 7), "a body edit: {reused:?}, {cold:?}");
     std::fs::write(dir.join("lib.rs"), lib.replace("#[allow(unused_variables)]\n", "")).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &[], "a parent module's attribute removed");
-    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 0, 3), "a parent module's attribute removed: {reused:?}, {cold:?}");
+    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 0, 5), "a parent module's attribute removed: {reused:?}, {cold:?}");
     std::fs::remove_dir_all(&dir).unwrap();
     let uses = format!("use std::io::Cursor;\nuse std::sync::*;\n{LIB}pub fn cur_a() -> u64 {{ Cursor::new(Arc::new(1u8)).position() }}\n\
         pub fn cur_b() -> u64 {{ Cursor::new(Arc::new(2u8)).position() }}\n");
@@ -245,8 +302,8 @@ fn a_dependency_body_edit_checks_only_that_dependency() {
     assert_eq!((first.hits, first.code), (0, 0), "{first:?}");
     std::fs::write(dir.join("lib.rs"), uses.replace("Cursor::new(Arc::new(1u8)).position()", "0")).unwrap();
     let (reused, cold) = reused_and_verified(&dir, &one, "the body that looked up an import first edited");
-    // replayed: f, unused_in_lib, cur_b; verified: those, cur_a's new verdict, the binary's unused_in_bin
-    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 3, 5), "the body that looked up an import first edited: {reused:?}, {cold:?}");
+    // replayed: f, unused_in_lib, cur_b; verified: those, cur_a's new verdict, the binary's unused_in_bin and main
+    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 3, 6), "the body that looked up an import first edited: {reused:?}, {cold:?}");
     assert_eq!(reused.rechecked, 0, "no import report waits on a replayed body: {reused:?}");
     std::fs::write(dir.join("lib.rs"), uses.replace("Cursor::new(Arc::new(1u8)).position()", "1")).unwrap();
     let dropped = [("RELAX_JOBS", "1"), ("RELAX_CHECK_REUSE_DROP_USES", "cur_b")];
@@ -434,6 +491,112 @@ fn a_const_value_or_size_change_checks_the_crates_above() {
     changed("trackcaller", &[("lib.rs", lib), ("bin.rs", bin)], &[], |d| std::fs::write(d.join("lib.rs"), lib.replace("lib() {}", "lib() {\n}")).unwrap(), &[], 0);
 }
 
+/// One library edit that leaves its interface text as it was (`from` to `to`: lines added in a
+/// plain fn body), after a clean first check: the check after it prints what a check of every
+/// crate prints, with `error` (a code) among it when one is given and clean otherwise. Returns
+/// the reusing check.
+fn line_shift(name: &str, lib: &str, bin: &str, (from, to): (&str, &str), error: Option<&str>) -> Run {
+    let dir = package(name, &[("lib.rs", lib), ("bin.rs", bin)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.hits, first.code), (0, 0), "{name}: {first:?}");
+    assert_eq!(lib.matches(from).count(), 1, "{name}: the edit's place");
+    std::fs::write(dir.join("lib.rs"), lib.replace(from, to)).unwrap();
+    let (reused, cold) = reused_and_verified(&dir, &[], name);
+    match error {
+        Some(e) => assert!(cold.code != 0 && cold.diags.iter().any(|d| d.contains(e)), "{name}: the check of every crate reports {e}: {cold:?}"),
+        None => assert_eq!(cold.code, 0, "{name}: {cold:?}"),
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    reused
+}
+
+/// A `#[track_caller] const fn` that only panics with its caller's location (`relax_api::assume`),
+/// and a constant that only asserts, read no position: lines added in a body above their uses
+/// leave the binary's verdict standing, and the library's other bodies are replayed.
+#[test]
+fn incr1_panic_only_track_caller_const_fn_does_not_invalidate_downstream_or_body_replay() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "#[track_caller]\npub const fn assume(cond: bool) { debug_assert!(cond, \"nope\"); }\npub fn a() -> u32 { 1 }\n\
+        const _: () = assert!(1 + 1 == 2);\npub const HOLDS: () = assume(true);\npub fn b() -> u32 { 2 }\npub fn c() -> u32 { 3 }\nfn unused_in_lib() {}\n";
+    let bin = "const _: () = pkg::assume(true);\nfn main() { let _ = pkg::a() + pkg::b() + pkg::c(); }\nfn unused_in_bin() {}\n";
+    let reused = line_shift("incr1-assume", lib, bin, ("a() -> u32 { 1 }", "a() -> u32 {\n\n 1 }"), None);
+    assert_eq!(reused.hits, 1, "the binary's verdict stands: {reused:?}");
+    assert!(reused.replayed >= 2, "`b` and `c` are replayed: {reused:?}");
+}
+
+/// The same in the crate that is edited: with `assume` called in a body and a constant that
+/// asserts below the edit, lines added in one body leave the other bodies' verdicts standing.
+#[test]
+fn incr1_leaf_line_insert_replays_unmodified_bodies_with_assume_in_dep() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "#[track_caller]\npub const fn assume(cond: bool) { debug_assert!(cond); }\nfn unused_in_lib() {}\n";
+    let bin = "fn f1() -> u32 { 1 }\nfn f2() -> u32 { pkg::assume(true); 2 }\nfn f3() -> u32 { 3 }\nfn f4() -> u32 { 4 }\nfn f5() -> u32 { 5 }\n\
+        const _: () = assert!(true);\nconst _: () = pkg::assume(true);\nfn main() { let _ = f1() + f2() + f3() + f4() + f5(); }\nfn unused_in_bin() {}\n";
+    let dir = package("incr1-leaf", &[("lib.rs", lib), ("bin.rs", bin)]);
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.hits, first.code), (0, 0), "{first:?}");
+    std::fs::write(dir.join("bin.rs"), bin.replace("f1() -> u32 { 1 }", "f1() -> u32 {\n\n\n 1 }")).unwrap();
+    let (reused, cold) = reused_and_verified(&dir, &[], "lines added in a body of the binary");
+    assert_eq!((reused.hits, cold.code), (1, 0), "the library's verdict stands: {reused:?}, {cold:?}");
+    assert!(reused.replayed >= 4, "`f2` to `f5` are replayed: {reused:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Never stale: a constant that is its own line, by `line!()` and by `Location::caller()`, below a
+/// body that gains a line: the binary above is checked again and fails. Above a body that gains
+/// lines the constant did not move: the binary's verdict stands.
+#[test]
+fn incr1_const_line_macro_and_location_caller_still_invalidate() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let bin = "fn main() { let a: [u8; 2] = [0u8; pkg::N]; let _ = a; }\nfn unused_in_bin() {}\n";
+    let lib = "fn pad() {}\npub const N: usize = const { line!() as usize };\n";
+    let reused = line_shift("incr1-line", lib, bin, ("pad() {}", "pad() {\n}"), Some("E0308"));
+    assert_eq!(reused.hits, 0, "line!() below the edit: {reused:?}");
+    let lib = "fn pad() {}\npub const N: usize = const { core::panic::Location::caller().line() as usize };\n";
+    let reused = line_shift("incr1-caller", lib, bin, ("pad() {}", "pad() {\n}"), Some("E0308"));
+    assert_eq!(reused.hits, 0, "Location::caller() below the edit: {reused:?}");
+    let lib = "pub const N: usize = core::panic::Location::caller().line() as usize + 1;\npub fn below() -> u32 { 1 }\nfn unused_in_lib() {}\n";
+    let reused = line_shift("incr1-above", lib, bin, ("below() -> u32 { 1 }", "below() -> u32 {\n\n 1 }"), None);
+    assert_eq!(reused.hits, 1, "Location::caller() above the edit: {reused:?}");
+}
+
+/// Never stale: the line read through a `#[track_caller] const fn` that only calls another one,
+/// and through a `use .. as` name of one whose reading panics past a line.
+#[test]
+fn incr1_transitive_and_aliased_track_caller_const_fn_invalidates() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "#[track_caller]\nconst fn inner() -> usize { core::panic::Location::caller().line() as usize }\n\
+        #[track_caller]\npub const fn outer() -> usize { inner() }\nfn pad() {}\npub const N: usize = outer() - 4;\n";
+    let bin = "fn main() { let a: [u8; 2] = [0u8; pkg::N]; let _ = a; }\nfn unused_in_bin() {}\n";
+    let reused = line_shift("incr1-transitive", lib, bin, ("pad() {}", "pad() {\n}"), Some("E0308"));
+    assert_eq!(reused.hits, 0, "through a tracked fn that calls a tracked fn: {reused:?}");
+    let lib = "#[track_caller]\npub const fn gate_line() { if core::panic::Location::caller().line() > 5 { panic!(\"moved\"); } }\n\
+        use gate_line as check_pos;\nfn pad() {}\nconst _: () = check_pos();\n";
+    let reused = line_shift("incr1-alias", lib, "fn main() {}\nfn unused_in_bin() {}\n", ("pad() {}", "pad() {\n\n}"), Some("E0080"));
+    assert_eq!(reused.hits, 0, "through an alias of a tracked fn: {reused:?}");
+}
+
+/// Never stale: a plain fn body whose anonymous constant is its line. No byte of the body
+/// changes when a body above it gains a line: its stored verdict is not replayed.
+#[test]
+fn incr1_plain_fn_anon_const_location_caller_does_not_falsely_replay() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "pub fn f() -> u32 { 1 }\npub fn b() { let _: [u8; 2] = [0u8; const { core::panic::Location::caller().line() as usize }]; }\nfn unused_in_lib() {}\n";
+    let reused = line_shift("incr1-anon", lib, BIN, ("f() -> u32 { 1 }", "f() -> u32 {\n 1 }"), Some("E0308"));
+    assert!(reused.code != 0, "the moved body is checked again: {reused:?}");
+}
+
+/// Never stale: a body that returns `impl Trait` is interface text, and the line it reads is in
+/// the type the binary sees.
+#[test]
+fn incr1_rpit_body_location_caller_invalidates_downstream() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "fn pad() {}\npub fn arr() -> impl Sized { [0u8; core::panic::Location::caller().line() as usize] }\n";
+    let bin = "const fn size_of_ret<T>(_: fn() -> T) -> usize { std::mem::size_of::<T>() }\nconst _: () = assert!(size_of_ret(pkg::arr) == 2);\nfn main() {}\nfn unused_in_bin() {}\n";
+    let reused = line_shift("incr1-rpit", lib, bin, ("pad() {}", "pad() {\n}"), Some("E0080"));
+    assert_eq!(reused.hits, 0, "the binary is checked again: {reused:?}");
+}
+
 /// Never stale: a `macro_rules!` change reaching the binary through its expansion: the items it
 /// expands to, and a fn its expansion calls that the binary's text does not name.
 #[test]
@@ -539,8 +702,8 @@ fn a_late_input_only_a_body_reads_checks_only_its_crate() {
     let (reused, cold) = reused_and_verified(&dir, &[], "a body edit beside an include!");
     // the library checked, the binary reused; of the library's bodies f and unused_in_lib are
     // replayed (k was edited, h includes a file); verified: those two, k's verdict the reused
-    // check stored, and the binary's unused_in_bin (main's facts have a position)
-    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 2, 4), "a body edit beside an include!: {reused:?}, {cold:?}");
+    // check stored, and both the binary's unused_in_bin and main (owner-relative positions now store)
+    assert_eq!((reused.hits, reused.replayed, cold.verified), (1, 2, 5), "a body edit beside an include!: {reused:?}, {cold:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -638,7 +801,7 @@ fn early_child() {
 /// after a late input (an include_str! file) changed; with nothing changed the record is printed,
 /// the one a check that checked crates and stored all their verdicts left (cold, after an edit).
 #[test]
-fn an_edit_keeping_size_and_mtime_gets_a_fresh_verdict() {
+fn early_replay_throttles_stamp_used() {
     if std::env::var_os(CHILD).is_some() || std::env::var_os(EARLY_CHILD).is_some() { return; }
     let lib = "const DATA: &str = include_str!(\"data.txt\");\nconst _: () = assert!(DATA.len() == 2);\nfn unused_a() {}\n";
     let dir = package("early", &[("Cargo.toml", "[package]\nname = \"early_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n"), ("lib.rs", lib), ("data.txt", "ok")]);
@@ -663,9 +826,27 @@ fn an_edit_keeping_size_and_mtime_gets_a_fresh_verdict() {
     let named = |diags: &[String], name: &str| diags.iter().any(|d| d.contains(name));
     let cold = check();
     assert!(cold.0 == Some(0) && named(&cold.1, "unused_a") && !cold.2, "{}", cold.3);
-    // the cold check stored every verdict: its output is the early record
+    // The cold record starts the throttle window. Age its verdict store without touching the marker.
+    let cache = dir.join("cache").join("cache");
+    let verdict = crate::store::stores_with_prefix(&cache, "check-").into_iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("check-"))
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))).unwrap();
+    let verdict = crate::store::current_existing(&verdict).unwrap();
+    let marker = std::fs::read_dir(&cache).unwrap().flatten().map(|e| e.path())
+        .find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("check-early-") && s.ends_with(".stamp"))).unwrap();
+    let age = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    let old = std::time::SystemTime::now() - 2 * hour;
+    let backdate = |p: &std::path::Path| std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+    backdate(&verdict);
+    let before = (age(&verdict), age(&marker));
     let early = check();
     assert!(early.0 == Some(0) && early.1 == cold.1 && early.2, "the early record is printed: {}", early.3);
+    assert_eq!((age(&verdict), age(&marker)), before, "early replay leaves both timestamps alone inside the window");
+    backdate(&marker);
+    let expired = check();
+    assert!(expired.0 == Some(0) && expired.1 == cold.1 && expired.2, "{}", expired.3);
+    assert!(age(&verdict) > old + hour && age(&marker) > old + hour, "early replay refreshes an expired window");
     // a late input changed: checked again (the assertion fails)
     std::fs::write(dir.join("data.txt"), "bad").unwrap();
     let late = check();
@@ -746,7 +927,9 @@ const TARGET_CHILD: &str = "RELAX_CHECK_TARGET_CHILD";
 #[test]
 fn app_check_child() {
     let Some(dir) = std::env::var_os(APP_CHILD).map(std::path::PathBuf::from) else { return };
-    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let sysroot = std::env::var_os("RELAX_CHECK_REUSE_TEST_STD")
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/std").into());
+    std::env::set_var("RELAX_STD", sysroot);
     std::env::set_current_dir(&dir).unwrap();
     let sess = std::sync::Arc::new(crate::Session::default());
     let mut args = vec!["--verbose".to_string(), "--check".to_string()];
@@ -1104,6 +1287,60 @@ impl AppAndDep {
 impl Drop for AppAndDep {
     fn drop(&mut self) {
         if !std::thread::panicking() { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+}
+
+#[test]
+fn restricted_single_reexport_does_not_leak_across_crates_via_glob() {
+    let dep = "mod inner { pub(crate) fn f() -> u32 { 1 } }
+        pub mod m { pub(crate) use super::inner::f; }
+        pub mod host { pub fn f() -> u32 { 2 } }";
+    let app = "mod combined { pub use dep::m::*; pub use dep::host::*; }
+        pub fn call() -> u32 {
+            let mut selected = combined::f;
+            let _ = selected();
+            selected = dep::host::f;
+            selected()
+        }";
+    let ws = AppAndDep::new("restricted-reexport", app, dep);
+    // The local's inferred fn-item type admits only host::f, even though both f's return u32.
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the public glob must supply host::f unambiguously: {stderr}");
+}
+
+#[test]
+fn restricted_item_does_not_shadow_pub_glob_across_crates() {
+    let dep = "pub mod m { pub(crate) fn g(_a: u32, _b: u32) {} }
+        pub mod host { pub fn g() -> u32 { 7 } }";
+    let app = "mod combined { pub use dep::m::*; pub use dep::host::*; }
+        pub fn call() -> u32 { combined::g() }";
+    let ws = AppAndDep::new("restricted-item", app, dep);
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the zero-argument public g must be selected: {stderr}");
+}
+
+#[test]
+fn restricted_single_reexport_remains_visible_within_same_crate() {
+    let dep = "mod inner { pub(crate) fn h() -> u32 { 3 } }
+        pub mod a { pub(crate) use super::inner::h; }
+        mod b { use crate::a::*; pub fn call() -> u32 { h() } }
+        pub fn call() -> u32 { b::call() }";
+    let app = "pub mod outer {
+            pub mod child { pub(super) use dep::call as parent_only; }
+            mod sibling { use super::child::*; pub fn call() -> u32 { parent_only() } }
+            pub fn call() -> u32 { child::parent_only() + sibling::call() }
+        }";
+    let ws = AppAndDep::new("restricted-scope", app, dep);
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the crate sibling, parent and its other child can use their imports: {stderr}");
+
+    ws.write("ws/app/lib.rs", &format!("{app}
+        mod uncle {{ pub fn from_uncle() -> u32 {{ crate::outer::child::parent_only() }} }}
+        pub fn from_another_crate() -> u32 {{ dep::a::h() }}"));
+    let (code, stderr) = ws.check();
+    assert_ne!(code, 0, "uses outside the restricting scopes must fail: {stderr}");
+    for name in ["parent_only", "h"] {
+        assert!(stderr.contains(&format!("E0603: function import `{name}` is private")), "{name} must be diagnosed as private: {stderr}");
     }
 }
 
@@ -1647,4 +1884,812 @@ fn the_item_lint_passes_report_alike_on_any_thread_count() {
         assert!(many.diags.iter().filter(|d| d.contains(what)).count() >= 40, "{what}: {} diagnostics", many.diags.len());
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A workspace whose members `mid` and `app_pkg` an app check checks, `app_pkg` on `mid` and on
+/// `dep` outside the workspace, which it does not check. One cache serves the checks.
+struct Incr2b(std::path::PathBuf);
+
+/// One check of `Incr2b`: its exit code, its diagnostic lines, sorted, and its stderr.
+struct Incr2bRun { code: i32, diags: Vec<String>, stderr: String }
+
+impl Incr2b {
+    fn new(name: &str, mid: &str, app: &str, dep: &str) -> Incr2b {
+        let this = Incr2b(package(name, &[]));
+        this.write("ws/Cargo.toml", "[workspace]\nmembers = [\"mid\", \"app\"]\nresolver = \"2\"\n");
+        this.write("ws/mid/Cargo.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n");
+        this.write("ws/app/Cargo.toml", "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nmid = { path = \"../mid\" }\ndep = { path = \"../../dep\" }\n");
+        this.write("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n");
+        this.write("ws/mid/lib.rs", mid);
+        this.write("ws/app/lib.rs", app);
+        this.write("dep/lib.rs", dep);
+        this
+    }
+
+    fn write(&self, file: &str, src: &str) {
+        let path = self.0.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, src).unwrap();
+    }
+
+    /// Adds the proc-macro crate `pm` beside the workspace, a dependency of `app_pkg` and of `dep`:
+    /// the attribute `boom` panics, `same` gives its item back. Only the sysroot's `proc_macro`.
+    fn with_pm(self) -> Incr2b {
+        self.write("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\nproc-macro = true\n");
+        self.write("pm/lib.rs", "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn boom(_attr: TokenStream, _item: TokenStream) -> TokenStream { panic!(\"boom\") }\n#[proc_macro_attribute]\npub fn same(_attr: TokenStream, item: TokenStream) -> TokenStream { item }\n");
+        self.write("ws/app/Cargo.toml", "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nmid = { path = \"../mid\" }\ndep = { path = \"../../dep\" }\npm = { path = \"../../pm\" }\n");
+        self.write("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\npm = { path = \"../pm\" }\n");
+        self
+    }
+
+    /// `makepad check app_pkg` (app_check_child) with the variables `env`.
+    fn check(&self, env: &[(&str, &str)]) -> Incr2bRun {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "check_reuse_tests::app_check_child", "--nocapture", "--test-threads=1", "--format=terse"])
+            .env(APP_CHILD, self.0.join("ws")).env("RELAX_CACHE_DIR", self.0.join("cache")).env("RELAX_BOOT_TRACE", "1").env("RELAX_CHECK_TIMES", "1")
+            .env_remove(APP_WORKSPACE).env_remove("RELAX_LINT_FLAGS").env_remove("RELAX_WORKSPACE").env_remove("RELAX_CACHE").env_remove("RELAX_CHECK_EAGER");
+        for (k, v) in env { command.env(k, v); }
+        let out = crate::test_child::output(&mut command);
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        // (a failed hosted expansion is reported as `internal: <file>: derive(..) failed: ..`)
+        assert!(!stderr.contains("panicked at") && !stderr.lines().any(|l| l.contains("internal:") && !l.contains(") failed: ")), "a panic or internal error: {stderr}");
+        let code = stderr.lines().find_map(|l| l.strip_prefix("app child exit ")).map(|c| c.parse().unwrap()).expect("the child's exit line");
+        let mut diags: Vec<String> = stderr.lines().filter(|l| l.contains(": warning: ") || l.contains(": error") || l.contains(": E0")).map(str::to_string).collect();
+        diags.sort();
+        Incr2bRun { code, diags, stderr: stderr.into_owned() }
+    }
+
+    /// The check of every crate, nothing reused (RELAX_CACHE=verify: every checked crate loads
+    /// and is checked again): what `run` must have printed.
+    fn agrees_with_a_check_of_every_crate(&self, run: &Incr2bRun, what: &str) {
+        let cold = self.check(&[("RELAX_CACHE", "verify")]);
+        assert_eq!((&run.diags, run.code), (&cold.diags, cold.code), "{what}: reused\n{}\ncold\n{}", run.stderr, cold.stderr);
+    }
+
+    /// The collected image files in the cache.
+    fn collected_graphs(&self) -> usize {
+        fn walk(dir: &std::path::Path, n: &mut usize) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                if path.is_dir() { walk(&path, n); }
+                else if e.file_name().to_string_lossy().starts_with("collected_graph-") { *n += 1; }
+            }
+        }
+        let mut n = 0;
+        walk(&self.0.join("cache"), &mut n);
+        n
+    }
+}
+
+impl Drop for Incr2b {
+    fn drop(&mut self) {
+        if !std::thread::panicking() { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+}
+
+impl Incr2bRun {
+    /// (kept, all) of the restore's line "relax collected: prefix K of N crates, ends at <crate> (", and that crate.
+    fn prefix(&self) -> Option<(usize, usize, &str)> {
+        let l = self.stderr.lines().rev().find_map(|l| l.strip_prefix("relax collected: prefix "))?;
+        let (kept, rest) = l.split_once(" of ")?;
+        let (all, rest) = rest.split_once(" crates, ends at ")?;
+        Some((kept.parse().ok()?, all.parse().ok()?, rest.split(' ').next()?))
+    }
+
+    fn fell_back(&self) -> bool { self.stderr.contains("kept crates have no verdict to reuse") }
+
+    /// How often the load said its derive failures, and how many it counted the last time.
+    fn derive_failures(&self) -> (usize, usize) {
+        let said: Vec<&str> = self.stderr.lines().filter_map(|l| l.strip_prefix("relax: derive failures: ")).collect();
+        (said.len(), said.last().and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0))
+    }
+
+    /// The check ended after its load: no declaration collection, no unit, no image written.
+    fn ended_after_the_load(&self) -> bool {
+        self.stderr.contains("relax check: every verdict reused after a load") && !self.stderr.contains("relax check: boot snapshot") && !self.stderr.contains("collected program recorded")
+    }
+}
+
+fn incr2b_parent() -> bool {
+    std::env::var_os(CHILD).is_none() && std::env::var_os(EARLY_CHILD).is_none() && std::env::var_os(APP_CHILD).is_none() && std::env::var_os(TARGET_CHILD).is_none()
+}
+
+#[test]
+fn incr2c_prefix_records_reuses_stores_and_ledgers_across_restore_and_rejects_moved_crate_store() {
+    isolated_test!(incr2c_prefix_records_reuses_stores_and_ledgers_across_restore_and_rejects_moved_crate_store);
+    use crate::cache::{Cache, ColdFront, FrontImages, Mode};
+    use crate::crate_image::CrateImages;
+    use std::sync::Arc;
+
+    let dir = package("incr2c-prefix", &[]);
+    let root = dir.join("store");
+    std::env::set_var("RELAX_CACHE_DIR", &root);
+    let mut session = crate::Session::default();
+    session.options.source_eager = true;
+    let sess = Arc::new(session);
+    let images = FrontImages::open(&sess.options).unwrap();
+    let late = dir.join("input.txt");
+    std::fs::write(&late, b"before").unwrap();
+    let pre: Vec<_> = ["pad0", "pad1", "pad2", "leaf"].into_iter().map(|name| {
+        let path = dir.join(format!("{name}.rs"));
+        std::fs::write(&path, "pub fn value() -> u32 { 1 }").unwrap();
+        crate::sip::note_late_input(name, crate::sip::LATE_FILE, late.to_str().unwrap(), Some(b"before"));
+        crate::preload::PreCrate { name: name.into(), root: path.to_str().unwrap().into(), edition: 2021,
+            cfg: crate::cfg::CfgSet::host(&sess, &[]), deps: vec![], image_deps: vec![], image_dep_names: vec![],
+            is_bin: false, harness: false, proc_macro: false }
+    }).collect();
+    let load = || {
+        let mut prog = crate::program::Program::new(&sess);
+        prog.record_front = true;
+        prog.front_sink = images.sink();
+        prog.preload_images(pre.clone(), Some(&images));
+        for c in &pre { prog.load_crate(&c.name, &c.root, c.edition, c.cfg.clone(), vec![]).unwrap(); }
+        prog.resolve_imports();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        prog
+    };
+    ColdFront::default().finish_in(&mut load(), root.join("cache"));
+    let prog = load();
+    let mut tcx = crate::tcx::Tcx::new();
+    tcx.collect(&prog);
+    let unit = crate::jit::Unit::new(prog, tcx, 0);
+    let mut cache = Cache::open_in(&unit, Mode::On, root.clone()).unwrap();
+    cache.record_collected(&unit.prog, &unit.tcx).unwrap();
+    let (_, _, proof) = images.restore_collected(&sess, &pre).unwrap();
+    let image_leaf = proof.unwrap().front_store(3).unwrap().path.clone();
+
+    // Advance only the graph. The collected image still needs the old leaf's files.
+    std::fs::write(&pre[3].root, "pub fn value() -> u32 { 20 }").unwrap();
+    ColdFront::default().finish_in(&mut load(), root.join("cache"));
+    images.reload_crates(vec![(pre[3].name.clone(), pre[3].root.clone())]);
+    let stash = || {
+        assert_eq!(images.load_order(&pre, 3).unwrap(), [0, 1, 2, 3]);
+        let stores = images.stashed_front_stores();
+        assert_eq!(stores.len(), pre.len());
+        assert_ne!(stores[3].upgrade().unwrap().path, image_leaf, "the image and graph name different leaf stores");
+        stores
+    };
+    let abandoned = stash();
+    images.end_load();
+    assert!(abandoned.iter().all(|s| s.upgrade().is_none()), "ending a load releases its unused stash");
+    let stores = stash();
+    // A second ledger validation on any kept crate would now refuse the restore.
+    // Replay must still publish the input and hash each prefix record actually read.
+    crate::sip::reset_late();
+    std::fs::write(&late, b"after").unwrap();
+    let (kept, _, proof) = images.restore_collected(&sess, &pre).expect("restore using the image's leaf and the kept ledgers");
+    assert_eq!(kept.crates.len(), 3);
+    let proof = proof.unwrap();
+    let replayed = crate::sip::late_inputs();
+    for (i, c) in pre[..3].iter().enumerate() {
+        assert!(Arc::ptr_eq(&stores[i].upgrade().unwrap(), proof.front_store(i).unwrap()), "{} was opened twice", c.name);
+        assert!(replayed.contains(&(c.name.clone(), crate::sip::LATE_FILE, late.to_str().unwrap().into(),
+            crate::sip::late_hash(Some(b"before")))), "{}'s validated ledger was not replayed", c.name);
+    }
+    assert!(proof.front_store(3).is_none());
+    assert!(images.stashed_front_stores().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn incr2c_negative_attr_summary_catches_sibling_duplicate_symbols_and_global_allocator_conflict() {
+    if !incr2b_parent() { return; }
+    let symbol = "#[no_mangle] pub fn dup() {}";
+    let allocator = "#[global_allocator] static ALLOC: std::alloc::System = std::alloc::System;";
+    let ws = Incr2b::new("incr2c-attrs", symbol, "pub fn app() {}", allocator);
+    ws.write("ws/Cargo.toml", "[workspace]\nmembers = [\"mid\", \"sibling\", \"app\"]\nresolver = \"2\"\n");
+    ws.write("ws/sibling/Cargo.toml", "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n");
+    ws.write("ws/sibling/lib.rs", "pub fn ordinary() {}");
+    let manifest = std::fs::read_to_string(ws.0.join("ws/app/Cargo.toml")).unwrap()
+        + "sibling = { path = \"../sibling\" }\n";
+    ws.write("ws/app/Cargo.toml", &manifest);
+    let first = ws.check(&[]);
+    assert_eq!(first.code, 0, "the first sibling exports dup: {}", first.stderr);
+    ws.write("ws/sibling/lib.rs", symbol);
+    let second = ws.check(&[]);
+    assert_eq!(second.code, 0, "the second sibling exports dup in a separate library: {}", second.stderr);
+
+    // Keep the libraries' sources and checked set. A fresh binary now links both
+    // exports and supplies its own allocator alongside its retained dependency's.
+    ws.write("ws/app/Cargo.toml", &manifest.replace("[lib]", "[[bin]]\nname = \"app_pkg\""));
+    ws.write("ws/app/lib.rs", &format!("{allocator}\nfn main() {{ mid::dup(); sibling::dup(); }}"));
+    let linked = ws.check(&[]);
+    assert_ne!(linked.code, 0, "{}", linked.stderr);
+    assert!(unchanged_crates(&linked.stderr) >= 2, "both clean siblings participate: {}", linked.stderr);
+    let (kept, _, _) = linked.prefix().expect(&linked.stderr);
+    assert!(kept > 3, "the allocator dependency preceding the workspace crates was retained: {}", linked.stderr);
+    let ((facts, crates), _) = linked.summary_hits();
+    assert_eq!(facts, crates - 1, "only the fresh binary lacks cached attribute facts: {}", linked.stderr);
+    for error in ["symbol `dup` is already defined", "in this crate conflicts with global allocator in: dep"] {
+        assert_eq!(linked.diags.iter().filter(|d| d.contains(error)).count(), 1, "{error}: {}", linked.stderr);
+    }
+    ws.agrees_with_a_check_of_every_crate(&linked, "both siblings and the dependency allocator linked into a binary");
+}
+
+/// The load order's tiers (run.rs tiered_order): the published crates lead, the framework's path
+/// crates follow, then the app's, the root package's last; a crate is in no lower tier than a
+/// dependency (a framework crate on an app crate loads with the app's, one on the root with the
+/// root's), every dependency loads before its dependents, and each tier keeps the order it came in.
+#[test]
+fn incr2b_tiered_topo_order_places_registry_before_workspace_and_root_last() {
+    // 0 reg_a (published), 1 framework (on 0), 2 reg_b (published), 3 app_lib (the app's, on 1),
+    // 4 root (on 3, 2), 5 tool (framework), 6 framework crate on the app's 3, 7 one on the root
+    let deps: Vec<Vec<usize>> = vec![vec![], vec![0], vec![], vec![1], vec![3, 2], vec![], vec![3], vec![4]];
+    let tier = vec![1, 2, 1, 3, 4, 2, 2, 2];
+    let topo = [0, 1, 3, 2, 4, 5, 6, 7];
+    let order = crate::run::tiered_order(&topo, &deps, tier);
+    assert_eq!(order, [0, 2, 1, 5, 3, 6, 4, 7], "published, framework, app (and what depends on it), root (and what depends on it)");
+    let at = |c: usize| order.iter().position(|&x| x == c).unwrap();
+    for (c, ds) in deps.iter().enumerate() {
+        for &d in ds { assert!(at(d) < at(c), "crate {c} loads before its dependency {d}: {order:?}"); }
+    }
+    // an order that is tiered already stays as it is
+    assert_eq!(crate::run::tiered_order(&order, &deps, vec![1, 2, 1, 3, 4, 2, 2, 2]), order);
+}
+
+/// An edit of the app's leaf crate over a warm verdict store: the load keeps every other crate
+/// from the collected image, the checked `mid` among them (its verdict is reused: no lint reads
+/// its uses), and loads the edited crate alone. The check prints what a check of every crate
+/// prints, `mid`'s stored diagnostic among them. A cold store's check loads the checked crates
+/// again, as before.
+#[test]
+fn incr2b_leaf_edit_retains_clean_checked_crates_and_rebuilds_only_edited_crate() {
+    if !incr2b_parent() { return; }
+    let app = |unused: &str| format!("pub fn top() -> u32 {{ mid::value() + dep::value() }}\nfn {unused}() {{}}\n");
+    let ws = Incr2b::new("incr2b-leaf", "pub fn value() -> u32 { 1 }\nfn unused_mid() {}\n", &app("unused_a"), "pub fn value() -> u32 { 7 }\n");
+    let named = |r: &Incr2bRun, name: &str| r.diags.iter().any(|d| d.contains(name));
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0 && named(&cold, "unused_mid") && named(&cold, "unused_a") && cold.prefix().is_none(), "{}", cold.stderr);
+    for (before, now) in [("unused_a", "unused_b"), ("unused_b", "unused_c")] {
+        ws.write("ws/app/lib.rs", &app(now));
+        let r = ws.check(&[]);
+        let Some((kept, all, ends)) = r.prefix() else { panic!("the edit to {now}: no prefix restored: {}", r.stderr) };
+        assert_eq!((all - kept, ends), (1, "app_pkg"), "the edit to {now}: only the edited crate loads again: {}", r.stderr);
+        assert!(!r.fell_back() && unchanged_crates(&r.stderr) == 1, "the edit to {now}: `mid`'s verdict is reused: {}", r.stderr);
+        assert!(r.code == 0 && named(&r, "unused_mid") && named(&r, now) && !named(&r, before), "the edit to {now}: {}", r.stderr);
+        ws.agrees_with_a_check_of_every_crate(&r, now);
+    }
+    assert_eq!(ws.collected_graphs(), 1, "the leaf edits write no collected image");
+}
+
+/// A checked crate whose verdict is not reused although its files are unchanged is never linted
+/// from the collected image, whose crates hold no import uses. A file one of `mid`'s fn bodies
+/// includes changes (a late input): `mid` loads again and its lints read the uses that load
+/// recorded -- the unused import is reported once, the import a body uses is not, exactly as a
+/// check of every crate reports them. And a kept crate with no verdict at all (its last check
+/// failed, and the image recorded since holds it as it is): the load keeps it, the check finds no
+/// verdict, starts again and loads it, and prints what a check of every crate prints.
+#[test]
+fn incr2b_restored_checked_crate_late_input_miss_falls_back_with_exact_unused_import_lints() {
+    if !incr2b_parent() { return; }
+    let mid = |more: &str| format!("use std::collections::HashMap;\nuse std::collections::BTreeMap as Tree;\npub fn value() -> u32 {{ let t: Tree<u8, u8> = Tree::new(); t.len() as u32 + include_str!(\"data.txt\").len() as u32 }}\n{more}");
+    let app = |n: u32| format!("pub fn top() -> u32 {{ mid::value() + dep::value() + {n} }}\n");
+    let ws = Incr2b::new("incr2b-late", &mid(""), &app(1), "pub fn value() -> u32 { 7 }\n");
+    ws.write("ws/mid/data.txt", "one");
+    let unused = |r: &Incr2bRun| r.diags.iter().filter(|d| d.contains("unused import")).cloned().collect::<Vec<_>>();
+    let no_false_lint = |r: &Incr2bRun| !r.diags.iter().any(|d| d.contains("BTreeMap") || d.contains("Tree"));
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0 && unused(&cold).len() == 1 && unused(&cold)[0].contains("HashMap") && no_false_lint(&cold), "{}", cold.stderr);
+    // a leaf edit: `mid` is kept, its stored diagnostic printed
+    ws.write("ws/app/lib.rs", &app(2));
+    let leaf = ws.check(&[]);
+    assert!(leaf.prefix().is_some_and(|(kept, all, ends)| all - kept == 1 && ends == "app_pkg") && !leaf.fell_back(), "{}", leaf.stderr);
+    assert_eq!((&leaf.diags, leaf.code), (&cold.diags, 0), "{}", leaf.stderr);
+    // the included file changes: `mid` has no verdict for the new text, and loads again
+    ws.write("ws/mid/data.txt", "another");
+    let late = ws.check(&[]);
+    assert_eq!(unchanged_crates(&late.stderr), 1, "`mid` is checked again: {}", late.stderr);
+    assert_eq!((&late.diags, late.code), (&cold.diags, 0), "the lints of the crate loaded again: {}", late.stderr);
+    assert!(unused(&late).len() == 1 && no_false_lint(&late), "{:?}", late.diags);
+    ws.agrees_with_a_check_of_every_crate(&late, "after the included file changed");
+    // `mid` fails its check (no verdict is stored), then an edit of `dep` moves the load order
+    // and the check records the image again, `mid` in it as it is now
+    ws.write("ws/mid/lib.rs", &mid("pub fn bad() -> u32 { \"text\" }\n"));
+    let failed = ws.check(&[]);
+    assert!(failed.code != 0 && failed.diags.iter().any(|d| d.contains("E0308")), "{}", failed.stderr);
+    ws.write("dep/lib.rs", "pub fn value() -> u32 { 8 }\n");
+    let moved = ws.check(&[]);
+    assert_eq!((&moved.diags, moved.code), (&failed.diags, failed.code), "{}", moved.stderr);
+    // nothing changed: the load keeps `mid`, which has no verdict to reuse
+    let again = ws.check(&[]);
+    assert!(again.fell_back(), "the kept crate without a verdict loads again: {}", again.stderr);
+    assert_eq!((&again.diags, again.code), (&failed.diags, failed.code), "the check that started again: {}", again.stderr);
+    assert!(no_false_lint(&again), "{:?}", again.diags);
+    ws.agrees_with_a_check_of_every_crate(&again, "with a kept crate that has no verdict");
+    // fixed: its verdict is stored, and the next leaf edit keeps and reuses it
+    ws.write("ws/mid/lib.rs", &mid(""));
+    let fixed = ws.check(&[]);
+    assert_eq!((&fixed.diags, fixed.code), (&cold.diags, 0), "{}", fixed.stderr);
+    ws.write("ws/app/lib.rs", &app(3));
+    let after = ws.check(&[]);
+    assert!(!after.fell_back() && unchanged_crates(&after.stderr) == 1, "{}", after.stderr);
+    assert_eq!((&after.diags, after.code), (&cold.diags, 0), "{}", after.stderr);
+}
+
+/// Edits of a fn body of a dependency the check does not check, one after another: every verdict
+/// is reused as stored (the dependency's interface stands), so each check ends after its load --
+/// no declaration collection, no snapshot, no collected image written again (one image file stays
+/// in the cache) -- and prints the stored diagnostics. A signature edit of the dependency is no
+/// such check: its error is reported.
+#[test]
+fn dep_edit_body_only_hits_full_reuse_fast_exit() {
+    if !incr2b_parent() { return; }
+    let dep = |n: u32| format!("pub fn value() -> u32 {{ {n} }}\n");
+    let ws = Incr2b::new("incr2b-dep", "pub fn value() -> u32 { 1 }\nfn unused_mid() {}\n", "pub fn top() -> u32 { mid::value() + dep::value() }\nfn unused_app() {}\n", &dep(7));
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0 && cold.diags.len() == 2 && !cold.ended_after_the_load(), "{}", cold.stderr);
+    // Even the first edit, which reorders the load, can use the existing collected prefix.
+    ws.write("dep/lib.rs", &dep(8));
+    let first = ws.check(&[]);
+    assert!(first.stderr.contains("relax collected: load order keeps") && first.ended_after_the_load(), "the first body edit ends after the load: {}", first.stderr);
+    assert_eq!((&first.diags, first.code), (&cold.diags, 0), "the first body edit: {}", first.stderr);
+    ws.agrees_with_a_check_of_every_crate(&first, "first reordered dependency body edit");
+    for n in [9, 10, 11] {
+        ws.write("dep/lib.rs", &dep(n));
+        let r = ws.check(&[]);
+        assert!(r.ended_after_the_load(), "body edit {n}: the check ends after the load: {}", r.stderr);
+        assert_eq!((&r.diags, r.code), (&cold.diags, 0), "body edit {n}: {}", r.stderr);
+        assert_eq!(ws.collected_graphs(), 1, "body edit {n}: no collected image is written again, and the replaced one is gone");
+    }
+    // nothing changed: the early record of the last of them
+    let same = ws.check(&[]);
+    assert!(same.stderr.contains("early record") && same.stderr.contains(": current"), "{}", same.stderr);
+    assert_eq!((&same.diags, same.code), (&cold.diags, 0), "{}", same.stderr);
+    ws.write("dep/lib.rs", "pub fn value() -> u64 { 7 }\n");
+    let sig = ws.check(&[]);
+    assert!(sig.code != 0 && !sig.ended_after_the_load() && sig.diags.iter().any(|d| d.contains("E0308")), "{}", sig.stderr);
+}
+
+/// Warm the workspace and check a reordered dependency body containing local declarations.
+fn incr2b_warm_dep_body(ws: &Incr2b, dep: &dyn Fn(&str) -> String) -> Incr2bRun {
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0, "{}", cold.stderr);
+    ws.write("dep/lib.rs", &dep("8"));
+    let first = ws.check(&[]);
+    assert_eq!((&first.diags, first.code), (&cold.diags, 0), "{}", first.stderr);
+    ws.write("dep/lib.rs", &dep("fn local() -> u32 { 4 } const FIVE: u32 = 5; local() + FIVE"));
+    let warm = ws.check(&[]);
+    assert!(warm.ended_after_the_load(), "a body with a local fn and constant: the check ends after the load: {}", warm.stderr);
+    assert_eq!((&warm.diags, warm.code), (&cold.diags, 0), "{}", warm.stderr);
+    cold
+}
+
+/// A hosted attribute that panics on a fn local to a body of the unchecked `dep`: its interface
+/// stands and every verdict is reused, yet the check fails as a check of every crate does (a
+/// failed expansion leaves its items out), says the failure once, and does not end after its
+/// load. Nor does the next check of the same files replay a passing record.
+#[test]
+fn incr2b_fast_exit_refuses_a_failed_macro_expansion_in_a_dependency_body() {
+    if !incr2b_parent() { return; }
+    let dep = |body: &str| format!("pub fn value() -> u32 {{ {body} }}\n");
+    let ws = Incr2b::new("incr2b-boom", "pub fn value() -> u32 { 1 }\nfn unused_mid() {}\n", "pub fn top() -> u32 { mid::value() + dep::value() }\n", &dep("7")).with_pm();
+    incr2b_warm_dep_body(&ws, &dep);
+    // (an attribute that expands: still the fast exit)
+    ws.write("dep/lib.rs", &dep("#[pm::same] fn local() -> u32 { 9 } local()"));
+    let same = ws.check(&[]);
+    assert!(same.code == 0 && same.ended_after_the_load() && same.derive_failures() == (0, 0), "an attribute that expands: {}", same.stderr);
+    ws.write("dep/lib.rs", &dep("#[pm::boom] fn local() {} 10"));
+    let boom = ws.check(&[]);
+    assert!(boom.code != 0 && !boom.ended_after_the_load(), "the failed expansion fails the check: {}", boom.stderr);
+    assert_eq!(boom.derive_failures(), (1, 1), "said once: {}", boom.stderr);
+    let again = ws.check(&[]);
+    assert!(again.code != 0 && !again.ended_after_the_load(), "the same files again: no passing record replays: {}", again.stderr);
+    let every = ws.check(&[("RELAX_CACHE", "verify")]);
+    // (a load that takes `dep` from its crate image parses nothing: the failure is then the
+    // error its image holds in the item's place, not the load's line)
+    assert!(every.code != 0 && every.stderr.contains("`boom` panic: boom"), "{}", every.stderr);
+    // the errors and the exit code agree. (Not the warnings: a check that ends on a failed
+    // expansion prints no reused crate's stored warnings, a check of every crate prints `mid`'s.)
+    let errors = |r: &Incr2bRun| r.diags.iter().filter(|d| d.contains(": error")).cloned().collect::<Vec<_>>();
+    assert_eq!((errors(&boom), boom.code), (errors(&every), every.code), "reused\n{}\nevery crate\n{}", boom.stderr, every.stderr);
+    assert_eq!((errors(&again), again.code), (errors(&every), every.code), "again\n{}\nevery crate\n{}", again.stderr, every.stderr);
+}
+
+/// A struct with an unknown field type local to a fn body of the unchecked `dep`, directly and in
+/// a module written in the body: the body is a hole of `dep`'s interface, which stands, but
+/// declaration collection refuses the item. The check collects, and reports what a check of every
+/// crate reports; so does the next one of the same files. A local trait is collected too (its
+/// bounds are lowered), whatever a check of every crate says of it.
+#[test]
+fn incr2b_fast_exit_refuses_a_body_local_declaration_error_in_a_dependency() {
+    if !incr2b_parent() { return; }
+    let dep = |body: &str| format!("pub fn value() -> u32 {{ {body} }}\n");
+    let ws = Incr2b::new("incr2b-local", "pub fn value() -> u32 { 1 }\nfn unused_mid() {}\n", "pub fn top() -> u32 { mid::value() + dep::value() }\n", &dep("7"));
+    incr2b_warm_dep_body(&ws, &dep);
+    for (what, body, fails) in [
+        ("a local struct", "struct Bad { x: NoSuchType } 9", true),
+        ("a struct of a local module", "mod inner { pub struct Bad { pub x: NoSuchType } } 10", true),
+        ("a local trait", "trait Local: NoSuchBound {} 11", false),
+    ] {
+        ws.write("dep/lib.rs", &dep(body));
+        let r = ws.check(&[]);
+        assert!(!r.ended_after_the_load(), "{what}: the check collects its declarations: {}", r.stderr);
+        let again = ws.check(&[]);
+        let every = ws.check(&[("RELAX_CACHE", "verify")]);
+        assert!(!fails || every.code != 0 && every.stderr.contains("NoSuchType"), "{what}: {}", every.stderr);
+        assert_eq!((&r.diags, r.code), (&every.diags, every.code), "{what}: reused\n{}\nevery crate\n{}", r.stderr, every.stderr);
+        assert_eq!((&again.diags, again.code), (&every.diags, every.code), "{what}, the same files again\n{}\nevery crate\n{}", again.stderr, every.stderr);
+    }
+}
+
+/// The check that starts again (a kept `mid` has no verdict: its last check failed) after a load
+/// that parsed the edited `app_pkg`: an empty `#[cfg_attr]` and a hosted attribute that panics
+/// there are recorded by both loads. The abandoned load leaves nothing behind -- each is reported
+/// once, as a check of every crate reports them -- and the load after it parses the crate again
+/// instead of restoring what the abandoned one parsed.
+#[test]
+fn incr2b_check_that_starts_again_reports_the_abandoned_loads_macro_diagnostics_once() {
+    if !incr2b_parent() { return; }
+    let mid = |more: &str| format!("pub fn value() -> u32 {{ 1 }}\n{more}");
+    let app = |attr: &str, local: &str, n: u32| format!("{attr}pub fn top() -> u32 {{ {local}mid::value() + dep::value() + {n} }}\n");
+    let ws = Incr2b::new("incr2b-again", &mid(""), &app("", "", 1), "pub fn value() -> u32 { 7 }\n").with_pm();
+    let empties = |r: &Incr2bRun| r.diags.iter().filter(|d| d.contains("`#[cfg_attr]` does not expand to any attributes")).count();
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0, "{}", cold.stderr);
+    // `mid` fails its check (no verdict is stored), then an edit of `dep` moves the load order
+    // and the check records the image again, `mid` in it as it is now
+    ws.write("ws/mid/lib.rs", &mid("pub fn bad() -> u32 { \"text\" }\n"));
+    let failed = ws.check(&[]);
+    assert!(failed.code != 0 && failed.diags.iter().any(|d| d.contains("E0308")), "{}", failed.stderr);
+    ws.write("dep/lib.rs", "pub fn value() -> u32 { 8 }\n");
+    let moved = ws.check(&[]);
+    assert_eq!((&moved.diags, moved.code), (&failed.diags, failed.code), "{}", moved.stderr);
+    // the leaf edit: its load keeps `mid` and parses `app_pkg`, then the check starts again
+    ws.write("ws/app/lib.rs", &app("#[cfg_attr(all(),)]\n", "#[pm::boom] fn local() {} ", 2));
+    let r = ws.check(&[]);
+    assert!(r.fell_back(), "the kept crate without a verdict loads again: {}", r.stderr);
+    assert_eq!(r.derive_failures(), (1, 1), "the failed expansion is said once: {}", r.stderr);
+    assert_eq!(empties(&r), 1, "the empty cfg_attr is reported once: {:?}\n{}", r.diags, r.stderr);
+    let every = ws.check(&[("RELAX_CACHE", "verify")]);
+    assert_eq!((every.derive_failures(), empties(&every)), ((1, 1), 1), "{}", every.stderr);
+    assert_eq!((&r.diags, r.code), (&every.diags, every.code), "reused\n{}\nevery crate\n{}", r.stderr, every.stderr);
+    // the files as they were before the failures: the stores the check that started again left
+    // serve the checks after it (nothing of the abandoned load was written)
+    ws.write("ws/mid/lib.rs", &mid(""));
+    ws.write("ws/app/lib.rs", &app("#[cfg_attr(all(),)]\n", "", 3));
+    let fixed = ws.check(&[]);
+    assert!(fixed.code == 0 && fixed.derive_failures() == (0, 0) && empties(&fixed) == 1, "{}", fixed.stderr);
+    ws.agrees_with_a_check_of_every_crate(&fixed, "after the fix");
+}
+
+
+impl Incr2b {
+    fn mid_uses_dep(&self) {
+        let path = "ws/mid/Cargo.toml";
+        let manifest = std::fs::read_to_string(self.0.join(path)).unwrap();
+        self.write(path, &(manifest + "[dependencies]\ndep = { path = \"../../dep\" }\n"));
+    }
+
+    /// The same sources in a small imaged program. Reopen its verdict store directly
+    /// to observe an interface hit before the checker asks for a table or a body base.
+    fn imaged_chain(&self) -> (crate::program::Program, [u32; 3]) {
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&sess);
+        prog.front_sink = Some(crate::cache::FrontSink::for_dir(&self.0.join("images")));
+        let mut crates = [0; 3];
+        let mut deps = Vec::new();
+        for (i, (name, file)) in [("dep", "dep/lib.rs"), ("mid", "ws/mid/lib.rs"), ("app_pkg", "ws/app/lib.rs")].into_iter().enumerate() {
+            let path = self.0.join(file);
+            crates[i] = prog.load_crate_deferred(name, path.to_str().unwrap(), 2021, crate::program_cfg(&sess, &[]), deps.clone()).unwrap();
+            deps.push((prog.syms.intern(name), crates[i]));
+        }
+        prog.resolve_imports();
+        (prog, crates)
+    }
+
+    fn reuse(&self, prog: &crate::program::Program, crates: &[u32; 3], mode: crate::cache::Mode) -> crate::check_reuse::Reuse {
+        crate::check_reuse::Reuse::open_in(prog, crates[2], crates, &self.0.join("store"), mode)
+    }
+}
+
+impl Incr2bRun {
+    fn summary_hits(&self) -> ((usize, usize), (usize, usize)) {
+        let row = self.stderr.lines().rev().find_map(|s| s.strip_prefix("relax check: reuse summaries: ")).expect(&self.stderr);
+        let (facts, ifaces) = row.split_once(" crate facts, ").unwrap();
+        let counts = |s: &str| { let (a, b) = s.split_once('/').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) };
+        (counts(facts), counts(ifaces.strip_suffix(" interfaces").unwrap()))
+    }
+}
+
+#[test]
+fn incr2c_reuse_open_hits_cached_places_and_ifaces_for_restored_crates_and_matches_verify() {
+    if !incr2b_parent() { return; }
+    let app = |n| format!("pub fn top() -> u32 {{ mid::value() + {n} }}\nfn unused_app() {{}}\n");
+    // A compressible alias list still has to be readable as a checked summary.
+    let mut mid = String::from("pub fn value() -> u32 { 3 }\nfn unused_mid() {}\n");
+    for i in 0..16 { mid.push_str(&format!("pub use value as exported_value_{i};\n")); }
+    let ws = Incr2b::new("incr2c-open", &mid, &app(1), "pub fn value() {}\n");
+    let cold = ws.check(&[]);
+    assert_eq!(cold.code, 0, "{}", cold.stderr);
+    ws.write("ws/app/lib.rs", &app(2));
+    let warm = ws.check(&[]);
+    let (kept, all, last) = warm.prefix().expect(&warm.stderr);
+    assert_eq!((all - kept, last), (1, "app_pkg"));
+    let ((facts, crates), (ifaces, tables)) = warm.summary_hits();
+    assert_eq!(facts, crates - 1, "only the edited crate lacks facts: {}", warm.stderr);
+    assert!(tables > 0 && ifaces == tables, "every dependency interface hits: {}", warm.stderr);
+    let verify = ws.check(&[("RELAX_CACHE", "verify")]);
+    let ((facts, _), (ifaces, _)) = verify.summary_hits();
+    assert_eq!((facts, ifaces), (0, 0), "verify reads neither summary");
+    let diagnostics = |run: &Incr2bRun| run.stderr.lines().filter(|l| l.contains(": warning: ") || l.contains(": error: ")).collect::<Vec<_>>().join("\n");
+    assert_eq!((warm.code, diagnostics(&warm)), (verify.code, diagnostics(&verify)));
+}
+
+#[test]
+fn incr2c_dep_adding_track_caller_const_fn_invalidates_dependent_iface_cache() {
+    if !incr2b_parent() { return; }
+    use crate::cache::Mode;
+    let mid = "use dep::here as place;\npub fn pad() {}\npub const N: usize = place();\n";
+    let ws = Incr2b::new("incr2c-caller", mid, "pub fn top() -> [u8; 3] { [0; mid::N] }\n", "pub const fn here() -> usize { 3 }\n");
+    ws.mid_uses_dep();
+    assert_eq!(ws.check(&[]).code, 0);
+    let (mut prog, crates) = ws.imaged_chain();
+    let mut before = ws.reuse(&prog, &crates, Mode::On);
+    assert!(!before.crate_places(crates[1]).unwrap().matches_ident("place"));
+    before.flush_bodies(false);
+    let mid_file = prog.file_crate.iter().position(|&c| c == crates[1]).unwrap();
+    assert!(ws.reuse(&prog, &crates, Mode::ReadOnly).digest(mid_file).is_none());
+    ws.write("dep/lib.rs", "#[track_caller]\npub const fn here() -> usize { core::panic::Location::caller().line() as usize }\n");
+    // Change only the dependency image. Every byte of mid's parse certificate stays put.
+    let (edited, _) = ws.imaged_chain();
+    let dep_file = prog.file_crate.iter().position(|&c| c == crates[0]).unwrap();
+    prog.files[dep_file] = edited.files[dep_file].clone();
+    let after = ws.reuse(&prog, &crates, Mode::ReadOnly);
+    assert!(after.crate_places(crates[1]).unwrap().matches_ident("place"));
+    assert!(after.digest(mid_file).is_some(), "the new effective places invalidate mid's interface");
+    let tracked = ws.check(&[]);
+    assert_eq!(tracked.code, 0, "{}", tracked.stderr);
+    ws.write("ws/mid/lib.rs", &mid.replace("pad() {}", "pad() {\n}"));
+    let shifted = ws.check(&[]);
+    assert!(shifted.code != 0 && shifted.diags.iter().any(|d| d.contains("E0308")), "{}", shifted.stderr);
+    ws.agrees_with_a_check_of_every_crate(&shifted, "the caller moved to line four");
+}
+
+#[test]
+fn incr2c_dep_macro_expansion_change_invalidates_crate_parse_key_even_with_same_source_hash() {
+    if !incr2b_parent() { return; }
+    use crate::cache::Mode;
+    let dep = |ty| format!("#[macro_export]\nmacro_rules! define {{ () => {{ #[unsafe(no_mangle)] pub fn made() -> {ty} {{ 1 }} }} }}\n");
+    let ws = Incr2b::new("incr2c-macro", "dep::define!();\n", "pub fn top() -> u32 { mid::made() }\n", &dep("u32"));
+    ws.mid_uses_dep();
+    assert_eq!(ws.check(&[]).code, 0);
+    let (prog, crates) = ws.imaged_chain();
+    let mut cold = ws.reuse(&prog, &crates, Mode::On);
+    cold.flush_bodies(false);
+    let files = |p: &crate::program::Program| crate::check_reuse::files_by_crate(p)[crates[1] as usize].clone();
+    let certificate = |p: &crate::program::Program| {
+        crate::check_reuse::crate_parse_key(p, &crate::check_reuse::CrateFiles::index(p)[crates[1] as usize])
+    };
+    let authored = |p: &crate::program::Program| files(p).into_iter().filter(|f| !p.front_macro_fragments.contains(f))
+        .map(|f| p.files[f].source_hash(&p.file_paths[f])).collect::<Vec<_>>();
+    ws.write("dep/lib.rs", &dep("u64"));
+    let (mut changed, _) = ws.imaged_chain();
+    assert_eq!(authored(&prog), authored(&changed), "mid's own source did not change");
+    assert_ne!(certificate(&prog).unwrap(), certificate(&changed).unwrap(), "a new expansion must miss the local facts key");
+    let miss = ws.reuse(&changed, &crates, Mode::ReadOnly);
+    assert!(files(&changed).iter().all(|&f| miss.digest(f).is_some()), "the expanded items were digested");
+    use crate::check_reuse::CrateFacts;
+    let mid = crates[1] as usize;
+    assert_eq!(CrateFacts::read(&changed, mid, &files(&changed), true).attrs, CrateFacts::HAS_EXPORT_SYM,
+        "an expanded unsafe(no_mangle) exports a symbol");
+    // A newly appended fragment must be certified too, even when all other files have images.
+    let pf = crate::parser::parse_owned(&changed.session, b"#[unsafe(global_allocator)] fn a() {} #[panic_handler] fn b() {}".to_vec(), 2021).unwrap();
+    let f = changed.files.len();
+    changed.files.push(std::sync::Arc::new(pf));
+    assert!(certificate(&changed).is_none(), "inconsistent file metadata");
+    changed.file_crate.push(crates[1]);
+    changed.file_paths.push(changed.file_paths[files(&prog)[0]].clone());
+    changed.front_macro_fragments.insert(f);
+    assert!(certificate(&changed).is_none(), "a fragment without an image");
+    assert_eq!(CrateFacts::read(&changed, mid, &[f], true).attrs, CrateFacts::HAS_GLOBAL_ALLOCATOR | CrateFacts::HAS_PANIC_HANDLER,
+        "the authored predicates include an unsafe allocator attribute on a non-static");
+    let error = ws.check(&[]);
+    assert!(error.code != 0 && error.diags.iter().any(|d| d.contains("E0308")), "{}", error.stderr);
+    ws.agrees_with_a_check_of_every_crate(&error, "the dependency macro changed mid's return type");
+}
+
+#[test]
+fn incr2c_fresh_crate_hitting_iface_cache_materializes_digests_for_body_base() {
+    if !incr2b_parent() { return; }
+    use crate::cache::Mode;
+    let ws = Incr2b::new("incr2c-body", "pub fn value() -> usize { fn nested() {} nested(); include_str!(\"data.txt\").len() }\n",
+        "pub fn top() -> usize { mid::value() }\n", "pub fn dep() {}\n");
+    ws.write("ws/mid/data.txt", "a");
+    let cold = ws.check(&[]);
+    assert_eq!(cold.code, 0, "{}", cold.stderr);
+    let (mut prog, crates) = ws.imaged_chain();
+    let mid = crates[1];
+    let files = &crate::check_reuse::files_by_crate(&prog)[mid as usize];
+    let mut first = ws.reuse(&prog, &crates, Mode::On);
+    let data = ws.0.join("ws/mid/data.txt");
+    crate::sip::note_late_input("mid", crate::sip::LATE_FILE | crate::sip::LATE_HOLE, data.to_str().unwrap(), Some(b"a"));
+    first.sig_clean = true;
+    first.record(&prog, &[], &[]);
+    assert!(ws.reuse(&prog, &crates, Mode::ReadOnly).is_hit(mid), "mid has a verdict before the late input changes");
+    ws.write("ws/mid/data.txt", "other");
+    let store_state = || cache_files(&ws.0.join("store"));
+    let stored = store_state();
+    let mut fresh = ws.reuse(&prog, &crates, Mode::ReadOnly);
+    assert!(!fresh.is_hit(mid) && files.iter().all(|&f| fresh.digest(f).is_none()), "fresh mid hit its interface");
+    let mut oracle = ws.reuse(&prog, &crates, Mode::Verify);
+    assert_eq!(fresh.body_base(&prog, mid).unwrap(), oracle.body_base(&prog, mid).unwrap());
+    for &f in files {
+        let (got, expected) = (fresh.digest(f).unwrap(), oracle.digest(f).unwrap());
+        assert_eq!(got.hole_spans(), expected.hole_spans());
+        for i in 0..prog.files[f].ast.items.len() {
+            let item = crate::ast::ItemId(i as u32);
+            assert_eq!(got.hole_owner(item), expected.hole_owner(item));
+        }
+    }
+    for r in [&mut fresh, &mut oracle] {
+        r.record(&prog, &[], &[]);
+        r.flush_bodies(false);
+    }
+    assert_eq!(store_state(), stored, "read-only and verify preserve the check store");
+    // The checker can load a previously unseen child module between open and body_base.
+    let mut before_load = ws.reuse(&prog, &crates, Mode::ReadOnly);
+    prog.files.push(std::sync::Arc::new(crate::parser::parse_owned(&prog.session, b"pub fn child() {}".to_vec(), 2021).unwrap()));
+    prog.file_crate.push(mid);
+    prog.file_paths.push(ws.0.join("ws/mid/child.rs").to_str().unwrap().to_string());
+    assert!(before_load.body_base(&prog, mid).is_none(), "a body verdict cannot cover declarations outside its opening interface");
+    let changed = ws.check(&[]);
+    ws.agrees_with_a_check_of_every_crate(&changed, "mid's late input changed");
+}
+
+#[test]
+fn incr2c_drop_all_compaction_preserves_crate_facts_ifaces_and_std_clean() {
+    if !incr2b_parent() { return; }
+    let app = |n| format!("pub fn top() -> u32 {{ mid::value() + {n} }}\n");
+    let ws = Incr2b::new("incr2c-compact", "pub fn value() -> u32 { 3 }\n", &app(1), "pub fn dep() {}\n");
+    assert_eq!(ws.check(&[]).code, 0);
+    let dir = ws.0.join("cache/cache");
+    let store = std::fs::read_dir(dir).unwrap().filter_map(Result::ok).map(|e| crate::store::base_path(&e.path()))
+        .find(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.strip_prefix("check-").is_some_and(|h| h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit())))).unwrap();
+    let obsolete = |key| crate::pack::NewEntry { key, kind: 1, payload: vec![] };
+    crate::store::append(&store, (1..=256).map(obsolete).collect(), false).unwrap();
+    ws.write("ws/app/lib.rs", &app(2));
+    let compact = ws.check(&[]);
+    assert_eq!(compact.code, 0, "{}", compact.stderr);
+    assert!(crate::store::Store::open_unmarked(&store).unwrap().get_checked(1).is_none(), "compaction removed obsolete entries");
+    ws.write("ws/app/lib.rs", &app(3));
+    let next = ws.check(&[]);
+    let ((facts, crates), (ifaces, tables)) = next.summary_hits();
+    assert_eq!((facts, ifaces), (crates - 1, tables), "retained summaries after compaction: {}", next.stderr);
+    assert!(tables > 0 && next.code == 0);
+    assert!(compact.std_hit() && next.std_hit(), "compaction kept the std verdict: {}", next.stderr);
+}
+
+
+fn cache_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u128)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let path = e.path();
+            if e.file_type().unwrap().is_dir() {
+                // `live/` and `passes/` hold Store::open GC-liveness markers, not cache data.
+                if matches!(e.file_name().to_str(), Some("live" | "passes")) { continue; }
+                dirs.push(path);
+            } else {
+                // `check-*.rcs` opens unmarked in readonly mode, so its mtime must not move either;
+                // other stores stamp mtime via `mark_live` on read, so check their exact bytes.
+                let is_check_store = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("check-"));
+                let mtime = is_check_store.then(|| e.metadata().unwrap().modified().unwrap());
+                files.push((path, mtime, crate::sip::hash_bytes(&std::fs::read(&e.path()).unwrap())));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+impl Incr2bRun {
+    fn std_hit(&self) -> bool {
+        let line = self.stderr.lines().find(|line| line.starts_with("relax check: std for the target:")).expect(&self.stderr);
+        line.ends_with("(cached std check)")
+    }
+}
+
+#[test]
+fn incr2c_std_clean_skips_cache_open_on_warm_leaf_edit_and_failing_app_edit() {
+    if !incr2b_parent() { return; }
+    let app = |body: &str| format!("pub fn top() -> u32 {{ {body} }}\n");
+    let ws = Incr2b::new("incr2c-std-leaf", "pub fn mid() {}", &app("false"), "pub fn dep() {}");
+    let cold = ws.check(&[]);
+    assert!(cold.code != 0 && !cold.std_hit(), "a failing app still checks std: {}", cold.stderr);
+    ws.write("ws/app/lib.rs", &app("true"));
+    let failing = ws.check(&[]);
+    assert!(failing.code != 0 && failing.std_hit(), "the failed check recorded a clean std: {}", failing.stderr);
+    ws.write("ws/app/lib.rs", &app("1"));
+    let fixed = ws.check(&[]);
+    assert!(fixed.code == 0 && fixed.std_hit(), "{}", fixed.stderr);
+    ws.write("ws/app/lib.rs", &app("2"));
+    let dir = ws.0.join("cache");
+    let before = cache_files(&dir);
+    let readonly = ws.check(&[("RELAX_CACHE", "readonly")]);
+    assert!(readonly.code == 0 && readonly.std_hit(), "{}", readonly.stderr);
+    let after = cache_files(&dir);
+    let changed: Vec<_> = after.iter().filter(|file| before.binary_search(file).is_err())
+        .map(|(p, ..)| p.strip_prefix(&dir).unwrap()).collect();
+    let removed: Vec<_> = before.iter().filter(|(p, ..)| after.binary_search_by(|(q, ..)| q.cmp(p)).is_err())
+        .map(|(p, ..)| p.strip_prefix(&dir).unwrap()).collect();
+    assert!(changed.is_empty() && removed.is_empty(),
+        "readonly cache files before/after: {}/{}; new or modified: {changed:?}; removed: {removed:?}", before.len(), after.len());
+}
+
+#[test]
+fn incr2c_std_clean_invalidates_on_std_edit_feature_change_global_allocator_and_verify() {
+    if !incr2b_parent() { return; }
+    fn copy(src: &std::path::Path, dest: &std::path::Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let out = dest.join(e.file_name());
+            if e.file_type().unwrap().is_dir() { copy(&e.path(), &out); }
+            else { std::fs::copy(e.path(), out).unwrap(); }
+        }
+    }
+    let app = |n, alloc: &str| format!("{alloc}\npub fn top() -> u32 {{ {n} }}\n");
+    let ws = Incr2b::new("incr2c-std-inputs", "pub fn mid() {}", &app(1, ""), "pub fn dep() {}");
+    let sysroot = ws.0.join("sysroot");
+    let src = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    for k in ["core", "alloc", "std", "proc_macro"] { copy(&src.join(k), &sysroot.join(k)); }
+    let env = ("RELAX_CHECK_REUSE_TEST_STD", sysroot.to_str().unwrap());
+    let check = |n, alloc: &str, want_hit, mode| {
+        ws.write("ws/app/lib.rs", &app(n, alloc));
+        let r = ws.check(&[env, ("RELAX_CACHE", mode)]);
+        assert_eq!((r.code, r.std_hit()), (0, want_hit), "edit {n}, {mode}: {}", r.stderr);
+    };
+    check(1, "", false, "on");
+    check(2, "", true, "on");
+    check(3, "", false, "verify");
+    let alloc = "#[global_allocator] static FIRST: std::alloc::System = std::alloc::System;";
+    // A verify miss for a new allocator cannot seed the following ordinary lookup.
+    check(4, alloc, false, "verify");
+    check(5, alloc, false, "on");
+    check(6, alloc, true, "on");
+    check(7, &alloc.replace("FIRST", "SECOND"), false, "on");
+    check(8, "#![feature(portable_simd)]", false, "on");
+
+    let lib = sysroot.join("std/lib.rs");
+    let original = std::fs::read_to_string(&lib).unwrap();
+    let data = sysroot.join("std/width.txt");
+    std::fs::write(&data, b"x").unwrap();
+    std::fs::write(&lib, format!("{original}\npub fn checked_width() -> [u8; 1] {{ [0; include_bytes!(\"width.txt\").len()] }}\n")).unwrap();
+    check(9, "", false, "on");
+    check(10, "", true, "on");
+    std::fs::write(data, b"xx").unwrap();
+    ws.write("ws/app/lib.rs", &app(11, ""));
+    let late = ws.check(&[env]);
+    assert!(late.code != 0 && !late.std_hit() && late.stderr.contains("could not compile `std`"), "{}", late.stderr);
+
+    std::fs::write(&lib, original + "\npub fn invalid_std_result() -> u32 { false }\n").unwrap();
+    ws.write("ws/app/lib.rs", &app(12, ""));
+    let bad = ws.check(&[env]);
+    assert!(bad.code != 0 && !bad.std_hit() && bad.stderr.contains("could not compile `std`"), "{}", bad.stderr);
+}
+
+#[test]
+fn incr2c_retire_type_side_runs_under_memstat_and_std_miss_skipped_on_warm_fast_std() {
+    if !incr2b_parent() { return; }
+    let app = |n| format!("pub fn top() -> u32 {{ {n} }}");
+    let ws = Incr2b::new("incr2c-std-retire", "pub fn mid() {}", &app(0), "pub fn dep() {}");
+    let retired = "type-side query values";
+    let cold = ws.check(&[]);
+    assert!(cold.code == 0 && !cold.std_hit() && cold.stderr.contains(retired), "{}", cold.stderr);
+    ws.write("ws/app/lib.rs", &app(1));
+    let warm = ws.check(&[]);
+    assert!(warm.code == 0 && warm.std_hit() && !warm.stderr.contains(retired), "{}", warm.stderr);
+    // Memory accounting is fixed at the first allocation. Seed a verdict in that environment.
+    let mem = [("RELAX_MEM_REPORT", "1")];
+    ws.write("ws/app/lib.rs", &app(2));
+    assert_eq!(ws.check(&mem).code, 0);
+    ws.write("ws/app/lib.rs", &app(3));
+    let measured = ws.check(&mem);
+    assert!(measured.code == 0 && measured.std_hit(), "{}", measured.stderr);
+    let released = measured.stderr.find(retired).expect(&measured.stderr);
+    let complete = measured.stderr.find("relax mem: check complete").expect(&measured.stderr);
+    assert!(released < complete, "type-side retirement precedes the retained-heap report");
 }

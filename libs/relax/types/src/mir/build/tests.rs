@@ -25,7 +25,7 @@ fn place_builder_projects_in_order() {
     assert_eq!(builder.base(), PlaceBase::Local(Local(1)));
     assert_eq!(builder.projection().len(), 4);
     let place = Place::local(Local(1));
-    assert_eq!(PlaceBuilder::from(place.clone()), PlaceBuilder::from(Local(1)));
+    assert_eq!(PlaceBuilder::from_place(place, &crate::mir::ProjTable::new()), PlaceBuilder::from(Local(1)));
 }
 
 #[test]

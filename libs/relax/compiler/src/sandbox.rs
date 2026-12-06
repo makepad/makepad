@@ -798,12 +798,36 @@ unsafe fn place(up: *mut Unit, sym: u32, depth: u32) -> Result<u32, String> {
 /// mutate them. References to other statics retain their symbolic identity; each static
 /// captures its own initializer (including cycles). No runtime heap/TLS is sampled.
 pub(crate) fn capture_initial_data(u: &Unit, root: Sym) {
+    capture_initial(u, root, None, false);
+}
+
+/// Visit only words which can name domain-local storage. The callback takes no symbol locks.
+pub(crate) fn domain_words(u: &Unit, bytes: &[u8], mut found: impl FnMut(usize, u64)) {
+    let width = u.ptr_bytes() as usize;
+    let lo = u.syms.dom0();
+    for off in (0..bytes.len() / width).map(|i| i * width) {
+        let w = crate::syms::word_in(u, bytes, off);
+        if w.wrapping_sub(lo) < crate::domain::BLOCK_SIZE as u64 { found(off, w); }
+    }
+}
+
+pub(crate) fn capture_initial_data_sized(u: &Unit, root: Sym, size: Option<usize>) -> Vec<u64> {
+    capture_initial(u, root, size, true)
+}
+
+fn capture_initial(u: &Unit, root: Sym, root_size: Option<usize>, collect: bool) -> Vec<u64> {
+    let mut candidates = Vec::new();
     let mut pending = vec![root];
     while let Some(sym) = pending.pop() {
-        if u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&sym.id) {
+        let scan = collect && sym.id == root.id;
+        if let Some(bytes) = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).get(&sym.id) {
+            if scan && u.syms.initial_meta(sym.id) & crate::syms::INITIAL_NO_DOMAIN_PTR == 0 {
+                domain_words(u, bytes, |_, w| candidates.push(w));
+            }
             continue;
         }
         let size = match u.syms.kind(sym.id) {
+            Some(SymKind::Static(_)) if sym.id == root.id && root_size.is_some() => root_size.unwrap().max(1),
             Some(SymKind::Static(d)) => match u.tcx.const_ty(&u.prog, d) {
                 // the layout the static's storage was sized with (Unit::layout_of normalizes const aliases
                 // in array lengths: `[u8; N]` with `const N` is N bytes, not an unevaluated length)
@@ -817,15 +841,39 @@ pub(crate) fn capture_initial_data(u: &Unit, root: Sym) {
             Some(SymKind::Rw(i)) => u.syms.rw_blocks.lock().unwrap_or_else(|e| e.into_inner())[i as usize].0.max(1) as usize,
             _ => continue,
         };
+        let raw = unsafe { std::slice::from_raw_parts(u.syms.addr(Sym::new(sym.id)) as *const u8, size) };
+        // an all-zero image (most statics before their first run) names nothing: no domain
+        // address (above a nonzero domain base) and no data object; its copy is fresh zero pages,
+        // and a fresh domain's block skips it (domain::create)
+        if u.syms.dom0() != 0 && crate::syms::Syms::is_all_zero(raw) {
+            crate::zone_alloc::kept_with(|| {
+                u.syms.initial_meta.lock().unwrap_or_else(|e| e.into_inner())
+                    .insert(sym.id, crate::syms::INITIAL_ALL_ZERO | crate::syms::INITIAL_NO_DOMAIN_PTR);
+                let bytes = vec![0u8; size];
+                u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes);
+            });
+            continue;
+        }
         // identity state (the declared initial bytes): the program's heap, not the compiler arena's
-        let bytes = crate::zone_alloc::kept_with(|| unsafe { std::slice::from_raw_parts(u.syms.addr(Sym::new(sym.id)) as *const u8, size).to_vec() });
+        let bytes = crate::zone_alloc::kept_with(|| raw.to_vec());
         // the data objects its words point into: what provenance_words would attribute to a
         // data object (only those are captured; the thunk / static / runtime / C attributions
         // it tries after are never data, and its C declaration scan is not needed here)
+        let mut domain_ptr = false;
+        domain_words(u, &bytes, |_, w| {
+            domain_ptr = true;
+            if scan { candidates.push(w); }
+        });
         let words = u.syms.data_words(&bytes);
-        crate::zone_alloc::kept_with(|| u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes));
+        crate::zone_alloc::kept_with(|| {
+            if !domain_ptr {
+                u.syms.initial_meta.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, crate::syms::INITIAL_NO_DOMAIN_PTR);
+            }
+            u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).insert(sym.id, bytes)
+        });
         pending.extend(words);
     }
+    candidates
 }
 
 pub(crate) fn initial_bytes(u: &Unit, sym: u32) -> Result<Vec<u8>, String> {
@@ -2696,7 +2744,7 @@ fn host_api_escape(u: &Unit, d: crate::program::DefId) -> Option<String> {
     }
     let r = match u.tcx.fn_sig(&u.prog, d) {
         None => Some(format!("calls the host API fn `{}`, whose signature is not known", u.prog.def_path(d))),
-        Some(sig) => sig.params.iter().enumerate().find_map(|(k, &t)| {
+        Some(sig) => sig.params(&u.tcx.tys).iter().enumerate().find_map(|(k, &t)| {
             let mut seen = HashSet::new();
             carries_code(u, t, &mut seen).map(|what| format!(
                 "passes {} to the host API fn `{}` (parameter {}, `{}`): module code cannot be handed to the host -- pass data, and let the host call the module through its exports",
@@ -2807,17 +2855,20 @@ pub unsafe fn twin_rir(up: *mut Unit, id: u32, base: u32) -> Result<Func, String
 }
 
 /// Rewrites a wrapper (host code)'s calls into sandboxed crates to their twins.
-pub unsafe fn redirect_wrapper(up: *mut Unit, f: &mut Func) {
+pub unsafe fn redirect_wrapper(up: *mut Unit, f: &mut Func) -> bool {
+    let mut changed = false;
     for b in f.blocks.iter_mut() {
         for i in b.insts.iter_mut() {
             if let Inst::Call(Callee::Fn(id), _, _) = i {
                 let u = &*up;
                 if is_sandboxed_slot(u, *id) {
                     *id = twin(up, *id);
+                    changed = true;
                 }
             }
         }
     }
+    changed
 }
 
 /// Bytes of unit `u`'s image (read-only, read-write) and its arenas live (memory report).

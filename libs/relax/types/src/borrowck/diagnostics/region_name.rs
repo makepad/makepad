@@ -162,7 +162,7 @@ fn ty_mentions(cx: &DiagCx<'_>, ty: TyId, fr: RegionVid) -> bool { super::explai
 fn outer_ref_region_is(cx: &DiagCx<'_>, ty: TyId, fr: RegionVid) -> bool {
     use crate::types::RegionKind;
     match cx.tcx.tys.kind(ty) {
-        TyKind::Ref(_, _, r) => matches!(cx.tcx.tys.region_kind(*r), RegionKind::ReVar(v) if v as usize == fr),
+        TyKind::Ref(_, _, r) => matches!(cx.tcx.tys.region_kind(*r), RegionKind::ReVar(v) if v == fr),
         _ => false,
     }
 }
@@ -208,7 +208,7 @@ pub fn get_var_name_and_span_for_region(cx: &DiagCx<'_>, fr: RegionVid) -> Optio
     for (i, input) in cx.names.inputs.iter().enumerate() {
         if ty_mentions(cx, input.ty, fr) {
             let local = Local(i as u32 + 1);
-            let span = cx.body.local_decls.get(local.0 as usize).map_or(input.ty_span, |d| d.source_info.span);
+            let span = if (local.0 as usize) < cx.body.local_decls.len() { cx.body.local_decls.source_info(local).span } else { input.ty_span };
             return Some((cx.local_name(local).map(str::to_string), span));
         }
     }

@@ -17,7 +17,7 @@ impl<'d> SccAnnotations<'d> {
     pub fn init(definitions: &'d [RegionDefinition]) -> Self {
         Self { scc_to_annotation: vec![], definitions }
     }
-    pub fn new(&self, element: RegionVid) -> RegionTracker { RegionTracker::new(element, &self.definitions[element]) }
+    pub fn new(&self, element: RegionVid) -> RegionTracker { RegionTracker::new(element, &self.definitions[element as usize]) }
     pub fn annotate_scc(&mut self, scc: usize, annotation: RegionTracker) {
         assert_eq!(scc, self.scc_to_annotation.len());
         self.scc_to_annotation.push(annotation);
@@ -37,7 +37,7 @@ impl PlaceholderReachability {
         self.max_placeholder = self.max_placeholder.max(other.max_placeholder);
     }
 }
-#[derive(Copy, Debug, Clone)]
+#[derive(Copy, Debug, Clone, PartialEq, Eq)]
 pub struct RegionTracker {
     reachable_placeholders: Option<PlaceholderReachability>,
     max_nameable_universe: (UniverseIndex, RegionVid),
@@ -105,9 +105,24 @@ impl RegionTracker {
 pub fn compute_sccs_applying_placeholder_outlives_constraints(
     definitions: Vec<RegionDefinition>, mut outlives_constraints: OutlivesConstraintSet, fr_static: RegionVid,
 ) -> LoweredConstraints {
+    // Without constraints the only edges are `'static`'s to every region: the SCCs and their
+    // annotations are known without a walk (`ConstraintSccs::singletons_with_static`), and no
+    // placeholder reaches a universe it cannot name, so nothing is rewritten.
+    if outlives_constraints.is_empty() {
+        let n = definitions.len();
+        let constraint_sccs = ConstraintSccs::singletons_with_static(n, fr_static);
+        let mut scc_annotations: Vec<RegionTracker> = Vec::with_capacity(n);
+        for r in (0..n as RegionVid).filter(|&r| r != fr_static) { scc_annotations.push(RegionTracker::new(r, &definitions[r as usize])); }
+        if (fr_static as usize) < n {
+            let mut of_static = RegionTracker::new(fr_static, &definitions[fr_static as usize]);
+            for other in &scc_annotations { of_static.update_reachable(other); }
+            scc_annotations.push(of_static);
+        }
+        return LoweredConstraints { constraint_sccs, definitions, scc_annotations, outlives_constraints };
+    }
     let compute = |constraints: &OutlivesConstraintSet| {
         let mut annotations = SccAnnotations::init(&definitions);
-        let graph = constraints.graph(definitions.len()).region_graph(constraints, fr_static);
+        let graph = super::constraints::graph::CsrGraph::from_outlives(constraints, definitions.len(), false, fr_static);
         let sccs = ConstraintSccs::new_with_annotation(&graph, &mut annotations);
         (sccs, annotations.scc_to_annotation)
     };
@@ -123,7 +138,7 @@ pub fn rewrite_placeholder_outlives(sccs: &ConstraintSccs, annotations: &[Region
     let mut added_constraints = false;
     for scc in sccs.all_sccs() {
         if scc == sccs.scc(fr_static) { continue; }
-        let annotation = annotations[scc];
+        let annotation = annotations[scc as usize];
         let Some((_, max_u_rvid)) = annotation.unnameable_placeholder() else { continue; };
         let blame_to = if annotation.representative.rvid() == max_u_rvid {
             annotation.max_nameable_universe.1

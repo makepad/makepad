@@ -10,32 +10,9 @@
 #[macro_use(thread_local)]
 extern crate makepad_thread_local;
 
-
-// Diagnostics never panic: std's print macros panic when a write fails (ENOSPC on the session
-// log in a full tmpfs /tmp aborted a fleet run inside a lazy compile, 2026-10-23), so in this
-// crate every print is a write whose error is dropped. Test builds keep std's captured macros.
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprintln {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all(b"\n"); }};
-    ($($t:tt)+) => { $crate::vfs::write_err(format_args!("{}\n", format_args!($($t)+))) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! eprint {
-    ($($t:tt)+) => { $crate::vfs::write_err(format_args!($($t)+)) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! println {
-    () => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_all(b"\n"); }};
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!("{}\n", format_args!($($t)+))) };
-}
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! print {
-    ($($t:tt)+) => { $crate::vfs::write_out(format_args!($($t)+)) };
-}
+#[macro_use]
+#[path = "../../print_vfs.rs"]
+mod _print;
 
 pub mod fxhash;
 pub mod memstat;
@@ -51,6 +28,7 @@ pub mod arena;
 pub mod json;
 pub mod diag;
 pub use relax_lex::lexer;
+pub use relax_lex::skip_body;
 pub use relax_lex::packed;
 pub mod ast;
 pub mod toml;
@@ -79,6 +57,7 @@ pub mod tokbuf;
 pub mod cfg;
 pub mod registry;
 pub mod resolve;
+pub mod unit_cache;
 pub mod sha256;
 pub mod std_digest;
 pub mod tar;
@@ -90,6 +69,32 @@ pub mod hints;
 pub mod scc;
 
 pub mod solver_work;
+
+/// Isolates independently written values on cache lines, including 128-byte lines on Apple Silicon.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
+pub struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    pub const fn new(value: T) -> Self { Self(value) }
+    pub fn into_inner(self) -> T { self.0 }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> std::ops::DerefMut for CachePadded<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+#[test]
+fn cache_padded_alignment_is_128_on_aarch64_and_64_on_x64() {
+    let line = if cfg!(target_arch = "aarch64") { 128 } else { 64 };
+    assert_eq!(std::mem::align_of::<CachePadded<u64>>(), line);
+    assert_eq!(std::mem::size_of::<[CachePadded<u64>; 2]>(), 2 * line);
+}
 
 /// The command this process runs as, for the lines that tell the user what to type next
 /// (`relax inspect <pid> help`): the linked host's name, or `relax` if none is linked.

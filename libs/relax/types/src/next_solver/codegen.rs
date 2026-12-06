@@ -5,11 +5,15 @@ use super::select::ImplSource;
 use super::fulfill::ObligationCtxt;
 use crate::infer::InferCtxt;
 use crate::program::Program;
-use crate::tcx::{Tcx, TypingEnv};
+use crate::tcx::{Tcx, TypingEnv, TypingMode};
 use crate::types::{RegionId, TyKind};
 use crate::instance::{Instance, InstanceKind, ShimKind};
 use crate::program::DefKind;
 use crate::lang_items::LangItem;
+use crate::infer::relate::{relate_args, solver_relating::SolverRelating};
+use crate::types::variance::V;
+use crate::program::DefId;
+use super::typing_mode::NoSolutionOrRerunNonErased;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CodegenObligationError { Ambiguity, Unimplemented, UnconstrainedParam }
@@ -54,9 +58,9 @@ impl Tcx {
         use super::assembly::BuiltinImplSource;
         let indices = self.generic_indices_of(prog, parent);
         let parent_count = indices.types_consts.len() + indices.lifetimes.len();
-        let tr = TraitRef { def_id: parent, args: rcvr_args[..parent_count].to_vec() };
+        let tr = TraitRef::new(&self.tys, parent, &rcvr_args[..parent_count]);
         let selected = self.codegen_select_candidate(prog, typing_env, tr.clone())?;
-        let GenericArg::Type(self_ty) = tr.args[0] else { unreachable!() };
+        let GenericArg::Type(self_ty) = self.tys.list(tr.args)[0] else { unreachable!() };
         match selected {
             ImplSource::UserDefined { impl_def_id, mut args, .. } => {
                 // DEBLOAT(round9): specialization is rejected at collection. Every
@@ -68,7 +72,7 @@ impl Tcx {
                     for p in self.clauses_of(prog, impl_def_id) {
                         let p = self.instantiate_predicate(prog, impl_def_id, &args, &p);
                         if let PredicateKind::Clause(ClauseKind::Trait(t)) = p.kind {
-                            sized |= self.lang_items.get(LangItem::Sized) == Some(t.trait_ref.def_id) && t.trait_ref.args[0] == GenericArg::Type(self_ty);
+                            sized |= self.lang_items.get(LangItem::Sized) == Some(t.trait_ref.def_id) && self.tys.list(t.trait_ref.args)[0] == GenericArg::Type(self_ty);
                         }
                     }
                     if !sized { return Err(CodegenObligationError::Ambiguity); }
@@ -77,7 +81,7 @@ impl Tcx {
                 // specialize/mod.rs:109-159, translate_args: a trait default
                 // uses the selected impl's trait args; method args are rebased
                 // unchanged. With specialization cut, there is no other impl node.
-                if leaf == def { args = self.impl_trait_ref(prog, impl_def_id, &args).args; }
+                if leaf == def { args = self.tys.list(self.impl_trait_ref(prog, impl_def_id, &args).args).to_vec(); }
                 args.extend_from_slice(&rcvr_args[parent_count..]);
                 let identity = self.generic_indices_of(prog, leaf).identity_args(&self.tys);
                 if args.len() != identity.len() || args.iter().zip(&identity).any(|(a,b)| std::mem::discriminant(a) != std::mem::discriminant(b)) { return Err(CodegenObligationError::UnconstrainedParam); }
@@ -141,7 +145,8 @@ impl Tcx {
     pub(crate) fn associated_item_has_value(&self, prog: &Program, def: DefId) -> bool {
         let d = prog.def(def);
         match &prog.files[d.file as usize].ast.item(d.item).kind {
-            crate::ast::ItemKind::Fn(_, body, _) => body.is_some() || prog.fn_body(d.file, d.item).ok().flatten().is_some(),
+            // (a lazily parsed body is not opened to answer)
+            crate::ast::ItemKind::Fn(..) => prog.fn_has_body(d.file, d.item),
             crate::ast::ItemKind::Const(_, value) => value.is_some(),
             crate::ast::ItemKind::TypeAlias(r) => prog.files[d.file as usize].ast.row(*r).ty.is_some(),
             _ => false,
@@ -153,10 +158,129 @@ impl Tcx {
     /// inference owner; regions are erased only after its impl arguments are fully resolved.
     pub(crate) fn codegen_select_candidate_uncached(&self, prog: &Program, typing_env: TypingEnv, trait_ref: TraitRef) -> Result<ImplSource, CodegenObligationError> {
         let _scratch = self.tys.enter_scratch_if_none();
+        if let Some(fast) = self.try_codegen_select_fast(prog, typing_env, trait_ref) {
+            // `RELAX_SOLVER_VERIFY=1`: the direct selection is the proof-tree selection's answer
+            if self.queries.solver.verify && !super::adt_summary::in_verifier() {
+                super::adt_summary::with_verifier(|| {
+                    let slow = self.codegen_select_candidate_slow(prog, typing_env, trait_ref);
+                    assert_eq!(fast, slow, "codegen_select fast path diverged for {trait_ref:?} in {typing_env:?}");
+                });
+            }
+            return fast;
+        }
+        self.codegen_select_candidate_slow(prog, typing_env, trait_ref)
+    }
+
+    /// The selection of a monomorphic goal with no candidate but user impls, made without a
+    /// proof tree: no inference context when no impl's head may unify, no search graph for an
+    /// impl without where-clauses, and a root evaluation context without inspection for the
+    /// where-clauses of any other. `None`: the proof-tree selection decides (an ambiguity, an
+    /// overflow, an opaque type, several applicable impls, or a goal another candidate may prove).
+    pub(super) fn try_codegen_select_fast(&self, prog: &Program, typing_env: TypingEnv, trait_ref: TraitRef) -> Option<Result<ImplSource, CodegenObligationError>> {
+        use crate::types::{RegionKind, TypeFlags};
+        if typing_env.param_env != ParamEnvId::EMPTY || !matches!(typing_env.mode, TypingMode::PostAnalysis | TypingMode::Codegen)
+            || typing_env.limit.0 == 0 { return None; }
+        let tys = &self.tys;
+        let tr_args = tys.list(trait_ref.args);
+        if tr_args.is_empty() { return None; }
+        // no parameter, placeholder, inference variable, free region, alias, opaque, bound variable
+        // or error: rules out caller bounds, alias bounds and unresolved goals
+        let disqualifying = TypeFlags::HAS_PARAM | TypeFlags::HAS_PLACEHOLDER | TypeFlags::HAS_ANY_INFER | TypeFlags::HAS_FREE_REGIONS
+            | TypeFlags::HAS_ALIAS | TypeFlags::HAS_TY_OPAQUE | TypeFlags::HAS_BOUND_VARS | TypeFlags::HAS_ERROR;
+        let mut erased = false;
+        for &arg in tr_args {
+            let ok = match arg {
+                GenericArg::Type(t) => { erased |= tys.flags(t).intersects(TypeFlags::HAS_RE_ERASED); !tys.flags(t).intersects(disqualifying) }
+                GenericArg::Const(c) => { let bits = tys.const_flags(c).0; erased |= bits & TypeFlags::HAS_RE_ERASED.bits() != 0; bits & disqualifying.bits() == 0 }
+                GenericArg::Lifetime(r) => match tys.region_kind(r) { RegionKind::ReErased => { erased = true; true } RegionKind::ReStatic => true, _ => false },
+            };
+            if !ok { return None; }
+        }
+        let self_ty = trait_ref.self_ty(tys);
+        // object candidates and builtin impls stay with the solver
+        if matches!(tys.kind(self_ty), TyKind::Dyn(..)) || may_have_builtin_impl(self, prog, trait_ref.def_id, self_ty) { return None; }
+        let mut candidates: Vec<DefId> = Vec::new();
+        let reject = super::fast_reject::DeepRejectCtxt::relate_rigid_infer(tys);
+        let _ = self.trait_dispatch.for_each_relevant_impl(self, prog, &trait_ref, false, None, |e| {
+            if reject.args_may_unify(tr_args, tys.list(self.identity_impl_trait_ref(prog, e.def).args)) { candidates.push(e.def); }
+            Ok::<(), ()>(())
+        });
+        if candidates.is_empty() { return Some(Err(CodegenObligationError::Unimplemented)); }
+        let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
+        let mut winner: Option<(DefId, Vec<GenericArg>, bool)> = None;
+        for imp in candidates {
+            // Some(Some(..)): the impl applies; Some(None): it does not; None: the solver decides
+            let applied = infcx.probe(|snapshot| -> Option<Option<(Vec<GenericArg>, bool)>> {
+                let outer_universe = infcx.universe();
+                // (the canonical goal's erased regions are region variables)
+                let goal_args = if erased { fold::fold_generic_args(tys, trait_ref.args, &mut FreshErasedRegions(&infcx), 0) } else { trait_ref.args };
+                let args = infcx.fresh_args_for_item(prog, imp);
+                let impl_ref = self.impl_trait_ref(prog, imp, &args);
+                let mut relate = SolverRelating::new(&infcx, prog, V::Inv, ParamEnvId::EMPTY);
+                if relate_args(&mut relate, tys.list(goal_args), tys.list(impl_ref.args)).is_err() { return Some(None); }
+                let clauses = self.clauses_of(prog, imp);
+                let super_outlives = self.impl_super_outlives(prog, imp);
+                if !(relate.goals.is_empty() && clauses.is_empty() && super_outlives.is_empty()) {
+                    let goals = std::mem::take(&mut relate.goals);
+                    let evaluated = infcx.enter_root_with_depth(prog, typing_env.limit.0 - 1, |ecx| {
+                        let result = (|| {
+                            ecx.add_relate_goals(goals)?;
+                            ecx.add_item_clauses(&ParamEnvId::EMPTY, imp, &args, GoalSource::UserImplWhereBound, false)?;
+                            for p in super_outlives {
+                                ecx.add_goal(GoalSource::Misc, Goal { param_env: ParamEnvId::EMPTY, predicate: self.instantiate_predicate(prog, imp, &args, p) })?;
+                            }
+                            let certainty = ecx.try_evaluate_added_goals()?;
+                            Ok::<_, NoSolutionOrRerunNonErased>((certainty, ecx.nested_goals.is_empty()))
+                        })();
+                        ecx.nested_goals.clear();
+                        result
+                    });
+                    match evaluated {
+                        Err(NoSolutionOrRerunNonErased::NoSolution) => return Some(None),
+                        Err(NoSolutionOrRerunNonErased::RerunNonErased) => return None,
+                        Ok((certainty, settled)) => if !certainty.is_yes() || !settled || infcx.opaque_types_added_in_snapshot(snapshot) { return None; },
+                    }
+                }
+                if infcx.leak_check(outer_universe, Some(snapshot)).is_err() { return Some(None); }
+                Some(Some(self.resolved_impl_args(&infcx, args)))
+            })?;
+            if let Some((args, unconstrained)) = applied {
+                if winner.is_some() { return None; }
+                winner = Some((imp, args, unconstrained));
+            }
+        }
+        Some(match winner {
+            None => Err(CodegenObligationError::Unimplemented),
+            Some((_, _, true)) => Err(CodegenObligationError::UnconstrainedParam),
+            Some((impl_def_id, args, false)) => Ok(ImplSource::UserDefined { impl_def_id, args, nested: Vec::new() }),
+        })
+    }
+
+    /// A selected impl's arguments with regions erased once fully resolved, and whether any is
+    /// still unresolved (an unconstrained parameter).
+    fn resolved_impl_args(&self, infcx: &InferCtxt<'_>, mut args: Vec<GenericArg>) -> (Vec<GenericArg>, bool) {
+        let mut unconstrained = false;
+        for arg in &mut args {
+            *arg = match *arg {
+                GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
+                GenericArg::Type(t) => GenericArg::Type(self.tys.erase_regions(infcx.deeply_resolve_ignoring_regions(t))),
+                GenericArg::Const(c) => {
+                    let t = self.tys.intern(TyKind::Const(c));
+                    let t = self.tys.erase_regions(infcx.deeply_resolve_ignoring_regions(t));
+                    GenericArg::Const(self.tys.expect_const(t))
+                }
+            };
+            unconstrained |= match *arg { GenericArg::Type(t) => self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER), GenericArg::Const(c) => c.has_non_region_infer(&self.tys), GenericArg::Lifetime(_) => false };
+        }
+        (args, unconstrained)
+    }
+
+    /// The proof-tree selection: the whole solver, then the selected candidate's nested goals.
+    pub(super) fn codegen_select_candidate_slow(&self, prog: &Program, typing_env: TypingEnv, trait_ref: TraitRef) -> Result<ImplSource, CodegenObligationError> {
         let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
 
         let param_env = typing_env.param_env;
-        let goal = Goal { param_env, predicate: collect::trait_predicate(trait_ref.def_id, trait_ref.args) };
+        let goal = Goal { param_env, predicate: trait_ref.to_predicate() };
         let mut selected = match infcx.select_in_new_trait_solver(prog, goal) {
             Ok(Some(selected)) => selected,
             Ok(None) => return Err(CodegenObligationError::Ambiguity),
@@ -169,21 +293,43 @@ impl Tcx {
         ocx.register_obligations(nested);
         ocx.evaluate_obligations_error_on_ambiguity().map_err(|_| CodegenObligationError::Unimplemented)?;
         if let ImplSource::UserDefined { args, .. } = &mut selected {
-            for arg in args {
-                *arg = match *arg {
-                    GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
-                    GenericArg::Type(t) => GenericArg::Type(self.tys.erase_regions(infcx.deeply_resolve_ignoring_regions(t))),
-                    GenericArg::Const(c) => {
-                        let t = self.tys.intern(TyKind::Const(c));
-                        let t = self.tys.erase_regions(infcx.deeply_resolve_ignoring_regions(t));
-                        GenericArg::Const(self.tys.expect_const(t))
-                    }
-                };
-                let unresolved = match *arg { GenericArg::Type(t) => self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER), GenericArg::Const(c) => c.has_non_region_infer(&self.tys), GenericArg::Lifetime(_) => false };
-                if unresolved { return Err(CodegenObligationError::UnconstrainedParam); }
-            }
+            let (resolved, unconstrained) = self.resolved_impl_args(&infcx, std::mem::take(args));
+            if unconstrained { return Err(CodegenObligationError::UnconstrainedParam); }
+            *args = resolved;
         }
         Ok(selected)
+    }
+}
+
+/// Whether a builtin candidate (an auto trait, or the lang-item traits of trait_goals.rs's
+/// `assemble_builtin_impl_candidates`) may prove `self_ty: td`: such goals take the solver.
+fn may_have_builtin_impl(tcx: &Tcx, prog: &Program, td: DefId, self_ty: TyId) -> bool {
+    if tcx.trait_is_auto(prog, td) { return true; }
+    let Some(lang) = tcx.lang_items.by_def.get(&td).copied() else { return false };
+    match lang {
+        LangItem::Copy | LangItem::Clone | LangItem::TrivialClone => {
+            matches!(tcx.tys.kind(self_ty), TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Tuple(..) | TyKind::Closure(..) | TyKind::Error)
+        }
+        LangItem::Fn | LangItem::FnMut | LangItem::FnOnce
+        | LangItem::AsyncFn | LangItem::AsyncFnMut | LangItem::AsyncFnOnce => {
+            matches!(tcx.tys.kind(self_ty), TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Error)
+        }
+        LangItem::Future => tcx.is_coroutine(self_ty),
+        LangItem::FnPtrTrait => matches!(tcx.tys.kind(self_ty), TyKind::FnPtr(..)),
+        LangItem::Tuple => matches!(tcx.tys.kind(self_ty), TyKind::Tuple(..)),
+        LangItem::Unsize | LangItem::Sized | LangItem::MetaSized | LangItem::PointeeSized
+        | LangItem::PointeeTrait | LangItem::DiscriminantKind | LangItem::Destruct
+        | LangItem::AsyncFnKindHelper => true,
+        // Drop, Deref, Index, Add, PartialEq, Iterator, From, Try, ...: no builtin impl
+        _ => false,
+    }
+}
+
+/// The canonical goal's erased regions: fresh region variables of the inference context.
+struct FreshErasedRegions<'a, 'tcx>(&'a InferCtxt<'tcx>);
+impl crate::types::fold::TypeFolder for FreshErasedRegions<'_, '_> {
+    fn fold_region(&mut self, tys: &crate::types::Types, r: RegionId, _: u32) -> RegionId {
+        if tys.region_kind(r) == crate::types::RegionKind::ReErased { self.0.next_region_var() } else { r }
     }
 }
 

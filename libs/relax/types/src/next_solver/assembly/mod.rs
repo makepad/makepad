@@ -21,17 +21,17 @@ pub enum TraitGoalProvenVia { ParamEnv, AliasBound, Misc }
 pub enum AssembleCandidatesFrom { All, EnvAndBounds }
 impl GoalKind {
     pub fn trait_ref(&self, ecx: &EvalCtxt<'_, '_>) -> TraitRef {
-        match self { Self::Trait(p) => p.trait_ref.clone(), Self::NormalizesTo(p) => ecx.alias_trait_ref(&p.alias) }
+        match self { Self::Trait(p) => p.trait_ref, Self::NormalizesTo(p) => ecx.alias_trait_ref(&p.alias) }
     }
     pub fn self_ty(&self, ecx: &EvalCtxt<'_, '_>) -> TyId {
-        let GenericArg::Type(ty) = self.trait_ref(ecx).args[0] else { panic!("trait self type") }; ty
+        self.trait_ref(ecx).self_ty(&ecx.delegate.tcx.tys)
     }
     fn replace_self(&mut self, ecx: &EvalCtxt<'_, '_>, ty: TyId) {
         match self {
-            Self::Trait(p) => p.trait_ref.args[0] = GenericArg::Type(ty),
+            Self::Trait(p) => p.trait_ref.args = with_first_arg(&ecx.delegate.tcx.tys, p.trait_ref.args, GenericArg::Type(ty)),
             Self::NormalizesTo(p) => match &mut p.alias {
                 AliasTerm::Ty(t) => { let tys = &ecx.delegate.tcx.tys; let TyKind::Alias(r, mut a) = *tys.kind(*t) else { unreachable!() }; let mut args = tys.list(a.args).to_vec(); args[0] = ty; a.args = tys.mk_list(&args); *t = tys.intern(TyKind::Alias(r, a)); }
-                AliasTerm::Const(a) => { let mut args = a.args.to_vec(); args[0] = GenericArg::Type(ty); a.args = args.into(); }
+                AliasTerm::Const { args, .. } => *args = with_first_arg(&ecx.delegate.tcx.tys, *args, GenericArg::Type(ty)),
             }
         }
     }
@@ -40,14 +40,14 @@ impl EvalCtxt<'_, '_> {
     pub(super) fn alias_args(&self, alias: &AliasTerm) -> (DefId, Vec<GenericArg>) {
         match alias {
             AliasTerm::Ty(ty) => { let TyKind::Alias(_, a) = self.delegate.tcx.tys.kind(*ty) else { panic!("alias term") }; (a.kind.def_id(), self.delegate.tcx.complete_args(self.solver.prog, a.kind.def_id(), self.delegate.tcx.tys.list(a.args), a.regions)) }
-            AliasTerm::Const(a) => (a.kind.def_id(), a.args.to_vec()),
+            AliasTerm::Const { def_id, args, .. } => (*def_id, self.delegate.tcx.tys.list(*args).to_vec()),
         }
     }
     pub(super) fn alias_trait_ref(&self, alias: &AliasTerm) -> TraitRef {
         let (def, mut args) = self.alias_args(alias); let parent = self.solver.prog.def(def).parent;
         let indices = self.delegate.tcx.generic_indices_of(self.solver.prog, parent);
         let n = indices.lifetimes.len() + indices.types_consts.len();
-        args.truncate(n); TraitRef { def_id: parent, args }
+        args.truncate(n); TraitRef { def_id: parent, args: self.delegate.tcx.tys.mk_list(&args) }
     }
     pub(super) fn assemble_and_evaluate_candidates(&mut self, env: &ParamEnvId, mut goal: GoalKind, from: AssembleCandidatesFrom) -> Result<(Vec<Candidate>, CandidateHeadUsages), NoSolutionOrRerunNonErased> {
         let mut candidates = Vec::new(); let mut failed = CandidateHeadUsages::default();
@@ -60,6 +60,10 @@ impl EvalCtxt<'_, '_> {
             self.try_assemble_bounds_via_registered_opaques(env, &goal, from, &mut candidates)?;
             return Ok((candidates, failed));
         }
+        if matches!(self.delegate.tcx.tys.kind(self_ty), TyKind::Error)
+            && self.delegate.typing_mode.get().is_erased_not_coherence() {
+            return Err(self.opaque_accesses.rerun_always());
+        }
         if self.delegate.typing_mode.get().is_coherence() {
             let local_crate = self.delegate.coherence_crate.expect("coherence crate context");
             if coherence::trait_ref_is_knowable(self,env,&goal.trait_ref(self),local_crate)?.is_err() {
@@ -68,7 +72,7 @@ impl EvalCtxt<'_, '_> {
                 let source = CandidateSource::BuiltinImpl(BuiltinImplSource::Misc);
                 let (result, head_usages) = self.probe().enter_single_candidate(source, |ecx| {
                     let tr = goal.trait_ref(ecx);
-                    let elaborated = ecx.delegate.tcx.supertraits(ecx.solver.prog, collect::trait_predicate(tr.def_id, tr.args));
+                    let elaborated = ecx.delegate.tcx.supertraits(ecx.solver.prog, tr.to_predicate());
                     for predicate in elaborated.into_iter().skip(1) {
                         ecx.add_goal(GoalSource::Misc, Goal { param_env: env.clone(), predicate })?;
                     }
@@ -81,18 +85,26 @@ impl EvalCtxt<'_, '_> {
             ecx.inspect.probe_kind(super::inspect::ProbeKind::NormalizedSelfTyAssembly);
             ecx.assemble_alias_bound_candidates_recur(env, &goal, self_ty, true, &mut candidates)
         })?;
-        for p in &*self.delegate.tcx.param_env_by_id(*env).clauses {
-            if !self.assumption_matches_kind(&goal, p) { continue; }
-            let mut global = false;
-            let (result, usages) = self.probe().enter_single_candidate(CandidateSource::ParamEnv(false), |ecx| {
-                ecx.match_assumption(env, &goal, p)?;
-                ecx.try_evaluate_added_goals()?;
-                let (is_global, certainty) = ecx.characterize_param_env_assumption(env, p)?;
-                global = is_global;
-                ecx.evaluate_added_goals_and_make_canonical_response(certainty)
-            });
-            self.inspect.candidate_source(CandidateSource::ParamEnv(global));
-            match map_err_to_rerun(result)? { Ok(result) => candidates.push(Candidate { source: CandidateSource::ParamEnv(global), result, head_usages: usages }), Err(_) => failed.merge_usages(usages) }
+        let tcx = self.delegate.tcx;
+        let (meta, bloom) = tcx.param_env_meta(*env);
+        let has_assumptions = match &goal {
+            GoalKind::Trait(t) => bloom & ParamEnvId::bloom_bit(t.trait_ref.def_id) != 0,
+            GoalKind::NormalizesTo(_) => meta & ParamEnvId::ENV_HAS_PROJECTIONS != 0,
+        };
+        if has_assumptions {
+            for p in &*self.delegate.tcx.param_env_by_id(*env).clauses {
+                if !self.assumption_matches_kind(&goal, p) { continue; }
+                let mut global = false;
+                let (result, usages) = self.probe().enter_single_candidate(CandidateSource::ParamEnv(false), |ecx| {
+                    ecx.match_assumption(env, &goal, p)?;
+                    ecx.try_evaluate_added_goals()?;
+                    let (is_global, certainty) = ecx.characterize_param_env_assumption(env, p)?;
+                    global = is_global;
+                    ecx.evaluate_added_goals_and_make_canonical_response(certainty)
+                });
+                self.inspect.candidate_source(CandidateSource::ParamEnv(global));
+                match map_err_to_rerun(result)? { Ok(result) => candidates.push(Candidate { source: CandidateSource::ParamEnv(global), result, head_usages: usages }), Err(_) => failed.merge_usages(usages) }
+            }
         }
         if matches!(from, AssembleCandidatesFrom::All) {
             self.assemble_builtin_impl_candidates(env, &goal, &mut candidates)?;
@@ -123,7 +135,7 @@ impl EvalCtxt<'_, '_> {
         let kind = self.delegate.instantiate_predicate_binder_with_infer(p);
         let p = Predicate::dummy(kind);
         match (goal, p.kind) {
-            (GoalKind::Trait(goal), PredicateKind::Clause(ClauseKind::Trait(p))) => self.eq_args(env, &goal.trait_ref.args, &p.trait_ref.args),
+            (GoalKind::Trait(goal), PredicateKind::Clause(ClauseKind::Trait(p))) => self.eq_args(env, self.delegate.tcx.tys.list(goal.trait_ref.args), self.delegate.tcx.tys.list(p.trait_ref.args)),
             (GoalKind::NormalizesTo(goal), PredicateKind::Clause(ClauseKind::Projection(p))) => {
                 self.eq_args(env, &self.alias_args(&goal.alias).1, &self.alias_args(&p.projection_term).1)?;
                 self.instantiate_normalizes_to_term(env, goal, p.term)?;
@@ -150,8 +162,8 @@ impl EvalCtxt<'_, '_> {
             let bound = tcx.instantiate_predicate(self.solver.prog, def, &args, &bound);
             for p in tcx.supertraits(self.solver.prog, bound) {
                 let subject = match &p.kind {
-                    PredicateKind::Clause(ClauseKind::Trait(t)) => t.trait_ref.args.first().copied(),
-                    PredicateKind::Clause(ClauseKind::Projection(p)) => self.alias_trait_ref(&p.projection_term).args.first().copied(),
+                    PredicateKind::Clause(ClauseKind::Trait(t)) => self.delegate.tcx.tys.list(t.trait_ref.args).first().copied(),
+                    PredicateKind::Clause(ClauseKind::Projection(p)) => self.delegate.tcx.tys.list(self.alias_trait_ref(&p.projection_term).args).first().copied(),
                     _ => None,
                 };
                 let same = match subject { Some(GenericArg::Type(t)) => matches!(tcx.tys.kind(t), TyKind::Alias(_, b) if b == a), _ => false };
@@ -165,36 +177,26 @@ impl EvalCtxt<'_, '_> {
     }
     pub(super) fn assemble_impl_candidates(&mut self, env: &ParamEnvId, goal: &GoalKind, candidates: &mut Vec<Candidate>) -> Result<(), NoSolutionOrRerunNonErased> {
         crate::solver_work::count(crate::solver_work::IMPL_GOALS);
-        let tr = goal.trait_ref(self); let tcx = self.delegate.tcx;
-        let self_ty = goal.self_ty(self);
-        if matches!(tcx.tys.kind(self_ty), TyKind::IntVar(_) | TyKind::FloatVar(_)) {
-            // rustc_middle::ty::trait_def::for_each_relevant_impl: inference only
-            // visits this trait's impls; deep rejection filters concrete heads.
-            if let Some(impls) = tcx.trait_impls_of.get(&tr.def_id) { for &imp in impls {
-                if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes))? { candidates.push(candidate); }
-            } }
-        } else {
-            let key = crate::tcx::ty_key(&tcx.tys, self_ty);
-            let keys = [key, crate::tcx::TyKey::Other];
-            for &key in &keys[..if key == crate::tcx::TyKey::Other { 1 } else { 2 }] {
-                if let Some(impls) = tcx.trait_impls.get(&(key, tr.def_id)) { for &imp in impls {
-                    if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes))? { candidates.push(candidate); }
-                } }
-            }
-        }
-        Ok(())
+        let tr = goal.trait_ref(self); let tcx = self.delegate.tcx; let prog = self.solver.prog;
+        // rustc_middle::ty::trait_def::for_each_relevant_impl (next_solver/dispatch.rs): the impls
+        // under the self type's head (`?int` / `?float`: the integer / float heads), then the
+        // blanket impls, of the goal's polarity, visible here and with a matching 2nd type argument.
+        let wanted_negative = matches!(goal, GoalKind::Trait(TraitClause { polarity: ClausePolarity::Negative, .. }));
+        tcx.trait_dispatch.for_each_relevant_impl(tcx, prog, &tr, wanted_negative, self.delegate.impl_view, |imp| {
+            if let Some(candidate) = self.consider_impl_candidate(env, goal, imp, |ecx| ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes))? { candidates.push(candidate); }
+            Ok(())
+        })
     }
-    pub(super) fn consider_impl_candidate(&mut self, env: &ParamEnvId, goal: &GoalKind, imp: DefId,
+    pub(super) fn consider_impl_candidate(&mut self, env: &ParamEnvId, goal: &GoalKind, entry: super::dispatch::ImplEntry,
         then: impl FnOnce(&mut EvalCtxt<'_, '_>) -> QueryResultOrRerunNonErased) -> Result<Option<Candidate>, NoSolutionOrRerunNonErased> {
         let tcx = self.delegate.tcx; let tr = goal.trait_ref(self);
-        let d = self.solver.prog.def(imp);
-        if let Some(view) = self.delegate.impl_view { if !self.solver.prog.crate_sees(view, d.krate) { return Ok(None); } }
-        let negative = { let ast = &self.solver.prog.files[d.file as usize].ast; ast.as_impl(&ast.item(d.item).kind).is_some_and(|i| i.negative) };
+        let imp = entry.def;
+        if let Some(view) = self.delegate.impl_view { if !self.solver.prog.crate_sees(view, entry.krate()) { return Ok(None); } }
         let wanted_negative = matches!(goal, GoalKind::Trait(TraitClause { polarity: ClausePolarity::Negative, .. }));
-        if negative != wanted_negative { return Ok(None); }
+        if entry.is_negative() != wanted_negative { return Ok(None); }
         // Shared by trait and projection candidates, before any inference probe.
         let impl_ref = tcx.identity_impl_trait_ref(self.solver.prog, imp);
-        if !super::fast_reject::DeepRejectCtxt::relate_rigid_infer(&tcx.tys).args_may_unify(&tr.args, &impl_ref.args) {
+        if !super::fast_reject::DeepRejectCtxt::relate_rigid_infer(&tcx.tys).args_may_unify(self.delegate.tcx.tys.list(tr.args), self.delegate.tcx.tys.list(impl_ref.args)) {
             crate::solver_work::count(crate::solver_work::IMPL_REJECTED);
             return Ok(None);
         }
@@ -203,7 +205,7 @@ impl EvalCtxt<'_, '_> {
                 let args = ecx.fresh_args_for_item(imp);
                 ecx.inspect.record_impl_args(ecx.delegate, ecx.max_input_universe, args.clone());
                 let impl_ref = tcx.impl_trait_ref(ecx.solver.prog, imp, &args);
-                ecx.eq_args(env, &tr.args, &impl_ref.args)?;
+                ecx.eq_args(env, tcx.tys.list(tr.args), tcx.tys.list(impl_ref.args))?;
                 ecx.add_item_clauses(env, imp, &args, GoalSource::UserImplWhereBound, false)?;
                 // trait_goals.rs:104-120: elaborated supertrait outlives obligations.
                 for predicate in tcx.impl_super_outlives(ecx.solver.prog, imp) {
@@ -252,7 +254,7 @@ impl EvalCtxt<'_, '_> {
             });
         }
         for c in &candidates { if c.source == CandidateSource::BuiltinImpl(BuiltinImplSource::Trivial) { return Ok((c.result.clone(), Some(TraitGoalProvenVia::Misc))); } }
-        let marker = super::eval_ctxt::trait_is_auto(self.solver.prog, tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::Sized) == Some(tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::MetaSized) == Some(tr.def_id);
+        let marker = self.delegate.tcx.trait_is_auto(self.solver.prog, tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::Sized) == Some(tr.def_id) || self.delegate.tcx.lang_items.get(crate::lang_items::LangItem::MetaSized) == Some(tr.def_id);
         let mut alias_self = false; let mut alias = false; let mut non_global = false;
         for c in &candidates { alias_self |= c.source == CandidateSource::AliasBound(true); alias |= matches!(c.source, CandidateSource::AliasBound(_)); non_global |= c.source == CandidateSource::ParamEnv(false); }
         let via = if marker && alias_self { Some(TraitGoalProvenVia::AliasBound) } else if non_global { Some(TraitGoalProvenVia::ParamEnv) } else if alias { Some(TraitGoalProvenVia::AliasBound) } else { None };

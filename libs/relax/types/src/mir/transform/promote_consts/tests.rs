@@ -46,7 +46,7 @@ fn a_borrow_of_a_constant_is_promoted() {
     let p = &promoted[0];
     assert!(matches!(p.source.kind, K::Promoted(d, PromotedId(0)) if d == fx.def("nf")));
     assert_eq!(p.phase, MirPhase::Analysis(AnalysisPhase::Initial));
-    assert_eq!(p.local_decls[0].ty, fx.ref_ty(false, u8));
+    assert_eq!(p.local_decls.ty_at(0), fx.ref_ty(false, u8));
     assert_eq!(p.basic_blocks.len(), 1);
     assert!(matches!(&p.basic_blocks[0].statements[0].kind, StatementKind::Assign(dest, Rvalue::Use(Operand::Constant(_))) if dest.local.0 == 1));
     assert!(matches!(&p.basic_blocks[0].statements[1].kind, StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local.0 == 0 && place.local.0 == 1));
@@ -54,8 +54,8 @@ fn a_borrow_of_a_constant_is_promoted() {
     let stmts = &b.basic_blocks[0].statements;
     assert_eq!(stmts.len(), 2, "{stmts:?}");
     assert!(is_promoted_const(&stmts[0], 0));
-    assert!(matches!(&stmts[1].kind, StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local.0 == 0 && place.local.0 == 2 && place.projection == [PlaceElem::Deref]));
-    assert_eq!(b.local_decls[2].ty, fx.ref_ty(false, u8));
+    assert!(matches!(&stmts[1].kind, StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local.0 == 0 && place.local.0 == 2 && b.projs.elems(place.proj) == [PlaceElem::Deref]));
+    assert_eq!(b.local_decls.ty_at(2), fx.ref_ty(false, u8));
 }
 
 #[test]
@@ -270,4 +270,51 @@ fn the_pre_borrowck_pipeline_simplifies_checks_and_promotes() {
     let mut bad = call_body(&fx, "K", K::Const, "nf", true);
     let result = super::super::mir_promoted(&fx.prog, &fx.tcx, fx.env, &NoProvider, &mut bad).unwrap();
     assert_eq!(result.const_errors.iter().map(|e| e.code).collect::<Vec<_>>(), ["E0015"]);
+}
+
+/// Each body owns its projection table. The parent's promoted borrow is `&(*_t).1` (the `Deref`
+/// prepended in the parent's table); a promoted body's places resolve in its own fresh table, whose
+/// ids differ from the parent's for the same projection, and both bodies validate.
+#[test]
+fn promote_consts_remaps_proj_ids_across_source_and_promoted() {
+    let fx = Fx::new("");
+    let u8 = fx.u8();
+    let pair = fx.tcx.tys.intern(TyKind::Tuple(fx.tcx.tys.mk_list(&[u8, u8])));
+    let r = fx.ref_ty(false, u8);
+    let tuple = |a, b| Rvalue::Aggregate(Box::new(AggregateKind::Tuple), vec![int(u8, a), int(u8, b)]);
+    // `.1` is interned first, so the parent's id for `.0` is not the promoted body's (its first)
+    let second = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Field(FieldIdx(1), u8)]);
+    let first = crate::mir::place_table::fixture::place(Local(2), &[PlaceElem::Field(FieldIdx(0), u8)]);
+    // _1 = (5, 6); _0 = &_1.1; _2 = (7, 8); _3 = _2.0; _4 = &_3
+    let mut b = body(fx.def("nf"), K::Fn, r, &[], &[pair, pair, u8, r], vec![block(vec![
+        assign(local(1), tuple(5, 6)),
+        assign(local(0), borrow(BorrowKind::Shared, second)),
+        assign(local(2), tuple(7, 8)),
+        assign(local(3), Rvalue::Use(Operand::Copy(first))),
+        assign(local(4), borrow(BorrowKind::Shared, local(3))),
+    ], TerminatorKind::Return)]);
+    let promoted = promote(&fx, &mut b);
+    assert_eq!(promoted.len(), 2, "{:?}", b.basic_blocks[0].statements);
+    // the parent borrows through the promoted reference: `&(*_t).1`, `_t: &(u8, u8)`
+    let parent = b.basic_blocks[0].statements.iter().find_map(|s| match &s.kind {
+        StatementKind::Assign(dest, Rvalue::Ref(_, BorrowKind::Shared, place)) if dest.local == Local(0) => Some(*place),
+        _ => None,
+    }).expect("the parent's borrow");
+    assert_eq!(b.projs.elems(parent.proj), [PlaceElem::Deref, PlaceElem::Field(FieldIdx(1), u8)]);
+    assert_eq!(b.local_decls.ty(parent.local), fx.ref_ty(false, pair));
+    // the promoted `_3 = _2.0` resolves in the promoted body's own table
+    let copied: Vec<(usize, Place)> = promoted.iter().enumerate().flat_map(|(i, p)| p.basic_blocks[0].statements.iter().filter_map(move |s| match &s.kind {
+        StatementKind::Assign(_, Rvalue::Use(Operand::Copy(place))) if !place.proj.is_empty() => Some((i, *place)),
+        _ => None,
+    })).collect();
+    let [(i, inner)] = copied[..] else { panic!("one projected copy among the promoted bodies: {copied:?}") };
+    let p = &promoted[i];
+    assert_eq!(p.projs.elems(inner.proj), [PlaceElem::Field(FieldIdx(0), u8)]);
+    assert_eq!(p.projs.num_projections(), 1, "a promoted body interns only its own places");
+    assert_ne!(inner.proj, first.proj, "the same projection has another id in the parent's table");
+    assert_eq!(b.projs.elems(first.proj), p.projs.elems(inner.proj));
+    for body in std::iter::once(&b).chain(&promoted) {
+        let errors = crate::mir::validate::validate(body, &fx.tcx);
+        assert!(errors.is_empty(), "{errors:?}\n{}", crate::mir::pretty::print_body(&fx.prog, &fx.tcx, "promote", body));
+    }
 }

@@ -249,6 +249,68 @@ fn run_one(d: &Desc, fault: usize, reach: usize, verbose: bool, timed: bool) -> 
     (result, exec_time)
 }
 
+/// A test's result for the run's loop: (its index in `descs`, outcome, time, whether its pooled
+/// worker retired after it).
+type Done = (usize, Outcome, Option<crate::time::Duration>, bool);
+
+/// The runtime's hook between two tests on a pooled worker (jit::relax_test_reset_tls): 0 counts
+/// the threads the next test starts; 1 destroys the test's thread-locals and starts them again
+/// from their initial values, answering bit 0: retire the worker, bit 1: a thread-local's
+/// destructor panicked.
+#[cfg(not(relax_web))]
+fn reset_tls(phase: u32) -> u32 {
+    extern "C" {
+        fn __relax_test_reset_tls(phase: u32) -> u32;
+    }
+    unsafe { __relax_test_reset_tls(phase) }
+}
+#[cfg(relax_web)]
+fn reset_tls(_phase: u32) -> u32 {
+    1
+}
+
+/// Whether the JIT has the pooled workers' hook: a JIT built from an older tree than this std has
+/// none, and its stand-in panics ("this JIT has no `__relax_test_reset_tls`"). Asked once, before
+/// any test runs, with the panic's report silenced: such a run takes a thread per test, as
+/// before, instead of losing a worker (and the run's end) to that panic.
+fn pool_hook_present() -> bool {
+    let hook = crate::panic::take_hook();
+    crate::panic::set_hook(crate::boxed::Box::new(|_| {}));
+    let present = crate::panic::catch_unwind(|| reset_tls(2)).is_ok();
+    crate::panic::set_hook(hook);
+    present
+}
+
+/// A pooled worker (RELAX_TEST_POOLED): takes the next test from `cursor` until none is left.
+/// Each test sees what a thread of its own would: the previous test's thread-locals destroyed
+/// and every one at its initial value, `thread::current()` a new handle named after the test.
+/// A test that leaves the worker unclean (a lock held, a thread still running, a panicking
+/// thread-local destructor, runtime state left behind) is its last: the run starts another.
+fn pooled_worker(descs: &[Desc], order: &[usize], cursor: &crate::sync::atomic::AtomicUsize, tx: &mpsc::Sender<Done>, fault: usize, reach: usize, verbose: bool, timed: bool) {
+    loop {
+        let k = cursor.fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+        if k >= order.len() { break; }
+        let i = order[k];
+        let d = &descs[i];
+        if d.ignore {
+            let _ = tx.send((i, Outcome::Ignored, None, false));
+            continue;
+        }
+        reset_tls(0);
+        crate::thread::__relax_test_set_current(&d.name);
+        let (mut o, time) = run_one(d, fault, reach, verbose, timed);
+        let leaked_lock = crate::sync::held_lock::held_lock().0 != 0;
+        crate::panic::clear_payload();
+        let flags = reset_tls(1);
+        if flags & 2 != 0 && matches!(o, Outcome::Ok) {
+            o = Outcome::Failed(Some(String::from("a thread-local destructor panicked")));
+        }
+        let retire = leaked_lock || flags & 1 != 0;
+        let _ = tx.send((i, o, time, retire));
+        if retire { break; }
+    }
+}
+
 /// Runs the table's tests; a live host callback waits for the next verified edit.
 pub fn main(t: &mut Tests) {
     let setup = crate::time::Instant::now();
@@ -353,6 +415,9 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
     // libtest formatters/terse.rs: the tests reported so far and the characters on this line
     let (mut test_count, mut test_column) = (0usize, 0usize);
     let total_count = selected.len();
+    // stdout is flushed at most every 16 ms, at once after a failure, and at the run's end: a
+    // flush per test was a write syscall per test
+    let mut last_flush = crate::time::Instant::now();
     // libtest's pretty formatter names the mode of a `#[should_panic]` test
     let mut report = |name: &str, should_panic: bool, o: Outcome, time: Option<crate::time::Duration>, failures: &mut Vec<(String, Option<String>)>| {
         let mode = if should_panic { " - should panic" } else { "" };
@@ -391,7 +456,10 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
                 None => println!("test {}{} ... {}", name, mode, word),
             }
         }
-        let _ = crate::io::stdout().flush();
+        if matches!(o, Outcome::Failed(_)) || last_flush.elapsed() >= crate::time::Duration::from_millis(16) {
+            let _ = crate::io::stdout().flush();
+            last_flush = crate::time::Instant::now();
+        }
         match o {
             Outcome::Ok => passed += 1,
             Outcome::Ignored => ignored += 1,
@@ -399,7 +467,7 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
         }
     };
     // libtest run_tests: up to `threads` tests at once, each on a thread named after it
-    let (tx, rx) = mpsc::channel::<(usize, Outcome, Option<crate::time::Duration>)>();
+    let (tx, rx) = mpsc::channel::<Done>();
     let mut next = 0;
     let mut running = 0usize;
     let mut done = 0usize;
@@ -431,32 +499,82 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
                     Err(_) => (Outcome::Failed(Some(String::from("test thread panicked outside the test body"))), None),
                 }
             } else { run() };
-            let _ = thread_tx.send((i, o, time));
+            let _ = thread_tx.send((i, o, time, false));
         });
         if let Some(launched) = launched { spawn_ms += launched.elapsed().as_secs_f64() * 1000.0; }
         match h {
             Ok(h) => { if live { threads.push(h); } *running += 1; }
             Err(e) => {
-                let _ = tx.send((i, Outcome::Failed(Some(format!("could not spawn test thread: {}", e))), None));
+                let _ = tx.send((i, Outcome::Failed(Some(format!("could not spawn test thread: {}", e))), None, false));
                 *running += 1;
             }
         }
     };
+    // RELAX_TEST_POOLED (default on; 0: a thread per test): a one-shot run's tests run on
+    // `threads` long-lived workers, each test with the thread-locals, name, id and parker a new
+    // thread of its own would have (pooled_worker); a test that leaves its worker unclean ends it
+    // and a new one takes its place
+    let pooled = !live && !cfg!(relax_web) && crate::env::var("RELAX_TEST_POOLED").as_deref() != Ok("0") && pool_hook_present();
+    let order = Arc::new(selected.clone());
+    let cursor = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+    // workers started and retired (pooled)
+    let (mut started_workers, mut retired) = (0usize, 0usize);
+    let spawn_worker = |threads: &mut Vec<crate::thread::JoinHandle<()>>, spawn_ms: &mut f64| -> bool {
+        let (d, order, cursor, tx) = (descs.clone(), order.clone(), cursor.clone(), tx.clone());
+        let launched = verbose.then(crate::time::Instant::now);
+        let h = crate::thread::Builder::new().name(String::from("relax-test-worker")).spawn(move || {
+            pooled_worker(&d, &order, &cursor, &tx, fault, reach, verbose, timed)
+        });
+        if let Some(launched) = launched { *spawn_ms += launched.elapsed().as_secs_f64() * 1000.0; }
+        match h {
+            Ok(h) => { threads.push(h); true }
+            Err(_) => false,
+        }
+    };
+    // no worker left to take them: the tests not taken yet fail, as a test whose thread could
+    // not be spawned does
+    let fail_rest = |why: &str| {
+        loop {
+            let k = cursor.fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+            if k >= n { break; }
+            let i = order[k];
+            let o = if descs[i].ignore { Outcome::Ignored } else { Outcome::Failed(Some(format!("could not spawn test thread: {}", why))) };
+            let _ = tx.send((i, o, None, false));
+        }
+    };
+    let mut pool_threads = Vec::new();
+    let mut pool_spawn_ms = 0.0;
+    if pooled {
+        for _ in 0..opts.threads.min(n) {
+            if spawn_worker(&mut pool_threads, &mut pool_spawn_ms) { started_workers += 1; }
+        }
+        if started_workers == 0 { fail_rest("no worker thread started"); }
+    }
     while done < n {
-        while running < opts.threads {
+        while !pooled && running < opts.threads {
             if next == n { break; }
             let i = selected[next];
             next += 1;
             if descs[i].ignore {
-                let _ = tx.send((i, Outcome::Ignored, None));
+                let _ = tx.send((i, Outcome::Ignored, None, false));
                 running += 1;
                 continue;
             }
             spawn(i, &mut running);
         }
-        let Ok((i, o, time)) = rx.recv() else { break };
-        running -= 1;
+        let Ok((i, o, time, retire)) = rx.recv() else { break };
+        if !pooled { running -= 1; }
         done += 1;
+        if retire {
+            retired += 1;
+            if cursor.load(crate::sync::atomic::Ordering::Relaxed) < n {
+                if spawn_worker(&mut pool_threads, &mut pool_spawn_ms) {
+                    started_workers += 1;
+                } else if started_workers == retired {
+                    fail_rest("no worker thread left");
+                }
+            }
+        }
         if live {
             unsafe { (*t.tests.add(descs[i].index)).result = match &o { Outcome::Ok => 1, Outcome::Failed(_) => 2, Outcome::Ignored => 3 }; }
         }
@@ -464,10 +582,16 @@ fn run(t: &mut Tests, opts: &Opts, descs: Arc<Vec<Desc>>, filtered_out: usize) -
         report(&descs[i].name, descs[i].should_panic != 0, o, time, &mut failures);
         if let Some(reporting) = reporting { report_ms += reporting.elapsed().as_secs_f64() * 1000.0; }
     }
-    // A live patch must not race the previous run's thread-local destructors.
+    // A live patch must not race the previous run's thread-local destructors; the pool's workers
+    // end once no test is left (every test's thread-locals were destroyed before its result).
     let joined = verbose.then(crate::time::Instant::now);
+    threads.append(&mut pool_threads);
+    spawn_ms += pool_spawn_ms;
     let join_count = threads.len();
     for thread in threads { let _ = thread.join(); }
+    if verbose && pooled {
+        eprintln!("relax test timing: pooled workers={} retired={}", started_workers, retired);
+    }
     if let Some(joined) = joined {
         eprintln!("relax test timing: tests={} spawn_ms={:.3} report_ms={:.3} joins={} join_ms={:.3} capture=false new_domains=0 isolates=0",
             selected.len() - ignored, spawn_ms, report_ms, join_count, joined.elapsed().as_secs_f64() * 1000.0);

@@ -1,19 +1,21 @@
 // ported from N:rustc_borrowck/src/polonius/liveness_constraints.rs @8d1a764
 use super::{ConstraintDirection as D, LiveRegionVariances};
-use crate::borrowck::universal_regions::UniversalRegions;
+use crate::borrowck::{constraints::RegionVid, universal_regions::UniversalRegions};
 use crate::program::Program;
 use crate::tcx::Tcx;
-use crate::types::{RegionId, RegionKind, TyId, TyKind, variance::{V, xform}};
+use crate::types::{RegionId, RegionKind, TyId, TyKind, TypeFlags, variance::{V, xform}};
 
-pub(crate) fn region_vid(tcx: &Tcx, universals: &UniversalRegions, r: RegionId) -> Option<usize> {
+pub(crate) fn region_vid(tcx: &Tcx, universals: &UniversalRegions, r: RegionId) -> Option<RegionVid> {
     match tcx.tys.region_kind(r) {
         RegionKind::ReBound(..) | RegionKind::ReErased => None,
-        RegionKind::ReVar(v) => Some(v as usize),
+        RegionKind::ReVar(v) => Some(v as RegionVid),
         RegionKind::ReStatic => Some(universals.fr_static),
         _ => panic!("Polonius requires renumbered MIR regions"),
     }
 }
-pub(crate) fn regions_in(tcx: &Tcx, universals: &UniversalRegions, ty: TyId) -> Vec<usize> {
+pub(crate) fn regions_in(tcx: &Tcx, universals: &UniversalRegions, ty: TyId) -> Vec<RegionVid> {
+    // (every region with a vid, a variable or `'static`, is a free region)
+    if !tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return Vec::new(); }
     let regions = std::cell::RefCell::new(Vec::new());
     tcx.tys.map_regions(ty, &|r, _| {
         if let Some(vid) = region_vid(tcx, universals, r) {
@@ -23,16 +25,28 @@ pub(crate) fn regions_in(tcx: &Tcx, universals: &UniversalRegions, ty: TyId) -> 
     }, 0);
     regions.into_inner()
 }
+/// `f` for the vid of every region of `ty` that has one, in visiting order (a region that occurs twice is
+/// given twice). Collects nothing.
+pub(crate) fn for_each_region_in(tcx: &Tcx, universals: &UniversalRegions, ty: TyId, f: &mut dyn FnMut(RegionVid)) {
+    if !tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return; }
+    let f = std::cell::RefCell::new(f);
+    tcx.tys.map_regions(ty, &|r, _| {
+        if let Some(vid) = region_vid(tcx, universals, r) { (*f.borrow_mut())(vid); }
+        r
+    }, 0);
+}
 pub fn record_live_region_variance(tcx: &Tcx, prog: &Program, directions: &mut LiveRegionVariances,
     universals: &UniversalRegions, ty: TyId) {
     record_variance(tcx, prog, directions, universals, ty, V::Co);
 }
 pub(crate) fn record_variance(tcx: &Tcx, prog: &Program, directions: &mut LiveRegionVariances,
     universals: &UniversalRegions, ty: TyId, variance: V) {
+    if !tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return; }
     VarianceExtractor { tcx, prog, directions, universals }.ty(ty, variance);
 }
-pub(crate) fn record_region_variance(directions: &mut LiveRegionVariances, region: usize, variance: V) {
+pub(crate) fn record_region_variance(directions: &mut LiveRegionVariances, region: RegionVid, variance: V) {
         let direction = match variance { V::Co => D::Forward, V::Contra => D::Backward, V::Inv => D::Bidirectional, V::Bi => return };
+        let region = region as usize;
         directions.resize(directions.len().max(region + 1), None);
         let entry = &mut directions[region];
         *entry = Some(match *entry { Some(old) if old != direction => D::Bidirectional, _ => direction });
@@ -49,7 +63,7 @@ impl VarianceExtractor<'_> {
     fn constant(&mut self, ct: crate::consts::Const, v: V) {
         use crate::consts::{ConstKind, GenericArg, ValTreeKind};
         match self.tcx.tys.const_kind(ct) {
-            ConstKind::Alias(_, a) => for arg in a.args.iter() { match *arg {
+            ConstKind::Alias(_, a) => for arg in self.tcx.tys.list(a.args).iter() { match *arg {
                 GenericArg::Type(t) => self.ty(t, xform(v, V::Inv)),
                 GenericArg::Lifetime(r) => self.region(r, xform(v, V::Inv)),
                 GenericArg::Const(c) => self.constant(c, xform(v, V::Inv)),
@@ -62,6 +76,8 @@ impl VarianceExtractor<'_> {
     }
 
     fn ty(&mut self, ty: TyId, v: V) {
+        // no region with a vid below here: nothing to record, and no variances to ask for
+        if !self.tcx.tys.flags(ty).intersects(TypeFlags::HAS_FREE_REGIONS) { return; }
         match self.tcx.tys.kind(ty).clone() {
             TyKind::Ref(m, t, r) => { self.region(r, v); self.ty(t, xform(v, if m { V::Inv } else { V::Co })); }
             TyKind::Ptr(m, t) => self.ty(t, xform(v, if m { V::Inv } else { V::Co })),
@@ -70,8 +86,8 @@ impl VarianceExtractor<'_> {
             TyKind::Tuple(ts) => { for t in self.tcx.tys.list(ts).iter().copied() { self.ty(t, v); } }
             TyKind::FnPtr(ps, ret, _, _) => { for t in self.tcx.tys.list(ps).iter().copied() { self.ty(t, xform(v, V::Contra)); } self.ty(ret, v); }
             TyKind::Adt(d, ts, rs) | TyKind::FnDef(d, ts, rs) => {
-                let indices = self.tcx.adts.get(&d).map(|a| &a.generic_indices)
-                    .or_else(|| self.tcx.fn_item_sig(self.prog, d).map(|s| &s.generic_indices));
+                let indices = self.tcx.adts.get(&d).map(|a| a.generic_indices())
+                    .or_else(|| self.tcx.fn_item_sig(self.prog, d).map(|s| s.generic_indices()));
                 let variances = if matches!(self.tcx.tys.kind(ty), TyKind::FnDef(..)) { self.tcx.fn_def_variances(self.prog, d) } else { self.tcx.variances_of(self.prog, d) };
                 for (i, t) in self.tcx.tys.list(ts).iter().copied().enumerate() {
                     let arg = indices.and_then(|ix| ix.types_consts.get(i)).and_then(|&i| variances.get(i as usize)).copied().unwrap_or(V::Inv);

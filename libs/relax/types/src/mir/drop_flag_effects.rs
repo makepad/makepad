@@ -8,12 +8,12 @@ impl DropFlagState {
     pub fn value(self) -> bool { self == Self::Present }
 }
 
-pub fn move_path_children_matching(data: &MoveData, path: usize, cond: &mut dyn FnMut(&PlaceElem) -> bool) -> Option<usize> {
-    let mut child = data.move_paths[path].first_child;
+pub fn move_path_children_matching(projs: &ProjTable, data: &MoveData, path: usize, cond: &mut dyn FnMut(&PlaceElem) -> bool) -> Option<usize> {
+    let mut child = data.move_paths[path].first_child();
     while let Some(index) = child {
         let path = &data.move_paths[index];
-        if let Some(elem) = path.place.projection.last() { if cond(elem) { return Some(index); } }
-        child = path.next_sibling;
+        if let Some(elem) = projs.last(path.place.proj) { if cond(&elem) { return Some(index); } }
+        child = path.next_sibling();
     }
     None
 }
@@ -28,18 +28,18 @@ pub fn on_all_children_bits(data: &MoveData, root: usize, callback: &mut dyn FnM
     let mut path = root;
     loop {
         callback(path);
-        if let Some(child) = data.move_paths[path].first_child { path = child; continue; }
+        if let Some(child) = data.move_paths[path].first_child() { path = child; continue; }
         loop {
             if path == root { return; }
-            if let Some(sibling) = data.move_paths[path].next_sibling { path = sibling; break; }
-            path = data.move_paths[path].parent.unwrap();
+            if let Some(sibling) = data.move_paths[path].next_sibling() { path = sibling; break; }
+            path = data.move_paths[path].parent().unwrap();
         }
     }
 }
 
 pub fn drop_flag_effects_for_function_entry(body: &Body, data: &MoveData, callback: &mut dyn FnMut(usize, DropFlagState)) {
     for arg in 1..=body.arg_count {
-        on_lookup_result_bits(data, data.rev_lookup.find(&Place::local(Local(arg))), &mut |path| callback(path, DropFlagState::Present));
+        on_lookup_result_bits(data, data.rev_lookup.find(&body.projs, &Place::local(Local(arg))), &mut |path| callback(path, DropFlagState::Present));
     }
 }
 
@@ -50,7 +50,7 @@ pub fn drop_flag_effects_for_location(body: &Body, data: &MoveData, loc: Locatio
     let block = &body.basic_blocks[loc.block.0 as usize];
     if loc.statement_index == block.statements.len() {
         if let TerminatorKind::Drop { place, .. } = &block.terminator.as_ref().unwrap().kind {
-            on_lookup_result_bits(data, data.rev_lookup.find(place), &mut |path| callback(path, DropFlagState::Absent));
+            on_lookup_result_bits(data, data.rev_lookup.find(&body.projs, place), &mut |path| callback(path, DropFlagState::Absent));
         }
     }
     for_location_inits(data, loc, &mut |path| callback(path, DropFlagState::Present));
@@ -68,19 +68,19 @@ pub fn for_location_inits(data: &MoveData, loc: Location, callback: &mut dyn FnM
 }
 
 pub(crate) enum InactiveVariants<'a> { Inactives(&'a [VariantIdx]), Active(VariantIdx) }
-pub(crate) fn on_all_inactive_variants(data: &MoveData, place: &Place, inactive: InactiveVariants<'_>, callback: &mut dyn FnMut(usize)) {
-    let LookupResult::Exact(path) = data.rev_lookup.find(place) else { return; };
-    let mut child = data.move_paths[path].first_child;
+pub(crate) fn on_all_inactive_variants(projs: &ProjTable, data: &MoveData, place: &Place, inactive: InactiveVariants<'_>, callback: &mut dyn FnMut(usize)) {
+    let LookupResult::Exact(path) = data.rev_lookup.find(projs, place) else { return; };
+    let mut child = data.move_paths[path].first_child();
     while let Some(index) = child {
         let path = &data.move_paths[index];
-        let (elem, prefix) = path.place.projection.split_last().unwrap();
-        assert_eq!(prefix.len(), place.projection.len());
+        let (prefix, elem) = projs.split_last(path.place.proj).unwrap();
+        assert_eq!(projs.len(prefix), projs.len(place.proj));
         let PlaceElem::Downcast(_, variant) = elem else { panic!("enum child must be a downcast"); };
         let is_inactive = match inactive {
-            InactiveVariants::Inactives(variants) => variants.contains(variant),
-            InactiveVariants::Active(active) => *variant != active,
+            InactiveVariants::Inactives(variants) => variants.contains(&variant),
+            InactiveVariants::Active(active) => variant != active,
         };
         if is_inactive { on_all_children_bits(data, index, callback); }
-        child = path.next_sibling;
+        child = path.next_sibling();
     }
 }

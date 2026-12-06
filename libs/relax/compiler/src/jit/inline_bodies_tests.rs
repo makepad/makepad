@@ -90,34 +90,39 @@ fn a_preparation_is_shared_by_content_not_address() {
         let mut outer = looping("outer", TEST, MID, false);
         let r = outer.vreg(Cls::I);
         outer.blocks[2].insts = vec![Inst::Call(Callee::Fn(MID), vec![], vec![r])];
-        vec![(OUTER, std::sync::Arc::new(outer), always), (MID, std::sync::Arc::new(mid), always), (LEAF, std::sync::Arc::new(leaf), leaf_attrs)]
+        vec![(OUTER, std::sync::Arc::new(outer), relax_codegen::opt::ATTR_XCRATE), (MID, std::sync::Arc::new(mid), always), (LEAF, std::sync::Arc::new(leaf), leaf_attrs)]
     };
     let options = crate::options::Options::default();
     let cfg = relax_codegen::opt::OptCfg::from_options(&options);
     // (the preparations of outer and of mid a build of this snapshot takes, kept alive)
-    let prepare = |snap: Vec<(u32, std::sync::Arc<Func>, u8)>| {
+    let prepare = |snap: Vec<(u32, std::sync::Arc<Func>, u8)>, caller_has_pgo| {
         let reads: std::cell::RefCell<Vec<PrepReads>> = std::cell::RefCell::new(Vec::new());
         // (as tier1_optimize's: a preparation's reads of the snapshot are recorded)
         let get = |c: u32| {
             if let Some(r) = reads.borrow_mut().last_mut() { r.bodies.push(c); }
             snap.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const Func, x.2))
         };
-        let bodies = InlineBodies::new(&options, ROOT, &snap, &get, &reads, &|_, _| false, None, &cfg, &|_| false);
+        let bodies = InlineBodies::new(&options, ROOT, &snap, &get, &reads, &|_, _| false, None, &cfg, &|_| false).with_caller_pgo(caller_has_pgo);
         let mid = bodies.get_prepared(MID).expect("mid inlines leaf");
         let outer = bodies.get_prepared(OUTER).expect("outer inlines mid");
         (outer, mid)
     };
-    let first = prepare(snapshot(1, -1.0, always));
-    let same = prepare(snapshot(1, -1.0, always));
+    let first = prepare(snapshot(1, -1.0, always), false);
+    let same = prepare(snapshot(1, -1.0, always), false);
     assert!(std::sync::Arc::ptr_eq(&first.1, &same.1), "equal bodies at other addresses share the callee's preparation");
     assert!(std::sync::Arc::ptr_eq(&first.0, &same.0), "and its caller's");
+    let counted = prepare(snapshot(1, -1.0, always), true);
+    assert!(std::sync::Arc::ptr_eq(&first.1, &counted.1), "the counted root reuses the same-crate mid");
+    assert!(!std::sync::Arc::ptr_eq(&first.0, &counted.0), "the counted root prepares the cross-crate outer at its own cap");
+    assert_eq!(PREP_SHARED.slot_len(MID), 1, "both builds share one mid entry");
+    assert_eq!(PREP_SHARED.slot_len(OUTER), 2, "each cap has its own outer entry");
     for (what, snap) in [("body", snapshot(2, -1.0, always)), ("block count", snapshot(1, 7.0, always)), ("attributes", snapshot(1, -1.0, always | relax_codegen::opt::ATTR_HINT))] {
-        let changed = prepare(snap);
+        let changed = prepare(snap, false);
         assert!(!std::sync::Arc::ptr_eq(&first.1, &changed.1), "a callee's changed {what} makes the preparation again");
         assert!(!std::sync::Arc::ptr_eq(&first.0, &changed.0) || first.1.stamp == changed.1.stamp, "a caller keeps its preparation only over an equal one ({what})");
     }
     // the entries made for the changed ones leave the first's in place
-    let again = prepare(snapshot(1, -1.0, always));
+    let again = prepare(snapshot(1, -1.0, always), false);
     assert!(std::sync::Arc::ptr_eq(&first.1, &again.1), "the first snapshot's preparation is still shared");
     assert_eq!((&first.0.deps, &first.1.deps), (&vec![MID, LEAF], &vec![LEAF]), "each names the bodies it took, through its callees' preparations too");
     let (entries, bodies, bytes, keys) = prep_shared_mem();

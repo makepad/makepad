@@ -59,15 +59,15 @@ impl Fcx<'_> {
     /// its instantiation. Without one, the second pass reports the missing use.
     fn compute_definition_site_hidden_types(&mut self, mut opaque_types: Vec<(OpaqueTypeKey, ProvisionalHiddenType)>, error_on_missing_defining_use: bool) {
         for (key, hidden) in opaque_types.iter_mut() {
-            let mut args = Vec::with_capacity(key.args.len());
-            for arg in key.args.iter() {
+            let mut args = Vec::with_capacity(self.tcx.tys.list(key.args).len());
+            for arg in self.tcx.tys.list(key.args).iter() {
                 args.push(match *arg {
                     GenericArg::Type(t) => GenericArg::Type(self.infcx.deeply_resolve_ignoring_regions(t)),
                     GenericArg::Const(c) => GenericArg::Const(self.tcx.tys.expect_const(self.infcx.deeply_resolve_ignoring_regions(self.tcx.tys.intern(TyKind::Const(c))))),
                     arg => arg,
                 });
             }
-            key.args = args.into();
+            key.args = self.tcx.tys.mk_list(&args);
             hidden.ty = self.infcx.deeply_resolve_ignoring_regions(hidden.ty);
         }
         let crate::tcx::TypingMode::Typeck { defining_opaque_types_and_generators } = self.infcx.typing_mode.get() else { unreachable!() };
@@ -85,7 +85,7 @@ impl Fcx<'_> {
             if let UsageKind::HasDefiningUse(ty) = usage_kind {
                 for (key, hidden) in &opaque_types {
                     if key.def_id != def_id { continue; }
-                    let expected = self.tcx.instantiate_ty(self.prog, def_id, &key.args, ty);
+                    let expected = self.tcx.instantiate_ty(self.prog, def_id, self.tcx.tys.list(key.args), ty);
                     // demand_eqtype
                     if !self.eq(expected, hidden.ty) {
                         let (a, b) = (self.ty_str(expected), self.ty_str(hidden.ty));
@@ -115,7 +115,7 @@ impl Fcx<'_> {
     /// opaque_type_has_defining_use_args (HirTypeck: lifetimes are ignored).
     fn consider_opaque_type_use(&mut self, key: &OpaqueTypeKey, hidden: ProvisionalHiddenType) -> UsageKind {
         let mut seen = Vec::new();
-        for arg in key.args.iter() {
+        for arg in self.tcx.tys.list(key.args).iter() {
             let is_param = match *arg {
                 GenericArg::Lifetime(_) => continue,
                 GenericArg::Type(t) => matches!(self.tcx.tys.kind(t), TyKind::Param(_)),
@@ -132,7 +132,7 @@ impl Fcx<'_> {
         let ty = match ty { Ok(ty) => ty, Err(_) => { self.err(self.last_lo, "E0277: the opaque's hidden type cannot be normalized".into()); self.tcx.tys.error } };
         // rustc_middle/src/ty/mod.rs remap_generic_params_to_declaration_params.
         let identity = self.tcx.generic_indices_of(self.prog, key.def_id).identity_args(&self.tcx.tys);
-        let mut mapper = ReverseMapper { map: key.args.iter().copied().zip(identity).collect(), failed: false };
+        let mut mapper = ReverseMapper { map: self.tcx.tys.list(key.args).iter().copied().zip(identity).collect(), failed: false };
         let ty = mapper.fold_ty(&self.tcx.tys, ty, 0);
         if mapper.failed {
             self.err(self.last_lo, "generic parameter is part of the hidden type but not used in the opaque type's parameter list".into());

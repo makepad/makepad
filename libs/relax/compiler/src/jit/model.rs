@@ -34,6 +34,39 @@ pub struct ShimInstance {
 
 pub const GLUE_DROP: u32 = 0;
 
+/// A canonical drop plan's index in `Unit::drop_plans` (lower/drop_plan.rs). Process-local: never
+/// written to the disk cache or the startup image (they write the plan's structure).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct DropPlanId(pub u32);
+
+/// Bit 31 marks a canonical drop plan's glue slot: `FnKey::Glue(GLUE_DROP_PLAN_BASE | plan, ())`
+/// (lower/drop_plan.rs). A constructor's kind (GLUE_CTOR + a variant index below 2^30) never has it.
+pub const GLUE_DROP_PLAN_BASE: u32 = 0x8000_0000;
+
+/// Whether glue kind `kind` is a canonical drop plan's.
+#[inline]
+pub const fn is_drop_plan_glue(kind: u32) -> bool {
+    kind & GLUE_DROP_PLAN_BASE != 0
+}
+
+/// Whether glue kind `kind` drops in place: a type's own drop glue or a canonical drop plan's.
+#[inline]
+pub const fn is_drop_glue(kind: u32) -> bool {
+    kind == GLUE_DROP || is_drop_plan_glue(kind)
+}
+
+/// The plan a drop plan glue kind names.
+#[inline]
+pub const fn drop_plan_id(kind: u32) -> DropPlanId {
+    DropPlanId(kind & !GLUE_DROP_PLAN_BASE)
+}
+
+/// The glue kind of plan `id`.
+#[inline]
+pub const fn drop_plan_glue(id: DropPlanId) -> u32 {
+    GLUE_DROP_PLAN_BASE | id.0
+}
+
 pub const GLUE_CLONE: u32 = 4;
 
 /// `dyn Fn` entry for a callable without state (fn item, fn pointer, capture-free closure):
@@ -239,8 +272,9 @@ impl ClosureOwners {
             // fewer definitions names an owner past this program's. No code of this program has
             // that type (one whose owner is in range at most adds an owner the caller's file check
             // drops).
+            // (a body-local closure's owner is its skeleton owner: no body is opened to find it)
+            let mut d = d.skeleton();
             if d.0 as usize >= prog.defs.len() { continue; }
-            let mut d = *d;
             while prog.def(d).kind == DefKind::Closure { d = prog.def(d).parent; }
             self.by_file.entry(*file).or_default().insert(d);
         }

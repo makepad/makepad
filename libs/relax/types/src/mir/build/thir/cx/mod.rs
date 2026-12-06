@@ -284,7 +284,7 @@ impl<'a> Cx<'a> {
                     let params = self.fn_params(sig, item.lo)?;
                     let b = ast.block(body);
                     let scopes = fn_scopes(&self, Node::Block(body.0), item_span)?;
-                    let Some(&opaque) = prog.node_id_to_def_id.get(&(def.file, relax_front::def_collector::NodeId::AsyncReturn(def.item))) else { return self.unresolved(item_span, "async fn return type") };
+                    let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::AsyncReturn(def.item)) else { return self.unresolved(item_span, "async fn return type") };
                     let Some(&coroutine_ty) = tb.hidden_types.get(&opaque) else { return self.unresolved(item_span, "async fn coroutine type") };
                     let body_span = self.span(b.lo, b.hi);
                     let root = self.closure_aggregate_at(crate::tcx::ASYNC_FN_BODY | body.0, None, body_span, coroutine_ty, Some(crate::mir::Movability::Static))?;
@@ -325,7 +325,7 @@ impl<'a> Cx<'a> {
                 (Vec::new(), expr, BodyTy::Const(ty), self.espan(e), self.espan(e), None)
             }
             OwnerKind::InlineConst(e) => {
-                let ast::ExprKind::ConstBlock(b) = ast.expr(e).kind else { return self.unresolved(self.espan(e), "inline const block") };
+                let ast::ExprKind::ConstBlock(b) = ast.expr(e).kind() else { return self.unresolved(self.espan(e), "inline const block") };
                 let Some(&ty) = tb.inline_const_types.get(&e.0) else { return self.unresolved(self.espan(e), "inline const type") };
                 let block = self.mirror_block(b)?;
                 let blk = ast.block(b);
@@ -338,7 +338,7 @@ impl<'a> Cx<'a> {
                 let blk = ast.block(b);
                 let body_span = self.span(blk.lo, blk.hi);
                 let scopes = fn_scopes(&self, Node::Block(b.0), item_span)?;
-                let Some(&opaque) = prog.node_id_to_def_id.get(&(def.file, relax_front::def_collector::NodeId::AsyncReturn(def.item))) else { return self.unresolved(item_span, "async fn return type") };
+                let Some(opaque) = prog.node_def_in_owner(None, def.file, relax_front::def_collector::NodeId::AsyncReturn(def.item)) else { return self.unresolved(item_span, "async fn return type") };
                 let Some(&coroutine_ty) = tb.hidden_types.get(&opaque) else { return self.unresolved(item_span, "async fn coroutine type") };
                 let TyKind::Closure(_, _, closure_args) = *tcx.tys.kind(coroutine_ty) else { return self.unresolved(item_span, "coroutine type") };
                 let TyKind::FnPtr(_, output, _, _) = *tcx.tys.kind(closure_args.closure_sig_as_fn_ptr_ty) else { return self.unresolved(item_span, "coroutine signature") };
@@ -364,7 +364,7 @@ impl<'a> Cx<'a> {
                 (vec![env, resume], self.push(root), BodyTy::Fn { output, rust_call: false }, item_span, self.span(blk.lo, blk.lo), scopes)
             }
             OwnerKind::Closure(ce) => {
-                if let ast::ExprKind::Async(_, b) = ast.expr(ce).kind {
+                if let ast::ExprKind::Async(_, b) = ast.expr(ce).kind() {
                     // an `async` block: the coroutine takes itself and the resume argument `_task_context`
                     let ce_span = self.espan(ce);
                     let scopes = fn_scopes(&self, Node::Block(b.0), ce_span)?;
@@ -384,7 +384,7 @@ impl<'a> Cx<'a> {
                     coroutine = Some(CoroutineThir { kind, yield_ty: tcx.tys.unit, resume_ty });
                     (vec![env, resume], self.push(root), BodyTy::Fn { output, rust_call: false }, ce_span, self.span(blk.lo, blk.lo), scopes)
                 } else {
-                let ast::ExprKind::Closure(row) = ast.expr(ce).kind else { return self.not_built(self.espan(ce), "coroutine body") };
+                let ast::ExprKind::Closure(row) = ast.expr(ce).kind() else { return self.not_built(self.espan(ce), "coroutine body") };
                 let row = *ast.row(row);
                 let ce_span = self.espan(ce);
                 let Some(sigs) = tb.closure_sigs.get(&ce.0) else { return self.unresolved(ce_span, "closure signature") };
@@ -517,7 +517,7 @@ fn _unused(_: (ArmId, Arm, Block, BlockId, BlockSafety, ClosureExpr, Stmt, StmtI
 
 /// `e` without its parentheses.
 pub(super) fn strip_paren(ast: &ast::Ast, mut e: ast::ExprId) -> ast::ExprId {
-    while let ast::ExprKind::Paren(x) = &ast.expr(e).kind {
+    while let ast::ExprKind::Paren(x) = &ast.expr(e).kind() {
         e = *x;
     }
     e

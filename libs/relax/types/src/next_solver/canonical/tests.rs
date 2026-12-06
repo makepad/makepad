@@ -14,10 +14,10 @@ fn response_replay_preserves_native_const_alias_and_external_constraints() {
     let query = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
     let region = tys.intern_region(RegionKind::RePlaceholder { universe: UniverseIndex::ROOT, var: BoundVar(2) });
     let alias = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
-        kind: AliasConstKind::Anon { def_id: DefId(1) }, args: vec![GenericArg::Lifetime(region)].into(),
+        kind: AliasConstKind::Anon { def_id: DefId(1) }, args: tys.mk_list(&[GenericArg::Lifetime(region)]),
     }));
     let ty = tys.mk_array(tys.u8_, alias);
-    let opaque = OpaqueTypeKey { def_id: DefId(2), args: vec![GenericArg::Lifetime(region)].into() };
+    let opaque = OpaqueTypeKey { def_id: DefId(2), args: tys.mk_list(&[GenericArg::Lifetime(region)]) };
     let response = Response { certainty: Certainty::Yes, var_values: vec![GenericArg::Type(ty), GenericArg::Const(alias), GenericArg::Lifetime(region)],
         external_constraints: ExternalConstraintsData {
             region_constraints: vec![(RegionConstraint::RegionOutlives(tys.intern_region(RegionKind::ReStatic), region), true), (RegionConstraint::TypeOutlives(ty, region), true)],
@@ -33,7 +33,7 @@ fn response_replay_preserves_native_const_alias_and_external_constraints() {
     let GenericArg::Lifetime(original_region) = original[2] else { panic!() };
     let resolved_ct = caller.shallow_resolve_const(original_ct);
     let ConstKind::Alias(IsRigid::No, alias) = tys.const_kind(resolved_ct) else { panic!() };
-    assert_eq!(alias.args[0], GenericArg::Lifetime(original_region));
+    assert_eq!(tys.list(alias.args)[0], GenericArg::Lifetime(original_region));
     assert_eq!(caller.shallow_resolve(original_ty), tys.mk_array(tys.u8_, resolved_ct));
     assert_eq!(caller.inner.borrow().region_obligations().len(), 1);
     assert!(caller.inner.borrow_mut().unwrap_region_constraints().constraints().iter().all(|c| !c.visible_for_leak_check));
@@ -60,7 +60,7 @@ fn response_replay_preserves_subtype_components_and_returns_input_placeholders()
         CanonicalVarKind::Ty { ui: UniverseIndex::ROOT, sub_root: BoundVar(0) },
         CanonicalVarKind::Ty { ui: UniverseIndex::ROOT, sub_root: BoundVar(0) },
         CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: UniverseIndex::ROOT, bound: BoundVar(2) }),
-    ]);
+    ].map(PackedCanonicalVarKind::pack));
     let response = canonicalize_query_response(&query, UniverseIndex::ROOT, &Response {
         certainty: Certainty::AMBIGUOUS, var_values: values, external_constraints: ExternalConstraintsData::default(),
     });
@@ -82,9 +82,9 @@ fn input_round_trip_keeps_lifetime_type_const_and_nested_binder_identity() {
     let ty = infcx.next_ty_var();
     let ct = infcx.next_const_var();
     let sig = tys.intern(TyKind::FnPtr(tys.mk_list(&[tys.intern(TyKind::Ref(false, ty, local))]), tys.intern(TyKind::Ref(false, ty, outer)), FnHeader::RUST, 1));
-    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(9) }, args: vec![GenericArg::Lifetime(outer), GenericArg::Type(sig), GenericArg::Const(ct)].into() };
+    let alias = AliasConst { kind: AliasConstKind::Anon { def_id: DefId(9) }, args: tys.mk_list(&[GenericArg::Lifetime(outer), GenericArg::Type(sig), GenericArg::Const(ct)]) };
     let alias = tys.intern_const(ConstKind::Alias(IsRigid::No, alias));
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: vec![GenericArg::Type(sig), GenericArg::Const(alias)] }, polarity: ClausePolarity::Positive }))) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: tys.mk_list(&[GenericArg::Type(sig), GenericArg::Const(alias)]) }, polarity: ClausePolarity::Positive }))) };
     let (values, canonical) = canonicalize_goal(&infcx, &goal, &[], TypingMode::ErasedNotCoherence);
     assert_eq!(canonical.canonical.max_universe, UniverseIndex::ROOT);
     assert_eq!(values.len(), 3);
@@ -104,13 +104,13 @@ fn input_parameters_and_free_regions_become_root_placeholders() {
     let ty = tys.intern(TyKind::Param(2));
     let ct = tys.intern_const(ConstKind::Param(ParamConst { index: 3 }));
     let region = tys.intern_region(RegionKind::RePlaceholder { universe, var: BoundVar(7) });
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: vec![GenericArg::Type(ty), GenericArg::Lifetime(region), GenericArg::Const(ct)] }, polarity: ClausePolarity::Positive }))) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: tys.mk_list(&[GenericArg::Type(ty), GenericArg::Lifetime(region), GenericArg::Const(ct)]) }, polarity: ClausePolarity::Positive }))) };
     let (_, canonical) = canonicalize_goal(&infcx, &goal, &[], TypingMode::ErasedNotCoherence);
-    assert_eq!(canonical.canonical.var_kinds, vec![
+    assert_eq!(canonical.canonical.var_kinds, tys.mk_canonical_var_kinds(&[
         CanonicalVarKind::PlaceholderTy(PlaceholderType { universe: UniverseIndex::ROOT, bound: BoundVar(0) }),
         CanonicalVarKind::PlaceholderRegion { universe: UniverseIndex::ROOT, var: BoundVar(1) },
         CanonicalVarKind::PlaceholderConst(PlaceholderConst { universe: UniverseIndex::ROOT, bound: BoundConst { var: BoundVar(2) } }),
-    ]);
+    ]));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn fresh_instantiation_restores_subtype_components_without_equating_them() {
     let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Subtype(SubtypePredicate { a_is_expected: true, a, b })) };
     let (_, canonical) = canonicalize_goal(&infcx, &goal, &[], TypingMode::PostAnalysis);
     let fresh = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
-    let values = instantiate_canonical_vars(&fresh, canonical.canonical.max_universe, &canonical.canonical.var_kinds);
+    let values = instantiate_canonical_vars(&fresh, canonical.canonical.max_universe, tcx.tys.list(canonical.canonical.var_kinds));
     assert_ne!(values[0], values[1]);
     let GenericArg::Type(a) = values[0] else { panic!() };
     let GenericArg::Type(b) = values[1] else { panic!() };
@@ -162,9 +162,9 @@ fn response_universes_retain_only_universes_created_inside_query() {
     let p = tcx.tys.intern_const(ConstKind::Placeholder(PlaceholderConst { universe: inner, bound: BoundConst { var: BoundVar(8) } }));
     let response = canonicalize_response(&infcx, outer, &[GenericArg::Type(a), GenericArg::Type(b), GenericArg::Const(p)]);
     assert_eq!(response.max_universe, UniverseIndex(1));
-    assert_eq!(response.var_kinds[0].universe(), UniverseIndex::ROOT);
-    assert_eq!(response.var_kinds[1].universe(), UniverseIndex(1));
-    assert_eq!(response.var_kinds[2].universe(), UniverseIndex(1));
+    assert_eq!(tcx.tys.list(response.var_kinds)[0].universe(), UniverseIndex::ROOT);
+    assert_eq!(tcx.tys.list(response.var_kinds)[1].universe(), UniverseIndex(1));
+    assert_eq!(tcx.tys.list(response.var_kinds)[2].universe(), UniverseIndex(1));
 }
 
 #[test]
@@ -174,10 +174,10 @@ fn numeric_variables_keep_their_class_across_canonical_instantiation() {
     infcx.create_next_universe();
     let a = infcx.next_int_var();
     let b = infcx.next_float_var();
-    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: vec![GenericArg::Type(a), GenericArg::Type(b)] }, polarity: ClausePolarity::Positive }))) };
+    let goal = Goal { param_env: ParamEnvId::EMPTY, predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::Trait(TraitClause { trait_ref: TraitRef { def_id: DefId(1), args: tcx.tys.mk_list(&[GenericArg::Type(a), GenericArg::Type(b)]) }, polarity: ClausePolarity::Positive }))) };
     let (_, canonical) = canonicalize_goal(&infcx, &goal, &[], TypingMode::ErasedNotCoherence);
-    assert_eq!(canonical.canonical.var_kinds, vec![CanonicalVarKind::Int, CanonicalVarKind::Float]);
-    let values = instantiate_canonical_vars(&infcx, UniverseIndex::ROOT, &canonical.canonical.var_kinds);
+    assert_eq!(canonical.canonical.var_kinds, tcx.tys.mk_canonical_var_kinds(&[CanonicalVarKind::Int, CanonicalVarKind::Float]));
+    let values = instantiate_canonical_vars(&infcx, UniverseIndex::ROOT, tcx.tys.list(canonical.canonical.var_kinds));
     let GenericArg::Type(a) = values[0] else { panic!() };
     let GenericArg::Type(b) = values[1] else { panic!() };
     assert!(matches!(tcx.tys.kind(a), TyKind::IntVar(_)));
@@ -222,7 +222,7 @@ fn native_array_lengths_and_nominal_const_slots_round_trip() {
     assert_eq!(values, vec![GenericArg::Const(ct)]);
     assert_eq!(instantiate_query_input(&tcx, &canonical.canonical.value, &values).goal, goal);
     let other = InferCtxt::new(&tcx, TypingMode::PostAnalysis, Default::default());
-    let fresh = instantiate_canonical_vars(&other, canonical.canonical.max_universe, &canonical.canonical.var_kinds);
+    let fresh = instantiate_canonical_vars(&other, canonical.canonical.max_universe, tys.list(canonical.canonical.var_kinds));
     let input = instantiate_query_input(&tcx, &canonical.canonical.value, &fresh);
     let PredicateKind::Clause(ClauseKind::WellFormed(Term::Ty(ty))) = input.goal.predicate.kind else { panic!() };
     assert!(tys.has_infer(ty));

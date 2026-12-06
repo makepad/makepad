@@ -36,7 +36,7 @@ In every case the fixture waits for the offer and takes it (`session relaunch`).
     verdict line and exit code, a `jiterror` in the flight recorder, and no panic said or parked (the
     calls after the report included);
   - nothing parks but the failed call before the restart, and no panic waits for anyone;
-  - the restarted run answers `inspect` at its pid, the first run's (exec keeps it);
+  - the restarted run answers `inspect` at its pid (exec on Linux, a new child on macOS);
   - the run's exit code (7, or the JIT error's) reaches whoever started it, in the working directory
     it was started in.
 Every wait ends on what the run does (an output line, a ledger record, its end), not on a clock (the
@@ -251,9 +251,14 @@ def case(name, hooks, after, extra={}):
                     fails.append("the-jits-error-said-as-a-panic: " + rec[-300:])
                 exit_code = JIT_ERROR_EXIT
             if not fails:
-                now = pids()[-1]
-                if len(pids()) != 2 or now != pids()[0]:
-                    fails.append("pids-%s" % pids())
+                runs = pids()
+                now = runs[-1]
+                if len(runs) != 2 or (now != runs[0]) != (sys.platform == "darwin"):
+                    fails.append("pids-%s" % runs)
+                elif sys.platform == "darwin":
+                    parent = subprocess.run(["ps", "-o", "ppid=", "-p", str(now)], capture_output=True, text=True)
+                    if parent.stdout.strip() != str(p.pid):
+                        fails.append("restart-parent-%s-expected-%d" % (parent.stdout.strip(), p.pid))
                 answer = subprocess.run([MAKEPAD, "inspect", str(now), "stacks"], cwd=pkg, env=env, capture_output=True, text=True)
                 if answer.returncode != 0:
                     fails.append("no-inspect: " + (answer.stdout + answer.stderr)[:200])

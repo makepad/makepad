@@ -238,6 +238,133 @@ pub(super) fn resolve(dir: &Path, b: &[u8], check: bool) -> Option<(ImageLoc, &'
     Some((ImageLoc { store: name.into(), key }, img))
 }
 
+/// `resolve` for the many references of one restore (a collected program's files: thousands,
+/// naming a handful of run stores): each run store is taken from OPEN once and kept here with
+/// its name, so a reference to it is a search of its index -- no lock, no path, no name made
+/// per file. A reference this batch cannot answer (a run store not met yet, an image this
+/// process wrote, a key the kept index lacks) goes through `resolve`, and the store that
+/// answered is kept for the next.
+pub(super) struct ResolveBatch<'a> {
+    dir: &'a Path,
+    stores: HashMap<String, (Arc<str>, Arc<Store>)>,
+}
+
+impl<'a> ResolveBatch<'a> {
+    pub(super) fn new(dir: &'a Path) -> Self {
+        ResolveBatch { dir, stores: HashMap::new() }
+    }
+
+    /// As `resolve(dir, b, check)`.
+    pub(super) fn resolve(&mut self, b: &[u8], check: bool) -> Option<(ImageLoc, &'static [u8])> {
+        let (name, key) = decode_ref(b)?;
+        if let Some((shared, st)) = self.stores.get(name) {
+            if let Ok(i) = st.index.binary_search_by(|e| { let k = e.key; k.cmp(&key) }) {
+                let (kind, img) = st.get_mapped_at(i, key)?;
+                if kind != KIND_FRONT || (check && !st.verify_at(i)) { return None; }
+                // SAFETY: as `resolve`: the store came from OPEN, which pinned it (pin_front) for
+                // the rest of the process, and a committed payload never changes (store.rs)
+                let img: &'static [u8] = unsafe { std::slice::from_raw_parts(img.as_ptr(), img.len()) };
+                return Some((ImageLoc { store: shared.clone(), key }, img));
+            }
+        }
+        let found = resolve(self.dir, b, check)?;
+        // (an image of this process's own run store is in no opened store: nothing to keep)
+        if let Some(st) = with_open(|open, _| open.get(&self.dir.join(name)).cloned()) {
+            self.stores.insert(name.to_string(), (found.0.store.clone(), st));
+        }
+        Some(found)
+    }
+}
+
+/// One image of a run store being compacted: its bytes as the old run's mapping holds them.
+struct LiveImage<'a> {
+    key: u128,
+    bytes: &'a [u8],
+}
+impl crate::store::Entry for LiveImage<'_> {
+    fn key(&self) -> u128 { self.key }
+    fn kind(&self) -> u32 { KIND_FRONT }
+    fn write_payload(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> { out.write_all(self.bytes) }
+    fn payload_bytes(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> { Ok(self.bytes.into()) }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `compact` on this thread stops once it rewrote this many owners (a pass cut short).
+    pub(super) static STOP_AFTER_OWNERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A run store's share of bytes still referenced below which it is compacted (percent).
+pub(super) const COMPACT_LIVE_PERCENT: u64 = 35;
+
+/// Compacts the idle run store `run` of `total` bytes when the crate stores `owners` (every
+/// store that refers to it) still name under COMPACT_LIVE_PERCENT of its bytes: the images they
+/// name are streamed into a fresh run store under their keys, each owner's references are
+/// appended again naming that store, and only then is the old run unlinked. A failure at any
+/// step leaves every reference valid: an owner not rewritten yet still names the old run,
+/// which stays; the new run is named by the owners already rewritten, or by none (the next
+/// prune takes an unreferenced run). Returns the new run's path and size once the old one is
+/// gone. The caller has checked that no process uses the run or its owners (cache.rs prune).
+pub(super) fn compact(dir: &Path, run: &Path, total: u64, owners: &[PathBuf]) -> Option<(PathBuf, u64)> {
+    let run_name = run.file_name()?.to_str()?;
+    let old = Store::open_unmarked(run)?;
+    // per owner: its references into this run (its entry's key, the image's key in the run)
+    let mut refs: Vec<(&PathBuf, Vec<(u128, u128)>)> = Vec::with_capacity(owners.len());
+    let mut live: HashMap<u128, usize> = HashMap::new();
+    for owner in owners {
+        let st = Store::open_unmarked(owner)?;
+        let mut mine = Vec::new();
+        for (i, ix) in st.index.iter().enumerate() {
+            if ix.logical_kind() != KIND_FRONT_REF { continue; }
+            let (_, b) = st.get_mapped_at(i, ix.key)?;
+            let (name, key) = decode_ref(b)?;
+            if name != run_name { continue; }
+            // (a reference to an image the run does not hold is dangling already: left as it is)
+            let Ok(at) = old.index.binary_search_by(|e| { let k = e.key; k.cmp(&key) }) else { continue };
+            if old.index[at].logical_kind() != KIND_FRONT || old.index[at].kind != KIND_FRONT { continue; }
+            live.insert(key, at);
+            mine.push((ix.key, key));
+        }
+        refs.push((owner, mine));
+    }
+    let live_bytes: u64 = live.values().map(|&at| old.index[at].len as u64).sum();
+    if live.is_empty() || live_bytes * 100 >= total * COMPACT_LIVE_PERCENT { return None; }
+    let mut images = Vec::with_capacity(live.len());
+    for (&key, &at) in &live {
+        if !old.verify_at(at) { return None; }
+        images.push(LiveImage { key, bytes: old.get_mapped_at(at, key)?.1 });
+    }
+    images.sort_unstable_by_key(|i| i.key);
+    let (new_name, new_path) = loop {
+        let name = format!("{RUN_PREFIX}-{:016x}.rcs", pack::nonce() as u64);
+        let path = dir.join(&name);
+        if !path.exists() { break (name, path); }
+    };
+    if crate::store::append(&new_path, images, true).is_err() {
+        crate::store::delete_checked(&new_path);
+        return None;
+    }
+    #[cfg(test)]
+    let mut rewritten = 0;
+    for (owner, mine) in refs {
+        if mine.is_empty() { continue; }
+        // (a test stops the pass between two owners, as a crash or a failed write would)
+        #[cfg(test)]
+        {
+            if STOP_AFTER_OWNERS.with(|c| c.get()) == Some(rewritten) { return None; }
+            rewritten += 1;
+        }
+        let entries: Vec<NewEntry> = mine.into_iter().map(|(entry, key)| NewEntry { key: entry, kind: KIND_FRONT_REF,
+            payload: encode_ref(&ImageLoc { store: new_name.as_str().into(), key }) }).collect();
+        // (a failed owner still names the old run, which stays: nothing dangles)
+        crate::store::append(owner, entries, false).ok()?;
+    }
+    drop(old);
+    if !crate::store::delete_retired_run(run) { return None; }
+    let len = std::fs::metadata(&new_path).map_or(0, |m| m.len());
+    Some((new_path, len))
+}
+
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;

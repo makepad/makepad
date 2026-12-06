@@ -240,7 +240,7 @@ impl<'a> Cx<'a> {
         let ast = self.ast();
         for e in [lo, hi].into_iter().flatten() {
             let e = crate::lit::strip_paren(ast, e);
-            if matches!(ast.expr(e).kind, crate::ast::ExprKind::Path(_)) {
+            if matches!(ast.expr(e).kind(), crate::ast::ExprKind::Path(_)) {
                 let annotation = self.annotation(UserTypeKey::Expr(e.0), span, ty);
                 self.ascribe(&mut pat, annotation, Variance::Contravariant);
             }

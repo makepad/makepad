@@ -68,8 +68,8 @@ pub(crate) fn in_any_value_of_ty_in_env(prog: &Program, tcx: &Tcx, env: TypingEn
 /// Whether the types of `body` can be qualified at all: no error or inference types and no
 /// (a coroutine is qualified conservatively: it needs drop and has interior mutability).
 pub fn check_body_types(cx: &ConstCx<'_>) -> Result<(), Blocked> {
-    for decl in &cx.body.local_decls {
-        let flags = cx.tcx.tys.flags(decl.ty);
+    for &ty in cx.body.local_decls.tys() {
+        let flags = cx.tcx.tys.flags(ty);
         if flags.intersects(TypeFlags::HAS_ERROR) || flags.intersects(TypeFlags::HAS_NON_REGION_INFER) {
             return Err(Blocked("unresolved type in constant qualification"));
         }
@@ -169,7 +169,7 @@ fn is_sync(prog: &Program, tcx: &Tcx, env: TypingEnv, ty: TyId) -> bool {
         return true;
     }
     let Some(sync) = tcx.lang_items.get(crate::lang_items::LangItem::Sync) else { return false };
-    tcx.type_implements_trait(prog, env, crate::next_solver::TraitRef { def_id: sync, args: vec![crate::consts::GenericArg::Type(ty)] }).must_apply_modulo_regions()
+    tcx.type_implements_trait(prog, env, crate::next_solver::TraitRef { def_id: sync, args: tcx.tys.mk_list(&[crate::consts::GenericArg::Type(ty)]) }).must_apply_modulo_regions()
 }
 
 /// Constant containing an ADT that implements `Drop`. This must be ruled out because implicit
@@ -230,21 +230,21 @@ pub fn operand_ty(cx: &ConstCx<'_>, operand: &Operand) -> TyId {
 }
 
 pub fn place_ty(cx: &ConstCx<'_>, place: &Place) -> TyId {
-    place_prefix_ty(cx, place, place.projection.len())
+    place_prefix_ty(cx, place, cx.body.projs.len(place.proj))
 }
 
 /// The type of `place` after its first `n` projection elements.
 pub fn place_prefix_ty(cx: &ConstCx<'_>, place: &Place, n: usize) -> TyId {
-    let mut ty = PlaceTy::from_ty(cx.body.local_decls[place.local.0 as usize].ty);
-    for elem in &place.projection[..n] {
+    let mut ty = PlaceTy::from_ty(cx.body.local_decls.ty(place.local));
+    for elem in &cx.body.projs.elems(place.proj)[..n] {
         ty = ty.projection_ty(cx.tcx, elem).expect("ill-typed place in const checking");
     }
     ty.ty
 }
 
-/// A place with no `Deref` projection.
-pub fn is_indirect(place: &Place) -> bool {
-    place.projection.iter().any(|elem| matches!(elem, PlaceElem::Deref))
+/// A place with a `Deref` projection (O(1)).
+pub fn is_indirect(projs: &ProjTable, place: &Place) -> bool {
+    projs.is_indirect(place.proj)
 }
 
 // FIXME: Use `mir::visit::Visitor` for the `in_*` functions if/when it supports early return.
@@ -265,7 +265,7 @@ pub fn in_rvalue<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local:
 
         Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
             // Special-case reborrows to be more like a copy of the reference.
-            if let Some((place_base, PlaceElem::Deref)) = last_projection(place) {
+            if let Some((place_base, PlaceElem::Deref)) = last_projection(&cx.body.projs, place) {
                 let base_ty = place_ty(cx, &place_base);
                 if matches!(cx.tcx.tys.kind(base_ty), TyKind::Ref(..)) {
                     return in_place::<Q, _>(cx, in_local, &place_base);
@@ -310,16 +310,17 @@ fn adt_ty(cx: &ConstCx<'_>, adt: DefId, args: &[crate::consts::GenericArg]) -> T
 }
 
 /// The place without its last projection element, and that element.
-pub fn last_projection(place: &Place) -> Option<(Place, PlaceElem)> {
-    let (last, rest) = place.projection.split_last()?;
-    Some((Place { local: place.local, projection: rest.to_vec() }, last.clone()))
+pub fn last_projection(projs: &ProjTable, place: &Place) -> Option<(Place, PlaceElem)> {
+    let (rest, last) = projs.split_last(place.proj)?;
+    Some((Place { local: place.local, proj: rest }, last))
 }
 
 /// Returns `true` if this `Place` contains qualif `Q`.
 pub fn in_place<Q: Qualif, F: FnMut(Local) -> bool>(cx: &ConstCx<'_>, in_local: &mut F, place: &Place) -> bool {
-    let mut len = place.projection.len();
+    let elems = cx.body.projs.elems(place.proj);
+    let mut len = elems.len();
     while len > 0 {
-        let elem = &place.projection[len - 1];
+        let elem = &elems[len - 1];
         if let PlaceElem::Index(index) = elem {
             if in_local(*index) {
                 return true;
@@ -422,16 +423,84 @@ impl State {
 /// set as it was, so a block first entered with its qualifs (from bottom) has no borrows, and a move
 /// there clears the qualif of a local borrowed before the block began. rustc accepts
 /// `let r = &mut s; f(); s` in a `const fn` (the call ends the block) and rejects it without `f()`.
-fn join_state(n: usize, state: &mut crate::mir::dataflow::BitSet, incoming: &crate::mir::dataflow::BitSet) -> bool {
-    let mut qualif = false;
-    let mut borrows = Vec::new();
-    for bit in incoming.iter() {
-        if bit < n { qualif |= state.insert(bit) } else { borrows.push(bit) }
+fn join_state(n: usize, state: &mut crate::mir::dataflow::BitRowMut<'_>, incoming: &crate::mir::dataflow::BitSet) -> bool {
+    assert_eq!(state.domain_size(), 2 * n);
+    assert_eq!(incoming.domain_size(), 2 * n);
+    let dst = state.words_mut();
+    let src = incoming.words();
+    let q_full = n / 64;
+    let q_rem = n % 64;
+    let q_mask = (1u64 << q_rem) - 1;
+
+    // Merge every qualif, including the low bits of a word shared with borrows.
+    let mut q_changed = 0u64;
+    for w in 0..q_full {
+        let old = dst[w];
+        dst[w] |= src[w];
+        q_changed |= old ^ dst[w];
     }
-    if qualif { return true; }
-    let mut borrow = false;
-    for bit in borrows { borrow |= state.insert(bit); }
-    borrow
+    if q_rem != 0 {
+        let old = dst[q_full];
+        dst[q_full] |= src[q_full] & q_mask;
+        q_changed |= old ^ dst[q_full];
+    }
+    if q_changed != 0 { return true; }
+
+    // Borrow bits start above the mask. Both sets have zero padding past 2 * n.
+    let mut b_changed = 0u64;
+    if q_rem != 0 {
+        let old = dst[q_full];
+        dst[q_full] |= src[q_full] & !q_mask;
+        b_changed |= old ^ dst[q_full];
+    }
+    for w in (q_full + usize::from(q_rem != 0))..dst.len() {
+        let old = dst[w];
+        dst[w] |= src[w];
+        b_changed |= old ^ dst[w];
+    }
+    b_changed != 0
+}
+
+#[cfg(test)]
+#[test]
+fn qualifs_join_state_word_boundaries_match_reference() {
+    use crate::mir::dataflow::{BitMatrix, BitSet};
+
+    fn reference(n: usize, state: &mut BitSet, incoming: &BitSet) -> bool {
+        let mut qualif = false;
+        let mut borrows = Vec::new();
+        for bit in incoming.iter() {
+            if bit < n { qualif |= state.insert(bit); } else { borrows.push(bit); }
+        }
+        if qualif { return true; }
+        let mut borrow = false;
+        for bit in borrows { borrow |= state.insert(bit); }
+        borrow
+    }
+
+    for n in [0, 1, 10, 63, 64, 65, 127, 128, 129] {
+        let mut incoming = BitSet::new_empty(2 * n);
+        let mut initial = BitSet::new_empty(2 * n);
+        for i in 0..n {
+            if i % 3 == 0 || i + 1 == n { incoming.insert(i); }
+            if i % 3 == 1 { initial.insert(i); }
+            if i % 4 == 0 || i + 1 == n { incoming.insert(n + i); }
+            if i % 4 == 2 { initial.insert(n + i); }
+        }
+        // Also exercise a short-circuit caused solely by the last qualif bit.
+        let mut last_missing = initial.clone();
+        for i in 0..n.saturating_sub(1) { last_missing.insert(i); }
+        if n > 0 { last_missing.remove(n - 1); }
+        for mut expected in [initial, last_missing] {
+            let mut matrix = BitMatrix::new_from_row(1, &expected);
+            // First add qualifs, then borrows, then observe an unchanged row.
+            for pass in 0..3 {
+                let changed = reference(n, &mut expected, &incoming);
+                assert_eq!(join_state(n, &mut matrix.row_mut(0), &incoming), changed, "change flag, n={n}, pass={pass}");
+                assert_eq!(matrix.row(0), expected.as_row(), "merged bits, n={n}, pass={pass}");
+            }
+        }
+    }
 }
 
 /// A `Visitor` that propagates qualifs between locals. This defines the transfer function of the
@@ -455,7 +524,7 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
     fn initialize_state(&mut self) {
         self.state.bits.clear();
         for i in 1..=self.ccx.body.arg_count {
-            let arg_ty = self.ccx.body.local_decls[i as usize].ty;
+            let arg_ty = self.ccx.body.local_decls.ty_at(i as usize);
             if Q::in_any_value_of_ty(self.ccx, arg_ty) {
                 self.state.insert_qualif(Local(i));
             }
@@ -463,10 +532,10 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
     }
 
     fn assign_qualif_direct(&mut self, place: &Place, mut value: bool) {
-        debug_assert!(!is_indirect(place));
+        debug_assert!(!is_indirect(&self.ccx.body.projs, place));
 
         if !value {
-            for n in 0..place.projection.len() {
+            for n in 0..self.ccx.body.projs.len(place.proj) {
                 let base_ty = place_prefix_ty(self.ccx, place, n);
                 let is_union = matches!(*self.ccx.tcx.tys.kind(base_ty), TyKind::Adt(d, ..) if self.ccx.tcx.adts.get(&d).is_some_and(|a| a.is_union()));
                 if is_union && Q::in_any_value_of_ty(self.ccx, base_ty) {
@@ -476,7 +545,7 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
             }
         }
 
-        match (value, place.projection.is_empty()) {
+        match (value, place.proj.is_empty()) {
             (true, _) => self.state.insert_qualif(place.local),
 
             // For now, we do not clear the qualif if a local is overwritten in full by an
@@ -494,7 +563,7 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
         let return_ty = place_ty(self.ccx, place);
         let qualif = Q::in_any_value_of_ty(self.ccx, return_ty);
 
-        if !is_indirect(place) {
+        if !is_indirect(&self.ccx.body.projs, place) {
             self.assign_qualif_direct(place, qualif);
         }
     }
@@ -527,8 +596,8 @@ impl<'a, Q: Qualif> TransferFunction<'a, Q> {
 }
 
 impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
-    fn visit_operand(&mut self, operand: &Operand, location: Location) {
-        self.super_operand(operand, location);
+    fn visit_operand(&mut self, projs: &ProjTable, operand: &Operand, location: Location) {
+        self.super_operand(projs, operand, location);
 
         if !Q::IS_CLEARED_ON_MOVE {
             return;
@@ -537,7 +606,7 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
         // If a local with no projections is moved from (e.g. `x` in `y = x`), record that it no
         // longer needs to be dropped.
         if let Operand::Move(place) = operand {
-            if place.projection.is_empty() {
+            if place.proj.is_empty() {
                 // For backward compatibility with the MaybeMutBorrowedLocals used in an earlier
                 // implementation we retain qualif if a local had been borrowed before. This might
                 // not be strictly necessary since the local is no longer initialized.
@@ -548,12 +617,12 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
         }
     }
 
-    fn visit_rvalue(&mut self, rvalue: &Rvalue, location: Location) {
-        self.super_rvalue(rvalue, location);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rvalue: &Rvalue, location: Location) {
+        self.super_rvalue(projs, rvalue, location);
 
         match rvalue {
             Rvalue::RawPtr(_mt, borrowed_place) => {
-                if !is_indirect(borrowed_place) && self.address_of_allows_mutation() {
+                if !is_indirect(&self.ccx.body.projs, borrowed_place) && self.address_of_allows_mutation() {
                     let place_ty = place_ty(self.ccx, borrowed_place);
                     if Q::in_any_value_of_ty(self.ccx, place_ty) {
                         self.state.insert_qualif(borrowed_place.local);
@@ -563,7 +632,7 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
             }
 
             Rvalue::Ref(_, kind, borrowed_place) => {
-                if !is_indirect(borrowed_place) && self.ref_allows_mutation(*kind, borrowed_place) {
+                if !is_indirect(&self.ccx.body.projs, borrowed_place) && self.ref_allows_mutation(*kind, borrowed_place) {
                     let place_ty = place_ty(self.ccx, borrowed_place);
                     if Q::in_any_value_of_ty(self.ccx, place_ty) {
                         self.state.insert_qualif(borrowed_place.local);
@@ -584,7 +653,7 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
         }
     }
 
-    fn visit_statement(&mut self, statement: &Statement, location: Location) {
+    fn visit_statement(&mut self, projs: &ProjTable, statement: &Statement, location: Location) {
         match &statement.kind {
             StatementKind::StorageDead(local) => {
                 self.state.remove_qualif(*local);
@@ -593,24 +662,24 @@ impl<Q: Qualif> Visitor for TransferFunction<'_, Q> {
             StatementKind::Assign(place, rvalue) => {
                 let state = &*self.state;
                 let qualif = in_rvalue::<Q, _>(self.ccx, &mut |l| state.contains(l), rvalue);
-                if !is_indirect(place) {
+                if !is_indirect(&self.ccx.body.projs, place) {
                     self.assign_qualif_direct(place, qualif);
                 }
 
                 // We need to assign qualifs to the left-hand side before visiting `rvalue` since
                 // qualifs can be cleared on move.
-                self.visit_rvalue(rvalue, location);
+                self.visit_rvalue(projs, rvalue, location);
             }
-            _ => self.super_statement(statement, location),
+            _ => self.super_statement(projs, statement, location),
         }
     }
 
-    fn visit_terminator(&mut self, terminator: &Terminator, location: Location) {
+    fn visit_terminator(&mut self, projs: &ProjTable, terminator: &Terminator, location: Location) {
         // The effect of assignment to the return place in `TerminatorKind::Call` is not applied
         // here; that occurs in `apply_call_return_effect`.
 
         // We ignore borrow on drop because custom drop impls are not allowed in consts.
-        self.super_terminator(terminator, location);
+        self.super_terminator(projs, terminator, location);
     }
 }
 
@@ -637,14 +706,14 @@ impl<Q: Qualif> crate::mir::dataflow::Analysis for FlowSensitiveAnalysis<'_, Q> 
     fn initialize_start_block(&self, _body: &Body, state: &mut crate::mir::dataflow::BitSet) {
         self.transfer(state, |t| t.initialize_state());
     }
-    fn join(&self, state: &mut crate::mir::dataflow::BitSet, incoming: &crate::mir::dataflow::BitSet) -> bool {
+    fn join(&self, state: &mut crate::mir::dataflow::BitRowMut<'_>, incoming: &crate::mir::dataflow::BitSet) -> bool {
         join_state(self.n, state, incoming)
     }
     fn apply_primary_statement_effect(&self, state: &mut crate::mir::dataflow::BitSet, stmt: &Statement, at: Location) {
-        self.transfer(state, |t| t.visit_statement(stmt, at));
+        self.transfer(state, |t| t.visit_statement(&self.ccx.body.projs, stmt, at));
     }
     fn apply_primary_terminator_effect<'t>(&self, state: &mut crate::mir::dataflow::BitSet, term: &'t Terminator, at: Location) -> crate::mir::dataflow::TerminatorEdges<'t> {
-        self.transfer(state, |t| t.visit_terminator(term, at));
+        self.transfer(state, |t| t.visit_terminator(&self.ccx.body.projs, term, at));
         crate::mir::dataflow::TerminatorEdges::for_terminator(term)
     }
     fn apply_call_return_effect(&self, state: &mut crate::mir::dataflow::BitSet, _block: BasicBlock, place: crate::mir::dataflow::CallReturnPlaces<'_>) {
@@ -671,7 +740,7 @@ impl<Q: Qualif> QualifResults<Q> {
         let analysis = FlowSensitiveAnalysis::<Q> { ccx, n: body.local_decls.len(), _qualif: std::marker::PhantomData };
         let results = crate::mir::dataflow::iterate_to_fixpoint(body, &analysis);
         let entry = (0..body.basic_blocks.len() as u32).map(BasicBlock)
-            .map(|b| results.is_reachable(b).then(|| State { n: analysis.n, bits: results.entry_state(b).clone() }))
+            .map(|b| results.is_reachable(b).then(|| State { n: analysis.n, bits: results.entry_state(b).to_bitset() }))
             .collect();
         QualifResults { entry, cursor: std::cell::RefCell::new(None), _qualif: std::marker::PhantomData }
     }
@@ -689,7 +758,7 @@ impl<Q: Qualif> QualifResults<Q> {
         };
         let block = &ccx.body.basic_blocks[block_index];
         while next < location.statement_index {
-            TransferFunction::<Q>::new(ccx, &mut state).visit_statement(&block.statements[next], Location { block: location.block, statement_index: next });
+            TransferFunction::<Q>::new(ccx, &mut state).visit_statement(&ccx.body.projs, &block.statements[next], Location { block: location.block, statement_index: next });
             next += 1;
         }
         let contains = state.contains(local);

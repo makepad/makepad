@@ -94,7 +94,7 @@ fn projection_fields_do_not_cross_environments() {
     let tr = named(&prog, "Tr");
     // the environment proves the projection's trait goal, as an elaborated one does
     let env = |self_ty: TyId, alias: TyId, value: TyId| ParamEnv { clauses: vec![
-        crate::next_solver::collect::trait_predicate(tr, vec![GenericArg::Type(self_ty)]),
+        crate::next_solver::collect::trait_predicate(&tcx.tys, tr, &[GenericArg::Type(self_ty)]),
         Predicate::dummy(PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(value) }))),
     ].into() };
     let a = env(param, projection, tcx.tys.bool_);
@@ -131,7 +131,7 @@ fn selection_cycles_leave_other_roots_usable() {
     let b = TypingEnv { limit: Default::default(), param_env: Default::default(), mode: TypingMode::Typeck { defining_opaque_types_and_generators: Default::default() } };
     // a cycle through an ordinary impl is ambiguous (rustc_next_trait_solver
     // solve/search_graph.rs:45-60 initial_provisional_result) and stays local to its root
-    let goal = |td: DefId, ty: TyId| TraitRef { def_id: td, args: vec![GenericArg::Type(ty)] };
+    let goal = |td: DefId, ty: TyId| TraitRef { def_id: td, args: tcx.tys.mk_list(&[GenericArg::Type(ty)]) };
     assert_eq!(tcx.type_implements_trait(&prog, a, goal(tr, tcx.tys.bool_)), EvaluationResult::EvaluatedToAmbig);
     assert_eq!(tcx.type_implements_trait(&prog, b, goal(good, s)), EvaluationResult::EvaluatedToOk);
     assert_eq!(tcx.type_implements_trait(&prog, b, goal(tr, tcx.tys.bool_)), EvaluationResult::EvaluatedToAmbig);
@@ -147,7 +147,7 @@ fn empty_analysis_and_nested_body_inputs_are_explicit() {
     let mono = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &mono_state);
     let analysis_state = crate::tcx::EvalState::new();
     let analysis = EvalCx::new(&prog, &tcx, TypingEnv { limit: Default::default(), param_env: Default::default(), mode: TypingMode::Typeck { defining_opaque_types_and_generators: Default::default() } }, &analysis_state);
-    let goal = TraitRef { def_id: tr, args: vec![GenericArg::Type(tcx.tys.bool_), GenericArg::Type(param)] };
+    let goal = TraitRef { def_id: tr, args: tcx.tys.mk_list(&[GenericArg::Type(tcx.tys.bool_), GenericArg::Type(param)]) };
     assert_eq!(tcx.type_implements_trait(&prog, mono.typing_env, goal.clone()), EvaluationResult::EvaluatedToErr);
     assert_eq!(tcx.type_implements_trait(&prog, analysis.typing_env, goal.clone()), EvaluationResult::EvaluatedToErr);
     let body = crate::typeck::instantiate_body(&analysis, &prog, &tcx, named(&prog, "inner"), &[]);
@@ -160,7 +160,7 @@ fn environments_are_interned_across_threads_and_growth() {
     let tcx = Tcx::new();
     assert_eq!(tcx.intern_param_env(ParamEnv::default()), ParamEnvId::EMPTY);
     assert_eq!(TypingEnv::fully_monomorphized(&Program::new(&std::sync::Arc::new(crate::Session::default()))).param_env, ParamEnvId::EMPTY);
-    let clause = |def: u32, ty: TyId| crate::next_solver::collect::trait_predicate(DefId(def), vec![GenericArg::Type(ty)]);
+    let clause = |def: u32, ty: TyId| crate::next_solver::collect::trait_predicate(&tcx.tys, DefId(def), &[GenericArg::Type(ty)]);
     let list = |v: Vec<Predicate>| ParamEnv { clauses: v.into() };
     let env = list(vec![clause(1, tcx.tys.bool_), clause(1, tcx.tys.char_), clause(1, tcx.tys.u32_)]);
     let id = tcx.intern_param_env(env.clone());
@@ -278,7 +278,7 @@ fn round7_named_array_length_requires_ctfe_provider() {
     let AliasConstKind::Anon { def_id } = alias.kind else { panic!() };
     assert_eq!(prog.def(def_id).kind, DefKind::AnonConst);
     assert!(alias.args.is_empty());
-    let result = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def_id, &alias.args);
+    let result = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def_id, tcx.tys.list(alias.args));
     assert_eq!(result.map(|v| v.try_to_leaf().unwrap().to_bits(8)), Ok(40));
 }
 

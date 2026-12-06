@@ -140,6 +140,12 @@ mod disabled {
         false
     }
     pub fn trim() {}
+    pub fn quarantine_thread_survivors() -> (usize, usize, usize, [u32; 64]) {
+        (0, 0, 0, [0; 64])
+    }
+    pub fn slot_size(_: usize) -> usize {
+        0
+    }
     pub fn detach_thread() {}
     pub unsafe fn alloc(_: Layout) -> *mut u8 {
         std::ptr::null_mut()
@@ -288,10 +294,15 @@ impl Drop for JobScope {
         if left > 0 {
             SURVIVOR_JOBS.fetch_add(1, Ordering::Relaxed);
             SURVIVOR_BYTES.fetch_add(left as usize, Ordering::Relaxed);
+            // the chunks this thread carved the survivors in leave it now, and their empty pages
+            // go back at once: the thread's next jobs never touch the pages around a survivor
+            let (chunks, blocks, released, by_class) = burst::quarantine_thread_survivors();
             if job_check_on() {
                 let _k = kept();
                 let t = std::thread::current();
                 eprintln!("relax job: {label} on {} left {left} bytes in its job arena (not copied out)", t.name().unwrap_or("?"));
+                let classes: Vec<String> = by_class.iter().enumerate().filter(|(_, n)| **n != 0).map(|(c, n)| format!("{n} x {} B", burst::slot_size(c))).collect();
+                eprintln!("relax job: {label} quarantined {chunks} chunk(s) holding {blocks} live block(s) [{}], {} KB given back at once", classes.join(", "), released >> 10);
             }
         }
     }
@@ -537,6 +548,7 @@ pub mod domain;
 /// What the system heap holds free goes back to the system (a run's end: what its threads and
 /// caches used is free now, and the system's allocator would keep it resident).
 pub fn give_back() {
+    burst_trim();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {
@@ -611,9 +623,8 @@ pub mod jit_oom {
 pub mod system_held {
     use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
-    #[repr(align(64))]
-    struct Shard(AtomicIsize);
-    static SHARDS: [Shard; 32] = [const { Shard(AtomicIsize::new(0)) }; 32];
+    type Shard = crate::CachePadded<AtomicIsize>;
+    static SHARDS: [Shard; 32] = [const { Shard::new(AtomicIsize::new(0)) }; 32];
 
     extern "C" {
         fn malloc_usable_size(p: *mut u8) -> usize;
@@ -622,7 +633,7 @@ pub mod system_held {
     #[inline]
     fn shard() -> &'static AtomicIsize {
         let here = 0u8;
-        &SHARDS[(std::ptr::addr_of!(here) as usize >> 16) % SHARDS.len()].0
+        &SHARDS[(std::ptr::addr_of!(here) as usize >> 16) % SHARDS.len()]
     }
 
     /// malloc's chunk of `p`: its usable size and the chunk header
@@ -657,7 +668,7 @@ pub mod system_held {
 
     /// The bytes held now.
     pub fn bytes() -> usize {
-        SHARDS.iter().map(|s| s.0.load(Relaxed)).sum::<isize>().max(0) as usize
+        SHARDS.iter().map(|s| s.load(Relaxed)).sum::<isize>().max(0) as usize
     }
 }
 
@@ -1943,7 +1954,12 @@ mod routing_tests {
         let _k = kept();
         compiler_hand_back();
         compiler_trim();
-        let (baseline, _, baseline_chunks) = compiler_stats();
+        let baseline = compiler_stats().0;
+        // the small chunks and sub-chunks committed now, as `arena_states` counts its old row
+        let baseline_chunks = {
+            let st = arena_states().0;
+            st[0] + st[4] + st[8] + st[12]
+        };
         unsafe {
             // the cold state: every other block survives, so each chunk keeps free holes
             let mut cold = Vec::new();
@@ -2232,6 +2248,225 @@ mod routing_tests {
             }
         }
         compiler_trim();
+    }
+
+    /// Blocks of `size` that fill one fresh sub-chunk of the compiler arena (slots of `stride`),
+    /// in slot order. The caller is in the compiler phase and holds `compiler_fresh()`.
+    unsafe fn fill_sub(size: usize, stride: usize, byte: u8) -> Vec<(*mut u8, Layout)> {
+        let blocks: Vec<(*mut u8, Layout)> = (0..compiler::SUB_CHUNK / stride).map(|_| put(size, 8, byte)).collect();
+        let base = blocks[0].0 as usize;
+        assert_eq!(base & (compiler::SUB_CHUNK - 1), 0, "a fresh sub-chunk is carved from its start");
+        for (k, (p, _)) in blocks.iter().enumerate() {
+            assert_eq!(*p as usize, base + k * stride, "slot {k}");
+        }
+        assert_eq!(compiler::sub_probe(blocks[0].0).stride, stride);
+        blocks
+    }
+
+    fn no_overlap(blocks: &[(*mut u8, Layout)]) {
+        let mut spans: Vec<(usize, usize)> = blocks.iter().map(|(p, l)| (*p as usize, *p as usize + l.size())).collect();
+        spans.sort();
+        for w in spans.windows(2) {
+            assert!(w[0].1 <= w[1].0, "blocks overlap: {:x?} {:x?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn subchunk_single_survivor_releases_15_of_16_subchunks() {
+        let _s = serial();
+        compiler_trim();
+        let committed0 = compiler_stats().0;
+        unsafe {
+            let _g = compiler();
+            let fresh = compiler_fresh();
+            // 2 MB of 64-byte blocks: 16 sub-chunks
+            let per_sub = compiler::SUB_CHUNK / 64;
+            let mut blocks: Vec<(*mut u8, Layout)> = (0..16 * per_sub).map(|_| put(64, 8, 0x5a)).collect();
+            assert_eq!(compiler_stats().0, committed0 + 16 * compiler::SUB_CHUNK);
+            let survivor = blocks.swap_remove(7);
+            for (p, l) in blocks {
+                RelaxAlloc.dealloc(p, l);
+            }
+            compiler_hand_back();
+            compiler_trim();
+            // one stray block holds one sub-chunk, and of that one granule
+            assert_eq!(compiler_stats().0, committed0 + compiler::SUB_CHUNK);
+            let s = compiler::sub_probe(survivor.0);
+            assert_eq!((s.committed, s.live, s.released_mask), (compiler::SUB_CHUNK, 1, 0b1111_1110));
+            if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+                assert!(compiler::resident(s.base, compiler::SUB_CHUNK) <= 16 << 10, "resident {}", compiler::resident(s.base, compiler::SUB_CHUNK));
+            }
+            assert!(all_eq(survivor.0, 64, 0x5a));
+            assert_eq!(compiler::sub_check(survivor.0), vec![survivor.0 as usize]);
+            RelaxAlloc.dealloc(survivor.0, survivor.1);
+            assert_eq!(compiler_stats().0, committed0, "the last block's sub-chunk went back with it");
+            // free in its chunk's mask, or the chunk went back to the pool whole
+            let s = compiler::sub_probe(survivor.0);
+            let j = (s.base & (compiler::CHUNK - 1)) >> compiler::SUB_SHIFT;
+            assert!(s.committed == 0 && (!s.subdivided || s.free_mask >> j & 1 == 1));
+            drop(fresh);
+        }
+        compiler_trim();
+        assert_eq!(compiler_stats().0, committed0);
+    }
+
+    #[test]
+    fn granule_trim_decommits_empty_16k_pages_without_moving_live_blocks() {
+        let _s = serial();
+        compiler_trim();
+        let committed0 = compiler_stats().0;
+        unsafe {
+            let _g = compiler();
+            let fresh = compiler_fresh();
+            let mut blocks = fill_sub(64, 64, 0x5a);
+            let base = blocks[0].0 as usize;
+            // one block in granule 0, one in granule 7
+            let high = blocks.swap_remove(2000);
+            let low = blocks.swap_remove(3);
+            assert_eq!(((low.0 as usize - base) >> 14, (high.0 as usize - base) >> 14), (0, 7));
+            std::ptr::write_bytes(low.0, 0x17, 64);
+            std::ptr::write_bytes(high.0, 0x71, 64);
+            for (p, l) in blocks {
+                RelaxAlloc.dealloc(p, l);
+            }
+            compiler_trim();
+            let s = compiler::sub_probe(low.0);
+            assert_eq!(s.granule_live, [1, 0, 0, 0, 0, 0, 0, 1]);
+            assert_eq!((s.released_mask, s.unlinked_mask), (0b0111_1110, 0b0111_1110));
+            assert_eq!(s.bump, compiler::SUB_CHUNK, "a live top granule keeps the bump");
+            if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+                assert_eq!(compiler::resident(base + (16 << 10), 96 << 10), 0, "the six empty granules are still resident");
+            }
+            assert!(all_eq(low.0, 64, 0x17) && all_eq(high.0, 64, 0x71), "a live block was damaged by the trim");
+            assert_eq!(compiler::sub_check(low.0), vec![low.0 as usize, high.0 as usize]);
+            RelaxAlloc.dealloc(low.0, low.1);
+            RelaxAlloc.dealloc(high.0, high.1);
+            drop(fresh);
+        }
+        compiler_trim();
+        assert_eq!(compiler_stats().0, committed0);
+    }
+
+    #[test]
+    fn decommitted_granule_intrusive_freelist_safety_and_reactivation() {
+        let _s = serial();
+        compiler_trim();
+        let committed0 = compiler_stats().0;
+        unsafe {
+            let _g = compiler();
+            // 90-byte blocks sit in 96-byte slots: 1365 to a sub-chunk, some across two granules
+            const SIZE: usize = 90;
+            let l = Layout::from_size_align(SIZE, 8).unwrap();
+            let fresh = compiler_fresh();
+            let mut blocks = fill_sub(SIZE, 96, 0x31);
+            let base = blocks[0].0 as usize;
+            let survivor = blocks.swap_remove(10);
+            std::ptr::write_bytes(survivor.0, 0x5a, SIZE);
+            for (p, l) in blocks {
+                RelaxAlloc.dealloc(p, l);
+            }
+            compiler_trim();
+            drop(fresh);
+            // every granule above the survivor's went back, and none keeps a list
+            let s = compiler::sub_probe(survivor.0);
+            assert_eq!((s.released_mask, s.unlinked_mask, s.bump), (0b1111_1110, 0, 16416));
+            assert_eq!(s.free_head[1..], [0; 7]);
+            assert_eq!(compiler::sub_check(survivor.0), vec![survivor.0 as usize]);
+            let committed = compiler_stats().0;
+            assert_eq!(committed, committed0 + compiler::SUB_CHUNK);
+            // The next blocks come out of the same sub-chunk: the granules are taken again as the
+            // bump reaches them. A zeroed block reads zero whatever its granule held.
+            let take = |n: usize, blocks: &mut Vec<(*mut u8, Layout)>| {
+                for i in 0..n {
+                    let p = if i % 2 == 0 { RelaxAlloc.alloc(l) } else { RelaxAlloc.alloc_zeroed(l) };
+                    assert!(!p.is_null() && p as usize & !(compiler::SUB_CHUNK - 1) == base, "block {i} left the sub-chunk");
+                    assert!(i % 2 == 0 || all_eq(p, SIZE, 0), "zeroed block {i} is not zero");
+                    std::ptr::write_bytes(p, (i % 200) as u8 + 1, SIZE);
+                    blocks.push((p, l));
+                }
+            };
+            let check = |blocks: &[(*mut u8, Layout)]| {
+                for (i, (p, _)) in blocks.iter().enumerate() {
+                    assert!(all_eq(*p, SIZE, (i % 200) as u8 + 1), "block {i} damaged");
+                }
+            };
+            let mut blocks = Vec::new();
+            take(1300, &mut blocks);
+            assert_eq!(compiler_stats().0, committed, "a new sub-chunk was committed");
+            check(&blocks);
+            assert!(all_eq(survivor.0, SIZE, 0x5a));
+            no_overlap(&blocks.iter().copied().chain([survivor]).collect::<Vec<_>>());
+            assert_eq!(compiler::sub_check(survivor.0).len(), 1301);
+            assert_eq!(compiler::sub_probe(survivor.0).released_mask, 0);
+            // Now with a second survivor in the top granule: the six granules between them are
+            // unlinked, and come back one by one once the lists and the bump are used up.
+            let top = blocks.iter().position(|(p, _)| (*p as usize - base) >> 14 == 7).expect("a block in granule 7");
+            let top = blocks.swap_remove(top);
+            std::ptr::write_bytes(top.0, 0xa5, SIZE);
+            for (p, l) in blocks.drain(..) {
+                RelaxAlloc.dealloc(p, l);
+            }
+            compiler_trim();
+            let s = compiler::sub_probe(survivor.0);
+            assert_eq!((s.released_mask, s.unlinked_mask), (0b0111_1110, 0b0111_1110));
+            assert_eq!(s.granule_live, [1, 0, 0, 0, 0, 0, 0, 1]);
+            assert_eq!(compiler::sub_check(survivor.0), vec![survivor.0 as usize, top.0 as usize]);
+            take(compiler::SUB_CHUNK / 96 - 2, &mut blocks);
+            assert_eq!(compiler_stats().0, committed, "a new sub-chunk was committed");
+            check(&blocks);
+            assert!(all_eq(survivor.0, SIZE, 0x5a) && all_eq(top.0, SIZE, 0xa5));
+            no_overlap(&blocks.iter().copied().chain([survivor, top]).collect::<Vec<_>>());
+            assert_eq!(compiler::sub_check(survivor.0).len(), compiler::SUB_CHUNK / 96);
+            let s = compiler::sub_probe(survivor.0);
+            assert_eq!((s.released_mask, s.unlinked_mask), (0, 0), "every granule is in use again");
+            for (p, l) in blocks.into_iter().chain([survivor, top]) {
+                RelaxAlloc.dealloc(p, l);
+            }
+        }
+        compiler_trim();
+        assert_eq!(compiler_stats().0, committed0);
+    }
+
+    #[test]
+    fn macos_16k_page_alignment_and_reusable_accounting() {
+        let _s = serial();
+        compiler_trim();
+        let committed0 = compiler_stats().0;
+        unsafe {
+            let _g = compiler();
+            let fresh = compiler_fresh();
+            let mut blocks = fill_sub(1000, 1024, 0x44);
+            let base = blocks[0].0 as usize;
+            let kept = blocks.swap_remove(2);
+            for (p, l) in blocks.drain(..) {
+                RelaxAlloc.dealloc(p, l);
+            }
+            compiler_trim();
+            drop(fresh);
+            let counted = cfg!(any(target_vendor = "apple", target_os = "linux"));
+            if counted {
+                assert!(compiler::resident(base, compiler::SUB_CHUNK) <= 16 << 10, "resident {}", compiler::resident(base, compiler::SUB_CHUNK));
+            }
+            // every slot again: the granules given back are in use, and counted, again
+            for _ in 0..compiler::SUB_CHUNK / 1024 - 1 {
+                let b = put(1000, 8, 0x66);
+                assert_eq!(b.0 as usize & !(compiler::SUB_CHUNK - 1), base);
+                // (every page of the slot: 1000 bytes do not reach the last 24)
+                std::ptr::write_bytes(b.0, 0x66, 1000);
+                blocks.push(b);
+            }
+            if counted {
+                assert_eq!(compiler::resident(base, compiler::SUB_CHUNK), compiler::SUB_CHUNK);
+            }
+            assert_eq!(compiler::sub_probe(kept.0).released_mask, 0);
+            assert!(all_eq(kept.0, 1000, 0x44));
+            for (p, l) in blocks.into_iter().chain([kept]) {
+                assert!(all_eq(p, 1000, if p == kept.0 { 0x44 } else { 0x66 }));
+                RelaxAlloc.dealloc(p, l);
+            }
+        }
+        compiler_trim();
+        assert_eq!(compiler_stats().0, committed0);
     }
 }
 

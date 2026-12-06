@@ -10,16 +10,16 @@ mod initialized;
 mod locals;
 mod visitor;
 
-pub use bitset::{BitMatrix, BitSet};
+pub use bitset::{BitMatrix, BitRow, BitRowMut, BitSet};
 pub use interval::IntervalSet;
 pub use cursor::ResultsCursor;
-pub use direction::{CallReturnPlaces, Direction, SwitchTargetIndex, TerminatorEdges};
+pub use direction::{CallReturnPlaces, Cfg, Direction, SwitchTargetIndex, TerminatorEdges};
 pub use initialized::{EverInitializedPlaces, MaybeInitializedPlaces, MaybeUninitializedPlaces};
 pub use locals::{always_storage_live_locals, MaybeBorrowedLocals, MaybeLiveLocals, MaybeRequiresStorage, MaybeStorageDead, MaybeStorageLive};
 pub use visitor::{visit_reachable_results, visit_results, ResultsVisitor};
 
 use super::*;
-use direction::{apply_effect, Cfg};
+use direction::apply_effect;
 
 pub trait Analysis {
     fn direction(&self) -> Direction { Direction::Forward }
@@ -29,7 +29,7 @@ pub trait Analysis {
     fn bottom_is_unreachable(&self) -> bool { false }
     fn bottom_value(&self, body: &Body) -> BitSet;
     fn initialize_start_block(&self, _body: &Body, _state: &mut BitSet) {}
-    fn join(&self, state: &mut BitSet, incoming: &BitSet) -> bool { state.union(incoming) }
+    fn join(&self, state: &mut BitRowMut<'_>, incoming: &BitSet) -> bool { state.union(incoming) }
     fn apply_early_statement_effect(&self, _state: &mut BitSet, _stmt: &Statement, _at: Location) {}
     fn apply_primary_statement_effect(&self, _state: &mut BitSet, _stmt: &Statement, _at: Location) {}
     fn apply_early_terminator_effect(&self, _state: &mut BitSet, _term: &Terminator, _at: Location) {}
@@ -52,7 +52,7 @@ pub trait Analysis {
 pub struct Results<'a> {
     body: &'a Body,
     analysis: &'a dyn Analysis,
-    entry_states: Vec<BitSet>,
+    entry_states: BitMatrix,
     reachable: BitSet,
 }
 
@@ -60,9 +60,12 @@ impl<'a> Results<'a> {
     pub fn body(&self) -> &'a Body { self.body }
     pub fn analysis(&self) -> &'a dyn Analysis { self.analysis }
     pub fn is_reachable(&self, block: BasicBlock) -> bool { self.reachable.contains(block.0 as usize) }
-    pub fn entry_state(&self, block: BasicBlock) -> &BitSet {
+    pub fn entry_state(&self, block: BasicBlock) -> BitRow<'_> {
         assert!(self.is_reachable(block), "dataflow state requested for unreachable block");
-        &self.entry_states[block.0 as usize]
+        self.entry_states.row(block.0 as usize)
+    }
+    pub fn copy_entry_state_into(&self, block: BasicBlock, dst: &mut BitSet) {
+        self.entry_state(block).copy_into(dst);
     }
     pub fn cursor(&self) -> ResultsCursor<'_, 'a> { ResultsCursor::new(self) }
 }
@@ -77,22 +80,28 @@ impl<'a> Results<'a> {
 /// takes a single pass. Each target joins the exit state in place (mod.rs:370); only an edge
 /// effect needs a copy of it.
 pub fn iterate_to_fixpoint<'a>(body: &'a Body, analysis: &'a dyn Analysis) -> Results<'a> {
-    assert!(!body.basic_blocks.is_empty());
-    let cfg = Cfg::new(body);
+    iterate_to_fixpoint_with_cfg(body, &Cfg::new(body), analysis)
+}
+
+/// Solve another domain over the same body's control-flow graph.
+pub fn iterate_to_fixpoint_with_cfg<'a>(body: &'a Body, cfg: &Cfg<'a>, analysis: &'a dyn Analysis) -> Results<'a> {
     let count = body.basic_blocks.len();
     let bottom = analysis.bottom_value(body);
     let lifted = analysis.bottom_is_unreachable();
     assert!(!lifted || analysis.direction() == Direction::Forward, "lifted backward domain is unsupported");
     let mut results = Results {
-        body, analysis, entry_states: vec![bottom.clone(); count],
+        body, analysis, entry_states: BitMatrix::new_from_row(count, &bottom),
         reachable: if lifted { BitSet::new_empty(count) } else { cfg.reachable.clone() },
     };
     results.reachable.insert(0);
-    analysis.initialize_start_block(body, &mut results.entry_states[0]);
-    assert_eq!(results.entry_states[0].domain_size(), bottom.domain_size());
+    let mut state = bottom.clone();
+    analysis.initialize_start_block(body, &mut state);
+    assert_eq!(state.domain_size(), bottom.domain_size());
     let backward = analysis.direction() == Direction::Backward;
     if backward {
-        assert_eq!(results.entry_states[0], bottom, "backward start state is unsupported");
+        assert_eq!(state, bottom, "backward start state is unsupported");
+    } else {
+        results.entry_states.copy_row_from(0, &state);
     }
     // `cfg.postorder` holds the reachable blocks; a forward rank counts from its end.
     let last = cfg.postorder.len() - 1;
@@ -101,14 +110,13 @@ pub fn iterate_to_fixpoint<'a>(body: &'a Body, analysis: &'a dyn Analysis) -> Re
         ranks[block.0 as usize] = if backward { i } else { last - i };
     }
     let mut work = Worklist { ranks, dirty: BitSet::new_filled(cfg.postorder.len()), curr: 0, backward };
-    let mut state = bottom.clone();
     let mut edge_state = bottom;
     loop {
         let block = cfg.postorder[if backward { work.curr } else { last - work.curr }];
         work.dirty.remove(work.curr);
         let b = block.0 as usize;
         if !lifted || results.is_reachable(block) {
-            state.clone_from(&results.entry_states[b]);
+            results.entry_states.copy_row_into(b, &mut state);
             let data = &body.basic_blocks[b];
             if backward {
                 for step in 0..(data.statements.len() + 1) * 2 {
@@ -189,7 +197,7 @@ impl Worklist {
             return;
         }
         let reached = results.analysis.bottom_is_unreachable() && results.reachable.insert(i);
-        let changed = results.analysis.join(&mut results.entry_states[i], state);
+        let changed = results.analysis.join(&mut results.entry_states.row_mut(i), state);
         if reached || changed {
             self.dirty.insert(rank);
             self.curr = self.curr.min(rank);

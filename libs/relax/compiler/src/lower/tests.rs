@@ -2,6 +2,64 @@
 
 use super::*;
 
+#[test]
+fn lower_flat_drop_scopes_match_nested_lifo_order() {
+    isolated_test!(lower_flat_drop_scopes_match_nested_lifo_order);
+    let source = r#"
+use std::cell::Cell;
+struct Mark<'a>(&'a Cell<u64>, u64);
+impl Drop for Mark<'_> {
+    fn drop(&mut self) { self.0.set(self.0.get() * 10 + self.1); }
+}
+pub fn trace(out: &mut u64) {
+    fn inner(log: &Cell<u64>, early: bool) {
+        let _outer = &Mark(log, 1);
+        let _late;
+        loop {
+            let _inner = Mark(log, 3);
+            _late = Mark(log, 2);
+            let _held = &Mark(log, 4);
+            if early { return }
+            break;
+        }
+        let _after = Mark(log, 5);
+    }
+    let log = Cell::new(0);
+    let run = |early| {
+        let _closure_local = Mark(&log, 6);
+        inner(&log, early);
+    };
+    run(false);
+    run(true);
+    *out = log.get();
+}
+"#;
+    crate::reload_async_tests::live_app("lower_drop_order", &[("lib.rs", source)], &["trace"], |call, _| {
+        // break drops 4,3 before creating 5. Return skips 5. Both exit the outer
+        // scope (late-initialized local 2, extended temporary 1), then the closure (6).
+        assert_eq!(call("trace"), 435216_43216);
+    });
+}
+
+#[test]
+fn lower_scratch_nested_checkouts_reset_local_state() {
+    let mut outer = LcxScratch::take(2);
+    outer.locals[0] = Some(LocalSt::Slot(VReg(7)));
+    outer.foreign[1] = true;
+    let mut inner = LcxScratch::take(2);
+    assert!(inner.locals[0].is_none());
+    inner.addr_taken[0] = true;
+    inner.drop_flags[0] = Some(VReg(1));
+    inner.decl_depth[0] = Some(3);
+    let buffer = inner.locals.as_ptr();
+    drop(inner);
+    let next = LcxScratch::take(1);
+    assert_eq!(next.locals.as_ptr(), buffer);
+    assert!(!next.addr_taken[0] && next.drop_flags[0].is_none() && next.decl_depth[0].is_none());
+    assert!(matches!(outer.locals[0], Some(LocalSt::Slot(VReg(7)))));
+    assert!(outer.foreign[1]);
+}
+
 #[cfg(test)]
 mod query_drop_tests {
     #[test]
@@ -324,10 +382,18 @@ pub mod outer {
         crate::jit::CHECK_FIRST.store(false, std::sync::atomic::Ordering::Relaxed);
         let session = std::sync::Arc::new(crate::session_from_env(&[]).unwrap());
         let mut loaded = crate::run::load_check_session(&session, &["hint_app".to_string()]).unwrap();
-        let krate = loaded.root;
+        let krate = (0..loaded.unit.prog.crates.len() as u32)
+            .find(|&k| loaded.unit.prog.syms.str(loaded.unit.prog.crates[k as usize].name) == "hint_lib")
+            .expect("hint_lib crate");
         // the check takes the attributes it left on the items: no "cannot find attribute", no error
-        let errors: Vec<String> = loaded.front.values().chain(loaded.items.values()).flatten()
-            .filter(|d| d.severity == crate::diag::Severity::Error || d.message.contains("attribute")).map(|d| format!("{}:{}: {}", d.file, d.line, d.message)).collect();
+        let mut own = vec![false; loaded.unit.prog.crates.len()];
+        own[krate as usize] = true;
+        let mut errors: Vec<String> = loaded.front.values().chain(loaded.items.values()).flatten()
+            .filter(|d| d.severity == crate::diag::Severity::Error || d.message.contains("attribute"))
+            .map(|d| format!("{}:{}: {}", d.file, d.line, d.message)).collect();
+        errors.extend(crate::check::own_errors(&loaded.unit.prog, krate, &loaded.unit.prog.errors, "resolve"));
+        errors.extend(crate::check::own_errors(&loaded.unit.prog, krate, &loaded.unit.tcx.errors, "typeck"));
+        errors.extend(loaded.unit.prog.attribute_errors(crate::program::Judged::crates(&own)));
         assert!(errors.is_empty(), "{errors:#?}");
         let up = &mut *loaded.unit as *mut crate::jit::Unit;
         let u = &mut *loaded.unit;
@@ -378,6 +444,7 @@ pub mod outer {
             let rir = rir.unwrap_or_else(|e| panic!("`{name}` does not lower: {e}"));
             assert_eq!(rir.hints, want, "the hints of `{name}`: got `{}`, want `{want}`", rir.hints);
         }
+        crate::cache::Cache::flush_front_graphs().unwrap();
     }
 
     /// Loads one package twice in child processes over one cache: parsed, then restored from it.
@@ -385,11 +452,15 @@ pub mod outer {
         let dir = std::env::temp_dir().join(format!("relax-item-hints-{}", std::process::id()));
         // (an earlier failed run's cache would make the first load a restore)
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("libs/hint_lib")).unwrap();
+        std::fs::create_dir_all(dir.join("app")).unwrap();
         let api = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relax_api");
-        let manifest = format!("[package]\nname = \"hint_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n[dependencies]\nrelax-api = {{ path = '{}' }}\n", api.display());
-        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
-        std::fs::write(dir.join("lib.rs"), APP).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"libs/hint_lib\", \"app\"]\nresolver = \"2\"\n").unwrap();
+        let lib_manifest = format!("[package]\nname = \"hint_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[package.metadata.relax]\napp-scope = false\n[dependencies]\nrelax-api = {{ path = '{}' }}\n", api.display());
+        std::fs::write(dir.join("libs/hint_lib/Cargo.toml"), lib_manifest).unwrap();
+        std::fs::write(dir.join("libs/hint_lib/lib.rs"), APP).unwrap();
+        std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"hint_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nhint_lib = { path = \"../libs/hint_lib\" }\n").unwrap();
+        std::fs::write(dir.join("app/lib.rs"), "pub fn entry() -> u32 { hint_lib::free(0) }\n").unwrap();
         for step in ["parsed", "restored"] {
             let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "lower::tests::item_hint_tests::hint_attributes_reach_each_fns_rir_when_parsed_and_when_restored", "--nocapture", "--test-threads=1"])
@@ -397,11 +468,13 @@ pub mod outer {
                 .env_remove("RELAX_WORKSPACE").env_remove("RELAX_LINT_FLAGS"));
             let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(out.status.success() && stdout.contains("1 passed"), "{step}: the child failed\n{stdout}\n{stderr}");
-            // the app's own crate: parsed and recorded first, then read back from its record
-            let trace: Vec<&str> = stderr.lines().filter(|l| l.contains("hint_app") || l.contains("restored")).collect();
-            let recorded = stderr.contains("hint_app: crate record written");
-            let restored = stderr.contains("hint_app: no crate record: loaded from an image");
+            // the dependency crate: parsed and recorded first, then read back from its crate image
+            // (the checked root `hint_app` reloads on every `load_check_session` for lint uses)
+            let trace: Vec<&str> = stderr.lines().filter(|l| l.contains("hint_lib") || l.contains("hint_app") || l.contains("restored")).collect();
+            let recorded = stderr.contains("hint_lib: crate record written");
+            let restored = stderr.contains("hint_lib: no crate record: loaded from an image");
             assert_eq!((recorded, restored), (step == "parsed", step == "restored"), "{step}: (recorded, restored) of\n{}", trace.join("\n"));
+            assert!(stderr.contains("hint_app: crate record written"), "{step}: checked root must re-parse for lint uses\n{}", trace.join("\n"));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

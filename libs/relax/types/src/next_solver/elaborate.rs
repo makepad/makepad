@@ -37,12 +37,11 @@ impl TypeFolder for BoundVarShifter {
 impl Predicate {
     /// rustc anonymize_bound_vars: the kind with the binder's region names erased, the key
     /// two predicates are deduplicated by.
-    pub fn anonymized(&self) -> (PredicateKind, Vec<BoundVariableKind>) {
-        let vars = self.bound_vars.iter().map(|var| match var {
-            BoundVariableKind::Region(_) => BoundVariableKind::Region(crate::types::BoundRegionKind::Anon),
-            other => other.clone(),
-        }).collect();
-        (self.kind.clone(), vars)
+    pub fn anonymized(&self, tys: &Types) -> (PredicateKind, List<PackedBoundVar>) {
+        let vars = tys.list(self.bound_vars);
+        if vars.iter().all(|&v| v.anonymize() == v) { return (self.kind, self.bound_vars); }
+        let anon: Vec<PackedBoundVar> = vars.iter().map(|v| v.anonymize()).collect();
+        (self.kind, tys.mk_list(&anon))
     }
 }
 
@@ -66,7 +65,7 @@ impl<F: FnMut(RegionId, u32) -> bool> TypeFolder for RegionFinder<F> {
     fn fold_const(&mut self, tys: &Types, ct: Const, depth: u32) -> Const {
         if self.found { return ct; }
         match tys.const_kind(ct) {
-            ConstKind::Alias(_, a) => { for &arg in &*a.args { fold::fold_arg(tys, arg, self, depth); } }
+            ConstKind::Alias(_, a) => { for &arg in tys.list(a.args) { fold::fold_arg(tys, arg, self, depth); } }
             ConstKind::Value(v) => {
                 self.fold_ty(tys, v.ty, depth);
                 if let Some(branches) = v.valtree.try_to_branch() { for &ct in branches { self.fold_const(tys, ct, depth); } }
@@ -89,7 +88,7 @@ fn term_arg(term: Term) -> GenericArg {
 
 fn clause_args_any(tys: &Types, clause: &ClauseKind, mut f: impl FnMut(GenericArg) -> bool) -> bool {
     match clause {
-        ClauseKind::Trait(tr) => tr.trait_ref.args.iter().copied().any(f),
+        ClauseKind::Trait(tr) => tys.list(tr.trait_ref.args).iter().copied().any(f),
         ClauseKind::Projection(p) => {
             let found = match &p.projection_term {
                 AliasTerm::Ty(t) => {
@@ -98,7 +97,7 @@ fn clause_args_any(tys: &Types, clause: &ClauseKind, mut f: impl FnMut(GenericAr
                         TyKind::Const(c) => GenericArg::Const(*c), _ => GenericArg::Type(t),
                     })) || tys.region_args(a.regions).iter().any(|&r| f(GenericArg::Lifetime(r)))
                 }
-                AliasTerm::Const(a) => a.args.iter().copied().any(&mut f),
+                AliasTerm::Const { args, .. } => tys.list(*args).iter().copied().any(&mut f),
             };
             found || f(term_arg(p.term))
         }
@@ -203,10 +202,10 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
     let PredicateKind::Clause(ClauseKind::Trait(tr)) = &parent.kind else { unreachable!("supertrait parent") };
     let PredicateKind::Clause(clause) = &clause.kind else { unreachable!("implied clause") };
     let tys = &tcx.tys;
-    let count = parent.bound_vars.len();
+    let count = tys.list(parent.bound_vars).len();
     let is_parent = |r, depth| matches!(tys.region_kind(r), RegionKind::ReBound(d, var) if d == depth && (var.0 as usize) < count);
     if !clause_args_any(tys, clause, |a| arg_has_region(tys, a, is_parent)) { return true; }
-    if tr.trait_ref.args.iter().all(|&a| !arg_has_region(tys, a, is_parent) || clause_args_any(tys, clause, |b| a == b)) { return true; }
+    if tys.list(tr.trait_ref.args).iter().all(|&a| !arg_has_region(tys, a, is_parent) || clause_args_any(tys, clause, |b| a == b)) { return true; }
 
     let mut mentioned = HashSet::default();
     let mut universe = UniverseIndex::ROOT;
@@ -214,7 +213,7 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
         if let RegionKind::RePlaceholder { universe: u, .. } = tys.region_kind(r) { universe = universe.max(u); }
         false
     };
-    for &a in &tr.trait_ref.args { arg_has_region(tys, a, &mut observe); }
+    for &a in tys.list(tr.trait_ref.args) { arg_has_region(tys, a, &mut observe); }
     clause_args_any(tys, clause, |a| arg_has_region(tys, a, &mut observe));
     clause_args_any(tys, clause, |a| arg_has_region(tys, a, |r, depth| {
         if is_parent(r, depth) { if let RegionKind::ReBound(_, var) = tys.region_kind(r) { mentioned.insert(var); } }
@@ -223,7 +222,7 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
     let universe = UniverseIndex(universe.0.checked_add(1).expect("implied bounds universe overflow"));
     let mut opener = OpenRegions { universe };
     let mut sub = ImpliedOutlives { tcx, prog, parent_regions: Some((universe, count)), unknown: false, facts: HashSet::default(), visited: HashSet::default() };
-    for &a in &tr.trait_ref.args {
+    for &a in tys.list(tr.trait_ref.args) {
         if let GenericArg::Type(t) = a { sub.fold_ty(tys, opener.fold_ty(tys, t, 0), 0); }
     }
     if sub.unknown { return false; }
@@ -251,11 +250,11 @@ fn keeps_implied_bounds(tcx: &Tcx, prog: &Program, parent: &Predicate, clause: &
 impl Tcx {
     pub fn instantiate_supertrait(&self, prog: &Program, pred: &Predicate, parent: &Predicate) -> Predicate {
         let PredicateKind::Clause(ClauseKind::Trait(tr)) = &parent.kind else { panic!("supertrait parent") };
-        let kind = fold::fold_predicate_kind(&self.tys, &pred.kind, &mut BoundVarShifter { offset: parent.bound_vars.len() as u32 }, 0);
-        let kind = fold::fold_predicate_kind(&self.tys, &kind, &mut ArgFolder { indices: &self.generic_indices_of(prog, tr.trait_ref.def_id), args: &tr.trait_ref.args }, 0);
-        let mut bound_vars = parent.bound_vars.to_vec();
-        bound_vars.extend_from_slice(&pred.bound_vars);
-        Predicate { kind, bound_vars: bound_vars.into() }
+        let kind = fold::fold_predicate_kind(&self.tys, &pred.kind, &mut BoundVarShifter { offset: self.tys.list(parent.bound_vars).len() as u32 }, 0);
+        let kind = fold::fold_predicate_kind(&self.tys, &kind, &mut ArgFolder { indices: &self.generic_indices_of(prog, tr.trait_ref.def_id), args: self.tys.list(tr.trait_ref.args) }, 0);
+        let mut bound_vars = self.tys.list(parent.bound_vars).to_vec();
+        bound_vars.extend_from_slice(self.tys.list(pred.bound_vars));
+        Predicate { kind, bound_vars: self.tys.mk_list(&bound_vars) }
     }
 
     /// rustc_type_ir/src/elaborate.rs with filter_only_self: a trait clause adds its supertraits
@@ -282,14 +281,14 @@ impl Tcx {
     fn elaborate_with(&self, prog: &Program, initial: Predicate, all: bool, filter: bool) -> Vec<Predicate> {
         let mut visited = crate::fxhash::HashSet::default();
         let mut stack = Vec::new();
-        let mut push = |stack: &mut Vec<Predicate>, pred: Predicate| { if visited.insert(pred.anonymized()) { stack.push(pred); } };
+        let mut push = |stack: &mut Vec<Predicate>, pred: Predicate| { if visited.insert(pred.anonymized(&self.tys)) { stack.push(pred); } };
         push(&mut stack, initial);
         let mut result = Vec::new();
         while let Some(pred) = stack.pop() {
             if let PredicateKind::Clause(ClauseKind::Trait(tr)) = &pred.kind {
                 if tr.polarity == ClausePolarity::Positive {
                 let implied = if all { self.explicit_implied_predicates_of(prog, tr.trait_ref.def_id) } else { self.explicit_super_predicates_of(prog, tr.trait_ref.def_id) };
-                let filter = filter && pred.bound_vars.iter().any(|v| matches!(v, BoundVariableKind::Region(_)));
+                let filter = filter && self.tys.list(pred.bound_vars).iter().any(|v| v.is_region());
                 for bound in implied {
                     let clause = self.instantiate_supertrait(prog, &bound, &pred);
                     if !filter || keeps_implied_bounds(self, prog, &pred, &clause) { push(&mut stack, clause); }

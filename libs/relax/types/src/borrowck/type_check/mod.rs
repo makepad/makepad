@@ -14,11 +14,12 @@ mod relate_tys;
 mod binder_scope;
 #[cfg(test)]
 pub(crate) use binder_scope::{held_targets, hold_alias, set_aside, split_aside, BinderFrame, HeldAlias};
-pub use binder_scope::scope_closes;
+pub use binder_scope::{scope_closes, scope_rollbacks};
 
 use super::borrowck_errors::{BorrowckError, ErrorKind};
 use super::constraints::{AnnotationSource, ConstraintCategory, OutlivesConstraint, OutlivesConstraintSet,
     RegionVid, ReturnConstraint};
+use super::fast_path::{CpuTimer, NllPhaseNs};
 use super::mir_nll::LocationMap;
 use super::polonius::PoloniusContext;
 use super::universal_regions::UniversalRegions;
@@ -71,6 +72,13 @@ pub struct TypeOpErrorInfo { pub base_universe: UniverseIndex, pub input: crate:
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirBug { pub span: Span, pub message: String }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionRollbackToken {
+    pub opaques: crate::infer::opaque_types::OpaqueTypeStorageEntries,
+    pub ty_var_mutations: u64,
+    pub const_var_mutations: u64,
+}
+
 /// The operations N01 supplies: N:lib.rs:651-736 (BorrowckInferCtxt), rustc_infer's
 /// region/type variables and generalization, N:type_check/canonical.rs (type ops run
 /// through `fully_perform_op`, whose region constraints are converted into `out` by
@@ -81,11 +89,16 @@ pub trait BorrowckTypeOps: liveness::LivenessOps {
     fn create_next_universe(&mut self) -> UniverseIndex;
     /// The region variables created so far (`RegionVid`s are below it).
     fn num_region_vars(&self) -> usize;
+    fn region_rollback_token(&self) -> Option<RegionRollbackToken> { None }
+    fn can_rollback_region_vars(&self, _token: RegionRollbackToken) -> bool { false }
+    fn truncate_region_vars(&mut self, _prev_len: usize) {}
     /// `next_nll_region_var_in_universe`; the result is a `ReVar` region.
     fn next_nll_region_var(&mut self, origin: NllRegionVariableOrigin, universe: UniverseIndex) -> RegionId;
     /// UniversalRegions::to_region_vid: `ReVar(v)` is `v`; universal regions map to their vids.
     fn to_region_vid(&self, r: RegionId) -> RegionVid;
     fn encountered_re_error(&self) -> bool;
+    /// A type op failed (NoSolution): the body is tainted. Read only by the ground elision's verify mode.
+    fn type_op_failed(&self) -> bool { false }
     fn shallow_resolve(&mut self, ty: TyId) -> TyId;
     fn shallow_resolve_const(&mut self, ct: crate::consts::Const) -> crate::consts::Const;
     fn next_ty_var(&mut self, span: Span) -> TyId;
@@ -104,6 +117,9 @@ pub trait BorrowckTypeOps: liveness::LivenessOps {
     /// a binder scope's held alias obligation, submitted again when the scope closes.
     fn type_must_outlive(&mut self, out: &mut MirTypeckRegionConstraints, ty: TyId, region: RegionId, locations: Locations, span: Span,
         outer: ConstraintCategory, category: ConstraintCategory);
+    /// Whether `owner` certainly declares no clause: `normalize_and_prove_instantiated_clauses` then does
+    /// nothing, whatever the arguments, and the caller need not build them. (`false`: not known.)
+    fn has_no_clauses(&self, _owner: ClauseOwner) -> bool { false }
     fn normalize_and_prove_instantiated_clauses(&mut self, out: &mut MirTypeckRegionConstraints, owner: ClauseOwner,
         args: &[GenericArg], locations: Locations);
     fn normalize(&mut self, out: &mut MirTypeckRegionConstraints, ty: TyId, locations: Locations) -> TyId;
@@ -177,6 +193,8 @@ fn to_locations(l: Location) -> Locations { Locations::Single(l) }
 /// MirTypeckRegionConstraints (mod.rs:274).
 #[derive(Clone, Debug)]
 pub struct MirTypeckRegionConstraints {
+    /// Candidates for downgrading after all body constraints have been collected.
+    pub eliminated_placeholders: Vec<RegionVid>,
     pub placeholder_indices: PlaceholderIndices,
     /// The representative `ReVar` of each placeholder index.
     pub placeholder_index_to_region: Vec<RegionId>,
@@ -193,7 +211,7 @@ pub struct MirTypeckRegionConstraints {
 }
 impl MirTypeckRegionConstraints {
     pub fn new(num_points: usize) -> Self {
-        Self { placeholder_indices: Default::default(), placeholder_index_to_region: vec![],
+        Self { eliminated_placeholders: Vec::new(), placeholder_indices: Default::default(), placeholder_index_to_region: vec![],
             liveness_constraints: LivenessValues::new(0, num_points), outlives_constraints: Default::default(),
             universe_causes: vec![], type_tests: vec![], advisories: vec![], binder_frames: vec![] }
     }
@@ -238,10 +256,19 @@ pub struct TypeckInputs<'a> {
 
 /// `type_check` (mod.rs:97).
 pub fn type_check(tcx: &Tcx, prog: &Program, infcx: &mut dyn BorrowckTypeOps, body: &Body, inputs: TypeckInputs<'_>) -> MirTypeckResults {
-    let location_map = LocationMap::new(body);
+    type_check_with_locations(tcx, prog, infcx, body, LocationMap::new(body), inputs)
+}
+pub fn type_check_with_locations(tcx: &Tcx, prog: &Program, infcx: &mut dyn BorrowckTypeOps,
+    body: &Body, location_map: LocationMap, inputs: TypeckInputs<'_>) -> MirTypeckResults {
+    type_check_with_phases::<false>(tcx, prog, infcx, body, location_map, inputs, None)
+}
+
+pub(super) fn type_check_with_phases<const PHASES: bool>(tcx: &Tcx, prog: &Program, infcx: &mut dyn BorrowckTypeOps,
+    body: &Body, location_map: LocationMap, inputs: TypeckInputs<'_>, phases: Option<&NllPhaseNs>) -> MirTypeckResults {
+    let walk_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.typeck_walk_ns);
     let mut typeck = TypeChecker {
         tcx, prog, infcx, last_span: Span::default(), body, promoted: &body.promoted, annotations: &body.user_type_annotations, defining: body.source.clone(),
-        location_map: location_map.clone(), reported_errors: vec![],
+        location_map, reported_errors: vec![],
         constraints: inputs.constraints,
         deferred_closure_requirements: vec![], errors: vec![], mir_bugs: vec![], tainted_by_errors: false,
     };
@@ -249,11 +276,14 @@ pub fn type_check(tcx: &Tcx, prog: &Program, infcx: &mut dyn BorrowckTypeOps, bo
     typeck.visit_body(body);
     typeck.equate_inputs_and_outputs(inputs.normalized_inputs_and_output, inputs.universal_yield_resume);
     typeck.check_signature_annotation();
+    drop(walk_timer);
     let mut polonius = PoloniusContext::default();
     let mut dropck_overflows = vec![];
+    let live_timer = CpuTimer::phase::<PHASES>(phases, |p| &p.liveness_ns);
     liveness::generate(liveness::LivenessCx { tcx, prog, infcx: &mut *typeck.infcx, body, moves: inputs.moves, universals: inputs.universals,
-        locations: &location_map, has_loans: inputs.has_loans, constraints: &mut typeck.constraints, polonius: &mut polonius,
+        locations: &typeck.location_map, has_loans: inputs.has_loans, constraints: &mut typeck.constraints, polonius: &mut polonius,
         overflows: &mut dropck_overflows });
+    drop(live_timer);
     let mut tainted_by_errors = typeck.tainted_by_errors || !typeck.mir_bugs.is_empty() || !typeck.errors.is_empty();
     // A region error from type check clears the constraints that would only repeat it.
     if typeck.infcx.encountered_re_error() {
@@ -292,9 +322,30 @@ impl<'a> TypeChecker<'a> {
     fn mirbug(&mut self, message: String) {
         self.mir_bugs.push(MirBug { span: self.last_span, message });
     }
+    /// The ground elision's mode (`RELAX_BORROWCK_ELIDE_GROUND`; a const thread-local read).
+    #[inline(always)]
+    fn elide(&self) -> ElideGround { elide_ground_mode() }
+    fn effects(&self) -> Effects {
+        let c = &self.constraints;
+        Effects {
+            counts: [c.outlives_constraints.len(), c.type_tests.len(), c.advisories.len(), c.universe_causes.len(),
+                c.placeholder_index_to_region.len(), self.infcx.num_region_vars(), self.mir_bugs.len(), self.errors.len(),
+                self.deferred_closure_requirements.len()],
+            flags: [self.tainted_by_errors, self.infcx.encountered_re_error(), self.infcx.type_op_failed()],
+            rollback: self.infcx.region_rollback_token(),
+        }
+    }
+    /// Verify mode: the full path of an elided site (run since `before`) must have left nothing behind.
+    fn check_elided(&self, before: Effects, site: &str, ty: TyId, location: Location) {
+        #[cfg(test)]
+        ELIDE_VERIFIED.with(|n| n.set(n.get() + 1));
+        let after = self.effects();
+        assert_eq!(before, after, "elide-ground divergence at {site} ({location:?}, {:?}) of `{}` (flags {:?}) in {}",
+            self.last_span, crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), self.tcx.tys.flags(ty), self.prog.def_path(self.body.source.owner));
+    }
     fn is_user_variable(&self, l: Local) -> bool {
-        let decl = &self.body.local_decls[l.0 as usize];
-        decl.kind == LocalKind::UserVar || matches!(decl.local_info, LocalInfo::User { .. })
+        let flags = self.body.local_decls.flags(l);
+        flags.kind() == LocalKind::UserVar || flags.is_user_variable()
     }
     /// The category of a write to the return place of the defining body.
     fn return_category(&self) -> ConstraintCategory {
@@ -371,7 +422,7 @@ impl<'a> TypeChecker<'a> {
         swap(self, &mut constraints, &mut liveness_constraints, &mut deferred);
         let locations = to_locations(location);
         let point = self.location_map.point(location);
-        for mut constraint in constraints.outlives {
+        for mut constraint in constraints.iter() {
             constraint.location = Some(point);
             if let ConstraintCategory::Return(_) | ConstraintCategory::UseAsConst | ConstraintCategory::UseAsStatic = constraint.category {
                 // "Returning" from a promoted is an assignment to a temporary.
@@ -436,6 +487,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `prove_wf(ty)` (category Boring) unless `ty` is ground and well formed with nothing to prove.
+    fn prove_wf_unless_trivial(&mut self, ty: TyId, locations: Locations, location: Location, elide: ElideGround, site: &str) {
+        if elide != ElideGround::Off && is_ground_region_free(&self.tcx.tys, ty) && is_trivially_wf_ground(self.tcx, self.prog, ty, 0) {
+            if elide == ElideGround::Verify {
+                let before = self.effects();
+                self.infcx.prove_wf(&mut self.constraints, ty, locations, ConstraintCategory::Boring);
+                self.check_elided(before, site, ty, location);
+            }
+            return;
+        }
+        self.infcx.prove_wf(&mut self.constraints, ty, locations, ConstraintCategory::Boring);
+    }
+
     fn check_call_dest(&mut self, sig: &FnSig, destination: &Place, is_diverging: bool, term_location: Location) {
         if is_diverging {
             if !self.infcx.is_privately_uninhabited(self.tcx.tys.erase_regions(sig.output)) {
@@ -443,21 +507,34 @@ impl<'a> TypeChecker<'a> {
             }
         } else {
             let dest_ty = self.place_ty(destination).ty;
-            let dest_ty = self.infcx.normalize(&mut self.constraints, dest_ty, to_locations(term_location));
-            let category = match as_local(destination) {
-                Some(Local(0)) => self.return_category(),
-                Some(l) if !self.is_user_variable(l) => ConstraintCategory::Boring,
-                // The return type of a call is interesting for diagnostics.
-                _ => ConstraintCategory::Assignment,
-            };
-            if let Err(terr) = self.sub_types(sig.output, dest_ty, to_locations(term_location), category) {
-                self.mirbug(format!("call dest mismatch ({dest_ty:?} <- {:?}): {terr:?}", sig.output));
+            // a ground result written to a place of its own type: nothing to normalize or relate
+            let elide = self.elide();
+            if elide != ElideGround::Off && dest_ty == sig.output && is_ground_region_free(&self.tcx.tys, dest_ty) && !self.infcx.unsized_fn_params() {
+                if elide == ElideGround::On { return; }
+                let before = self.effects();
+                self.relate_call_dest(sig, destination, dest_ty, term_location);
+                return self.check_elided(before, "call destination", dest_ty, term_location);
             }
-            // Without unsized_fn_params this is visit_local_decl's check.
-            if self.infcx.unsized_fn_params() {
-                let span = source_info(self.body, term_location).span;
-                self.ensure_place_sized(dest_ty, span);
-            }
+            self.relate_call_dest(sig, destination, dest_ty, term_location);
+        }
+    }
+
+    /// The call's result related to its destination (normalized), the destination's sizedness.
+    fn relate_call_dest(&mut self, sig: &FnSig, destination: &Place, dest_ty: TyId, term_location: Location) {
+        let dest_ty = self.infcx.normalize(&mut self.constraints, dest_ty, to_locations(term_location));
+        let category = match as_local(destination) {
+            Some(Local(0)) => self.return_category(),
+            Some(l) if !self.is_user_variable(l) => ConstraintCategory::Boring,
+            // The return type of a call is interesting for diagnostics.
+            _ => ConstraintCategory::Assignment,
+        };
+        if let Err(terr) = self.sub_types(sig.output, dest_ty, to_locations(term_location), category) {
+            self.mirbug(format!("call dest mismatch ({dest_ty:?} <- {:?}): {terr:?}", sig.output));
+        }
+        // Without unsized_fn_params this is visit_local_decl's check.
+        if self.infcx.unsized_fn_params() {
+            let span = source_info(self.body, term_location).span;
+            self.ensure_place_sized(dest_ty, span);
         }
     }
 
@@ -475,17 +552,24 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        let elide = self.elide();
+        let mut category = None;
         for (n, (&fn_arg, op_arg)) in sig.inputs.iter().zip(args).enumerate() {
             let op_arg_ty = self.operand_ty(op_arg);
+            // a ground argument of the parameter's own type: nothing to normalize or relate
+            let ground = elide != ElideGround::Off && op_arg_ty == fn_arg && is_ground_region_free(&self.tcx.tys, op_arg_ty);
+            if ground && elide == ElideGround::On { continue; }
+            let before = ground.then(|| self.effects());
             let op_arg_ty = self.infcx.normalize(&mut self.constraints, op_arg_ty, to_locations(term_location));
-            let category = if from_hir_call(call_source) {
+            let category = *category.get_or_insert_with(|| if from_hir_call(call_source) {
                 ConstraintCategory::CallArgument(Some(self.tcx.tys.erase_regions(func_ty)))
             } else {
                 ConstraintCategory::Boring
-            };
+            });
             if let Err(terr) = self.sub_types(op_arg_ty, fn_arg, to_locations(term_location), category) {
                 self.mirbug(format!("bad arg #{n:?} ({fn_arg:?} <- {op_arg_ty:?}): {terr:?}"));
             }
+            if let Some(before) = before { self.check_elided(before, "call argument", fn_arg, term_location); }
         }
     }
 
@@ -589,10 +673,16 @@ impl<'a> TypeChecker<'a> {
                 }
             };
             let operand_ty = self.operand_ty(operand);
+            // a ground operand of the field's own type: nothing to normalize or relate
+            let elide = self.elide();
+            let ground = elide != ElideGround::Off && operand_ty == field_ty && is_ground_region_free(&self.tcx.tys, operand_ty);
+            if ground && elide == ElideGround::On { continue; }
+            let before = ground.then(|| self.effects());
             let operand_ty = self.infcx.normalize(&mut self.constraints, operand_ty, to_locations(location));
             if let Err(terr) = self.sub_types(operand_ty, field_ty, to_locations(location), ConstraintCategory::Boring) {
                 self.mirbug(format!("{operand_ty:?} is not a subtype of {field_ty:?}: {terr:?}"));
             }
+            if let Some(before) = before { self.check_elided(before, "aggregate field", field_ty, location); }
         }
     }
 
@@ -605,10 +695,15 @@ impl<'a> TypeChecker<'a> {
         };
         let point = self.location_map.point(location);
         let span = source_info(self.body, location).span;
-        for i in (0..borrowed_place.projection.len()).rev() {
-            if borrowed_place.projection[i] != PlaceElem::Deref { continue; }
-            let base = Place { local: borrowed_place.local, projection: borrowed_place.projection[..i].to_vec() };
-            let base_ty = self.place_ty(&base).ty;
+        // (only a dereference constrains: the bases are typed up to the outermost one)
+        if !self.body.projs.is_indirect(borrowed_place.proj) { return; }
+        let body = self.body;
+        let elems = body.projs.elems(borrowed_place.proj);
+        let Some(last_deref) = elems.iter().rposition(|elem| *elem == PlaceElem::Deref) else { return };
+        let bases = self.projection_bases(borrowed_place, last_deref + 1);
+        for i in (0..=last_deref).rev() {
+            if elems[i] != PlaceElem::Deref { continue; }
+            let base_ty = bases.as_slice()[i].ty;
             match *self.tcx.tys.kind(base_ty) {
                 TyKind::Ref(mutbl, _, ref_region) => {
                     let sup = self.infcx.to_region_vid(ref_region);
@@ -628,9 +723,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The type each of the first `count` projections of `place` applies to: `[i]` is the type of
+    /// `place.local` projected by `projection[..i]`. One forward pass, on the stack for the usual depth.
+    fn projection_bases(&self, place: &Place, count: usize) -> ProjectionBases {
+        let mut ty = PlaceTy::from_ty(self.body.local_decls.ty(place.local));
+        assert!(self.tcx.tys.contains(ty.ty), "ill-formed MIR place");
+        let mut bases = if count <= 8 { ProjectionBases::Stack([ty; 8], count) } else { ProjectionBases::Heap(Vec::with_capacity(count)) };
+        for (i, elem) in self.body.projs.elems(place.proj)[..count].iter().enumerate() {
+            match &mut bases { ProjectionBases::Stack(tys, _) => tys[i] = ty, ProjectionBases::Heap(tys) => tys.push(ty) }
+            if i + 1 < count { ty = ty.projection_ty(self.tcx, elem).expect("ill-formed MIR place"); }
+        }
+        bases
+    }
+
     fn prove_aggregate_predicates(&mut self, kind: &AggregateKind, location: Location) {
         let (owner, args) = match kind {
-            AggregateKind::Adt(def, _, args, _, _) => (ClauseOwner::Def(*def), args.clone()),
+            AggregateKind::Adt(def, _, args, _, _) => {
+                // (an ADT without where-clauses, the usual one, has nothing to instantiate or prove)
+                if !self.infcx.has_no_clauses(ClauseOwner::Def(*def)) {
+                    self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(*def), args, to_locations(location));
+                }
+                return;
+            }
             // Closures carry requirements on the free regions of their creator, like where
             // clauses on the closure struct; they are checked here where it is instantiated.
             AggregateKind::Closure(id, args) | AggregateKind::CoroutineClosure(id, args) => (ClauseOwner::Closure(*id), self.prove_closure_bounds(ClauseOwner::Closure(*id), args, location)),
@@ -667,7 +781,7 @@ impl<'a> TypeChecker<'a> {
                 // type_check/mod.rs:1047-1057: a safe #[target_feature] fn item is safe where
                 // the body has its features
                 if let TyKind::FnDef(def_id, _, _) = *tys.kind(ty_from) {
-                    if tcx.fn_item_sig(self.prog, def_id).is_some_and(|s| s.safe_target_features)
+                    if tcx.fn_item_sig(self.prog, def_id).is_some_and(|s| s.safe_target_features())
                         && target_hdr.safety == Safety::Safe
                         && tcx.adjust_target_feature_sig(self.prog, def_id, self.body.source.owner) {
                         src_sig.sig.header.safety = Safety::Safe;
@@ -821,11 +935,11 @@ impl<'a> TypeChecker<'a> {
 
 impl<'a> TypeChecker<'a> {
     fn visit_body_checked(&mut self, body: &'a Body) {
-        for (i, decl) in body.local_decls.iter().enumerate() {
-            self.check_local_decl(Local(i as u32), decl);
+        for i in 0..body.local_decls.len() {
+            self.check_local_decl(Local(i as u32), &body.local_decls);
         }
-        for (i, decl) in body.local_decls.iter().enumerate() {
-            self.prove_local_wf(Local(i as u32), decl);
+        for i in 0..body.local_decls.len() {
+            self.prove_local_wf(Local(i as u32), &body.local_decls);
         }
         for (b, block_data) in body.basic_blocks.iter().enumerate() {
             let mut location = Location { block: BasicBlock(b as u32), statement_index: 0 };
@@ -838,24 +952,51 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// An assignment's relation: both sides normalized, the rvalue's type a subtype of the place's.
+    /// Returns the normalized (place, rvalue) types.
+    fn relate_assignment(&mut self, place: &Place, place_ty: TyId, rv_ty: TyId, location: Location) -> (TyId, TyId) {
+        // Assignments to temporaries are lowering artifacts, not user-caused.
+        let category = match as_local(place) {
+            Some(Local(0)) => self.return_category(),
+            Some(l) if matches!(self.body.local_decls.local_info(l), LocalInfo::AggregateTemp) => ConstraintCategory::Usage,
+            Some(l) if !self.is_user_variable(l) => ConstraintCategory::Boring,
+            _ => ConstraintCategory::Assignment,
+        };
+        let place_ty = self.infcx.normalize(&mut self.constraints, place_ty, to_locations(location));
+        let rv_ty = self.infcx.normalize(&mut self.constraints, rv_ty, to_locations(location));
+        if let Err(terr) = self.sub_types(rv_ty, place_ty, to_locations(location), category) {
+            self.mirbug(format!("bad assignment ({place_ty:?} = {rv_ty:?}): {terr:?}"));
+        }
+        (place_ty, rv_ty)
+    }
+
     fn check_statement(&mut self, stmt: &Statement, location: Location) {
-        self.super_statement(stmt, location);
+        let body = self.body;
+        self.super_statement(&body.projs, stmt, location);
         match &stmt.kind {
             StatementKind::Assign(place, rv) => {
-                // Assignments to temporaries are lowering artifacts, not user-caused.
-                let category = match as_local(place) {
-                    Some(Local(0)) => self.return_category(),
-                    Some(l) if matches!(self.body.local_decls[l.0 as usize].local_info, LocalInfo::AggregateTemp) => ConstraintCategory::Usage,
-                    Some(l) if !self.is_user_variable(l) => ConstraintCategory::Boring,
-                    _ => ConstraintCategory::Assignment,
-                };
                 let place_ty = self.place_ty(place).ty;
-                let place_ty = self.infcx.normalize(&mut self.constraints, place_ty, to_locations(location));
                 let rv_ty = self.rvalue_ty(rv);
-                let rv_ty = self.infcx.normalize(&mut self.constraints, rv_ty, to_locations(location));
-                if let Err(terr) = self.sub_types(rv_ty, place_ty, to_locations(location), category) {
-                    self.mirbug(format!("bad assignment ({place_ty:?} = {rv_ty:?}): {terr:?}"));
+                // A ground value assigned to a place of its own type: nothing to normalize or relate.
+                // Sizedness is still proven unless the type is trivially sized (`*p = ..` of `str`).
+                let elide = self.elide();
+                if elide != ElideGround::Off && place_ty == rv_ty && is_ground_region_free(&self.tcx.tys, place_ty) && self.rvalue_user_ty(rv).is_none() {
+                    let prove_sized = !self.infcx.unsized_fn_params();
+                    let skip_sized = prove_sized && is_trivially_sized_ground(self.tcx, place_ty, 0);
+                    if elide == ElideGround::Verify {
+                        let before = self.effects();
+                        self.relate_assignment(place, place_ty, rv_ty, location);
+                        if skip_sized {
+                            self.infcx.prove_trait_ref(&mut self.constraints, LangItem::Sized, &[GenericArg::Type(place_ty)], to_locations(location), ConstraintCategory::SizedBound);
+                        }
+                        self.check_elided(before, "assignment", place_ty, location);
+                    }
+                    if prove_sized && !skip_sized {
+                        self.infcx.prove_trait_ref(&mut self.constraints, LangItem::Sized, &[GenericArg::Type(place_ty)], to_locations(location), ConstraintCategory::SizedBound);
+                    }
+                    return;
                 }
+                let (place_ty, rv_ty) = self.relate_assignment(place, place_ty, rv_ty, location);
                         if let Some(index) = self.rvalue_user_ty(rv) {
                     if let Err(terr) = self.relate_type_and_user_type(rv_ty, V::Inv, &UserTypeProjection { base: index, projection: vec![] },
                         to_locations(location), ConstraintCategory::TypeAnnotation(AnnotationSource::GenericArg)) {
@@ -883,7 +1024,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_terminator(&mut self, term: &Terminator, term_location: Location) {
-        self.super_terminator(term, term_location);
+        let body = self.body;
+        self.super_terminator(&body.projs, term, term_location);
         let tcx = self.tcx;
         let tys = &tcx.tys;
         match &term.kind {
@@ -899,15 +1041,21 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             TerminatorKind::Call { func, args, .. } | TerminatorKind::TailCall { func, args, .. } => {
+                let return_place;
                 let (call_source, destination, is_diverging) = match &term.kind {
-                    TerminatorKind::Call { call_source, destination, target, .. } => (*call_source, destination.clone(), target.is_none()),
-                    _ => (CallSource::Normal, Place::local(Local(0)), false),
+                    TerminatorKind::Call { call_source, destination, target, .. } => (*call_source, destination, target.is_none()),
+                    _ => { return_place = Place::local(Local(0)); (CallSource::Normal, &return_place, false) }
                 };
                 let func_ty = self.operand_ty(func);
                 let Some(sig) = self.fn_sig(func_ty) else { return self.mirbug(format!("call to non-function {func_ty:?}")) };
+                let elide = self.elide();
+                let locations = to_locations(term_location);
                 // Late-bound regions become fresh region variables, live at the call.
                 let mut late_bound = vec![];
-                let unnormalized_sig = {
+                // (a signature without bound variables is its own instantiation)
+                let unbound = elide != ElideGround::Off && sig.bound_regions == 0
+                    && sig.sig.inputs.iter().chain([&sig.sig.output]).all(|&t| !tys.flags(t).intersects(crate::types::TypeFlags::HAS_BOUND_VARS));
+                let unnormalized_sig = if unbound && elide == ElideGround::On { sig.sig } else {
                     let infcx = &mut *self.infcx;
                     let universe = infcx.universe();
                     let mut replacer = BoundVarReplacer::new(|_| {
@@ -915,22 +1063,38 @@ impl<'a> TypeChecker<'a> {
                         late_bound.push(r);
                         r
                     }, |b| panic!("unexpected bound type {b:?} in a fn signature"));
-                    FnSig { inputs: sig.sig.inputs.iter().map(|&t| replacer.instantiate(tys, t)).collect(),
-                        output: replacer.instantiate(tys, sig.sig.output), header: sig.sig.header }
+                    let instantiated = FnSig { inputs: sig.sig.inputs.iter().map(|&t| replacer.instantiate(tys, t)).collect(),
+                        output: replacer.instantiate(tys, sig.sig.output), header: sig.sig.header };
+                    if unbound {
+                        assert!(late_bound.is_empty() && instantiated == sig.sig, "elide-ground divergence at the call's binder ({term_location:?}): {:?} became {instantiated:?}", sig.sig);
+                    }
+                    instantiated
                 };
                 // WF of the signature before normalization: `<&'a &'b () as Trait>::Assoc`
-                // normalizes away its `'b: 'a` bound (#91068).
+                // normalizes away its `'b: 'a` bound (#91068). (A ground type well formed with nothing
+                // to prove is skipped.)
                 for &ty in unnormalized_sig.inputs.iter().chain([&unnormalized_sig.output]) {
-                    self.infcx.prove_wf(&mut self.constraints, ty, to_locations(term_location), ConstraintCategory::Boring);
+                    self.prove_wf_unless_trivial(ty, locations, term_location, elide, "call signature WF");
                 }
-                let Ok(sig) = self.infcx.deeply_normalize_sig(&mut self.constraints, &unnormalized_sig, term_location) else { return };
-                // WF(sig) does not imply WF(normalized(sig)) with built-in Fn impls (#114936).
-                if sig != unnormalized_sig {
-                    for &ty in sig.inputs.iter().chain([&sig.output]) {
-                        self.infcx.prove_wf(&mut self.constraints, ty, to_locations(term_location), ConstraintCategory::Boring);
+                // (a signature without aliases is its own normalization)
+                let unaliased = elide != ElideGround::Off && unnormalized_sig.inputs.iter().chain([&unnormalized_sig.output])
+                    .all(|&t| !tys.flags(t).intersects(crate::types::TypeFlags::HAS_ALIAS | crate::types::TypeFlags::HAS_TY_PROJECTION | crate::types::TypeFlags::HAS_TY_OPAQUE));
+                let sig = if unaliased && elide == ElideGround::On { unnormalized_sig } else {
+                    let before = (unaliased && elide == ElideGround::Verify).then(|| self.effects());
+                    let Ok(sig) = self.infcx.deeply_normalize_sig(&mut self.constraints, &unnormalized_sig, term_location) else { return };
+                    if let Some(before) = before {
+                        assert!(sig == unnormalized_sig, "elide-ground divergence at the call's normalization ({term_location:?}): {unnormalized_sig:?} became {sig:?}");
+                        self.check_elided(before, "call signature normalization", unnormalized_sig.output, term_location);
                     }
-                }
-                self.check_call_dest(&sig, &destination, is_diverging, term_location);
+                    // WF(sig) does not imply WF(normalized(sig)) with built-in Fn impls (#114936).
+                    if sig != unnormalized_sig {
+                        for &ty in sig.inputs.iter().chain([&sig.output]) {
+                            self.infcx.prove_wf(&mut self.constraints, ty, locations, ConstraintCategory::Boring);
+                        }
+                    }
+                    sig
+                };
+                self.check_call_dest(&sig, destination, is_diverging, term_location);
                 // The late-bound regions instantiated at the call must be live there.
                 let point = self.location_map.point(term_location);
                 for r in late_bound {
@@ -965,28 +1129,30 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_local_decl(&mut self, local: Local, decl: &LocalDecl) {
-        self.visit_local_decl(decl);
-        for user_ty in &decl.user_ty {
+    fn check_local_decl(&mut self, local: Local, decls: &LocalDecls) {
+        let body = self.body;
+        self.visit_local_decl(&body.projs, local, decls);
+        let decl_ty = decls.ty(local);
+        for user_ty in decls.user_tys_of(local) {
             let span = self.annotations[user_ty.base.0 as usize].span;
-            let ty = if !matches!(decl.local_info, LocalInfo::User(BindingForm::Var(VarBindingForm { binding_mode: BindingMode(ByRef::Yes(_), _), .. }))) {
-                decl.ty
-            } else if let TyKind::Ref(_, rty, _) = *self.tcx.tys.kind(decl.ty) {
+            let ty = if !matches!(decls.local_info(local), LocalInfo::User(BindingForm::Var(var)) if matches!(var.binding_mode, BindingMode(ByRef::Yes(_), _))) {
+                decl_ty
+            } else if let TyKind::Ref(_, rty, _) = *self.tcx.tys.kind(decl_ty) {
                 // `let ref x: T = ..`: the annotation is on the referent.
                 rty
             } else {
-                self.mirbug(format!("{local:?} with ref binding has wrong type {:?}", decl.ty));
+                self.mirbug(format!("{local:?} with ref binding has wrong type {:?}", decl_ty));
                 continue;
             };
             if let Err(terr) = self.relate_type_and_user_type(ty, V::Inv, user_ty, Locations::All(span),
                 ConstraintCategory::TypeAnnotation(AnnotationSource::Declaration)) {
-                self.mirbug(format!("bad user type on variable {local:?}: {:?} != {:?} ({terr:?})", decl.ty, user_ty.base));
+                self.mirbug(format!("bad user type on variable {local:?}: {:?} != {:?} ({terr:?})", decl_ty, user_ty.base));
             }
         }
         // With unsized_fn_params this is check_call_dest's; arguments and return
         // values (ADT constructors lack `Self: Sized`) are not required Sized here.
         if !self.infcx.unsized_fn_params() && matches!(self.local_kind(local), LocalKind::Temp | LocalKind::UserVar) {
-            self.ensure_place_sized(decl.ty, decl.source_info.span);
+            self.ensure_place_sized(decl_ty, decls.source_info(local).span);
         }
     }
     /// Every value the body holds is of a well-formed type: a temporary's or variable's type is proven WF
@@ -995,11 +1161,12 @@ impl<'a> TypeChecker<'a> {
     /// `S<&'short u8>` whose impls assume `T: 'static` (rustc issue 164250). The type check proved the trait
     /// parts with regions erased, so a type without free regions has nothing left to prove. Arguments and the
     /// return place have the signature's types, proven by the item's own WF check.
-    fn prove_local_wf(&mut self, local: Local, decl: &LocalDecl) {
-        if !matches!(self.local_kind(local), LocalKind::Temp) || !self.tcx.tys.flags(decl.ty).intersects(crate::types::TypeFlags::HAS_FREE_REGIONS) {
+    fn prove_local_wf(&mut self, local: Local, decls: &LocalDecls) {
+        let ty = decls.ty(local);
+        if !matches!(self.local_kind(local), LocalKind::Temp) || !self.tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_FREE_REGIONS) {
             return;
         }
-        self.infcx.prove_wf(&mut self.constraints, decl.ty, Locations::All(decl.source_info.span), ConstraintCategory::Boring);
+        self.infcx.prove_wf(&mut self.constraints, ty, Locations::All(decls.source_info(local).span), ConstraintCategory::Boring);
     }
     fn local_kind(&self, local: Local) -> LocalKind {
         if local.0 == 0 { LocalKind::Return } else if local.0 <= self.body.arg_count { LocalKind::Arg } else { LocalKind::Temp }
@@ -1086,7 +1253,7 @@ impl<'a> TypeChecker<'a> {
                     let promoted_bodies: &'a [Body] = self.promoted;
                     let promoted_body = &promoted_bodies[promoted.0 as usize];
                     self.check_promoted(promoted_body, location);
-                    let promoted_ty = promoted_body.local_decls[0].ty;
+                    let promoted_ty = promoted_body.local_decls.ty_at(0);
                     if let Err(terr) = self.eq_types(ty, promoted_ty, locations, ConstraintCategory::Boring) {
                         self.mirbug(format!("bad promoted type ({ty:?}: {promoted_ty:?}): {terr:?}"));
                     }
@@ -1102,7 +1269,7 @@ impl<'a> TypeChecker<'a> {
                 // a const parameter or a value gets nothing.
                 Const::Ty(_, ct) => if let crate::consts::ConstKind::Alias(_, alias) = self.tcx.tys.const_kind(*ct) {
                     let span = locations.span(self.body);
-                    self.infcx.ascribe_user_type(&mut self.constraints, ty, UserType::new(UserTypeKind::TypeOf(alias.kind.def_id(), UserArgs { args: alias.args.to_vec(), user_self_ty: None })), span);
+                    self.infcx.ascribe_user_type(&mut self.constraints, ty, UserType::new(UserTypeKind::TypeOf(alias.kind.def_id(), UserArgs { args: self.tcx.tys.list(alias.args).to_vec(), user_self_ty: None })), span);
                 },
                 Const::Val(..) => {
                     if let Some(static_def) = self.infcx.static_ptr(constant) {
@@ -1118,47 +1285,60 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if let TyKind::FnDef(def, args, regions) = self.tcx.tys.kind(ty).clone() {
-                self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(def), &self.tcx.complete_args(self.prog, def, self.tcx.tys.list(args), regions), locations);
+                if !self.infcx.has_no_clauses(ClauseOwner::Def(def)) {
+                    self.infcx.normalize_and_prove_instantiated_clauses(&mut self.constraints, ClauseOwner::Def(def), &self.tcx.complete_args(self.prog, def, self.tcx.tys.list(args), regions), locations);
+                }
+                let elide = self.elide();
                 for t in self.tcx.tys.list(args).iter().copied() {
-                    self.infcx.prove_wf(&mut self.constraints, t, locations, ConstraintCategory::Boring);
+                    self.prove_wf_unless_trivial(t, locations, location, elide, "fn item argument WF");
                 }
             }
         }
     }
 
     fn check_place(&mut self, place: &Place, context: PlaceContext, location: Location) {
-        let projected_context = if !place.projection.is_empty() && context.is_use() {
+        let projected_context = if !place.proj.is_empty() && context.is_use() {
             if context.is_mutating_use() { PlaceContext::MutatingUse(MutatingUseContext::Projection) }
             else { PlaceContext::NonMutatingUse(NonMutatingUseContext::Projection) }
         } else { context };
         // super_projection: innermost base last.
-        for i in (0..place.projection.len()).rev() {
-            let base = Place { local: place.local, projection: place.projection[..i].to_vec() };
-            self.check_projection_elem(&base, &place.projection[i], projected_context, location);
+        if !place.proj.is_empty() {
+            let body = self.body;
+            let elems = body.projs.elems(place.proj);
+            let bases = self.projection_bases(place, elems.len());
+            for i in (0..elems.len()).rev() {
+                self.check_projection_elem(bases.as_slice()[i], &elems[i], projected_context, location);
+            }
         }
         if context == PlaceContext::NonMutatingUse(NonMutatingUseContext::Copy) {
             // `T: Copy` is proven, not tested modulo regions: its impl's bounds apply (#29149).
             let ty = self.place_ty(place).ty;
+            // (a ground scalar, pointer, fn, or array or tuple of them: Copy by a built-in impl, nothing to prove)
+            let elide = self.elide();
+            let trivial = elide != ElideGround::Off && is_ground_region_free(&self.tcx.tys, ty) && is_trivially_copy_ground(&self.tcx.tys, ty, 0);
+            if trivial && elide == ElideGround::On { return; }
+            let before = trivial.then(|| self.effects());
             self.infcx.prove_trait_ref(&mut self.constraints, LangItem::Copy, &[GenericArg::Type(ty)], to_locations(location), ConstraintCategory::CopyBound);
+            if let Some(before) = before { self.check_elided(before, "copy", ty, location); }
         }
     }
 
-    fn check_projection_elem(&mut self, base: &Place, elem: &PlaceElem, context: PlaceContext, location: Location) {
-        let base_ty = self.place_ty(base);
+    fn check_projection_elem(&mut self, base_ty: PlaceTy, elem: &PlaceElem, context: PlaceContext, location: Location) {
         let locations = to_locations(location);
         match elem {
             // These add no constraints; the MIR validator checks their invariants.
             PlaceElem::Deref | PlaceElem::Index(_) | PlaceElem::ConstantIndex { .. } | PlaceElem::Subslice { .. }
             | PlaceElem::Downcast(..) => {}
             PlaceElem::Field(field, fty) => {
-                let fty = self.infcx.normalize(&mut self.constraints, *fty, locations);
-                let Some(ty) = self.infcx.field_ty(base_ty, *field) else {
-                    return self.mirbug(format!("bad field access {field:?} of {:?}", base_ty.ty));
-                };
-                let ty = self.infcx.normalize(&mut self.constraints, ty, locations);
-                if let Err(terr) = self.relate_types(ty, ambient_variance(context), fty, locations, ConstraintCategory::Boring) {
-                    self.mirbug(format!("bad field access ({ty:?}: {fty:?}): {terr:?}"));
-                }
+                // a ground field type that is the base's declared one: nothing to normalize or relate
+                // (a mismatch or a missing field takes the full path, which reports it)
+                let elide = self.elide();
+                let before = if elide != ElideGround::Off && is_ground_region_free(&self.tcx.tys, *fty) && self.infcx.field_ty(base_ty, *field) == Some(*fty) {
+                    if elide == ElideGround::On { return; }
+                    Some(self.effects())
+                } else { None };
+                self.relate_field(base_ty, *field, *fty, context, locations);
+                if let Some(before) = before { self.check_elided(before, "field", *fty, location); }
             }
             PlaceElem::OpaqueCast(ty) => {
                 let ty = self.infcx.normalize(&mut self.constraints, *ty, locations);
@@ -1168,6 +1348,18 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             PlaceElem::Subtype(_) => self.mirbug("Subtype projections are runtime MIR".into()),
+        }
+    }
+
+    /// A field projection's relation: the declared field type (normalized) related to the MIR's (normalized).
+    fn relate_field(&mut self, base_ty: PlaceTy, field: FieldIdx, fty: TyId, context: PlaceContext, locations: Locations) {
+        let fty = self.infcx.normalize(&mut self.constraints, fty, locations);
+        let Some(ty) = self.infcx.field_ty(base_ty, field) else {
+            return self.mirbug(format!("bad field access {field:?} of {:?}", base_ty.ty));
+        };
+        let ty = self.infcx.normalize(&mut self.constraints, ty, locations);
+        if let Err(terr) = self.relate_types(ty, ambient_variance(context), fty, locations, ConstraintCategory::Boring) {
+            self.mirbug(format!("bad field access ({ty:?}: {fty:?}): {terr:?}"));
         }
     }
 }
@@ -1181,16 +1373,16 @@ impl<'a> Visitor for TypeChecker<'a> {
         let body: &'a Body = self.body;
         self.visit_body_checked(body);
     }
-    fn visit_rvalue(&mut self, rv: &Rvalue, at: Location) {
-        self.super_rvalue(rv, at);
+    fn visit_rvalue(&mut self, projs: &ProjTable, rv: &Rvalue, at: Location) {
+        self.super_rvalue(projs, rv, at);
         self.check_rvalue(rv, at);
     }
-    fn visit_operand(&mut self, op: &Operand, at: Location) {
-        self.super_operand(op, at);
+    fn visit_operand(&mut self, projs: &ProjTable, op: &Operand, at: Location) {
+        self.super_operand(projs, op, at);
         self.check_operand(op, at);
     }
-    fn visit_place(&mut self, place: &Place, context: PlaceContext, at: Location) {
-        self.super_place(place, context, at);
+    fn visit_place(&mut self, projs: &ProjTable, place: &Place, context: PlaceContext, at: Location) {
+        self.super_place(projs, place, context, at);
         self.check_place(place, context, at);
     }
 }
@@ -1207,7 +1399,110 @@ fn ambient_variance(context: PlaceContext) -> V {
 fn mir_variance(v: Variance) -> V {
     match v { Variance::Covariant => V::Co, Variance::Contravariant => V::Contra, Variance::Invariant => V::Inv, Variance::Bivariant => V::Bi }
 }
-fn as_local(place: &Place) -> Option<Local> { place.projection.is_empty().then_some(place.local) }
+fn as_local(place: &Place) -> Option<Local> { place.proj.is_empty().then_some(place.local) }
+
+/// RELAX_BORROWCK_ELIDE_GROUND: whether the type check skips the relations, normalizations and
+/// proofs of a site whose types are ground (no region, binder, parameter, placeholder, inference
+/// variable, alias or error: nothing to constrain, nothing to normalize). `0`/`off`/`false`: every
+/// site takes the full path; `verify`: elidable sites take the full path too, and a full path that
+/// leaves any effect (a constraint, a region variable, a MIR bug, an error, a failed type op) is
+/// reported as a divergence (a panic naming the site).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElideGround { Off, On, Verify }
+thread_local! {
+    /// 0: not read yet; 1 off, 2 on, 3 verify (the environment, read once per thread; tests set it).
+    static ELIDE_GROUND: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+pub(crate) fn elide_ground_mode() -> ElideGround {
+    ELIDE_GROUND.with(|m| {
+        let mut v = m.get();
+        if v == 0 {
+            v = match std::env::var("RELAX_BORROWCK_ELIDE_GROUND").as_deref() {
+                Ok("0" | "off" | "false") => 1,
+                Ok("verify") => 3,
+                _ => 2,
+            };
+            m.set(v);
+        }
+        match v { 1 => ElideGround::Off, 3 => ElideGround::Verify, _ => ElideGround::On }
+    })
+}
+#[cfg(test)]
+thread_local! {
+    /// The elided sites whose full path verify mode compared, on this thread.
+    static ELIDE_VERIFIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// This thread's mode from now on (None: the environment's again).
+#[cfg(test)]
+pub(crate) fn set_elide_ground_mode(mode: Option<ElideGround>) {
+    ELIDE_GROUND.with(|m| m.set(match mode { None => 0, Some(ElideGround::Off) => 1, Some(ElideGround::On) => 2, Some(ElideGround::Verify) => 3 }));
+}
+
+/// What a type must not hold for a site of it to be elided (as `closed_cacheable_forbidden`, with projections).
+#[inline(always)]
+fn mir_check_needed() -> crate::types::TypeFlags {
+    use crate::types::TypeFlags as F;
+    F::HAS_REGIONS | F::HAS_BOUND_VARS | F::HAS_PARAM | F::HAS_PLACEHOLDER | F::HAS_ANY_INFER | F::HAS_TY_INFER
+        | F::HAS_TY_OPAQUE | F::HAS_TY_PROJECTION | F::HAS_ALIAS | F::HAS_ERROR
+}
+/// A type without regions, bound variables, parameters, placeholders, inference variables, aliases or
+/// errors: relating it to itself constrains nothing and normalizing it changes nothing.
+#[inline(always)]
+fn is_ground_region_free(tys: &crate::types::Types, ty: TyId) -> bool {
+    !tys.flags(ty).intersects(mir_check_needed())
+}
+/// A ground type that is `Sized` without a proof: scalars, pointers, fn items and pointers, arrays,
+/// closures, enums, unions, and tuples and structs whose tail is (a struct's tail as declared, ground).
+fn is_trivially_sized_ground(tcx: &Tcx, ty: TyId, depth: u32) -> bool {
+    if depth > 8 { return false; }
+    let tys = &tcx.tys;
+    match tys.kind(ty) {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Never | TyKind::Ptr(..)
+        | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Array(..) | TyKind::Closure(..) => true,
+        TyKind::Tuple(ts) => tys.list(*ts).last().is_none_or(|&t| is_trivially_sized_ground(tcx, t, depth + 1)),
+        TyKind::Adt(def, ..) => tcx.adts.get(def).is_some_and(|a| a.is_enum || a.is_union
+            || a.variants.first().and_then(|v| v.fields.last()).is_none_or(|f| is_ground_region_free(tys, f.ty) && is_trivially_sized_ground(tcx, f.ty, depth + 1))),
+        _ => false,
+    }
+}
+/// A ground type that is `Copy` by a built-in impl without a where-clause (never an ADT: its impl may not exist).
+fn is_trivially_copy_ground(tys: &crate::types::Types, ty: TyId, depth: u32) -> bool {
+    if depth > 8 { return false; }
+    match tys.kind(ty) {
+        TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Int(_) | TyKind::Float(_) | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Ptr(..) => true,
+        TyKind::Array(elem, _) => is_trivially_copy_ground(tys, *elem, depth + 1),
+        TyKind::Tuple(ts) => tys.list(*ts).iter().all(|&t| is_trivially_copy_ground(tys, t, depth + 1)),
+        _ => false,
+    }
+}
+/// A ground type that is well formed with nothing to prove (`borrowck_trivially_wf` for ground types):
+/// never an ADT with arguments or where-clauses (a higher-ranked bound of one can fail).
+fn is_trivially_wf_ground(tcx: &Tcx, prog: &Program, ty: TyId, depth: u32) -> bool {
+    if depth > 8 { return false; }
+    let tys = &tcx.tys;
+    match tys.kind(ty) {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never => true,
+        TyKind::Ptr(_, inner) => is_trivially_wf_ground(tcx, prog, *inner, depth + 1),
+        TyKind::Slice(inner) => is_trivially_wf_ground(tcx, prog, *inner, depth + 1) && is_trivially_sized_ground(tcx, *inner, depth + 1),
+        TyKind::Array(inner, len) => matches!(tys.const_kind(*len), crate::consts::ConstKind::Value(v) if v.ty == tys.usize_)
+            && is_trivially_wf_ground(tcx, prog, *inner, depth + 1) && is_trivially_sized_ground(tcx, *inner, depth + 1),
+        TyKind::Tuple(ts) => {
+            let list = tys.list(*ts);
+            list.iter().enumerate().all(|(i, &t)| is_trivially_wf_ground(tcx, prog, t, depth + 1)
+                && (i + 1 == list.len() || is_trivially_sized_ground(tcx, t, depth + 1)))
+        }
+        TyKind::FnPtr(ps, ret, ..) => tys.list(*ps).iter().all(|&t| is_trivially_wf_ground(tcx, prog, t, depth + 1))
+            && is_trivially_wf_ground(tcx, prog, *ret, depth + 1),
+        TyKind::Adt(def, args, regions) => tys.list(*args).is_empty() && tys.region_args(*regions).is_empty()
+            && (def.0 as usize) < prog.defs.len()
+            && tcx.adts.get(def).is_some_and(|a| a.generic_indices().types_consts.is_empty() && a.generic_indices().lifetimes.is_empty())
+            && tcx.own_clauses_of(prog, *def).is_empty(),
+        _ => false,
+    }
+}
+/// What a type check step left behind (the ground elision's verify mode compares it around a full path).
+#[derive(Debug, PartialEq, Eq)]
+struct Effects { counts: [usize; 9], flags: [bool; 3], rollback: Option<RegionRollbackToken> }
 /// CallSource::from_hir_call.
 fn from_hir_call(source: CallSource) -> bool { matches!(source, CallSource::Normal) }
 fn try_to_target_usize(c: &Const) -> Option<u64> {
@@ -1233,6 +1528,8 @@ fn erase_region_vars(tcx: &Tcx, t: TyId) -> TyId {
 /// `tcx.for_each_free_region`: regions not bound inside `t`.
 fn for_each_free_region(tcx: &Tcx, t: TyId, f: &mut dyn FnMut(RegionId)) {
     let tys = &tcx.tys;
+    // (every region but a bound one is a free or an erased one)
+    if !tys.flags(t).intersects(crate::types::TypeFlags::HAS_FREE_REGIONS | crate::types::TypeFlags::HAS_RE_ERASED) { return; }
     let found = std::cell::RefCell::new(vec![]);
     tys.map_regions(t, &|r, _| {
         if !matches!(tys.region_kind(r), RegionKind::ReBound(..)) { found.borrow_mut().push(r); }
@@ -1241,8 +1538,83 @@ fn for_each_free_region(tcx: &Tcx, t: TyId, f: &mut dyn FnMut(RegionId)) {
     for r in found.into_inner() { f(r); }
 }
 
+/// `TypeChecker::projection_bases`.
+enum ProjectionBases { Stack([PlaceTy; 8], usize), Heap(Vec<PlaceTy>) }
+impl ProjectionBases {
+    fn as_slice(&self) -> &[PlaceTy] { match self { ProjectionBases::Stack(tys, n) => &tys[..*n], ProjectionBases::Heap(tys) => tys } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IntLike { Int, Other }
 /// rustc_middle ty/cast.rs CastTy (Int covers bool/char/C-like enums).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CastTy { Int(IntLike), Float, FnPtr, Ptr(TyId) }
+
+#[cfg(test)]
+mod ground_elision_tests {
+    use super::*;
+    use crate::borrowck::check::chk1_tests::{load, run};
+
+    /// The ground elision accepts and rejects what the full type check does: lifetimes, `'static` bounds,
+    /// higher-ranked fn pointers, `&'a T` copies, non-`Copy` structs, projections and erroring bodies give
+    /// the same verdicts with the elision off, on, and in verify mode, where every elided site's full path
+    /// is run and must leave nothing behind (a divergence panics).
+    #[test]
+    fn borrowck_type_check_ground_elision_matches_full_on_lifetimes_and_hrtb() {
+        let (prog, tcx, user) = load(r#"
+            pub trait Tr { type Assoc; fn get(&self) -> Self::Assoc; }
+            impl Tr for u32 { type Assoc = u64; fn get(&self) -> u64 { *self as u64 } }
+            pub struct NotCopy { pub a: u32, pub b: [u8; 4] }
+            pub struct Holder<'a> { pub r: &'a u32, pub n: u32 }
+            pub struct Static<T: 'static>(pub T);
+            pub enum Shape { Dot, Line(u32, u32) }
+            fn helper(a: u32, b: u32) -> u32 { a * b }
+            pub fn ground(x: u32, y: (u8, bool), n: NotCopy) -> u32 {
+                let a = x; let b = helper(a, 2) + 1; let c = y;
+                let s = NotCopy { a: b, b: [c.0; 4] };
+                let shape = Shape::Line(s.a, n.a);
+                let w = match shape { Shape::Dot => 0, Shape::Line(p, q) => p + q };
+                w + n.b[0] as u32 + if c.1 { 1 } else { 0 }
+            }
+            pub fn hrtb(f: for<'a> fn(&'a u8) -> &'a u8, v: u8) -> u8 { *f(&v) }
+            pub fn refs<'a>(h: Holder<'a>, r: &'a u32) -> &'a u32 { let n = h.n; let q = r; let _m = n + *h.r; q }
+            pub fn copies<'a>(r: &'a u32, p: *const u32) -> (&'a u32, &'a u32, *const u32) { (r, r, p) }
+            pub fn proj<T: Tr>(t: T) -> T::Assoc { t.get() }
+            pub fn proj_ground(x: u32) -> <u32 as Tr>::Assoc { x.get() }
+            pub fn statics(x: &'static u32) -> Static<&'static u32> { Static(x) }
+            pub fn bad_borrow(v: &mut [u32; 2]) -> u32 { let first = &v[0]; let m = &mut *v; m[1] = 1; *first }
+            pub fn bad_move(n: NotCopy) -> (NotCopy, NotCopy) { let a = n; let b = n; (a, b) }
+            pub fn bad_lifetime<'a>(x: &'a u32) -> &'static u32 { x }
+            fn need_static<T: 'static>(t: T) -> T { t }
+            pub fn bad_static<'a>(x: &'a u32) -> &'a u32 { need_static(x) }
+        "#, None);
+        let mut runs = Vec::new();
+        for mode in [ElideGround::Off, ElideGround::On, ElideGround::Verify] {
+            set_elide_ground_mode(Some(mode));
+            let verified = ELIDE_VERIFIED.with(|n| n.get());
+            let r = run(&prog, &tcx, user, false);
+            let compared = ELIDE_VERIFIED.with(|n| n.get()) - verified;
+            if mode == ElideGround::Verify {
+                assert!(compared > 20, "verify mode compared the full path at only {compared} elided sites");
+            } else {
+                assert_eq!(compared, 0, "{mode:?} runs no full path for comparison");
+            }
+            let mut errors: Vec<_> = r.errors.iter().map(|e| (e.0.clone(), e.1)).collect();
+            errors.sort();
+            let bodies: Vec<_> = r.bodies.iter().map(|b| (b.name.clone(), b.errors.clone(), b.used_mut.clone())).collect();
+            runs.push((mode, errors, bodies));
+        }
+        set_elide_ground_mode(None);
+        let (_, off_errors, off_bodies) = &runs[0];
+        for name in ["bad_borrow", "bad_move", "bad_lifetime", "bad_static"] {
+            assert!(off_errors.iter().any(|e| e.0 == name), "the full check rejects `{name}`: {off_errors:?}");
+        }
+        for name in ["ground", "hrtb", "refs", "copies", "proj", "proj_ground", "statics", "helper", "need_static"] {
+            assert!(!off_errors.iter().any(|e| e.0 == name), "the full check accepts `{name}`: {off_errors:?}");
+        }
+        for (mode, errors, bodies) in &runs[1..] {
+            assert_eq!(errors, off_errors, "{mode:?}: the same errors as the full check");
+            assert_eq!(bodies, off_bodies, "{mode:?}: the same body verdicts as the full check");
+        }
+    }
+}

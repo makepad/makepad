@@ -19,12 +19,12 @@ impl<'a> TypeChecker<'a> {
             return self.mirbug(format!("closure signature {user_provided_sig:?} does not match {} arguments", args.len()));
         }
         for (&user_ty, local) in user_provided_sig.inputs.iter().zip(args) {
-            let decl = &self.body.local_decls[local];
-            self.infcx.ascribe_user_type_skip_wf(&mut self.constraints, decl.ty, user_ty, decl.source_info.span);
+            let decls = &self.body.local_decls;
+            self.infcx.ascribe_user_type_skip_wf(&mut self.constraints, decls.ty_at(local), user_ty, decls.source_info_at(local).span);
         }
         // An explicitly annotated output type is enforced.
-        let output_decl = &self.body.local_decls[0];
-        self.infcx.ascribe_user_type_skip_wf(&mut self.constraints, output_decl.ty, user_provided_sig.output, output_decl.source_info.span);
+        let decls = &self.body.local_decls;
+        self.infcx.ascribe_user_type_skip_wf(&mut self.constraints, decls.ty_at(0), user_provided_sig.output, decls.source_info_at(0).span);
     }
 
     /// Equate the types of the input/output locals with the *normalized* signature
@@ -38,18 +38,19 @@ impl<'a> TypeChecker<'a> {
                 return self.mirbug("found more normalized_input_ty than local_decls".into());
             }
             // Argument N is stored in local N+1.
-            let decl = &self.body.local_decls[argument_index + 1];
-            self.equate_normalized_input_or_output(normalized_input_ty, decl.ty, decl.source_info.span);
+            let decls = &self.body.local_decls;
+            let (ty, span) = (decls.ty_at(argument_index + 1), decls.source_info_at(argument_index + 1).span);
+            self.equate_normalized_input_or_output(normalized_input_ty, ty, span);
         }
         if let Some(coroutine) = &self.body.coroutine {
             let (universal_yield, universal_resume) = universal_yield_resume.expect("coroutine without universal yield/resume types");
-            let yield_span = self.body.local_decls[0].source_info.span;
+            let yield_span = self.body.local_decls.source_info_at(0).span;
             self.equate_normalized_input_or_output(universal_yield, coroutine.yield_ty, yield_span);
             self.equate_normalized_input_or_output(universal_resume, coroutine.resume_ty, yield_span);
         }
         // The return place.
-        let output = &self.body.local_decls[0];
-        self.equate_normalized_input_or_output(normalized_output_ty, output.ty, output.source_info.span);
+        let (output_ty, output_span) = (self.body.local_decls.ty_at(0), self.body.local_decls.source_info_at(0).span);
+        self.equate_normalized_input_or_output(normalized_output_ty, output_ty, output_span);
     }
 
     /// The next solver deeply normalizes writeback results: no re-normalization retry.

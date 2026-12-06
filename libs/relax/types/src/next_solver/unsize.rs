@@ -10,8 +10,8 @@ use crate::program::NO_DEF;
 
 impl EvalCtxt<'_, '_> {
     pub(super) fn consider_structural_builtin_unsize_candidates(&mut self, env: &ParamEnvId, tr: &TraitRef, candidates: &mut Vec<Candidate>) -> Result<(), NoSolutionOrRerunNonErased> {
-        let GenericArg::Type(a) = tr.args[0] else { unreachable!() };
-        let GenericArg::Type(b) = tr.args[1] else { unreachable!() };
+        let GenericArg::Type(a) = self.delegate.tcx.tys.list(tr.args)[0] else { unreachable!() };
+        let GenericArg::Type(b) = self.delegate.tcx.tys.list(tr.args)[1] else { unreachable!() };
         let result = self.probe().enter_with_kind(|ecx| {
             ecx.inspect.probe_kind(super::inspect::ProbeKind::UnsizeAssembly);
             let Term::Ty(b) = ecx.structurally_normalize_term(env,Term::Ty(b))? else { unreachable!() };
@@ -22,7 +22,7 @@ impl EvalCtxt<'_, '_> {
                 // a principal-less object (`dyn Send + Sync`) carries its first auto trait as `principal`
                 // (Dyn's encoding): rustc's `principal_def_id()` is None for it
                 let prog = ecx.solver.prog;
-                let real = |p: &DefId| *p != NO_DEF && !super::eval_ctxt::trait_is_auto(prog, *p);
+                let real = |p: &DefId| *p != NO_DEF && !tcx.trait_is_auto(prog, *p);
                 let (source_principal, target_principal) = (if real(source_principal) { *source_principal } else { NO_DEF }, if real(target_principal) { *target_principal } else { NO_DEF });
                 let principal = source_bounds.iter().find(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(t)) if t.trait_ref.def_id == source_principal));
                 // trait_goals.rs:986-1040: identity/removing auto traits is Misc;
@@ -69,7 +69,7 @@ impl EvalCtxt<'_, '_> {
                         let mut new_args = tcx.tys.list(*aa).to_vec(); for &i in &params { new_args[i as usize] = tcx.tys.list(*ba)[i as usize]; }
                         let changed = tcx.tys.intern(TyKind::Adt(*ad,tcx.tys.mk_list(&new_args),*ar));
                         ecx.eq(env,Term::Ty(changed),Term::Ty(b))?;
-                        ecx.add_goal(GoalSource::ImplWhereBound,Goal { param_env:env.clone(),predicate:collect::trait_predicate(tr.def_id,vec![GenericArg::Type(at),GenericArg::Type(bt)]) })?;
+                        ecx.add_goal(GoalSource::ImplWhereBound,Goal { param_env:env.clone(),predicate:collect::trait_predicate(&tcx.tys, tr.def_id, &[GenericArg::Type(at),GenericArg::Type(bt)]) })?;
                     }
                     _ => return Err(NoSolution.into()),
                 }
@@ -90,14 +90,14 @@ impl EvalCtxt<'_, '_> {
             let target = fold::fold_predicate(&tcx.tys,&target,&mut ReplaceObjectSelf { from:b,to:a });
             let target_kind = self.delegate.enter_forall_predicate_and_leak_universe(&target);
             match target_kind {
-                PredicateKind::Clause(ClauseKind::Trait(t)) if super::eval_ctxt::trait_is_auto(self.solver.prog,t.trait_ref.def_id) => {
+                PredicateKind::Clause(ClauseKind::Trait(t)) if tcx.trait_is_auto(self.solver.prog,t.trait_ref.def_id) => {
                     if !source.iter().any(|p| matches!(&p.kind,PredicateKind::Clause(ClauseKind::Trait(s)) if s.trait_ref.def_id==t.trait_ref.def_id)) { return Err(NoSolution.into()); }
                 }
                 PredicateKind::Clause(ClauseKind::Trait(t)) => {
                     let p = principal.ok_or(NoSolution)?;
                     let PredicateKind::Clause(ClauseKind::Trait(s)) = self.delegate.instantiate_predicate_binder_with_infer(p) else { unreachable!() };
                     if s.trait_ref.def_id != t.trait_ref.def_id { return Err(NoSolution.into()); }
-                    self.eq_args(env,&s.trait_ref.args,&t.trait_ref.args)?;
+                    self.eq_args(env,self.delegate.tcx.tys.list(s.trait_ref.args),self.delegate.tcx.tys.list(t.trait_ref.args))?;
                     self.try_evaluate_added_goals()?;
                 }
                 PredicateKind::Clause(ClauseKind::Projection(t)) => {

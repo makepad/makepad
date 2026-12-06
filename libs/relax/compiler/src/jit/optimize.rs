@@ -240,29 +240,97 @@ pub(super) fn relax_mark(u: &Unit, id: u32) -> u8 {
         FnKey::Closure(_, _, parent) if *parent != id && (*parent as usize) < u.fns.len() => return relax_level(u, *parent),
         _ => return 0,
     };
+    relax_def_mark(u, d, |parent| relax_attr_level(u, parent))
+}
+
+pub(super) fn relax_level_memo(u: &Unit, id: u32, memo: &mut crate::fxhash::HashMap<DefId, u8>) -> u8 {
+    if matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) { return 0; }
+    let mark = relax_mark_memo(u, id, memo);
+    if mark == 0 && u.fns[id as usize].hot_hint.load(Ordering::Relaxed) { 2 } else { mark }
+}
+
+pub(super) fn relax_mark_memo(u: &Unit, id: u32, memo: &mut crate::fxhash::HashMap<DefId, u8>) -> u8 {
+    let d = match &u.fns[id as usize].key {
+        FnKey::Inst(d, _) => *d,
+        FnKey::Closure(_, _, parent) if *parent != id && (*parent as usize) < u.fns.len() => return relax_level_memo(u, *parent, memo),
+        _ => return 0,
+    };
+    if let Some(&level) = memo.get(&d) { return level; }
+    let level = relax_def_mark(u, d, |parent| *memo.entry(parent).or_insert_with(|| relax_attr_level(u, parent)));
+    memo.insert(d, level);
+    level
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relax_level_memo_matches_unmemoized_across_impl_and_fn_attrs() {
+        isolated_test!(relax_level_memo_matches_unmemoized_across_impl_and_fn_attrs);
+        let dir = std::env::temp_dir().join(format!("relax-mark-memo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.rs"), r#"#![no_std]
+            fn plain() {}
+            #[relax(O2)] fn two<T>(x: T) -> T { x }
+            #[relax(O3)] fn three() { let _ = || 7; }
+            struct S;
+            #[relax(O2)] impl S { fn inherited() {} #[relax(O3)] fn overridden() {} }
+        "#).unwrap();
+        let (u, krates) = crate::cache::tests::unit_over(&dir, &[("app", &[])]);
+        let slot = |name| crate::cache::tests::slot(&u, krates["app"], name);
+        let def = |name| (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name).unwrap();
+        let plain = slot("plain");
+        let three = slot("three");
+        let parent = def("three");
+        let expr = crate::program::closure_exprs(&u.prog, parent)[0];
+        let closure = u.fn_id(FnKey::Closure(u.prog.def(parent).file, expr, three));
+        let ctfe = u.fn_id(FnKey::Ctfe(three));
+        u.fns[ctfe as usize].hot_hint.store(true, Ordering::Relaxed);
+        let two = |t| u.fn_id(FnKey::Inst(def("two"), vec![t]));
+        let mut memo = crate::fxhash::HashMap::default();
+        let check = |id, expected, memo: &mut crate::fxhash::HashMap<DefId, u8>| {
+            assert_eq!(relax_level(&u, id), expected, "{}", u.fns[id as usize].name);
+            assert_eq!(relax_level_memo(&u, id, memo), expected);
+        };
+        for (id, level) in [(plain, 0), (three, 3), (slot("inherited"), 2), (slot("overridden"), 3), (closure, 3), (ctfe, 0)] {
+            check(id, level, &mut memo);
+        }
+        u.fns[plain as usize].hot_hint.store(true, Ordering::Relaxed);
+        check(plain, 2, &mut memo);
+        let (a, b) = (two(u.tcx.tys.u8_), two(u.tcx.tys.bool_));
+        assert_ne!(a, b);
+        check(a, 2, &mut memo);
+        let cached = memo.len();
+        check(b, 2, &mut memo);
+        assert_eq!(memo.len(), cached);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn relax_def_mark(u: &Unit, d: DefId, impl_level: impl FnOnce(DefId) -> u8) -> u8 {
     let def = u.prog.def(d);
     if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) {
         return 0;
     }
-    let level_of = |d: DefId| -> u8 {
-        let def = u.prog.def(d);
-        let f = &u.prog.files[def.file as usize];
-        let text = |k: usize| f.tok_text(k as u32).to_string();
-        for a in f.ast.list(f.ast.item(def.item).attrs) {
-            let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
-            if hi > lo + 1 && f.tok_text(lo as u32) == "relax" {
-                if let Some(l) = crate::builtins::relax_level_toks(&text, &f.toks, lo + 1, hi) {
-                    return l;
-                }
-            }
-        }
-        0
-    };
-    let mut l = level_of(d);
+    let mut l = relax_attr_level(u, d);
     if l == 0 && def.parent.0 != u32::MAX && (def.parent.0 as usize) < u.prog.defs.len() && u.prog.def(def.parent).kind == DefKind::Impl {
-        l = level_of(def.parent);
+        l = impl_level(def.parent);
     }
     l
+}
+
+fn relax_attr_level(u: &Unit, d: DefId) -> u8 {
+    let def = u.prog.def(d);
+    let f = &u.prog.files[def.file as usize];
+    let text = |k: usize| f.tok_text(k as u32).to_string();
+    for a in f.ast.list(f.ast.item(def.item).attrs) {
+        let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
+        if hi > lo + 1 && f.tok_text(lo as u32) == "relax" {
+            if let Some(l) = crate::builtins::relax_level_toks(&text, &f.toks, lo + 1, hi) { return l; }
+        }
+    }
+    0
 }
 
 /// Whether slot `id`'s fn (or its impl block) carries `#[relax(keep_reachable)]`.
@@ -411,6 +479,15 @@ pub(super) unsafe fn tail_nounwind_facts(up: *mut Unit, f: &relax_backend::rir::
     facts
 }
 
+/// Index a completed inline snapshot. Duplicate slot IDs resolve to the first body.
+pub(super) fn snap_index(snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)]) -> crate::fxhash::HashMap<u32, usize> {
+    let mut index = crate::fxhash::HashMap::default();
+    for (i, entry) in snap.iter().enumerate() {
+        index.entry(entry.0).or_insert(i);
+    }
+    index
+}
+
 /// For a C ABI body with a call in tail position: which of the calls that pass it a frame address
 /// keep no copy of it (`Func::nocapture`; codegen opt::param_nocapture over the callee's RIR,
 /// built for the answer as for tail_nounwind_facts, depth-limited) -- a frame address that
@@ -429,7 +506,8 @@ pub(super) unsafe fn tail_nocapture_facts(up: *mut Unit, id: u32, func: &mut rel
     let f = &mut inl;
     if inline && !snap.is_empty() {
         let options = &(&*up).prog.session.options;
-        let get = |c: u32| -> Option<(*const relax_backend::rir::Func, u8)> { snap.iter().find(|x| x.0 == c).map(|x| (&*x.1 as *const relax_backend::rir::Func, x.2)) };
+        let snap_ix = snap_index(snap);
+        let get = |c: u32| snap_ix.get(&c).map(|&i| (std::sync::Arc::as_ptr(&snap[i].1), snap[i].2));
         let lim = if mode == RirMode::Baseline { relax_codegen::opt::InlineLimits::baseline() } else { o1_inline_limits(options, &f.name) };
         relax_codegen::opt::inline_calls(options, f, id, &get, &|c| nounwind.iter().any(|x| x.0 == c && x.1), &lim);
     }
@@ -823,6 +901,294 @@ pub(super) fn o3_nocapture_asks(root: &relax_backend::rir::Func, snap: &[(u32, s
     asks
 }
 
+/// What is known of the runtime's own functions a body calls (`Callee::Host`), for
+/// `summarize_body`: the float remainders are pure functions; `str_eq` reads the two strings and
+/// answers 0 or 1; the memory functions write, and none of them keeps a pointer or unwinds.
+pub(super) fn host_ip_summary(rs: &RtSyms, sym: relax_backend::rir::Sym) -> relax_backend::rir::IpSummary {
+    use relax_backend::rir::*;
+    if sym.id == rs.fmod.id || sym.id == rs.fmodf.id {
+        IpSummary { flags: IP_VALID | IP_PURE | IP_READONLY | IP_NOUNWIND | IP_WILLRETURN | IP_SPECULATABLE, ..IpSummary::UNKNOWN }
+    } else if sym.id == rs.str_eq.id {
+        IpSummary { flags: IP_VALID | IP_READONLY | IP_NOUNWIND | IP_WILLRETURN | IP_HAS_RANGE, ret_bytes: 1, _pad: 0, nocapture_mask: 0b1111, ret_lo: 0, ret_hi: 1 }
+    } else if sym.id == rs.memcpy.id || sym.id == rs.memmove.id || sym.id == rs.memset.id {
+        IpSummary { flags: IP_VALID | IP_NOUNWIND | IP_WILLRETURN, nocapture_mask: 0b0111, ..IpSummary::UNKNOWN }
+    } else {
+        IpSummary::UNKNOWN
+    }
+}
+
+/// How far below an O3 build's kept calls `collect_ip_summaries` reads bodies: a callee further
+/// down is unknown.
+pub(super) const IP_SUMMARY_DEPTH: u32 = 6;
+/// A call cycle of more slots than this gets no facts (each round of its fixpoint summarises
+/// every member).
+pub(super) const IP_SUMMARY_SCC_MAX: usize = 16;
+/// The callees without RIR an O3 build has built for their summaries, per round.
+pub(super) const IP_SUMMARY_MAX_BUILD: usize = 16;
+
+/// O3: the direct callees (`Callee::Fn`) of the build's root and of its inline candidates
+/// (sorted, each once): the calls the build may keep, whose summaries it asks for.
+pub(super) fn ip_summary_asks(root: &relax_backend::rir::Func, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)]) -> Vec<u32> {
+    let mut asks: Vec<u32> = Vec::new();
+    for f in std::iter::once(root).chain(snap.iter().map(|x| &*x.1)) {
+        ip_callees(f, &mut asks);
+    }
+    asks.sort_unstable();
+    asks.dedup();
+    asks
+}
+
+fn ip_callees(f: &relax_backend::rir::Func, out: &mut Vec<u32>) {
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), ..) = i {
+            out.push(*c);
+        }
+    }
+}
+
+/// What `ip_summary_take` read under the owner for one collection.
+pub(super) struct IpTake {
+    /// the bodies to summarise: (slot, its RIR, its direct callees), in the order they were
+    /// reached from the asks
+    nodes: Vec<(u32, std::sync::Arc<relax_backend::rir::Func>, Vec<u32>)>,
+    /// the summaries the table already held for slots the asks or the nodes name
+    known: crate::fxhash::HashMap<u32, relax_backend::rir::IpSummary>,
+    /// asked slots that ran (they have code) but have no RIR to read
+    missing: Vec<u32>,
+    /// the table's generation when it was read (`IpSummaryTable::generation`)
+    generation: u64,
+}
+
+/// The first publish of a collection: the summaries the table has for `asks`, and the RIR of
+/// every slot within `IP_SUMMARY_DEPTH` calls of them that has none yet.
+/// SPEC-V and the sandbox: a twin (`FnKey::Plain` / `Sandbox` / `Ctfe`), a slot whose verdict is
+/// pending (`unverified`) and a body that calls twins (`plain_calls`) are never read: unknown.
+unsafe fn ip_summary_take(up: *mut Unit, asks: &[u32]) -> IpTake {
+    let u = &*up;
+    let mut t = IpTake { nodes: Vec::new(), known: Default::default(), missing: Vec::new(), generation: u.ip_summaries.generation() };
+    let mut seen: crate::fxhash::HashSet<u32> = Default::default();
+    let mut level: Vec<u32> = asks.iter().copied().filter(|&c| seen.insert(c)).collect();
+    for depth in 0..IP_SUMMARY_DEPTH {
+        let mut next = Vec::new();
+        for c in level {
+            if let Some(s) = u.ip_summaries.get(c) {
+                t.known.insert(c, s);
+                continue;
+            }
+            if c as usize >= u.fns.len() {
+                continue;
+            }
+            let e = &u.fns[c as usize];
+            if matches!(e.key, FnKey::Plain(_) | FnKey::Sandbox(_) | FnKey::Ctfe(_)) || e.unverified.load(Ordering::Relaxed) {
+                continue;
+            }
+            match &e.rir {
+                Some(r) if !r.plain_calls => {
+                    let mut callees = Vec::new();
+                    ip_callees(r, &mut callees);
+                    callees.sort_unstable();
+                    callees.dedup();
+                    next.extend(callees.iter().copied().filter(|&d| seen.insert(d)));
+                    t.nodes.push((c, r.clone(), callees));
+                }
+                Some(_) => {}
+                None => {
+                    if depth == 0 && e.compiled && e.build_err.is_none() && !e.building {
+                        t.missing.push(c);
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    // (the slots first reached past the depth: only a summary the table already has)
+    for c in level {
+        if let Some(s) = u.ip_summaries.get(c) {
+            t.known.insert(c, s);
+        }
+    }
+    t
+}
+
+/// The summaries of a take's bodies, callees first (off the owner: nothing of the unit is read
+/// but its runtime symbols). Per slot: its summary and the callees whose summary gave it a fact.
+/// A call cycle (a strongly connected component of the take's bodies) is solved as one: every
+/// member starts with every fact a cycle can have (pure, readonly, nounwind, each parameter
+/// uncaptured) and loses what its body, read with the others' current facts, does not show,
+/// until nothing changes -- each round only clears bits, so it ends, and a fixed number of
+/// rounds would not do (in A -> B -> C -> A with a store in C, C loses readonly in the first
+/// round, B in the second, A in the third). No member of a cycle is known to return, so none is
+/// willreturn or speculatable, and none gets a fact about its result. A cycle of more than
+/// `IP_SUMMARY_SCC_MAX` slots gets no fact.
+pub(super) fn ip_summary_solve(rs: &RtSyms, t: &IpTake) -> Vec<(u32, relax_backend::rir::IpSummary, Vec<u32>)> {
+    use relax_backend::rir::*;
+    let n = t.nodes.len();
+    let ix: crate::fxhash::HashMap<u32, usize> = t.nodes.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
+    // Tarjan's components, iteratively (a call chain is as long as the take): they come out
+    // callees first
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on = vec![false; n];
+    let (mut stack, mut next, mut sccs): (Vec<usize>, usize, Vec<Vec<usize>>) = (Vec::new(), 0, Vec::new());
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&(v, k)) = work.last() {
+            if k == 0 {
+                index[v] = next;
+                low[v] = next;
+                next += 1;
+                stack.push(v);
+                on[v] = true;
+            }
+            let callees = &t.nodes[v].2;
+            if let Some(w) = callees[k..].iter().enumerate().find_map(|(j, d)| ix.get(d).map(|&w| (k + j, w))) {
+                work.last_mut().unwrap().1 = w.0 + 1;
+                if index[w.1] == usize::MAX {
+                    work.push((w.1, 0));
+                } else if on[w.1] {
+                    low[v] = low[v].min(index[w.1]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(p, _)) = work.last() {
+                low[p] = low[p].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut scc = Vec::new();
+                loop {
+                    let w = stack.pop().unwrap();
+                    on[w] = false;
+                    scc.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                scc.reverse();
+                sccs.push(scc);
+            }
+        }
+    }
+    let mut done: crate::fxhash::HashMap<u32, IpSummary> = Default::default();
+    let summarise = |v: usize, sub: &dyn Fn(u32) -> IpSummary| -> IpSummary {
+        let f = &t.nodes[v].1;
+        relax_codegen::opt::summarize_body(f, sub, &|h| host_ip_summary(rs, h), &|d| sub(d).is_nounwind() || f.nounwind_inputs.iter().any(|&(x, yes)| x == d && yes))
+    };
+    const CYCLE: u16 = IP_VALID | IP_PURE | IP_READONLY | IP_NOUNWIND;
+    for scc in &sccs {
+        let cyclic = scc.len() > 1 || t.nodes[scc[0]].2.contains(&t.nodes[scc[0]].0);
+        let settled = |d: u32| done.get(&d).or_else(|| t.known.get(&d)).copied().unwrap_or(IpSummary::UNKNOWN);
+        let mut cur: Vec<IpSummary> = Vec::with_capacity(scc.len());
+        if !cyclic {
+            cur.push(summarise(scc[0], &settled));
+        } else if scc.len() > IP_SUMMARY_SCC_MAX {
+            cur.resize(scc.len(), IpSummary { flags: IP_VALID, ..IpSummary::UNKNOWN });
+        } else {
+            cur.resize(scc.len(), IpSummary { flags: CYCLE, nocapture_mask: u32::MAX, ..IpSummary::UNKNOWN });
+            loop {
+                let mut changed = false;
+                for (k, &v) in scc.iter().enumerate() {
+                    let s = {
+                        let sub = |d: u32| match scc.iter().position(|&m| t.nodes[m].0 == d) {
+                            Some(m) => cur[m],
+                            None => settled(d),
+                        };
+                        summarise(v, &sub)
+                    };
+                    let s = IpSummary { flags: s.flags & cur[k].flags & CYCLE, nocapture_mask: s.nocapture_mask & cur[k].nocapture_mask, ..IpSummary::UNKNOWN };
+                    if s != cur[k] {
+                        cur[k] = s;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        for (k, &v) in scc.iter().enumerate() {
+            done.insert(t.nodes[v].0, cur[k]);
+        }
+    }
+    t.nodes
+        .iter()
+        .map(|(c, f, callees)| {
+            let s = done[c];
+            let lookup = |d: u32| done.get(&d).or_else(|| t.known.get(&d)).copied().unwrap_or(IpSummary::UNKNOWN);
+            // (a callee without a fact gave none: whatever this summary says holds whatever it does)
+            let mut inputs: Vec<u32> = if s.has_facts() { callees.iter().copied().filter(|&d| d != *c && lookup(d).has_facts()).collect() } else { Vec::new() };
+            // (nounwind also stands on the callees the body's own build found unable to unwind,
+            // `summarise`: one of them may have no summary here, and is an input all the same)
+            if s.is_nounwind() {
+                inputs.extend(f.nounwind_inputs.iter().filter(|x| x.1 && x.0 != *c).map(|x| x.0));
+                inputs.sort_unstable();
+                inputs.dedup();
+            }
+            (*c, s, inputs)
+        })
+        .collect()
+}
+
+/// O3: the summaries (`Func::call_summaries`, sorted by slot, only those with a fact) of the
+/// direct callees `asks`, from the unit's table and, for the slots it has none of, from their
+/// RIR and their callees' (`ip_summary_take`, `ip_summary_solve`), which the table then keeps.
+/// The second result: the bodies those summaries stand on (the callees themselves and every
+/// body behind their summaries, `IpSummaryTable::closure`), for the caller to record as its
+/// build's dependencies (`DepGraph::ip_summary`, `body_deps`) when it keeps the code. The third:
+/// asked slots that have code but no RIR (the caller builds them off the owner and asks again).
+/// Two short publishes with the summarising between them, off the owner. A live patch between
+/// the two (it clears the table: `IpSummaryTable::generation`) leaves the table as the patch
+/// cleared it and this build without summaries: what was read came from the old text.
+/// Cost: a table read per asked slot; per slot without a summary, one `summarize_body` (a cycle
+/// of k slots: at most k + 1 rounds of k).
+pub(super) unsafe fn collect_ip_summaries(up: *mut Unit, asks: &[u32]) -> (Vec<(u32, relax_backend::rir::IpSummary)>, Vec<u32>, Vec<u32>) {
+    if asks.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let take = owner::publish(|| ip_summary_take(up, asks));
+    let solved = if take.nodes.is_empty() { Vec::new() } else { ip_summary_solve(&(&*up).rs, &take) };
+    owner::publish(|| {
+        let u = &*up;
+        if u.ip_summaries.generation() != take.generation {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        // a slot that became unverified meanwhile (`Unit::install`, D3 under --check-first) is
+        // built again with run-time checks the body read here lacks: its summary is not kept,
+        // nor one that stood on it
+        let unverified = |c: u32| u.fns[c as usize].unverified.load(Ordering::Relaxed);
+        let mut stale: Vec<u32> = solved.iter().map(|x| x.0).filter(|&c| unverified(c)).collect();
+        if !stale.is_empty() {
+            while let Some(c) = solved.iter().map(|x| x.0).find(|c| !stale.contains(c) && solved.iter().any(|x| x.0 == *c && x.2.iter().any(|d| stale.contains(d)))) {
+                stale.push(c);
+            }
+        }
+        for (c, s, inputs) in &solved {
+            if stale.contains(c) {
+                continue;
+            }
+            // (a slot whose RIR was replaced meanwhile keeps its summary: the same source, read
+            // from the body it had)
+            u.ip_summaries.set(*c, *s);
+            u.ip_summaries.note_inputs(*c, inputs);
+        }
+        let mut sums = Vec::new();
+        for &c in asks {
+            if stale.contains(&c) || unverified(c) {
+                continue;
+            }
+            let s = solved.iter().find(|x| x.0 == c).map(|x| x.1).or_else(|| take.known.get(&c).copied());
+            if let Some(s) = s.filter(|s| s.has_facts()) {
+                sums.push((c, s));
+            }
+        }
+        let deps = u.ip_summaries.closure(sums.iter().map(|x| x.0));
+        (sums, deps, take.missing.clone())
+    })
+}
+
 /// O3: the nocapture facts (`Func::nocapture`) of `asks` from the RIR the slots have (a publish:
 /// nothing is built here), the bodies they were read from noted as `id`'s dependencies. The
 /// second result: callees whose RIR the answers needed and that have none (the caller builds
@@ -876,7 +1242,7 @@ pub(super) unsafe fn rir_for_fact(up: *mut Unit, c: u32, unknown: &std::cell::Re
     if e.build_err.is_some() {
         return None;
     }
-    if stale(e) && e.inflight {
+    if stale(e) && e.inflight.load(Ordering::Acquire) {
         wait_inflight(up, c);
     }
     let e = &(&*up).fns[c as usize];
@@ -1209,6 +1575,15 @@ pub(crate) fn inline_state_summary() -> String {
 pub(super) unsafe fn store_rir(up: *mut Unit, id: u32, func: relax_backend::rir::Func, inlined: Vec<(u32, usize)>, opt_ns: u64, from: u8) {
     let u = &mut *up;
     note_body_deps(u, id, inlined.iter().map(|x| x.0).chain(func.nounwind_inputs.iter().filter(|x| x.1).map(|x| x.0)));
+    u.fact_deps.record_inlined(id, inlined.iter().map(|x| x.0));
+    u.fact_deps.record_nounwind(id, func.nounwind_inputs.iter().filter(|x| x.1).map(|x| x.0));
+    // (a stored body that carries callee summaries stands on the bodies behind them, as the O3
+    // build that reads them does: tier_up.rs)
+    if !func.call_summaries.is_empty() {
+        let deps = u.ip_summaries.closure(func.call_summaries.iter().map(|x| x.0));
+        u.fact_deps.record_ip_summary(id, deps.iter().copied());
+        note_body_deps(u, id, deps.into_iter());
+    }
     for (c, rule) in inlined {
         u.exec_event(c, "inline");
         if let Some(w) = debug_env().1.as_deref() {
@@ -1612,7 +1987,7 @@ pub(super) const NOCAP_DEPTH: u32 = 8;
 pub(super) type OutlineRequest<'a> = Option<(OutlineBody, &'a mut Option<OutlinedPart>)>;
 
 /// The body of `tier1_optimize` (jit.rs).
-pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut relax_backend::rir::Func, id: u32, name: &str, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)], get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, nounwind: &dyn Fn(u32) -> bool, frequencies: &mut dyn FnMut(usize, &relax_backend::rir::Func) -> Option<Vec<f32>>, hot: bool, outline: OutlineRequest<'_>, inline_stats_on: &'static std::sync::OnceLock<bool>) -> Vec<(u32, usize)> {
+pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut relax_backend::rir::Func, id: u32, name: &str, snap: &[(u32, std::sync::Arc<relax_backend::rir::Func>, u8)], get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, single: &dyn Fn(u32, u32) -> bool, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg, nounwind: &dyn Fn(u32) -> bool, frequencies: &mut dyn FnMut(usize, &relax_backend::rir::Func) -> Option<Vec<f32>>, hot: bool, outline: OutlineRequest<'_>, rule_tally: &mut [u32; relax_codegen::opt::RULE_NAMES.len()], inline_stats_on: &'static std::sync::OnceLock<bool>) -> Vec<(u32, usize)> {
     let _cost_opt = relax_codegen::fncost::phase(4);
     relax_codegen::fncost::size(true, func);
     func.baseline = false;
@@ -1638,7 +2013,7 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
         // fresh query gives, whatever was asked before; each answer keeps the slots it read, which
         // a bottom-up preparation's read set takes in (PrepShared). Returns (answer, depended on an
         // in-progress query); `out` gets the slots read.
-        type NocapMemo = std::cell::RefCell<HashMap<(u32, usize, u32), Option<(bool, Vec<u32>)>>>;
+        type NocapMemo = std::cell::RefCell<crate::fxhash::HashMap<(u32, usize, u32), Option<(bool, Vec<u32>)>>>;
         fn nocap(get: &dyn Fn(u32) -> Option<(*const relax_backend::rir::Func, u8)>, memo: &NocapMemo, cid: u32, k: usize, depth: u32, out: &mut Vec<u32>) -> (bool, bool) {
             if depth == 0 {
                 return (false, false);
@@ -1676,7 +2051,7 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
             }
             (r, tainted.get())
         }
-        let memo: NocapMemo = std::cell::RefCell::new(HashMap::new());
+        let memo: NocapMemo = Default::default();
         let reads_static: &'static std::cell::RefCell<Vec<PrepReads>> = unsafe { std::mem::transmute(&reads) };
         relax_backend::passes::set_sroa_nocapture(Some(Box::new(move |c: &relax_backend::rir::Callee, k: usize| -> bool {
             let relax_backend::rir::Callee::Fn(cid) = c else { return false };
@@ -1689,7 +2064,7 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
     // RELAX_INLINE_STATS=1: per O3 build; =prep: also per bottom-up preparation
     // the census (env) or only the optimisation remarks (always: makepad inspect `asm`, `remarks`)
     let census = *inline_stats_on.get_or_init(|| std::env::var("RELAX_INLINE_STATS").map_or(false, |v| v == "1" || v == "prep"));
-    let mut inline_stats = Some(if census { relax_codegen::opt::InlineStats::default() } else { relax_codegen::opt::InlineStats::remarks() });
+    let mut inline_stats = if census { relax_codegen::opt::InlineStats::default() } else { relax_codegen::opt::InlineStats::remarks() };
     // Bottom-up, as LLVM's CGSCC inliner: every callee in the snapshot is simplified first, its
     // own inlining included; a site takes that body when its optimised form passes the rules and
     // fits, else the snapshot body (top-down). A pure function of the snapshot, so replay stays
@@ -1698,7 +2073,9 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
         if let Some(r) = reads.borrow_mut().last_mut() { r.bodies.push(c); }
         get(c)
     };
-    let bodies = InlineBodies::new(options, id, snap, &get_rec, &reads, single, ro, cfg, nounwind);
+    // PGO: a counted root prepares the cross-crate callees its hot sites may take (XCratePolicy)
+    let caller_has_pgo = relax_backend::profile::has_counts(func);
+    let bodies = InlineBodies::new(options, id, snap, &get_rec, &reads, single, ro, cfg, nounwind).with_caller_pgo(caller_has_pgo);
     let prep_ns = std::cell::Cell::new(0u64);
     let prepared = |c: u32| {
         if !cfg.inline { return None; }
@@ -1708,31 +2085,34 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
         r
     };
     compile_checkpoint();
-    let mut inlined = tier1_simplify(options, func, id, name, get, &prepared, single, ro, cfg, nounwind, frequencies, inline_stats.as_mut(), None, None, hot, outline);
-    if let Some(st) = inline_stats.as_mut() {
-        crate::inspect::remarks::record_inline(id, std::mem::take(&mut st.remarks));
-    }
+    let mut inlined = tier1_simplify(options, func, id, name, get, &prepared, single, ro, cfg, nounwind, frequencies, Some(&mut inline_stats), None, None, hot, outline);
+    *rule_tally = inline_stats.rules.map(|n| n as u32);
+    crate::inspect::remarks::record_inline(id, std::mem::take(&mut inline_stats.remarks));
     compile_checkpoint();
     bodies.expand(&mut inlined, None);
     TIER1_PREP[0].fetch_add(prep_ns.get(), Ordering::Relaxed);
     TIER1_PREP[2].fetch_add(bodies.index.borrow().values().filter(|b| b.is_some()).count() as u64, Ordering::Relaxed);
+    use relax_backend::passes::FuncFeatureMask as Mask;
+    let mut mask = Mask::scan(func);
     // array iterators (a slot read at runtime offsets): their scalar fields in registers, so
     // the iteration counter can drive full unrolling below
-    if cfg.fold && cfg.sroa && relax_codegen::opt::promote_dyn_read_slots(func) {
+    if cfg.fold && cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::promote_dyn_read_slots(func) {
         // the cells' entry zeros that a write always precedes are dead by liveness only
         relax_backend::passes::live_dce(func);
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        mask = Mask::scan(func);
     }
     // Discharge redundant bounds edges before the unroller classifies early exits.
     if cfg.fold && relax_codegen::ranges::fold_ranges(options, func) {
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        mask = Mask::scan(func);
     }
     // loops with a small constant trip count: fully unrolled (each copy's counter a constant);
     // a second round reaches the loop around an unrolled inner one
     let mut unrolled = false;
     for _ in 0..2 {
         compile_checkpoint();
-        if !(cfg.fold && relax_codegen::loops::unroll_const_loops(options, func)) {
+        if !(cfg.fold && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::loops::unroll_const_loops(options, func)) {
             break;
         }
         unrolled = true;
@@ -1740,16 +2120,17 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
         // the original loops the copies replaced: unreachable now, emptied for the passes below
         relax_codegen::loops::clear_unreachable(func);
         // an unrolled byte fill (`[0u8; 8]`) is word stores: one cell for sroa below
-        relax_codegen::loops::merge_stores(options, func);
+        mask = Mask::scan(func);
+        if mask.allows(func, Mask::HAS_BYTE_STORE) { relax_codegen::loops::merge_stores(options, func); }
         // unrolled reads at constant offsets: the slots they read can now go to registers (a
         // write-through counter's stores nobody reads go first, then the copy chains)
-        if cfg.sroa && relax_codegen::opt::dead_slot_stores(func) {
+        if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::dead_slot_stores(func) {
             relax_codegen::opt::forward_slot_copies(func);
         }
         // a store and its load that the unrolled loop sat between are one block now: forward
         // (`data[i..i + 8].try_into().unwrap_or([0; 8])`: the Result's tag stored, the default's
         // fill loop, the tag loaded -- the always-Ok branch and the payload's slot chain stayed)
-        if cfg.sroa && relax_codegen::opt::forward_slot_loads(func) {
+        if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::forward_slot_loads(func) {
             relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
             relax_codegen::opt::dead_slot_stores(func);
         }
@@ -1757,6 +2138,7 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
             relax_backend::passes::live_dce(func);
             relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
         }
+        mask = Mask::scan(func);
     }
     // Unrolled copies read a loop's array at constant offsets: once those loads are forwarded
     // its stores of borrows die, and the slots they borrowed no longer escape -- the copies of
@@ -1765,43 +2147,48 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
     if unrolled && cfg.sroa && !relax_backend::stats::opt_off(options, "-postinline") && !relax_backend::stats::opt_off(options, "-unrollclean") {
         relax_codegen::loops::clear_unreachable(func);
         relax_backend::passes::live_dce(func);
-        slot_cleanup(options, func, ro, cfg);
+        if mask.allows(func, Mask::HAS_SLOTS) { slot_cleanup(options, func, ro, cfg); }
+        mask = Mask::scan(func);
     }
     // a live session's guards: the constant loops of the copies are gone (and the calls the
     // passes removed), so more of them share one copy version read
     relax_codegen::opt::share_copy_ver_reads(options, func);
     // a copy of a stepped pointer's previous value (partition's gap, insertion's hole) read as
     // the pointer minus its step: accesses through both share one base (load forwarding)
-    if cfg.fold && relax_codegen::version::prev_iv_copies(options, func) {
+    if cfg.fold && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::version::prev_iv_copies(options, func) {
         verify_pass(func, "prev_iv_copies");
-        relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        relax_backend::passes::simplify_fold_dce(func, ro, cfg.imm);
+        mask = Mask::scan(func);
     }
     // iterator steps: the element pointer's accesses read the advanced cursor, one register
     if cfg.fold {
         relax_codegen::opt::fold_post_increments(func);
     }
     // Rust min/max whose second operand is never NaN: one minss/maxss (bounding boxes)
-    if cfg.fold {
+    if cfg.fold && mask.allows(func, Mask::HAS_FLOAT) {
         relax_codegen::opt::min_max_non_nan(options, func);
     }
     // compares a small set of possible operand values decides (tuple `lt` through Ordering)
     if cfg.fold && !relax_backend::stats::opt_off(options, "-smallsets") && relax_codegen::opt::fold_small_sets(func) {
-        relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        relax_backend::passes::simplify_fold_dce(func, ro, cfg.imm);
+        mask = Mask::scan(func);
     }
     // bounds checks the counted loop's range implies once a guard in front of it holds: a
     // check-free clone (rotation, unrolling, vectorisation take it), the original as fallback
-    if cfg.fold && relax_codegen::version::version_bounds_loops(options, func) {
+    if cfg.fold && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::version::version_bounds_loops(options, func) {
         verify_pass(func, "version_bounds_loops");
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        mask = Mask::scan(func);
     }
     // a branch on a loop-invariant condition: one small loop per outcome, chosen once in front
-    if cfg.fold && relax_codegen::version::unswitch_loops(options, func) {
+    if cfg.fold && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::version::unswitch_loops(options, func) {
         verify_pass(func, "unswitch_loops");
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
+        mask = Mask::scan(func);
     }
     // Run after both inlining rounds and before small slots share storage:
     // aggregate ABI halves and partial byte buffers still name distinct slots.
-    if cfg.fold && cfg.sroa && relax_codegen::opt::promote_vector_slots(func) {
+    if cfg.fold && cfg.sroa && mask.allows(func, Mask::HAS_SLOTS | Mask::HAS_VEC) && relax_codegen::opt::promote_vector_slots(func) {
         verify_pass(func, "promote_vector_slots");
         relax_backend::passes::live_dce(func);
         relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
@@ -1810,34 +2197,38 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
             relax_backend::passes::simplify(options, func, ro, cfg.imm, cfg.cse);
         }
         verify_pass(func, "vector slot cleanup");
+        mask = Mask::scan(func);
     }
     // values built in a temporary and copied into place: stored there directly (the
     // temporary's stores die below)
-    if cfg.fold && cfg.sroa && relax_codegen::opt::stores_for_copies(func) {
+    if cfg.fold && cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::stores_for_copies(func) {
         verify_pass(func, "stores_for_copies");
     }
-    relax_codegen::opt::compact_slots(func);
+    if !func.slots.is_empty() { relax_codegen::opt::compact_slots(func); }
     // stores into slot bytes nobody reads back: the forwarding passes above left them behind
     // (a `[0u8; 8]` buffer filled by copy_from_slice and read by from_le_bytes, the load
     // forwarded from the source: zero-fill and copy stores, every refill)
-    if cfg.sroa && relax_codegen::opt::dead_slot_stores(func) {
+    if cfg.sroa && mask.allows(func, Mask::HAS_SLOTS) && relax_codegen::opt::dead_slot_stores(func) {
         relax_backend::passes::live_dce(func);
     }
     // loops storing zeros over every element of an array (`[T::default(); N]`): one memset
-    if cfg.fold && relax_codegen::loops::zero_fill_loops(options, func) {
+    if cfg.fold && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::loops::zero_fill_loops(options, func) {
         relax_codegen::loops::clear_unreachable(func);
         relax_backend::passes::live_dce(func);
         verify_pass(func, "zero_fill_loops");
+        mask = Mask::scan(func);
     }
-    if cfg.licm && !relax_backend::stats::opt_off(options, "-promote") && relax_codegen::opt::promote_loop_memory(func) {
+    if cfg.licm && !relax_backend::stats::opt_off(options, "-promote") && mask.allows(func, Mask::HAS_LOOP) && relax_codegen::opt::promote_loop_memory(func) {
         verify_pass(func, "promote_loop_memory");
+        mask = Mask::scan(func);
     }
     if cfg.layout && layout_for(options, name) {
         // branches on `x & y` / `x | y` of compares (version guards): two compare-and-branches
         if relax_backend::passes::split_branch_conditions(options, func) {
             verify_pass(func, "split_branch_conditions");
+            mask = Mask::scan(func);
         }
-        relax_backend::passes::rotate_loops(func);
+        if mask.allows(func, Mask::HAS_LOOP) { relax_backend::passes::rotate_loops(func); }
         // a rotated slice loop's entry test compares indices, its pointers built on entry only
         if cfg.fold && relax_codegen::opt::fold_empty_tests(options, func) {
             verify_pass(func, "fold_empty_tests");
@@ -1847,12 +2238,16 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
     // address modes then fold the copies' i + j into displacements)
     // integer sum reductions over arrays: vector loops in front of the scalar ones (before
     // unrolling, which then takes the scalar remainder loops as before)
-    relax_codegen::loops::vectorize_reductions(options, func);
-    relax_codegen::loops::unroll_loops(options, func);
+    if relax_codegen::loops::vectorize_reductions(options, func) {
+        mask = Mask::scan(func);
+    }
+    if mask.allows(func, Mask::HAS_LOOP) && relax_codegen::loops::unroll_loops(options, func) {
+        mask = Mask::scan(func);
+    }
     // byte stores of one value's bytes -> one wide store (before address modes)
-    relax_codegen::loops::merge_stores(options, func);
+    if mask.allows(func, Mask::HAS_BYTE_STORE) { relax_codegen::loops::merge_stores(options, func); }
     // f32 lane stores of one 16 bytes -> one vector store
-    relax_codegen::loops::merge_lane_stores(options, func);
+    if mask.allows(func, Mask::HAS_FLOAT) { relax_codegen::loops::merge_lane_stores(options, func); }
     if cfg.fold {
         // steps of an unrolled copy hang off the first value (offsets fold into address modes)
         if relax_codegen::loops::flatten_step_chains(func) {
@@ -1895,12 +2290,12 @@ pub(super) fn tier1_optimize_body(options: &crate::options::Options, func: &mut 
     // the loop's latch and header, past the dispatch (last: every loop pass has run, and the
     // switch lowering of the back end sees the dispatch left for the other edges);
     // RELAX_OPT=-selfstate off
-    if cfg.fold && cfg.layout && layout_for(options, name) && relax_backend::passes::self_state_on(options) && relax_backend::passes::specialize_state_self_loops(func) {
+    if cfg.fold && cfg.layout && layout_for(options, name) && relax_backend::passes::self_state_on(options) && mask.allows(func, Mask::HAS_LOOP) && relax_backend::passes::specialize_state_self_loops(func) {
         verify_pass(func, "specialize_state_self_loops");
         // the copies' dispatch compare and other values only the skipped tests read
         relax_backend::passes::live_dce(func);
     }
-    if let Some(stats) = inline_stats.filter(|s| !s.remarks_only) { stats.report(name); }
+    if census { inline_stats.report(name); }
     inlined
 }
 
@@ -1926,12 +2321,14 @@ pub(super) struct InlineBodies<'a> {
     pub(super) cfg: &'a relax_codegen::opt::OptCfg,
     pub(super) nounwind: &'a dyn Fn(u32) -> bool,
     /// snapshot slot -> (its component in the call graph outside cold blocks, it calls a snapshot body)
-    pub(super) node: HashMap<u32, (usize, bool)>,
+    pub(super) node: crate::fxhash::HashMap<u32, (usize, bool)>,
     /// the snapshot's body and attributes per slot, read without recording (the comparisons of
     /// shared preparations)
-    pub(super) snap_of: HashMap<u32, (&'a std::sync::Arc<relax_backend::rir::Func>, u8)>,
+    pub(super) snap_of: crate::fxhash::HashMap<u32, (&'a std::sync::Arc<relax_backend::rir::Func>, u8)>,
     /// the preparations made or taken so far (None: none for that slot)
-    pub(super) index: std::cell::RefCell<HashMap<u32, Option<std::sync::Arc<Prepared>>>>,
+    pub(super) index: std::cell::RefCell<crate::fxhash::HashMap<u32, Option<std::sync::Arc<Prepared>>>>,
+    /// the root has PGO counts: a cross-crate callee is prepared up to what `XCratePolicy` takes
+    pub(super) caller_has_pgo: bool,
 }
 
 /// One callee prepared bottom-up.
@@ -1991,8 +2388,10 @@ pub(super) struct PrepShared {
 }
 
 /// What a preparation reads beside its bodies: the live-patch epoch (a patch can change read-only
-/// data a body folds) and the read-only data reader (its function and its unit).
-pub(super) type PrepEnv = (u64, usize, usize);
+/// data a body folds), the read-only data reader (its function and its unit), and the size a
+/// counted root's `XCratePolicy` lets a cross-crate callee's preparation grow to (0: the root
+/// has no counts, the policy is off, or this is a same-crate callee).
+pub(super) type PrepEnv = (u64, usize, usize, usize);
 
 /// The first clause of a shared preparation this build's snapshot answers differently
 /// (`TIER1_PREP[PREP_WHY..]`, in the order run.rs prints them).
@@ -2123,77 +2522,215 @@ pub(super) fn prune_dead_body_stamps() {
     }
 }
 
-/// Inserts `entry` for `slot` into `PREP_SHARED` and enforces `cap` via LRU eviction to `3/4 * cap`.
-/// Evicted `Arc<PrepShared>` values are dropped off-lock; active O3 builds holding `Arc<Prepared>`
-/// remain valid until they finish.
-pub(super) fn prep_shared_insert(slot: u32, entry: std::sync::Arc<PrepShared>, cap: u64) {
-    let mut evicted: Vec<std::sync::Arc<PrepShared>> = Vec::new();
-    let mut did_evict = false;
-    {
-        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total = if g.is_empty() {
-            0
-        } else {
-            crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed)
-        };
-        let entry_bytes = entry.bytes;
-        let entry_touched = entry.touched.load(Ordering::Relaxed);
-        crate::zone_alloc::kept_with(|| {
-            let v = g.entry(slot).or_default();
-            if v.len() >= PREP_SHARED_PER_SLOT {
-                let old = v.remove(0);
-                total = total.saturating_sub(old.bytes);
-                evicted.push(old);
-            }
-            v.push(entry);
-            total = total.saturating_add(entry_bytes);
-        });
-        if cap != u64::MAX && total > cap {
-            let target = (cap / 4).saturating_mul(3);
-            let mut order: Vec<(u64, u64)> = Vec::new();
-            for v in g.values() {
-                for e in v {
-                    let t = e.touched.load(Ordering::Relaxed);
-                    // Keep the freshly inserted entry unless it is the only thing present.
-                    if t < entry_touched {
-                        order.push((t, e.bytes));
-                    }
-                }
-            }
-            order.sort_unstable_by_key(|x| x.0);
-            let mut sim = total;
-            let mut cutoff = 0u64;
-            for (t, b) in order {
-                if sim <= target {
-                    break;
-                }
-                cutoff = t;
-                sim = sim.saturating_sub(b);
-            }
-            if cutoff > 0 {
-                did_evict = true;
-                g.retain(|_, v| {
-                    let mut i = 0;
-                    while i < v.len() {
-                        if v[i].touched.load(Ordering::Relaxed) <= cutoff {
-                            let old = v.remove(i);
-                            total = total.saturating_sub(old.bytes);
-                            evicted.push(old);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    !v.is_empty()
-                });
-                if g.capacity() > 2 * g.len() + 256 {
-                    crate::zone_alloc::kept_with(|| g.shrink_to_fit());
+pub(super) const PREP_SHARED_SHARDS: usize = 64;
+pub(super) type PrepBucket = std::sync::Arc<[std::sync::Arc<PrepShared>]>;
+
+struct PrepShardData {
+    map: Option<crate::fxhash::HashMap<u32, PrepBucket>>,
+    bytes: u64,
+}
+
+impl PrepShardData {
+    const fn new() -> Self {
+        Self { map: None, bytes: 0 }
+    }
+}
+
+#[repr(align(64))]
+struct PrepShard(std::sync::RwLock<PrepShardData>);
+
+impl PrepShard {
+    const fn new() -> Self {
+        Self(std::sync::RwLock::new(PrepShardData::new()))
+    }
+}
+
+pub(super) struct PrepSharedCache {
+    shards: [PrepShard; PREP_SHARED_SHARDS],
+    evicting: AtomicBool,
+}
+
+fn sub_sat_atomic(bytes: &AtomicU64, removed: u64) -> u64 {
+    let mut old = bytes.load(Ordering::Relaxed);
+    if removed == 0 { return old; }
+    loop {
+        let new = old.saturating_sub(removed);
+        match bytes.compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return new,
+            Err(actual) => old = actual,
+        }
+    }
+}
+
+impl PrepSharedCache {
+    pub(super) const fn new() -> Self {
+        Self { shards: [const { PrepShard::new() }; PREP_SHARED_SHARDS], evicting: AtomicBool::new(false) }
+    }
+
+    #[inline]
+    fn shard_idx(slot: u32) -> usize {
+        (slot as usize) & (PREP_SHARED_SHARDS - 1)
+    }
+
+    /// The immutable bucket outlives its read lock. Validating it may prepare another slot.
+    pub(super) fn get_bucket(&self, slot: u32) -> Option<PrepBucket> {
+        let g = self.shards[Self::shard_idx(slot)].0.read().unwrap_or_else(|e| e.into_inner());
+        g.map.as_ref()?.get(&slot).cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_len(&self, slot: u32) -> usize {
+        let g = self.shards[Self::shard_idx(slot)].0.read().unwrap_or_else(|e| e.into_inner());
+        g.map.as_ref().and_then(|m| m.get(&slot)).map_or(0, |b| b.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_slot(&self, slot: u32) -> bool {
+        self.slot_len(slot) > 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        let mut entries = 0;
+        self.for_each_bucket(|b| entries += b.len());
+        entries
+    }
+
+    /// Holds one shard read lock during the visit. The visitor must not enter this cache.
+    pub(super) fn for_each_bucket(&self, mut visit: impl FnMut(&PrepBucket)) {
+        for shard in &self.shards {
+            let g = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = &g.map {
+                for bucket in map.values() {
+                    visit(bucket);
                 }
             }
         }
-        crate::run::PREP_SHARED_BYTES.store(total, Ordering::Relaxed);
     }
-    drop(evicted);
-    if did_evict {
+
+    pub(super) fn clear(&self) -> u64 {
+        let mut freed = 0;
+        let maps = self.shards.each_ref().map(|shard| {
+            let mut g = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let map = g.map.take();
+            let removed = std::mem::take(&mut g.bytes);
+            sub_sat_atomic(&crate::run::PREP_SHARED_BYTES, removed);
+            freed += removed;
+            map
+        });
+        drop(maps);
+        freed
+    }
+
+    pub(super) fn insert(&self, slot: u32, entry: std::sync::Arc<PrepShared>, cap: u64) -> bool {
+        let bytes = entry.bytes;
+        let touched = entry.touched.load(Ordering::Relaxed);
+        let (old, total) = {
+            let mut g = self.shards[Self::shard_idx(slot)].0.write().unwrap_or_else(|e| e.into_inner());
+            let (old, removed) = crate::zone_alloc::kept_with(|| {
+                let map = g.map.get_or_insert_with(Default::default);
+                let (bucket, removed): (PrepBucket, u64) = match map.get(&slot) {
+                    None => (std::sync::Arc::from([entry]), 0),
+                    Some(old) => {
+                        let skip = old.len().saturating_sub(PREP_SHARED_PER_SLOT - 1);
+                        let removed = old[..skip].iter().map(|e| e.bytes).sum();
+                        (old[skip..].iter().cloned().chain(std::iter::once(entry)).collect(), removed)
+                    }
+                };
+                (map.insert(slot, bucket), removed)
+            });
+            g.bytes = g.bytes.saturating_add(bytes).saturating_sub(removed);
+            let tracked = &crate::run::PREP_SHARED_BYTES;
+            let total = if bytes >= removed {
+                let delta = bytes - removed;
+                tracked.fetch_add(delta, Ordering::Relaxed) + delta
+            } else {
+                sub_sat_atomic(tracked, removed - bytes)
+            };
+            (old, total)
+        };
+        drop(old);
+        cap != u64::MAX && total > cap && self.evict(cap, touched)
+    }
+
+    fn evict(&self, cap: u64, touched: u64) -> bool {
+        if self.evicting.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        struct Eviction<'a>(&'a AtomicBool);
+        impl Drop for Eviction<'_> {
+            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        }
+        let _eviction = Eviction(&self.evicting);
+
+        let mut total = 0;
+        let mut order = Vec::new();
+        self.for_each_bucket(|bucket| {
+            for e in bucket.iter() {
+                total += e.bytes;
+                let t = e.touched.load(Ordering::Relaxed);
+                if t < touched { order.push((t, e.bytes)); }
+            }
+        });
+        if total <= cap { return false; }
+        order.sort_unstable_by_key(|&(t, _)| t);
+        let target = (cap / 4).saturating_mul(3);
+        let mut cutoff = None;
+        for (t, bytes) in order {
+            if total <= target { break; }
+            cutoff = Some(t);
+            total = total.saturating_sub(bytes);
+        }
+        let Some(cutoff) = cutoff else { return false };
+        let mut did_evict = false;
+        for shard in &self.shards {
+            let mut evicted = Vec::new();
+            let mut g = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = &mut g.map else { continue };
+            let mut removed = 0;
+            let mut empty_keys = Vec::new();
+            for (&slot, bucket) in map.iter_mut() {
+                let mut mask = 0u64;
+                for (i, e) in bucket.iter().enumerate() {
+                    // A concurrent hit may change touched. Charge exactly the entries selected here.
+                    if e.touched.load(Ordering::Relaxed) <= cutoff {
+                        mask |= 1 << i;
+                        removed += e.bytes;
+                    }
+                }
+                if mask == 0 { continue; }
+                let keep = bucket.len() - mask.count_ones() as usize;
+                if keep == 0 {
+                    empty_keys.push(slot);
+                } else {
+                    let survivors = crate::zone_alloc::kept_with(|| {
+                        let mut entries = Vec::with_capacity(keep);
+                        entries.extend(bucket.iter().enumerate().filter(|(i, _)| mask & (1 << i) == 0).map(|(_, e)| e.clone()));
+                        PrepBucket::from(entries)
+                    });
+                    evicted.push(std::mem::replace(bucket, survivors));
+                }
+            }
+            for slot in empty_keys {
+                evicted.push(map.remove(&slot).unwrap());
+            }
+            if map.is_empty() {
+                g.map = None;
+            } else if map.capacity() > 2 * map.len() + 32 {
+                crate::zone_alloc::kept_with(|| map.shrink_to_fit());
+            }
+            did_evict |= !evicted.is_empty();
+            g.bytes -= removed;
+            sub_sat_atomic(&crate::run::PREP_SHARED_BYTES, removed);
+            drop(g);
+            drop(evicted);
+        }
+        did_evict
+    }
+}
+
+pub(super) fn prep_shared_insert(slot: u32, entry: std::sync::Arc<PrepShared>, cap: u64) {
+    if PREP_SHARED.insert(slot, entry, cap) {
         prune_dead_body_stamps();
     }
 }
@@ -2292,9 +2829,9 @@ pub(super) fn counted_body(slot: u32, base: &std::sync::Arc<relax_backend::rir::
 /// bytes, the entries' key bytes).
 pub(crate) fn prep_shared_mem() -> (u64, u64, u64, u64) {
     let (mut entries, mut bodies, mut bytes, mut keys) = (0u64, 0u64, 0u64, 0u64);
-    let mut seen = std::collections::HashSet::new();
-    for v in PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner()).values() {
-        for e in v {
+    let mut seen = crate::fxhash::HashSet::default();
+    PREP_SHARED.for_each_bucket(|v| {
+        for e in v.iter() {
             entries += 1;
             keys += (std::mem::size_of::<PrepShared>() + e.bodies.capacity() * std::mem::size_of::<(u32, u128, u8)>() + e.prepared.capacity() * std::mem::size_of::<(u32, u128)>() + e.singles.capacity() * std::mem::size_of::<(u32, u32, bool)>() + e.nounwind.capacity() * std::mem::size_of::<(u32, bool)>()) as u64;
             if let Some(b) = e.body.as_ref().filter(|b| seen.insert(std::sync::Arc::as_ptr(b) as usize)) {
@@ -2302,7 +2839,7 @@ pub(crate) fn prep_shared_mem() -> (u64, u64, u64, u64) {
                 bytes += crate::memreport::rir_bytes(&b.raw) + crate::memreport::rir_bytes(&b.priced);
             }
         }
-    }
+    });
     for c in COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).values() {
         bodies += 1;
         bytes += crate::memreport::rir_bytes(&c.copy);
@@ -2318,11 +2855,7 @@ pub(super) const PREP_SHARED_PER_SLOT: usize = 4;
 /// tiny `FLAT_NOCAP` summaries. Safe while O3 builds are in flight (`Arc`s free when done).
 /// Returns approximate tracked bytes released from `PREP_SHARED` and `COUNTED_COPIES`.
 pub(crate) fn evict_idle_compile_memos() -> u64 {
-    let (prep, freed_prep) = {
-        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let freed = crate::run::PREP_SHARED_BYTES.swap(0, Ordering::Relaxed);
-        (std::mem::take(&mut *g), freed)
-    };
+    let freed_prep = PREP_SHARED.clear();
     let (counted, freed_counted) = {
         let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
         let freed = crate::run::COUNTED_COPIES_BYTES.swap(0, Ordering::Relaxed);
@@ -2331,7 +2864,7 @@ pub(crate) fn evict_idle_compile_memos() -> u64 {
     let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
     let had_other = !stamps.is_empty();
-    drop((prep, counted, stamps, memo));
+    drop((counted, stamps, memo));
     let total = freed_prep.saturating_add(freed_counted);
     if total == 0 && had_other { 1 } else { total }
 }
@@ -2339,11 +2872,7 @@ pub(crate) fn evict_idle_compile_memos() -> u64 {
 /// Drops the compile memos that only grow (O3's shared preparations, the back-end memo), by value:
 /// a settle rebuild's (they are made again on demand).
 pub(crate) fn drop_compile_memos() {
-    let prep = {
-        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        crate::run::PREP_SHARED_BYTES.store(0, Ordering::Relaxed);
-        std::mem::take(&mut *g)
-    };
+    let _ = PREP_SHARED.clear();
     let counted = {
         let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
         crate::run::COUNTED_COPIES_BYTES.store(0, Ordering::Relaxed);
@@ -2352,7 +2881,7 @@ pub(crate) fn drop_compile_memos() {
     let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
     let flat = std::mem::take(&mut *FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()));
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
-    drop((prep, counted, stamps, flat, memo));
+    drop((counted, stamps, flat, memo));
 }
 
 /// Strongly connected components of a graph (Tarjan, iterative): callees first.
@@ -2399,8 +2928,8 @@ impl<'a> InlineBodies<'a> {
         use relax_backend::rir::{Callee, Inst, Term};
         // nodes: the snapshot, deduplicated in order (the lookup takes the first)
         let mut ids: Vec<u32> = Vec::new();
-        let mut at: HashMap<u32, usize> = HashMap::new();
-        let mut snap_of: HashMap<u32, (&std::sync::Arc<relax_backend::rir::Func>, u8)> = HashMap::new();
+        let mut at = crate::fxhash::HashMap::default();
+        let mut snap_of = crate::fxhash::HashMap::default();
         for (c, body, attrs) in snap {
             snap_of.entry(*c).or_insert((body, *attrs));
             if *c != root && !at.contains_key(c) {
@@ -2415,7 +2944,7 @@ impl<'a> InlineBodies<'a> {
         let mut inlines = vec![false; ids.len()];
         let edges: Vec<Vec<usize>> = ids.iter().enumerate().map(|(k, &c)| {
             let mut e = Vec::new();
-            for b in &unsafe { &*get(c).unwrap().0 }.blocks {
+            for b in &snap_of[&c].0.blocks {
                 let cold = matches!(b.term, Term::Unreachable | Term::Resume);
                 for i in &b.insts {
                     if let Inst::Call(Callee::Fn(x), _, _) | Inst::FnAddr(_, x) = i {
@@ -2430,11 +2959,24 @@ impl<'a> InlineBodies<'a> {
             }
             e
         }).collect();
-        let mut node = HashMap::new();
+        let mut node = crate::fxhash::HashMap::default();
         for (ci, comp) in sccs(&edges).iter().enumerate() {
             for &k in comp { node.insert(ids[k], (ci, inlines[k])); }
         }
-        InlineBodies { options, root, get, reads, single, ro, cfg, nounwind, node, snap_of, index: Default::default() }
+        InlineBodies { options, root, get, reads, single, ro, cfg, nounwind, node, snap_of, index: Default::default(), caller_has_pgo: false }
+    }
+
+    /// The root build has PGO counts (`profile::has_counts`).
+    pub(super) fn with_caller_pgo(mut self, has_pgo: bool) -> Self {
+        self.caller_has_pgo = has_pgo;
+        self
+    }
+
+    /// The limits a preparation's growth cap is taken from (`max_admitted_insts_for`).
+    fn prep_limits(&self) -> relax_codegen::opt::InlineLimits {
+        let mut lim = relax_codegen::opt::InlineLimits::tier1();
+        lim.xcrate = relax_codegen::opt::XCratePolicy::for_options(self.options, true);
+        lim
     }
 
     /// (stamp, attributes) of slot `x`'s snapshot body; (0, 0) when the snapshot has none.
@@ -2442,14 +2984,18 @@ impl<'a> InlineBodies<'a> {
         self.snap_of.get(&x).map_or((0, 0), |&(a, attrs)| (stamp_of(x, a), attrs))
     }
 
-    pub(super) fn env(&self) -> PrepEnv {
-        (PATCH_EPOCH.load(Ordering::SeqCst), self.ro.as_ref().map_or(0, |r| r.read as usize), self.ro.as_ref().map_or(0, |r| r.ctx))
+    fn env_for(&self, attrs: u8) -> PrepEnv {
+        let xcrate_cap = if attrs & relax_codegen::opt::ATTR_XCRATE != 0 && self.caller_has_pgo {
+            let xcrate = self.prep_limits().xcrate;
+            if xcrate.enabled { xcrate.max_hot_insts.max(xcrate.max_spec_insts) } else { 0 }
+        } else { 0 };
+        (PATCH_EPOCH.load(Ordering::SeqCst), self.ro.as_ref().map_or(0, |r| r.read as usize), self.ro.as_ref().map_or(0, |r| r.ctx), xcrate_cap)
     }
 
     /// The first thing entry `e` read that this build answers differently (None: it agrees, and
     /// every nounwind question it asked was asked again here). `sub`: a callee's preparation.
-    pub(super) fn differs(&self, e: &PrepShared, sub: &dyn Fn(u32) -> Option<std::sync::Arc<Prepared>>) -> Option<PrepMiss> {
-        if e.env != self.env() {
+    pub(super) fn differs(&self, e: &PrepShared, attrs: u8, sub: &dyn Fn(u32) -> Option<std::sync::Arc<Prepared>>) -> Option<PrepMiss> {
+        if e.env != self.env_for(attrs) {
             return Some(PrepMiss::Body);
         }
         for &(x, stamp, attrs) in &e.bodies {
@@ -2506,16 +3052,17 @@ impl<'a> InlineBodies<'a> {
         let sub = |x: u32| if self.node.get(&x).is_some_and(|n| n.0 == comp) { None } else { self.get_prepared(x) };
         let stamp = |b: &Option<std::sync::Arc<Prepared>>| b.as_ref().map_or(0, |b| b.stamp);
         // a preparation of this slot whose reads this snapshot answers the same way, newest first
-        let entries: Vec<std::sync::Arc<PrepShared>> = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner()).get(&c).cloned().unwrap_or_default();
         let (mut shared, mut miss) = (None, None);
-        for e in entries.iter().rev() {
-            match self.differs(e, &sub) {
-                None => {
-                    shared = Some(e.clone());
-                    break;
-                }
-                Some(why) => {
-                    miss.get_or_insert(why);
+        if let Some(entries) = PREP_SHARED.get_bucket(c) {
+            for e in entries.iter().rev() {
+                match self.differs(e, attrs, &sub) {
+                    None => {
+                        shared = Some(e.clone());
+                        break;
+                    }
+                    Some(why) => {
+                        miss.get_or_insert(why);
+                    }
                 }
             }
         }
@@ -2561,7 +3108,7 @@ impl<'a> InlineBodies<'a> {
         });
         // a preparation only serves while its priced body stays admissible: it grows to the
         // largest size its rules admit, not to a caller's growth room
-        let cap = relax_codegen::opt::max_admitted_insts(attrs);
+        let cap = relax_codegen::opt::max_admitted_insts_for(&self.prep_limits(), attrs, self.caller_has_pgo);
         tier1_simplify(options, &mut f, c, &o1.name, get, &sub_prepared, &single_rec, self.ro, self.cfg, &recording, &mut structural, stats.as_mut(), Some(&mut raw), Some(cap), false, None);
         let rd = self.reads.borrow_mut().pop().unwrap();
         TIER1_PREP[1].fetch_add(1, Ordering::Relaxed);
@@ -2600,7 +3147,7 @@ impl<'a> InlineBodies<'a> {
             }
             return prepared;
         }
-        let env = self.env();
+        let env = self.env_for(attrs);
         let entry = crate::zone_alloc::copy_out(|| {
             let bodies = bodies.clone();
             let prepared_reads = prepared_reads.clone();
@@ -2644,6 +3191,8 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
     // a wasm export's O3 body ships: size-first at its cold sites
     limits.cold_tiny = export_o3_mode() && crate::wasm_export::o3_cold_tiny();
     limits.lto = export_o3_mode() && crate::wasm_export::o3_lto();
+    // PGO-budgeted cross-crate lifting: root builds only (a preparation keeps every wall)
+    limits.xcrate = relax_codegen::opt::XCratePolicy::for_options(options, inlined_only.is_none());
     if let (Some(cap), Some(g)) = (growth_cap, limits.growth_limit.as_mut()) {
         *g = (*g).min(cap.max(relax_codegen::opt::inst_count(func)));
     }
@@ -2673,7 +3222,7 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
         // guards (bisection)
         if inlined_only.is_none() && options.live && !relax_backend::stats::opt_off(options, "-patchedpath") {
             let split = if let Some((kind, part)) = outline {
-                relax_codegen::patched::split_patched_path_with_layout(func, get).map(|(st, layout)| {
+                relax_codegen::patched::split_patched_path_with_layout(options, func, get).map(|(st, layout)| {
                     match layout.and_then(|l| relax_codegen::patched::extract_patched_part(func, l, kind)) {
                         Ok(p) => *part = Some(p),
                         Err(why) => outline_stat("refused", why, 0),
@@ -2681,7 +3230,7 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
                     st
                 })
             } else {
-                relax_codegen::patched::split_patched_path(func, get)
+                relax_codegen::patched::split_patched_path(options, func, get)
             };
             if let Some(st) = split {
                 if relax_codegen::opt::inline_trace(name) {
@@ -2700,11 +3249,14 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
     if cfg.inline {
         let ti = relax_backend::stats::pass_clock();
         let freqs = frequencies(1, func);
+        if let Some(stats) = inline_stats.as_deref() {
+            limits.xcrate.caller_budget_insts = limits.xcrate.caller_budget_insts.saturating_sub(stats.xcrate_insts);
+        }
         let more = relax_codegen::opt::inline_calls_ordered(options, func, id, get, prepared, single, nounwind, &limits, freqs.as_deref(), inline_stats.as_deref_mut());
         // a split body's exits whose stretch holds no copy a patch must reach (one before a call
         // the round left a call) go
         let pruned = if func.patched_path {
-            relax_codegen::patched::prune_exits(func, &|s| get(s).is_none_or(|(p, _)| unsafe { &*p }.patch_flag.is_some()))
+            relax_codegen::patched::prune_exits(options, func, &|s| get(s).is_none_or(|(p, _)| unsafe { &*p }.patch_flag.is_some()))
         } else {
             0
         };
@@ -2729,12 +3281,19 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
                 if !(cfg.sroa && (relax_codegen::opt::forward_const_slots(func, ro) | relax_codegen::opt::forward_slot_copies(func) | relax_codegen::opt::forward_slot_dests(func) | relax_codegen::opt::forward_slot_dests_x(options, func, if export_o3_mode() { EXPORT_DEST_SLOT } else { BIG_SLOT }) | relax_codegen::opt::forward_slot_loads(func))) {
                     break;
                 }
-                relax_backend::passes::simplify(options, func, ro, cfg.imm, false);
+                relax_backend::passes::simplify_fold_dce(func, ro, cfg.imm);
             }
         }
     }
     if cfg.sroa && !relax_backend::stats::opt_off(options, "-postinline") {
-        slot_cleanup(options, func, ro, cfg);
+        if func.patched_path && !relax_backend::stats::opt_off(options, "-unshare") {
+            relax_codegen::patched::unshare_fast_slots(func);
+            verify_pass(func, "unshare_fast_slots");
+        }
+        use relax_backend::passes::FuncFeatureMask as Mask;
+        if !func.slots.is_empty() && Mask::scan(func).has(Mask::HAS_SLOTS) {
+            slot_cleanup(options, func, ro, cfg);
+        }
     }
     inlined
 }
@@ -2745,26 +3304,37 @@ pub(super) fn tier1_simplify(options: &crate::options::Options, func: &mut relax
 /// later wider loads of narrower stores otherwise fail store forwarding (layout_widgets). Runs
 /// after inlining and again after full unrolling.
 pub(super) fn slot_cleanup(options: &crate::options::Options, func: &mut relax_backend::rir::Func, ro: Option<relax_backend::passes::RoReader>, cfg: &relax_codegen::opt::OptCfg) {
-    {
-        for _ in 0..3 {
-            compile_checkpoint();
-            // field-wise copies (a derived Clone's loads and stores) as one copy, which the
-            // passes below forward and join along; RELAX_OPT=-copyruns
-            let ch = !relax_backend::stats::opt_off(options, "-copyruns") && relax_codegen::opt::merge_copy_runs(func);
-            // zero fills a copy overwrites before any read go first: the copy's stores are
-            // then the only writes of those bytes, so the reads after it can be forwarded
-            let ch = ch | relax_codegen::opt::dead_slot_stores(func);
-            let ch = ch | relax_codegen::opt::forward_slot_dests(func) | relax_codegen::opt::forward_slot_dests_x(options, func, 32);
-            // slots joined along whole copies by byte liveness (loops too); RELAX_OPT=-slotcoal
-            let ch = ch | (!relax_backend::stats::opt_off(options, "-slotcoal") && relax_codegen::opt::coalesce_slot_copies(func, !relax_backend::stats::opt_off(options, "-slotprefix")));
-            let ch = ch | relax_codegen::opt::split_wide_slot_accesses(func);
-            let ch = ch | relax_codegen::opt::sroa_post_inline(func);
-            if !ch {
-                break;
-            }
-            relax_codegen::opt::forward_slot_copies(func);
-            relax_codegen::opt::forward_slot_loads(func);
-            relax_backend::passes::simplify(options, func, ro, cfg.imm, false);
+    use relax_backend::passes::{slot_scan, SlotScan};
+    use relax_codegen::opt;
+
+    fn run(f: &mut relax_backend::rir::Func, scan: &mut Option<SlotScan>,
+           pass: impl FnOnce(&mut relax_backend::rir::Func, Option<&SlotScan>) -> bool) -> bool {
+        let sc = scan.get_or_insert_with(|| slot_scan(f));
+        let changed = pass(f, Some(sc));
+        if changed { *scan = None; }
+        changed
+    }
+
+    for _ in 0..3 {
+        compile_checkpoint();
+        // merge_copy_runs can scan a sanitized copy of the input. Share only subsequent scans.
+        let mut changed = !relax_backend::stats::opt_off(options, "-copyruns") && opt::merge_copy_runs(func);
+        let mut scan = None;
+        changed |= run(func, &mut scan, opt::dead_slot_stores_with_scan);
+        changed |= run(func, &mut scan, opt::forward_slot_dests_with_scan);
+        changed |= run(func, &mut scan, |f, sc| opt::forward_slot_dests_x_with_scan(options, f, 32, sc));
+        if !relax_backend::stats::opt_off(options, "-slotcoal") {
+            let prefix = !relax_backend::stats::opt_off(options, "-slotprefix");
+            changed |= run(func, &mut scan, |f, sc| opt::coalesce_slot_copies_with_scan(f, prefix, sc));
         }
+        changed |= run(func, &mut scan, opt::split_wide_slot_accesses_with_scan);
+        if opt::sroa_post_inline(func) {
+            scan = None;
+            changed = true;
+        }
+        if !changed { break; }
+        run(func, &mut scan, opt::forward_slot_copies_with_scan);
+        run(func, &mut scan, opt::forward_slot_loads_with_scan);
+        relax_backend::passes::simplify(options, func, ro, cfg.imm, false);
     }
 }

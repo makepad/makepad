@@ -892,7 +892,9 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
     let word = slot_word(u, id);
     let weight = call_weight(w5 & CODE_BYTES);
     let stub_in = stub != 0 && word == stub;
-    let stub_state = if stub == 0 {
+    let stub_state = if stub == 0 && state == T_FINAL {
+        "deferred (direct final: no count stub emitted until re-armed)".to_string()
+    } else if stub == 0 {
         "never armed".to_string()
     } else if state == T_QUEUED {
         "out of the slot: queued or tiered up (calls not counted; a calls entry counts again at its O3 pick)".to_string()

@@ -63,7 +63,7 @@ fn sized(prog: &Program, tcx: &Tcx, env: TypingEnv, t: TyId) -> bool {
     let Some(sized) = tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
     let _scratch = tcx.tys.enter_scratch_if_none();
     let infcx = crate::infer::InferCtxt::new(tcx, crate::tcx::TypingMode::non_body_analysis(), env.limit);
-    let goal = Goal { param_env: env.param_env, predicate: crate::next_solver::collect::trait_predicate(sized, vec![GenericArg::Type(t)]) };
+    let goal = Goal { param_env: env.param_env, predicate: crate::next_solver::collect::trait_predicate(&tcx.tys, sized, &[GenericArg::Type(t)]) };
     infcx.evaluate_obligation(prog, goal).must_apply_modulo_regions()
 }
 
@@ -192,7 +192,7 @@ impl Cx<'_> {
                 let v0 = variant(0)?;
                 if a.variants.len() == 1 {
                     // (`#[rustc_layout_scalar_valid_range_start(1)]` is the `!null` pattern type of rustc's NonNull)
-                    return match v0 { Some(Skeleton::Pointer { non_zero, tail }) => Some(Skeleton::Pointer { non_zero: non_zero || a.valid_start == Some(1), tail }), _ => None };
+                    return match v0 { Some(Skeleton::Pointer { non_zero, tail }) => Some(Skeleton::Pointer { non_zero: non_zero || a.valid_start() == Some(1), tail }), _ => None };
                 }
                 let v1 = variant(1)?;
                 match (v0, v1) {

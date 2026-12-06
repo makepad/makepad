@@ -19,7 +19,7 @@ pub(super) fn raw_written(u: &Unit, d: DefId, out: &mut Vec<DefId>, conv: &mut V
     for i in 0..body.expr_ty.len() {
         let e = body.expr_at(i);
         converted(u, &body, pf, e, conv);
-        let place = match ast.expr(e).kind {
+        let place = match ast.expr(e).kind() {
             ExprKind::AddrOf(raw, mutbl, p) if raw || mutbl => p,
             ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => l,
             ExprKind::MethodCall(recv, _) if body.methods.get(&e.0).is_some_and(|m| m.autoref == 2 && m.derefs == 0) => recv,
@@ -28,7 +28,7 @@ pub(super) fn raw_written(u: &Unit, d: DefId, out: &mut Vec<DefId>, conv: &mut V
         let mut adts: Vec<DefId> = Vec::new();
         let mut p = place;
         loop {
-            match ast.expr(p).kind {
+            match ast.expr(p).kind() {
                 ExprKind::Paren(x) => p = x,
                 ExprKind::Index(x, _) if body.ov_index.get(&p.0).is_none() => p = x,
                 ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -109,7 +109,7 @@ pub(super) fn converted(u: &Unit, body: &relax_types::typeck::Body, pf: &crate::
     };
     let adt = |t: TyId| match u.tcx.tys.kind(t) { crate::types::TyKind::Adt(a, _, _) => Some(*a), _ => None };
     let pointerish = |t: TyId| pointer_like(u, t, false) || pointee_adt(u, t).is_some();
-    match ast.expr(e).kind {
+    match ast.expr(e).kind() {
         ExprKind::Cast(x, _) if body.has_expr(x) => {
             let (from, to) = (body.ty(x), body.ty(e));
             if pointer_like(u, from, true) && pointer_like(u, to, true) {
@@ -130,7 +130,7 @@ pub(super) fn converted(u: &Unit, body: &relax_types::typeck::Body, pf: &crate::
             }
         }
         ExprKind::Call(f, args) => {
-            let transmute = matches!(ast.expr(f).kind, ExprKind::Path(p) if ast.segs(p.segs).last().is_some_and(|s| matches!(pf.seg_text(*s), "transmute" | "transmute_copy")));
+            let transmute = matches!(ast.expr(f).kind(), ExprKind::Path(p) if ast.segs(p.segs).last().is_some_and(|s| matches!(pf.seg_text(*s), "transmute" | "transmute_copy")));
             let to = body.ty(e);
             for &x in ast.list(args) {
                 if !body.has_expr(x) {
@@ -280,14 +280,14 @@ pub(super) fn parsed_raw_write(prog: &Program, d: DefId) -> bool {
                     _ => false,
                 },
                 ExprKind::MethodCall(_, row) => named(self.pf.seg_text(self.ast.row(row).seg)),
-                ExprKind::Call(f, _) => matches!(self.ast.expr(f).kind, ExprKind::Path(p) if self.ast.segs(p.segs).last().is_some_and(|s| named(self.pf.seg_text(*s)))),
+                ExprKind::Call(f, _) => matches!(self.ast.expr(f).kind(), ExprKind::Path(p) if self.ast.segs(p.segs).last().is_some_and(|s| named(self.pf.seg_text(*s)))),
                 _ => false,
             }
         }
 
         fn through_deref(&self, mut p: ExprId) -> bool {
             loop {
-                match self.ast.expr(p).kind {
+                match self.ast.expr(p).kind() {
                     ExprKind::Paren(x) | ExprKind::Index(x, _) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => p = x,
                     ExprKind::Unary(UnOp::Deref, _) => return true,
                     _ => return false,
@@ -303,7 +303,7 @@ pub(super) fn parsed_raw_write(prog: &Program, d: DefId) -> bool {
             if self.found {
                 return;
             }
-            let kind = self.ast.expr(e).kind;
+            let kind = self.ast.expr(e).kind();
             if let ExprKind::Mac(m) = kind {
                 let m = *self.ast.row(m);
                 if m.args != crate::ast::NO_MAC_ARGS && self.ast.mac_arg(m.args).asm.is_some() {

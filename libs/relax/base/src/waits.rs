@@ -144,10 +144,15 @@ fn row() -> Option<&'static Row> {
     let i = MINE.try_with(|m| {
         if m.0.get() == usize::MAX {
             let t = me();
+            #[cfg(feature = "makepados")]
+            let start = 0;
+            #[cfg(not(feature = "makepados"))]
             let start = (t as usize >> 4).wrapping_mul(0x9e37_79b9) % ROWS;
             for k in 0..ROWS {
                 let j = (start + k) % ROWS;
-                if TABLE[j].thread.compare_exchange(0, t, AcqRel, Relaxed).is_ok() {
+                if TABLE[j].thread.load(Relaxed) == 0
+                    && TABLE[j].thread.compare_exchange(0, t, AcqRel, Relaxed).is_ok()
+                {
                     m.0.set(j);
                     break;
                 }

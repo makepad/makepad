@@ -29,13 +29,12 @@ impl From<PlaceBase> for PlaceBuilder {
         Self { base, projection: Vec::new() }
     }
 }
-impl From<Place> for PlaceBuilder {
-    fn from(place: Place) -> Self {
-        Self { base: PlaceBase::Local(place.local), projection: place.projection }
-    }
-}
 
 impl PlaceBuilder {
+    /// A builder starting at `place`, whose projection lives in `projs`.
+    pub fn from_place(place: Place, projs: &crate::mir::ProjTable) -> Self {
+        Self { base: PlaceBase::Local(place.local), projection: projs.elems(place.proj).to_vec() }
+    }
     pub fn base(&self) -> PlaceBase {
         self.base
     }
@@ -92,9 +91,9 @@ impl PlaceBuilder {
     }
 
     /// as_place.rs:`try_to_place`: None while the base is an upvar no capture resolves.
-    pub fn try_to_place(&self, cx: &Builder<'_>) -> Option<Place> {
+    pub fn try_to_place(&self, cx: &mut Builder<'_>) -> Option<Place> {
         match self.base {
-            PlaceBase::Local(local) => Some(Place { local, projection: self.projection.clone() }),
+            PlaceBase::Local(local) => Some(cx.projs.place_from_slice(local, &self.projection)),
             PlaceBase::Upvar { .. } => {
                 let resolved = self.resolve_upvar(cx)?;
                 resolved.try_to_place(cx)
@@ -102,7 +101,7 @@ impl PlaceBuilder {
         }
     }
     /// as_place.rs:`to_place`.
-    pub fn to_place(&self, cx: &Builder<'_>) -> Place {
+    pub fn to_place(&self, cx: &mut Builder<'_>) -> Place {
         self.try_to_place(cx).unwrap_or_else(|| panic!("upvar place not covered by a capture: {:?} + {:?}; captures: {:?}", self.base, self.projection, cx.upvars.iter().map(|c| (c.var, &c.projection)).collect::<Vec<_>>()))
     }
 }

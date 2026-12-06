@@ -79,6 +79,7 @@ pub(crate) fn alloc_block(value_size: usize, value_align: usize, strong: usize, 
 
 /// The header of the block holding the value at `p` (sized or not: the value's offset depends
 /// only on its alignment, which `align_of_val` reads from the pointer's metadata).
+#[inline(always)]
 pub(crate) fn header_of<T: ?Sized>(p: *const T) -> *mut Header {
     let align = unsafe { crate::intrinsics_mem::align_of_val(&*p) };
     ((p as *const u8 as usize) - value_offset(align)) as *mut Header
@@ -334,12 +335,14 @@ impl<T: ?Sized> Clone for Rc<T> {
 impl<T: ?Sized> Rc<T> {
     // Non-inlined part of `drop` (real std's Rc::drop_slow): the value's drop glue stays out of
     // every dropping caller, so the count decrement inlines there.
+    #[cold]
     #[inline(never)]
     unsafe fn drop_slow(&mut self) {
         unsafe {
             ptr::drop_in_place(self.ptr.as_ptr());
-            (*header_of(self.ptr.as_ptr())).weak -= 1;
-            if (*header_of(self.ptr.as_ptr())).weak == 0 {
+            let h = header_of(self.ptr.as_ptr());
+            (*h).weak -= 1;
+            if (*h).weak == 0 {
                 free_block_of(self.ptr.as_ptr());
             }
         }
@@ -350,8 +353,9 @@ unsafe impl<#[may_dangle] T: ?Sized> Drop for Rc<T> {
     #[inline]
     fn drop(&mut self) {
         unsafe {
-            (*header_of(self.ptr.as_ptr())).strong -= 1;
-            if (*header_of(self.ptr.as_ptr())).strong == 0 {
+            let h = header_of(self.ptr.as_ptr());
+            (*h).strong -= 1;
+            if (*h).strong == 0 {
                 self.drop_slow();
             }
         }

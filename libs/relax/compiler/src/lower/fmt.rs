@@ -16,7 +16,7 @@ impl<'a> Lcx<'a> {
             let prog = &self.u.prog;
             let krate = prog.file_crate[self.b.file as usize];
             let on = crate::cfg::eval_tokens(prog.src(self.b.file), m.toks.lo as usize, m.toks.hi as usize, &prog.crates[krate as usize].cfg);
-            return Val::L(vec![self.iconst(on as i64)]);
+            return Val::L(SmallVRegs::single(self.iconst(on as i64)));
         }
         if m.args == NO_MAC_ARGS {
             return self.unit();
@@ -35,8 +35,8 @@ impl<'a> Lcx<'a> {
                 if mexprs.len() > 1 {
                     self.lower_fmt(e, &mexprs[1..]);
                 } else {
-                    let ce = ast.expr(c);
-                    let msg = format!("assertion failed: {}", self.src_text(ce.lo, ce.hi));
+                    let (lo, hi) = ast.expr_span(c);
+                    let msg = format!("assertion failed: {}", self.src_text(lo, hi));
                     self.fmt_lit(&msg);
                 }
                 self.panic_here("");
@@ -168,7 +168,7 @@ impl<'a> Lcx<'a> {
                 self.goto(join);
                 self.switch(join);
                 let _ = t;
-                Val::L(vec![res])
+                Val::L(SmallVRegs::single(res))
             }
             _ => self.unit(),
         }
@@ -284,8 +284,8 @@ impl<'a> Lcx<'a> {
         }
         let ast = self.ast();
         let fe = ast.expr(exprs[0]);
-        let text = self.src_text(fe.lo, fe.hi);
-        if !matches!(fe.kind, ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr)) {
+        let text = self.src_text(fe.lo, ast.expr_hi(exprs[0]));
+        if !matches!(fe.kind(), ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr)) {
             // panic!(value) with a non-literal (2018 style): format it with Display
             let t = self.body_ty(exprs[0]);
             let v = self.lower_expr(exprs[0]);

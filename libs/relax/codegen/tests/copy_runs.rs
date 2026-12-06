@@ -136,3 +136,124 @@ fn vector_snapshots_read_every_byte_before_writing() {
         assert_eq!(f.blocks[0].pos.len(), f.blocks[0].insts.len());
     }
 }
+
+/// What stands in for one field of the 104-byte clone below.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mixed { Whole, Escaped, Partial, Narrow }
+
+/// f(p): `src` (104 bytes) is filled from p, then cloned into `dst` as a derived `Clone` does
+/// it: `id: u64`, `kind: u32`, `flags: u32` by load and store, `pos: [f64; 4]`,
+/// `extent: [f32; 8]` and `tag: [u8; 24]` as block copies, the destination's address taken
+/// only after the first field is read; returns a checksum of `dst` read back.
+/// `Escaped`: dst's address is also stored through p. `Partial`: `extent` is copied by half
+/// and `tag` not at all (64 of the 104 bytes). `Narrow`: one source address is a 32-bit add.
+fn build_mixed(kind: Mixed) -> Func {
+    let mut f = Func::new("mixed_copy".into(), 0);
+    let p = f.vreg(Cls::I);
+    f.params.push(p);
+    f.rets.push(Cls::I);
+    let (src, dst) = (f.slot(104, 8), f.slot(104, 8));
+    f.block();
+    let [sa, da, a, b, c] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let (w8, w4) = (Mem::Int(8, false), Mem::Int(4, false));
+    push(&mut f, 0, Inst::SlotAddr(sa, src));
+    push(&mut f, 0, Inst::Copy(sa, p, 104));
+    push(&mut f, 0, Inst::Load(w8, a, sa, 0));
+    push(&mut f, 0, Inst::SlotAddr(da, dst));
+    push(&mut f, 0, Inst::Store(w8, da, 0, a));
+    push(&mut f, 0, Inst::Load(w4, b, sa, 8));
+    push(&mut f, 0, Inst::Store(w4, da, 8, b));
+    push(&mut f, 0, Inst::Load(w4, c, sa, 12));
+    push(&mut f, 0, Inst::Store(w4, da, 12, c));
+    let fields: &[(i64, u32)] = if kind == Mixed::Partial { &[(16, 32), (48, 16)] } else { &[(16, 32), (48, 32), (80, 24)] };
+    for &(off, len) in fields {
+        let (s, d) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        let ty = if kind == Mixed::Narrow && off == 48 { IntTy { bits: 32, signed: false } } else { U64 };
+        push(&mut f, 0, Inst::IBinI(IOp::Add, ty, s, sa, off));
+        push(&mut f, 0, Inst::IBinI(IOp::Add, U64, d, da, off));
+        push(&mut f, 0, Inst::Copy(d, s, len));
+    }
+    if kind == Mixed::Escaped {
+        push(&mut f, 0, Inst::Store(w8, p, 104, da));
+    }
+    let mut sum = f.vreg(Cls::I);
+    push(&mut f, 0, Inst::Iconst(sum, 0));
+    for off in (0..if kind == Mixed::Partial { 64 } else { 104 }).step_by(8) {
+        let (w, x, y) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        push(&mut f, 0, Inst::Load(w8, w, da, off));
+        push(&mut f, 0, Inst::IBinI(IOp::Mul, U64, x, sum, 31));
+        push(&mut f, 0, Inst::IBin(IOp::Add, U64, y, x, w));
+        sum = y;
+    }
+    f.blocks[0].term = Term::Ret(vec![sum]);
+    f
+}
+
+fn copy_lengths(f: &Func) -> Vec<u32> {
+    let mut lens: Vec<u32> = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| if let Inst::Copy(_, _, n) = i { Some(*n) } else { None }).collect();
+    lens.sort_unstable();
+    lens
+}
+
+#[test]
+fn merge_copy_runs_combines_whole_slot_mixed_scalar_and_copy_fields() {
+    let f = build_mixed(Mixed::Whole);
+    let mut g = f.clone();
+    assert!(opt::merge_copy_runs(&mut g));
+    g.verify().unwrap();
+    // the fill and the clone, each one copy of the whole struct; the fields' stores are gone
+    assert_eq!(copy_lengths(&g), [104, 104], "{}", g.dump());
+    assert!(g.blocks[0].insts.iter().any(|i| matches!(i, Inst::Copy(d, s, 104) if d != s && g.blocks[0].insts.contains(&Inst::SlotAddr(*d, 1)) && g.blocks[0].insts.contains(&Inst::SlotAddr(*s, 0)))), "slot to slot:\n{}", g.dump());
+    assert!(!g.blocks[0].insts.iter().any(|i| matches!(i, Inst::Store(..))), "{}", g.dump());
+    let mut mem: [u64; 14] = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(k as u64 + 1));
+    let p = mem.as_mut_ptr() as u64;
+    assert_eq!(run(&f, p), run(&g, p));
+    // a second call finds nothing left to join
+    assert!(!opt::merge_copy_runs(&mut g));
+}
+
+#[test]
+fn merge_copy_runs_skips_partial_or_escaped_mixed_copy() {
+    for kind in [Mixed::Escaped, Mixed::Partial] {
+        let f = build_mixed(kind);
+        let mut g = f.clone();
+        // (nor are the scalar fields a run of their own: the destination's address is taken among them)
+        assert!(!opt::merge_copy_runs(&mut g));
+        g.verify().unwrap();
+        let want: &[u32] = if kind == Mixed::Partial { &[16, 32, 104] } else { &[24, 32, 32, 104] };
+        assert_eq!(copy_lengths(&g), want, "{kind:?}: the block copies stay as they are\n{}", g.dump());
+        let mut mem: [u64; 14] = std::array::from_fn(|k| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(k as u64 + 3));
+        let p = mem.as_mut_ptr() as u64;
+        assert_eq!(run(&f, p), run(&g, p), "{kind:?}");
+    }
+}
+
+#[test]
+fn merge_copy_runs_rejects_32bit_truncated_slot_add() {
+    // the truncated sum is no address inside `src`: nothing may be concluded from the slots
+    let mut g = build_mixed(Mixed::Narrow);
+    assert!(!opt::merge_copy_runs(&mut g));
+    g.verify().unwrap();
+    assert_eq!(copy_lengths(&g), [24, 32, 32, 104], "{}", g.dump());
+}
+
+#[test]
+fn mixed_copy_rejects_overflowing_field_offsets_and_deltas() {
+    // Break the final piece of the whole-slot copy. At MAX the destination end
+    // overflows; at MIN its distance from the source offset (80) underflows.
+    for (source, delta) in [(false, i64::MAX), (false, i64::MIN), (true, i64::MAX)] {
+        let mut f = build_mixed(Mixed::Whole);
+        let mut adds = f.blocks[0].insts.iter_mut().filter(|i| matches!(i, Inst::IBinI(IOp::Add, _, _, _, 80)));
+        let Inst::IBinI(_, _, _, _, k) = adds.nth(usize::from(!source)).unwrap() else { unreachable!() };
+        *k = delta;
+        let before = f.dump();
+        assert!(!opt::merge_copy_runs(&mut f));
+        assert_eq!(f.dump(), before);
+    }
+    let mut f = build_mixed(Mixed::Whole);
+    let x = f.vreg(Cls::I);
+    let p = f.params[0];
+    push(&mut f, 0, Inst::IBinI(IOp::Add, U64, x, p, i64::MAX));
+    assert!(opt::merge_copy_runs(&mut f), "an unrelated extreme offset preserves the slot copy");
+    assert_eq!(copy_lengths(&f), [104, 104]);
+}

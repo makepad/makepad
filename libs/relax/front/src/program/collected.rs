@@ -11,7 +11,7 @@ const LATE_NAMES: u32 = 0x4c41_5445;
 
 crate::collected_fields!(Def, kind, name, parent, file, item, sub, is_pub, krate, scope);
 
-fn put_sym_def_map(map: &HashMap<Sym, DefId>, w: &mut Vec<u8>) {
+fn put_sym_def_map(map: &SymMap, w: &mut Vec<u8>) {
     let mut entries: Vec<(Sym, DefId)> = map.iter().map(|(&k, &v)| (k, v)).collect();
     entries.sort_unstable_by_key(|&(k, _)| k);
     crate::collected::put_var(w, entries.len() as u64);
@@ -25,10 +25,10 @@ fn put_sym_def_map(map: &HashMap<Sym, DefId>, w: &mut Vec<u8>) {
     }
 }
 
-fn get_sym_def_map(r: &mut Decode<'_>) -> Option<HashMap<Sym, DefId>> {
+fn get_sym_def_map(r: &mut Decode<'_>) -> Option<SymMap> {
     let n = usize::try_from(crate::collected::get_var(r)?).ok()?;
     if n > r.bytes.len() { return None; }
-    let mut map = HashMap::default();
+    let mut map = SymMap::default();
     map.reserve(n);
     let mut prev_k = 0u32;
     let mut prev_v = 0u32;
@@ -50,10 +50,10 @@ impl Codec for Module {
             | ((self.parent_mod.is_some() as u8) << 1)
             | ((!self.types.is_empty() as u8) << 2)
             | ((!self.values.is_empty() as u8) << 3)
-            | ((!self.macros.is_empty() as u8) << 4)
-            | ((!self.globs.is_empty() as u8) << 5)
-            | ((!self.anon_traits.is_empty() as u8) << 6)
-            | ((!self.import_pub.is_empty() as u8) << 7);
+            | ((!self.macros().is_empty() as u8) << 4)
+            | ((!self.globs().is_empty() as u8) << 5)
+            | ((!self.anon_traits().is_empty() as u8) << 6)
+            | ((self.extra.as_ref().is_some_and(|e| !e.import_pub.is_empty()) as u8) << 7);
         flags.put(w);
         crate::collected::put_var(w, self.def.0 as u64);
         if let Some(lp) = self.lexical_parent { crate::collected::put_var(w, lp as u64); }
@@ -63,10 +63,12 @@ impl Codec for Module {
         crate::collected::put_var(w, self.file as u64);
         if !self.types.is_empty() { put_sym_def_map(&self.types, w); }
         if !self.values.is_empty() { put_sym_def_map(&self.values, w); }
-        if !self.macros.is_empty() { put_sym_def_map(&self.macros, w); }
-        if !self.globs.is_empty() { self.globs.put(w); }
-        if !self.anon_traits.is_empty() { self.anon_traits.put(w); }
-        if !self.import_pub.is_empty() { self.import_pub.put(w); }
+        if let Some(e) = &self.extra {
+            if flags & 16 != 0 { put_sym_def_map(&e.macros, w); }
+            if flags & 32 != 0 { e.globs.put(w); }
+            if flags & 64 != 0 { e.anon_traits.put(w); }
+            if flags & 128 != 0 { e.import_pub.put(w); e.import_vis.put(w); }
+        }
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         let flags = u8::get(r)?;
@@ -78,11 +80,15 @@ impl Codec for Module {
         let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
         let types = if flags & 4 != 0 { get_sym_def_map(r)? } else { Default::default() };
         let values = if flags & 8 != 0 { get_sym_def_map(r)? } else { Default::default() };
-        let macros = if flags & 16 != 0 { get_sym_def_map(r)? } else { Default::default() };
-        let globs = if flags & 32 != 0 { Codec::get(r)? } else { Vec::new() };
-        let anon_traits = if flags & 64 != 0 { Codec::get(r)? } else { Vec::new() };
-        let import_pub = if flags & 128 != 0 { Codec::get(r)? } else { Default::default() };
-        Some(Self { def, lexical_parent, normal, parent_mod, krate, file, types, values, macros, globs, anon_traits, import_pub })
+        let extra = if flags & (16 | 32 | 64 | 128) != 0 {
+            let mut e = Box::<ModExtra>::default();
+            if flags & 16 != 0 { e.macros = get_sym_def_map(r)?; }
+            if flags & 32 != 0 { e.globs = Codec::get(r)?; }
+            if flags & 64 != 0 { e.anon_traits = Codec::get(r)?; }
+            if flags & 128 != 0 { e.import_pub = Codec::get(r)?; e.import_vis = Codec::get(r)?; }
+            Some(e)
+        } else { None };
+        Some(Self { def, lexical_parent, normal, parent_mod, krate, file, types, values, extra })
     }
 }
 
@@ -205,7 +211,7 @@ impl Program {
     pub fn seed_collected_symbols(&mut self, saved: &Self) {
         self.syms = Interner::default();
         for s in saved.syms.names() { self.syms.intern(s); }
-        for s in &saved.syms.late.lock().unwrap_or_else(|e| e.into_inner()).1 { self.syms.intern_late(s); }
+        for s in saved.syms.late_names() { self.syms.intern_late(s); }
     }
 
     /// The on-demand definitions of the retained crates that sit after the suffix start
@@ -324,6 +330,7 @@ impl Program {
         }
         // (child keys lead with the parent: ImageKey of (DefId, DefKind, Option<Sym>, u32))
         self.child_definitions.remove_from((s.defs as u128) << 71);
+        self.body_defs.truncate(s.defs);
         let mut parents: Vec<DefId> = tail.iter().map(|&t| self.def(t).parent).filter(|&p| p != NO_DEF && (p.0 as usize) < s.defs).collect();
         parents.sort_unstable_by_key(|p| p.0); parents.dedup();
         for p in parents {
@@ -338,7 +345,11 @@ impl Program {
         };
         self.mods.truncate(s.mods); self.variants.truncate(s.variants);
         self.impls.truncate(s.impls); self.traits.truncate(s.traits); self.imports.truncate(s.imports);
-        self.files.truncate(s.files); self.file_paths.truncate(s.files);
+        self.files.truncate(s.files);
+        self.recount_lazy_files();
+        self.file_pre_defs.retain(|&f, _| (f as usize) < s.files);
+        self.rsim_ext_cache.retain(|&m, _| (m as usize) < s.mods);
+        self.file_paths.truncate(s.files);
         self.file_crate.truncate(s.files); self.file_blocks.truncate(s.files);
         self.global_asms.retain(|&(f, _, m)| (f as usize) < s.files && (m as usize) < s.mods);
         self.lines_loaded = s.lines;
@@ -483,10 +494,11 @@ impl Program {
         // front read) interns its expansions' names and marks its part interned, which the head
         // above records; its names are here then too. The list only grows: a longer one is harmless.
         let mut names = Vec::new();
-        {
-            let late = self.syms.late.lock().unwrap_or_else(|e| e.into_inner());
-            late.1.len().put(&mut names);
-            for s in &late.1 { s.to_string().put(&mut names); }
+        let late = self.syms.late_names();
+        late.len().put(&mut names);
+        for s in late {
+            s.len().put(&mut names);
+            names.extend_from_slice(s.as_bytes());
         }
         image.add_bytes(LATE_NAMES, names);
         Some(image)
@@ -529,9 +541,24 @@ impl Program {
         (k + 1 == image.len()).then_some(())
     }
 
+    /// As `restore_collected_batch`, its files restored one by one in file order: `file(index,
+    /// crate, the crate's cfg, metadata)`.
     pub fn restore_collected(
         session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
         mut file: impl FnMut(usize, u32, &CfgSet, &mut FileMeta) -> Option<ParsedFile>,
+    ) -> Option<Self> {
+        Self::restore_collected_batch(session, bytes, pre, |crates, metas| {
+            metas.into_iter().enumerate().map(|(i, (k, mut meta))| Some(Arc::new(file(i, k, &crates[k as usize].cfg, &mut meta)?))).collect()
+        })
+    }
+
+    /// The program of a collected image. `files` restores all its files at once: it gets the
+    /// crates and, per file in file order, its crate (an index into them) and its metadata, and
+    /// gives the parsed files in that order (None: one did not restore, and neither does the
+    /// program). The caller may restore them on several threads.
+    pub fn restore_collected_batch(
+        session: &Arc<crate::Session>, bytes: &'static [u8], pre: &[crate::preload::PreCrate],
+        files: impl FnOnce(&[CrateInfo], Vec<(u32, FileMeta)>) -> Option<Vec<Arc<ParsedFile>>>,
     ) -> Option<Self> {
         let started = std::time::Instant::now();
         let phase = |name: &str| if crate::preload::trace() {
@@ -589,9 +616,10 @@ impl Program {
         phase("bindings");
         let n = usize::get(&mut r)?;
         if n != p.file_paths.len() || n != p.file_crate.len() || n != p.file_blocks.len() { return None; }
-        p.files.reserve(n);
+        let mut metas = Vec::with_capacity(n);
+        let mut seeds: Vec<(u128, u128)> = Vec::with_capacity(n);
         for i in 0..n {
-            let mut meta = FileMeta {
+            let meta = FileMeta {
                 path: p.file_paths[i].clone(), module: String::new(), hash: Codec::get(&mut r)?, numbering: Codec::get(&mut r)?,
                 edition: Codec::get(&mut r)?, src_len: Codec::get(&mut r)?, token_input: Codec::get(&mut r)?,
                 lazy: { let n = usize::get(&mut r)?; crate::parser::FileLazy::mapped(r.take(n)?) }, shared: false,
@@ -600,9 +628,21 @@ impl Program {
                 replay: Default::default(),
             };
             let k = p.file_crate[i];
-            let c = p.crates.get(k as usize)?;
-            p.files.push(Arc::new(file(i, k, &c.cfg, &mut meta)?));
+            if k as usize >= p.crates.len() { return None; }
+            seeds.push((meta.hash, meta.numbering));
+            metas.push((k, meta));
         }
+        phase("file metadata");
+        p.files = files(&p.crates, metas)?;
+        if p.files.len() != n { return None; }
+        // each file's source hash as the recording run wrote it (`source_hash` of this text and
+        // path), and its numbering: the cache's file identities take them instead of hashing
+        // every file again
+        for (i, (h, num)) in seeds.into_iter().enumerate() {
+            p.files[i].seed_source_hash(p.file_paths[i].clone(), h);
+            p.files[i].seed_numbering(num);
+        }
+        p.recount_lazy_files();
         phase("files");
         for krate in &mut p.crates {
             krate.recursion_limit = recursion_limit(&p.files[p.mods[krate.root_mod as usize].file as usize]);
@@ -808,15 +848,48 @@ mod collected_key_tests {
         assert_eq!((imback.module, imback.global, &imback.segs, imback.bind, imback.glob, imback.is_pub, imback.done, imback.file, imback.pos, imback.ext, imback.bound),
             (im.module, im.global, &im.segs, im.bind, im.glob, im.is_pub, im.done, im.file, im.pos, im.ext, im.bound));
 
-        // Module
-        let mut types = HashMap::default();
-        types.insert(10, DefId(50));
-        types.insert(500, DefId(52));
-        let m = Module { def: DefId(1), lexical_parent: None, normal: 0, parent_mod: Some(0), krate: 2, file: 3, types, values: Default::default(), macros: Default::default(), globs: vec![], anon_traits: vec![(DefId(7), true)], import_pub: Default::default() };
-        let mb = crate::crate_image::encode(&m);
-        let mback: Module = crate::crate_image::decode(&mb).unwrap();
-        assert_eq!((mback.def, mback.lexical_parent, mback.normal, mback.parent_mod, mback.krate, mback.file, &mback.anon_traits),
-            (m.def, m.lexical_parent, m.normal, m.parent_mod, m.krate, m.file, &m.anon_traits));
-        assert_eq!(mback.types, m.types);
+    }
+
+    #[test]
+    fn module_size_and_codec_wire_roundtrip() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Module>(), 56);
+        fn roundtrip(m: &Module, flags: u8) -> Module {
+            let bytes = crate::crate_image::encode(m);
+            assert_eq!(bytes[0], flags, "module wire flags");
+            let back: Module = crate::crate_image::decode(&bytes).unwrap();
+            assert_eq!((back.def, back.normal, back.krate, back.file, back.lexical_parent, back.parent_mod),
+                (m.def, m.normal, m.krate, m.file, m.lexical_parent, m.parent_mod));
+            assert_eq!((&back.types, &back.values, back.macros()), (&m.types, &m.values, m.macros()));
+            assert_eq!((back.globs(), back.anon_traits()), (m.globs(), m.anon_traits()));
+            assert_eq!(back.extra.as_ref().map(|e| (&e.import_pub, &e.import_vis)),
+                m.extra.as_ref().map(|e| (&e.import_pub, &e.import_vis)));
+            assert_eq!(crate::crate_image::encode(&back), bytes);
+            back
+        }
+        let mut m = Module { def: DefId(1), normal: 0, krate: 2, file: 3, lexical_parent: None, parent_mod: Some(0),
+            types: SymMap::default(), values: SymMap::default(), extra: None };
+        assert_eq!(crate::crate_image::encode(&m), [2, 1, 0, 0, 2, 3]);
+        assert!(roundtrip(&m, 2).extra.is_none());
+
+        // The original wire order sorts symbols and delta-encodes symbols and definitions.
+        m.types.insert(20, DefId(48));
+        m.types.insert(10, DefId(50));
+        assert_eq!(crate::crate_image::encode(&m), [6, 1, 0, 0, 2, 3, 2, 10, 100, 10, 3]);
+        assert!(roundtrip(&m, 6).extra.is_none());
+
+        m.anon_traits_mut().push((DefId(7), true));
+        roundtrip(&m, 6 | 64);
+        m.lexical_parent = Some(3);
+        for i in 0..9 { m.values.insert(i, DefId(i + 63)); }
+        m.macros_mut().insert(100, DefId(19));
+        m.globs_mut().extend([(DefId(4), None), (DefId(5), Some(3))]);
+        m.set_import_pub((10, true), IMPORT_PUB, None);
+        m.set_import_pub((10, false), IMPORT_RESTRICTED, Some(7));
+        let back = roundtrip(&m, 255);
+        assert!(matches!(back.values.0.as_deref(), Some(SymMapInner::Large(_))));
+        assert_eq!(back.import_vis_get(&(10, false)), Some(7));
+        m.set_import_pub((10, false), IMPORT_PUB, None);
+        assert_eq!(roundtrip(&m, 255).import_vis_get(&(10, false)), None);
     }
 }

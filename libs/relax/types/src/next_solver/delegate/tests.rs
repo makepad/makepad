@@ -24,7 +24,7 @@ fn program(source: &str, label: &str) -> (Program, Tcx) {
 fn round9_final_assoc_items_use_impl_or_trait_definition() {
     let (p, t) = program("trait Tr { type Out; const N: u8 = 2; fn f() {} } struct S; impl Tr for S { type Out = u32; }", "eligible");
     let imp = p.impls[0].def;
-    let td = t.impl_trait[&imp];
+    let td = t.impl_trait(&p, imp).expect("collected impl");
     for &item in &p.traits[p.def(td).sub as usize] {
         let result = t.fetch_eligible_assoc_item(&p, item, imp);
         if p.name(item) == "Out" { assert_eq!(p.def(result).parent, imp); }
@@ -40,8 +40,8 @@ fn round9_impl_trait_ref_keeps_lifetime_and_const_arguments() {
     let args = infcx.fresh_args_for_item(&p, imp);
     assert!(matches!(args.as_slice(), [GenericArg::Lifetime(_), GenericArg::Type(_), GenericArg::Const(_)]));
     let tr = t.impl_trait_ref(&p, imp, &args);
-    assert_eq!(tr.args.len(), 4);
-    assert_eq!(&tr.args[1..], args.as_slice());
+    assert_eq!(infcx.tcx.tys.list(tr.args).len(), 4);
+    assert_eq!(&infcx.tcx.tys.list(tr.args)[1..], args.as_slice());
     let indices = t.generic_indices_of(&p, imp);
     let compact = indices.identity_types_consts(&t.tys);
     let regions = t.tys.intern_region_args(&[t.tys.intern_region(RegionKind::ReStatic)]);
@@ -56,7 +56,7 @@ fn round9_impl_trait_ref_keeps_lifetime_and_const_arguments() {
 fn round10_rpitit_has_synthesized_associated_type_definitions() {
     use crate::program::DefKind;
     let (p, t) = program("trait Copy {} #[lang = \"future_trait\"] trait Future { #[lang = \"future_output\"] type Output; } trait Tr { fn get(&self) -> impl Copy; async fn run(&self) -> u32; } struct S; impl Tr for S { fn get(&self) -> u32 { 1 } async fn run(&self) -> u32 { 2 } }", "rpitit");
-    let td = t.impl_trait[&p.impls[0].def];
+    let td = t.impl_trait(&p, p.impls[0].def).expect("collected impl");
     let items = &p.traits[p.def(td).sub as usize];
     let mut opaques = 0;
     for d in &p.defs {
@@ -75,7 +75,7 @@ fn round10_clauses_keep_higher_ranked_gat_bindings_and_nested_bounds() {
         let d = p.defs.iter().position(|d| p.syms.str(d.name) == name).unwrap();
         let ps = t.clauses_of(&p, DefId(d as u32));
         let proj = ps.iter().find(|p| matches!(p.kind, PredicateKind::Clause(ClauseKind::Projection(_)))).unwrap();
-        assert!(matches!(proj.bound_vars.as_ref(), [BoundVariableKind::Region(crate::types::BoundRegionKind::Named(id))] if id.owner == DefId(d as u32)));
+        assert!(matches!(t.tys.list(proj.bound_vars).iter().map(|v| v.unpack()).collect::<Vec<_>>()[..], [BoundVariableKind::Region(crate::types::BoundRegionKind::Named(id))] if id.owner == DefId(d as u32)));
         let PredicateKind::Clause(ClauseKind::Projection(proj)) = &proj.kind else { unreachable!() };
         let AliasTerm::Ty(alias) = proj.projection_term else { panic!() };
         let TyKind::Alias(_, alias) = t.tys.kind(alias) else { panic!() };
@@ -89,7 +89,7 @@ fn round10_clauses_keep_higher_ranked_gat_bindings_and_nested_bounds() {
     }
     let d = p.defs.iter().position(|d| p.syms.str(d.name) == "nested").unwrap();
     let ps = t.clauses_of(&p, DefId(d as u32));
-    assert!(ps.iter().any(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(c)) if p.bound_vars.len() == 1 && matches!(c.trait_ref.args[0], GenericArg::Type(ty) if matches!(t.tys.kind(ty), TyKind::Alias(..))))));
+    assert!(ps.iter().any(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(c)) if t.tys.list(p.bound_vars).len() == 1 && matches!(t.tys.list(c.trait_ref.args)[0], GenericArg::Type(ty) if matches!(t.tys.kind(ty), TyKind::Alias(..))))));
 }
 
 #[test]
@@ -97,17 +97,17 @@ fn round10_supertraits_rebase_arguments_and_concatenate_binders() {
     let (p, t) = program("trait Base<'a, 'b, T> { type Out; } trait Sub<'a>: for<'b> Base<'a, 'b, u32> {}", "supertraits");
     let d = DefId(p.defs.iter().position(|d| p.syms.str(d.name) == "Sub").unwrap() as u32);
     let region = t.tys.intern_region(RegionKind::ReBound(0, crate::types::BoundVar(0)));
-    let mut pred = super::super::collect::trait_predicate(d, vec![GenericArg::Type(t.tys.bool_), GenericArg::Lifetime(region)]);
-    pred.bound_vars = vec![BoundVariableKind::Region(crate::types::BoundRegionKind::Anon)].into();
+    let mut pred = super::super::collect::trait_predicate(&t.tys, d, &[GenericArg::Type(t.tys.bool_), GenericArg::Lifetime(region)]);
+    pred.bound_vars = t.tys.mk_anon_bound_regions(1);
     let supers = t.supertraits(&p, pred);
     let base = supers.iter().find(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(c)) if c.trait_ref.def_id != d)).unwrap();
-    assert_eq!(base.bound_vars.len(), 2);
+    assert_eq!(t.tys.list(base.bound_vars).len(), 2);
     let PredicateKind::Clause(ClauseKind::Trait(c)) = &base.kind else { panic!() };
-    assert_eq!(c.trait_ref.args[0], GenericArg::Type(t.tys.bool_));
-    assert_eq!(c.trait_ref.args[1], GenericArg::Lifetime(region));
-    let GenericArg::Lifetime(r) = c.trait_ref.args[2] else { panic!() };
+    assert_eq!(t.tys.list(c.trait_ref.args)[0], GenericArg::Type(t.tys.bool_));
+    assert_eq!(t.tys.list(c.trait_ref.args)[1], GenericArg::Lifetime(region));
+    let GenericArg::Lifetime(r) = t.tys.list(c.trait_ref.args)[2] else { panic!() };
     assert_eq!(t.tys.region_kind(r), RegionKind::ReBound(0, crate::types::BoundVar(1)));
-    assert_eq!(c.trait_ref.args.len(), 4);
+    assert_eq!(t.tys.list(c.trait_ref.args).len(), 4);
 }
 
 #[test]

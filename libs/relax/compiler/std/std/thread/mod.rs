@@ -160,6 +160,22 @@ fn set_current(thread: Thread) {
     CURRENT.with(|c| unsafe { *c.get() = Some(thread) });
 }
 
+/// A pooled test worker starts its next test (std::relax::test): the thread is that test's, as
+/// libtest's thread per test is -- named after it, with a new `ThreadId` and a new parker (an
+/// unpark the last test left never reaches this one). Its thread-locals were reset before.
+pub(crate) fn __relax_test_set_current(name: &str) {
+    let cname = CString::new(name.as_bytes()).ok();
+    if let Some(c) = &cname {
+        sys::os::set_thread_name(c.as_ptr());
+        #[cfg(not(relax_web))]
+        {
+            extern "C" { fn __relax_domain_name(name: *const u8); }
+            unsafe { __relax_domain_name(c.as_ptr() as *const u8); }
+        }
+    }
+    set_current(Thread::new(cname));
+}
+
 fn is_main_thread() -> bool {
     sys::os::is_main_thread()
 }

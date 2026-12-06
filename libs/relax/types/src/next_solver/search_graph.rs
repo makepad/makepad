@@ -2,6 +2,7 @@
 use super::*;
 use super::canonical::*;
 use super::eval_ctxt::EvalCtxt;
+use crate::CachePadded;
 use crate::program::Program;
 mod graph;
 pub use graph::{SearchGraph, SearchGraphConfig, PathKind, LowerAvailableDepth, CandidateHeadUsages, RequiredDepth};
@@ -15,12 +16,11 @@ use crate::tcx::Tcx;
 // contended lock of the check after the region interner.
 pub(crate) struct SolverCache {
     pub(super) proof_trees: crate::conc::ShardMap<(u32, usize), ProofTreeCacheEntry>,
-    inputs: crate::conc::AppendVec<CanonicalQueryInput>,
-    input_ids: IdIndex,
-    results: crate::conc::AppendVec<(QueryResult, AccessedOpaques)>,
-    result_ids: IdIndex,
-    intern: relax_session::sync::Mutex<()>,
-    global_cache: Box<[relax_session::sync::Mutex<graph::GlobalCache>]>,
+    pub(super) adt_trait_summaries: crate::conc::ShardMap<(DefId, DefId), super::adt_summary::CachedSummary>,
+    pub(super) verify: bool,
+    inputs: InternTable<CanonicalQueryInput>,
+    results: InternTable<(QueryResult, AccessedOpaques)>,
+    global_cache: Box<[CachePadded<relax_session::sync::Mutex<graph::GlobalCache>>]>,
 }
 /// hash -> arena index of an interned value: the value lives once, in its arena; a lookup
 /// compares against the arena entry (rustc's interner shape). The types' open-addressing index
@@ -54,13 +54,64 @@ impl IdIndex {
         self.index.claim(&mut g, h, slot, || self.index.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
     }
 }
-const SOLVER_CAP: usize = 1 << 26;
+const INTERN_SHARDS: usize = 64;
+const LOCAL_BITS: u32 = 26;
+const SHARD_CAP: usize = 1 << 20;
 const GLOBAL_SHARDS: usize = 64;
+
+struct InternShard<T> {
+    items: crate::conc::AppendVec<T>,
+    ids: IdIndex,
+    lock: relax_session::sync::Mutex<()>,
+}
+struct InternTable<T>(Box<[InternShard<T>]>);
+
+impl<T: Eq + std::hash::Hash> InternTable<T> {
+    fn new() -> Self {
+        Self((0..INTERN_SHARDS).map(|_| InternShard {
+            items: crate::conc::AppendVec::with_capacity(SHARD_CAP),
+            ids: Default::default(), lock: Default::default(),
+        }).collect())
+    }
+
+    fn intern(&self, value: T, is_input: bool) -> u32 {
+        let hash = IdIndex::hash_of(&value);
+        let s = hash as usize & (INTERN_SHARDS - 1);
+        let shard = &self.0[s];
+        let tag = (s as u32) << LOCAL_BITS;
+        let lookup = || {
+            crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
+            shard.ids.get(hash, |i| shard.items[i as usize] == value)
+        };
+        if let Some(i) = lookup() { return tag | i; }
+        crate::solver_work::count(crate::solver_work::SOLVER_INTERN_LOCKS);
+        let _lock = shard.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = lookup() { return tag | i; }
+        if is_input { crate::solver_work::count(crate::solver_work::NEW_INPUTS); }
+        let i = shard.items.push(value) as u32;
+        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
+        shard.ids.insert(hash, i);
+        tag | i
+    }
+
+    fn get(&self, id: u32) -> &T {
+        &self.0[(id >> LOCAL_BITS) as usize].items[(id & ((1 << LOCAL_BITS) - 1)) as usize]
+    }
+    fn len(&self) -> usize { self.0.iter().map(|s| s.items.len()).sum() }
+    fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flat_map(|s| s.items.iter()) }
+    fn chunk_bytes(&self) -> usize {
+        self.0.iter().map(|s| s.items.len().div_ceil(4096) * 4096 * std::mem::size_of::<T>()).sum()
+    }
+    fn index_stats(&self) -> (usize, usize) {
+        self.0.iter().map(|s| s.ids.mem_stats()).fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
+    }
+}
 impl Default for SolverCache {
     fn default() -> Self {
-        SolverCache { proof_trees: Default::default(), inputs: crate::conc::AppendVec::with_capacity(SOLVER_CAP), input_ids: Default::default(),
-            results: crate::conc::AppendVec::with_capacity(SOLVER_CAP), result_ids: Default::default(), intern: Default::default(),
-            global_cache: (0..GLOBAL_SHARDS).map(|_| Default::default()).collect() }
+        SolverCache { proof_trees: Default::default(), adt_trait_summaries: Default::default(),
+            inputs: InternTable::new(), results: InternTable::new(),
+            verify: std::env::var_os("RELAX_SOLVER_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
+            global_cache: (0..GLOBAL_SHARDS).map(|_| CachePadded::new(Default::default())).collect() }
     }
 }
 
@@ -75,81 +126,100 @@ impl SolverCache {
     pub(crate) fn mem_lines(&self) -> Vec<(String, u64)> {
         use std::mem::size_of;
         let mut out: Vec<(String, u64)> = Vec::new();
-        let vk = size_of::<CanonicalVarKind>();
-        let input_deep = |i: &CanonicalQueryInput| i.canonical.var_kinds.capacity() * vk + i.canonical.value.predefined_opaques_in_body.capacity() * size_of::<(crate::infer::opaque_types::OpaqueTypeKey, TyId)>();
+        // (an input is plain words: its variable kinds and opaques are interned lists)
         let n = self.inputs.len();
-        let chunks = (n + 4095) / 4096 * 4096 * size_of::<CanonicalQueryInput>();
-        let deep: usize = self.inputs.iter().map(|i| input_deep(i)).sum();
-        out.push((format!("solver inputs AppendVec ({}; CanonicalQueryInput {} B; chunks {} B + vecs)", n, size_of::<CanonicalQueryInput>(), chunks), (chunks + deep) as u64));
-        let (m, b) = self.input_ids.mem_stats();
+        let chunks = self.inputs.chunk_bytes();
+        out.push((format!("solver inputs AppendVec ({}; CanonicalQueryInput {} B; chunks {} B)", n, size_of::<CanonicalQueryInput>(), chunks), chunks as u64));
+        let (m, b) = self.inputs.index_stats();
         out.push((format!("solver input_ids map ({})", m), b as u64));
         let res_deep = |r: &(QueryResult, AccessedOpaques)| inspect::query_result_bytes(&r.0) + match &r.1.rerun { typing_mode::RerunCondition::OpaqueInStorage(v) | typing_mode::RerunCondition::OpaqueInStorageOrAnyOpaqueHasInferAsHidden(v) => v.capacity() * 4, _ => 0 };
         let n = self.results.len();
-        let chunks = (n + 4095) / 4096 * 4096 * size_of::<(QueryResult, AccessedOpaques)>();
+        let chunks = self.results.chunk_bytes();
         let deep: usize = self.results.iter().map(|r| res_deep(r)).sum();
         out.push((format!("solver results AppendVec ({}; entry {} B; chunks {} B + vecs)", n, size_of::<(QueryResult, AccessedOpaques)>(), chunks), (chunks + deep) as u64));
-        let (m, b) = self.result_ids.mem_stats();
+        let (m, b) = self.results.index_stats();
         out.push((format!("solver result_ids map ({})", m), b as u64));
         let (m, b) = self.proof_trees.mem_stats(|_, e| inspect::probe_bytes(&e.final_revision));
         out.push((format!("solver proof_trees ({}; ProofTreeCacheEntry {} B + Probe tree; Probe {} B, ProbeStep {} B, CanonicalState {} B, canonical Response {} B)", m, size_of::<ProofTreeCacheEntry>(), size_of::<inspect::Probe>(), size_of::<inspect::ProbeStep>(), size_of::<inspect::CanonicalState>(), size_of::<canonical::Canonical<Response>>()), b as u64));
+        let (m, b) = self.adt_trait_summaries.mem_stats(|_, (rule, misses, _)| {
+            let deps = match rule { super::adt_summary::ParamRule::Deps { deps, .. } => std::mem::size_of_val(&**deps), _ => 0 };
+            deps + misses.capacity() * size_of::<(u32, String)>() + misses.iter().map(|(_, m)| m.capacity()).sum::<usize>()
+        });
+        out.push((format!("solver ADT trait summaries ({m})"), b as u64));
         let (mut ge, mut gb) = (0usize, 0usize);
         for g in self.global_cache.iter() { let g = g.lock().unwrap_or_else(|e| e.into_inner()); let (a, b) = g.mem_stats(); ge += a; gb += b; }
         out.push((format!("solver global_cache ({} results)", ge), gb as u64));
         out
     }
-    pub(crate) fn len(&self) -> usize { self.inputs.len() + self.proof_trees.len() }
-    /// The global cache shard holding `input`'s entries.
+    pub(crate) fn len(&self) -> usize { self.inputs.len() + self.proof_trees.len() + self.adt_trait_summaries.len() }
+    /// Drops the proof trees (each is read while one diagnostic or opaque type is worked out; a
+    /// reader has its own copy). Returns how many went.
+    pub(crate) fn clear_proof_trees(&self) -> usize {
+        let n = self.proof_trees.len();
+        if n != 0 { self.proof_trees.clear(); }
+        n
+    }
+    /// Roughly the heap bytes of the cache, from its counts alone (no walk of its entries, unlike
+    /// `mem_lines`): the interned inputs and results with their index tables and a typical
+    /// entry's own vectors, the proof trees and the global cache. A check's cap is compared with it.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let inputs = self.inputs.len() * (size_of::<CanonicalQueryInput>() + 48);
+        let results = self.results.len() * (size_of::<(QueryResult, AccessedOpaques)>() + 64);
+        let index = self.inputs.index_stats().1 + self.results.index_stats().1;
+        let trees = self.proof_trees.len() * (size_of::<ProofTreeCacheEntry>() + 4 * size_of::<inspect::Probe>());
+        let global: usize = self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() * 96;
+        inputs + results + index + trees + global + self.adt_trait_summaries.len() * size_of::<super::adt_summary::CachedSummary>()
+    }
+    #[cfg(test)]
+    pub(crate) fn global_shard_alignment(&self) -> usize {
+        std::mem::align_of_val(&self.global_cache[0])
+    }
+    /// Mix the high interner tag and the sequential local index into the high shard bits.
+    fn global_shard(input: u32) -> usize {
+        (input.wrapping_mul(0x9e37_79b9) >> (u32::BITS - GLOBAL_SHARDS.ilog2())) as usize
+    }
     fn global(&self, input: u32) -> relax_session::sync::MutexGuard<'_, graph::GlobalCache> {
         crate::solver_work::count(crate::solver_work::SOLVER_GLOBAL_LOCKS);
-        self.global_cache[input as usize % GLOBAL_SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+        self.global_cache[Self::global_shard(input)].lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn cached_len(&self) -> usize {
-        self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() + self.proof_trees.len()
+        self.global_cache.iter().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>() + self.proof_trees.len() + self.adt_trait_summaries.len()
     }
     pub(crate) fn remove_misses(&mut self) {
         for g in self.global_cache.iter_mut() { g.get_mut().unwrap_or_else(|e| e.into_inner()).remove_misses(); }
         self.proof_trees.retain(|_, entry| entry.misses.is_empty());
+        self.adt_trait_summaries.retain(|_, (_, misses, _)| misses.is_empty());
     }
+}
+/// Whether a canonical response names a scratch id (a cached result must name none).
+fn result_has_scratch(result: &QueryResult) -> bool {
+    use crate::types::ListElem;
+    let Ok(r) = result else { return false };
+    let c = &r.value.external_constraints;
+    r.var_kinds.is_scratch()
+        || r.value.var_values.iter().any(|a| a.is_scratch())
+        || c.opaque_types.iter().any(|(k, t)| k.args.is_scratch() || t.is_scratch())
+        || c.normalization_nested_goals.iter().any(|(_, g)| g.has_scratch())
 }
 pub struct SolverDelegate<'a> { pub limit: crate::tcx::RecursionLimit, pub tcx: &'a Tcx, pub prog: &'a Program, pub cause: super::fulfill::ObligationCause }
 impl<'a> SolverDelegate<'a> {
     pub fn new(tcx: &'a Tcx, prog: &'a Program) -> Self { Self { tcx, prog, limit: Default::default(), cause: Default::default() } }
     pub fn input(&mut self, input: CanonicalQueryInput) -> u32 {
-        let cache = &self.tcx.queries.solver;
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        let h = IdIndex::hash_of(&input);
-        let is = |i: u32| cache.inputs[i as usize] == input;
-        if let Some(id) = cache.input_ids.get(h, is) { return id; }
-        crate::solver_work::count(crate::solver_work::SOLVER_INTERN_LOCKS);
-        let _g = cache.intern.lock().unwrap_or_else(|e| e.into_inner());
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        if let Some(id) = cache.input_ids.get(h, is) { return id; }
-        crate::solver_work::count(crate::solver_work::NEW_INPUTS);
-        let id = cache.inputs.push(input) as u32;
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        cache.input_ids.insert(h, id); id
+        debug_assert!(!input.has_scratch(), "relax: scratch id in a cached solver input: {input:?}");
+        self.tcx.queries.solver.inputs.intern(input, true)
     }
     fn result_id(&mut self, result: (QueryResult, AccessedOpaques)) -> u32 {
-        let cache = &self.tcx.queries.solver;
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        let h = IdIndex::hash_of(&result);
-        let is = |i: u32| cache.results[i as usize] == result;
-        if let Some(id) = cache.result_ids.get(h, is) { return id; }
-        crate::solver_work::count(crate::solver_work::SOLVER_INTERN_LOCKS);
-        let _g = cache.intern.lock().unwrap_or_else(|e| e.into_inner());
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        if let Some(id) = cache.result_ids.get(h, is) { return id; }
-        let id = cache.results.push(result) as u32;
-        crate::solver_work::count(crate::solver_work::SOLVER_MAP_LOCKS);
-        cache.result_ids.insert(h, id); id
+        debug_assert!(!result_has_scratch(&result.0), "relax: scratch id in a cached solver result: {:?}", result.0);
+        self.tcx.queries.solver.results.intern(result, false)
     }
     // Entries are immutable and live for the borrowed Tcx, including across nested evaluations.
-    pub fn result(&self, id: u32) -> &'a (QueryResult, AccessedOpaques) { crate::solver_work::count(crate::solver_work::RESULT_READS); &self.tcx.queries.solver.results[id as usize] }
-    pub(crate) fn query_input(&self, id: u32) -> &'a CanonicalQueryInput { &self.tcx.queries.solver.inputs[id as usize] }
+    pub fn result(&self, id: u32) -> &'a (QueryResult, AccessedOpaques) { crate::solver_work::count(crate::solver_work::RESULT_READS); self.tcx.queries.solver.results.get(id) }
+    pub(crate) fn query_input(&self, id: u32) -> &'a CanonicalQueryInput { self.tcx.queries.solver.inputs.get(id) }
     fn unconstrained(&mut self, input: u32, certainty: Certainty) -> u32 {
         let input = self.query_input(input);
         let response = response_no_constraints_raw(&self.tcx.tys, input.canonical.max_universe,
-            &input.canonical.var_kinds, certainty);
+            input.canonical.var_kinds, certainty);
         self.result_id((Ok(response), Default::default()))
     }
 }
@@ -235,7 +305,7 @@ pub(crate) fn goal_label(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, 
     match &p.kind {
         PredicateKind::Clause(ClauseKind::Trait(t)) => {
             let h = format!("trait {}", prog.def_path(t.trait_ref.def_id));
-            let s = match t.trait_ref.args.first() { Some(crate::consts::GenericArg::Type(s)) => ty(*s), _ => String::new() };
+            let s = match tcx.tys.list(t.trait_ref.args).first() { Some(crate::consts::GenericArg::Type(s)) => ty(*s), _ => String::new() };
             (h.clone(), format!("{} for {}", h, s))
         }
         PredicateKind::NormalizesTo(n) => match &n.alias { AliasTerm::Ty(t) => { let s = ty(*t); (format!("normalizes-to {}", s.split('<').next().unwrap_or("")), format!("normalizes-to {}", s)) } _ => ("normalizes-to const".into(), "normalizes-to const".into()) },
@@ -267,4 +337,50 @@ pub fn goal_hist_report() {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&GOAL_HIST, std::sync::Mutex::new(None));
+}
+
+#[cfg(test)]
+mod intern_tests {
+    use super::*;
+    use crate::mir::build::pattern::tests::{named, program};
+    use crate::tcx::TypingMode;
+    use crate::types::{RegionArgsId, TyKind};
+
+    #[test]
+    fn solver_cache_64_shards_concurrent_intern_roundtrip() {
+        let mut shards = [false; GLOBAL_SHARDS];
+        for tag in 0..INTERN_SHARDS as u32 {
+            let first = SolverCache::global_shard(tag << LOCAL_BITS);
+            assert!(!shards[first], "first inputs from two interners share a global shard");
+            shards[first] = true;
+            let second = SolverCache::global_shard((tag << LOCAL_BITS) + 1);
+            assert!(first.abs_diff(second) > 1, "consecutive local inputs use neighboring shards");
+        }
+        let (p, t) = program("trait Mark {} struct Wrap<T>(T);");
+        let wrap = named(&p, "Wrap");
+        let tr = named(&p, "Mark");
+        let cx = crate::infer::InferCtxt::new(&t, TypingMode::PostAnalysis, Default::default());
+        let mut ty = t.tys.u8_;
+        let mut inputs = Vec::new();
+        for _ in 0..96 {
+            let g = Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&t.tys, tr, &[GenericArg::Type(ty)]) };
+            inputs.push(canonicalize_goal(&cx, &g, &[], TypingMode::PostAnalysis).1);
+            ty = t.tys.intern(TyKind::Adt(wrap, t.tys.mk_list(&[ty]), RegionArgsId::EMPTY));
+        }
+        let start = std::sync::Barrier::new(16);
+        let ids = std::thread::scope(|s| {
+            let table = &t.queries.solver.inputs;
+            let workers: Vec<_> = (0..16).map(|_| s.spawn(|| {
+                start.wait();
+                inputs.iter().map(|q| {
+                    let id = table.intern(q.clone(), true);
+                    assert_eq!(table.get(id), q);
+                    id
+                }).collect::<Vec<_>>()
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(ids.iter().all(|v| v == &ids[0]));
+        assert!(ids[0].iter().any(|id| id >> LOCAL_BITS != ids[0][0] >> LOCAL_BITS));
+    }
 }

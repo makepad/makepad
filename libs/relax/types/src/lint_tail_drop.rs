@@ -18,8 +18,10 @@ use std::rc::Rc;
 
 pub const TAIL_EXPR_DROP_ORDER: Lint = lint::lint("tail_expr_drop_order");
 
-fn place_has_common_prefix(left: &Place, right: &Place) -> bool {
-    left.local == right.local && left.projection.iter().zip(right.projection.iter()).all(|(l, r)| l == r)
+/// One projection is a prefix of the other (the table is canonical, so prefix ids compare).
+fn place_has_common_prefix(projs: &ProjTable, left: &Place, right: &Place) -> bool {
+    let k = projs.len(left.proj).min(projs.len(right.proj));
+    left.local == right.local && projs.prefix(left.proj, k) == projs.prefix(right.proj, k)
 }
 
 /// Cache entry of `drop` at a `BasicBlock`.
@@ -35,7 +37,7 @@ enum DropAtBlock {
 
 struct DropsReachable<'a, 'r> {
     body: &'a Body,
-    place: &'a Place,
+    place: Place,
     drop_span: &'a mut Option<Span>,
     move_data: &'a MoveData,
     results: &'a crate::mir::dataflow::Results<'r>,
@@ -57,7 +59,7 @@ impl DropsReachable<'_, '_> {
             }
             DropAtBlock::Unknown => {
                 if let TerminatorKind::Drop { place, .. } = &terminator.kind {
-                    if let LookupResult::Exact(idx) | LookupResult::Parent(Some(idx)) = self.move_data.rev_lookup.find(place) {
+                    if let LookupResult::Exact(idx) | LookupResult::Parent(Some(idx)) = self.move_data.rev_lookup.find(&self.body.projs, place) {
                         // A `drop` terminator at this stage does not mean the drop happens: drop
                         // elaboration decides, so ask whether the place may be initialized here.
                         let maybe = if self.results.is_reachable(block) {
@@ -99,7 +101,7 @@ impl DropsReachable<'_, '_> {
                 }
             };
             if let Some(Terminator { kind: TerminatorKind::Drop { place: dropped_place, .. }, source_info }) = &target.terminator {
-                if place_has_common_prefix(dropped_place, self.place) {
+                if place_has_common_prefix(&self.body.projs, dropped_place, &self.place) {
                     // the current drop of `place` is reached: check the observed drops in
                     self.collected_drops.union(&dropped_local_there.borrow());
                     if self.drop_span.is_none() {
@@ -115,13 +117,13 @@ impl DropsReachable<'_, '_> {
 }
 
 /// A moved place at `idx` that is a part of a BID: its drop counts as the drop of the BID itself.
-fn place_descendent_of_bids(mut idx: usize, move_data: &MoveData, bids: &[&Place]) -> bool {
+fn place_descendent_of_bids(mut idx: usize, move_data: &MoveData, bids: &[Place]) -> bool {
     loop {
         let path = &move_data.move_paths[idx];
-        if bids.iter().any(|b| **b == path.place) {
+        if bids.iter().any(|b| *b == path.place) {
             return true;
         }
-        match path.parent {
+        match path.parent() {
             Some(parent) => idx = parent,
             None => return false,
         }
@@ -130,7 +132,8 @@ fn place_descendent_of_bids(mut idx: usize, move_data: &MoveData, bids: &[&Place
 
 /// The core of the lint (rustc `run_lint`). `owner` is the item the body belongs to, `closure` whether
 /// the body is a closure's.
-pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure: bool, body: &Body) {
+/// Move gathering interns its paths' places into `body.projs`, so `&mut`.
+pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure: bool, body: &mut Body) {
     if !lint::enabled() {
         return;
     }
@@ -140,8 +143,8 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
     }
     let sig = SigDrop { prog, tcx, env };
     // The places with a backwards-incompatible drop (BID), per block.
-    let mut bid_per_block: Vec<(BasicBlock, Vec<&Place>)> = Vec::new();
-    let mut bid_places: Vec<&Place> = Vec::new();
+    let mut bid_per_block: Vec<(BasicBlock, Vec<Place>)> = Vec::new();
+    let mut bid_places: Vec<Place> = Vec::new();
     let mut components: HashMap<TyId, Vec<TyId>> = HashMap::new();
     let components_of = |ty: TyId, components: &mut HashMap<TyId, Vec<TyId>>| -> bool {
         components.entry(ty).or_insert_with(|| sig.extract_component_with_significant_dtor(ty)).is_empty()
@@ -155,10 +158,10 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
                 }
                 let block = BasicBlock(b as u32);
                 match bid_per_block.iter_mut().find(|(bb, _)| *bb == block) {
-                    Some((_, v)) => v.push(place),
-                    None => bid_per_block.push((block, vec![place])),
+                    Some((_, v)) => v.push(*place),
+                    None => bid_per_block.push((block, vec![*place])),
                 }
-                bid_places.push(place);
+                bid_places.push(*place);
             }
         }
     }
@@ -168,6 +171,7 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
     let names = collect_user_names(body);
     // "maybe initialized": only a drop of a place that may be initialized counts
     let move_data = MoveData::gather_moves(body, prog, tcx, env, &|_| true);
+    let body: &Body = body;
     let analysis = MaybeInitializedPlaces::new(prog, tcx, body, &move_data);
     let results = iterate_to_fixpoint(body, &analysis);
     let mut block_drop_value_info = vec![DropAtBlock::Unknown; body.basic_blocks.len()];
@@ -233,8 +237,7 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
             continue;
         }
         let place = candidates[0];
-        let decl = &body.local_decls[place.local.0 as usize];
-        let span = decl.source_info.span;
+        let span = body.local_decls.source_info(place.local).span;
         let _ = (&names, drop_span);
         if lint::external(prog, span.file, span.lo) {
             continue;
@@ -247,7 +250,7 @@ pub fn run_lint(prog: &Program, tcx: &Tcx, env: TypingEnv, owner: DefId, closure
 fn collect_user_names(body: &Body) -> HashMap<Local, String> {
     let mut names = HashMap::new();
     for info in &body.var_debug_info {
-        if info.place.projection.is_empty() || matches!(info.place.projection.first(), Some(PlaceElem::Deref)) {
+        if info.place.proj.is_empty() || matches!(body.projs.elems(info.place.proj).first(), Some(PlaceElem::Deref)) {
             names.entry(info.place.local).or_insert_with(|| info.name.clone());
         }
     }

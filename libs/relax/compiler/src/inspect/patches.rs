@@ -164,6 +164,13 @@ fn unwatch(owner: Owner) {
     WATCHING.store(w.len(), std::sync::atomic::Ordering::Release);
 }
 
+/// Whether `code_installed` has anything to do: an inlined-copy watch or a field watch waiting
+/// for a writer's code. A batch install skips its per-slot calls when neither is on.
+#[inline]
+pub(crate) fn has_watchers() -> bool {
+    WATCHING.load(std::sync::atomic::Ordering::Acquire) != 0 || super::hooks::watch_waiting()
+}
+
 /// Every install (Unit::install, O3, the startup image): new code of slot `id` that holds an
 /// inlined copy of a watched target is rebuilt on the owner (an event says so). Cheap when
 /// nothing is watched.

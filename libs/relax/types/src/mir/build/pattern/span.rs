@@ -117,11 +117,10 @@ impl Cx<'_> {
                 Some((lo, name.hi))
             }
             Pat::Lit(e) => {
-                let ex = ast.expr(e);
-                Some((ex.lo, ex.hi))
+                Some(ast.expr_span(e))
             }
             Pat::Range(a, b, _) => {
-                let r = [a.get(), b.get()].into_iter().flatten().map(|e| (ast.expr(e).lo, ast.expr(e).hi)).fold(None, |acc, r| Self::merge(acc, Some(r)));
+                let r = [a.get(), b.get()].into_iter().flatten().map(|e| ast.expr_span(e)).fold(None, |acc, r| Self::merge(acc, Some(r)));
                 // `..=hi` / `lo..` : the operator is part of the pattern
                 r.map(|(lo, hi)| {
                     let hi = if b.is_none() { self.skip_ws_forward(hi).map_or(hi, |(at, c)| if c == b'.' { self.range_op_end(at) } else { hi }) } else { hi };

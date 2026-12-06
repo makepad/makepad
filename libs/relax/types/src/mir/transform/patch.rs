@@ -6,10 +6,14 @@ pub(crate) struct MirPatch {
     old_blocks: usize,
     old_locals: usize,
     blocks: Vec<BasicBlockData>,
-    locals: Vec<LocalDecl>,
+    /// New locals: always mutable `LocalKind::Temp`s with no extra info or user type.
+    locals: Vec<(TyId, SourceInfo)>,
     statements: Vec<(Location, StatementKind)>,
     terms: Vec<Option<TerminatorKind>>,
     exits: Vec<(UnwindAction, BasicBlock)>,
+    /// The body's projection table, extended by the patch's places; replaces the body's on
+    /// `apply`. Every id of the body stays valid in it (the table is append-only).
+    pub projs: ProjTable,
 }
 impl MirPatch {
     pub fn new(body: &Body) -> Self {
@@ -25,17 +29,17 @@ impl MirPatch {
             exits.push((action, BasicBlock(i as u32)));
         }
         Self { old_blocks: body.basic_blocks.len(), old_locals: body.local_decls.len(),
-            blocks: Vec::new(), locals: Vec::new(), statements: Vec::new(), terms: vec![None; body.basic_blocks.len()], exits }
+            blocks: Vec::new(), locals: Vec::new(), statements: Vec::new(), terms: vec![None; body.basic_blocks.len()], exits,
+            projs: body.projs.clone() }
     }
     pub fn temp(&mut self, ty: TyId, source_info: SourceInfo) -> Local {
         let local = Local((self.old_locals + self.locals.len()) as u32);
-        self.locals.push(LocalDecl { ty, source_info, mutability: Mutability::Mut, kind: LocalKind::Temp,
-            user_ty: Vec::new(), local_info: LocalInfo::Boring });
+        self.locals.push((ty, source_info));
         local
     }
     pub fn local_ty(&self, body: &Body, local: Local) -> TyId {
         let i = local.0 as usize;
-        if i < self.old_locals { body.local_decls[i].ty } else { self.locals[i - self.old_locals].ty }
+        if i < self.old_locals { body.local_decls.ty_at(i) } else { self.locals[i - self.old_locals].0 }
     }
     pub fn block(&mut self, source_info: SourceInfo, is_cleanup: bool, statements: Vec<Statement>, kind: TerminatorKind) -> BasicBlock {
         let bb = BasicBlock((self.old_blocks + self.blocks.len()) as u32);
@@ -66,8 +70,13 @@ impl MirPatch {
     pub fn apply(self, body: &mut Body) {
         assert_eq!(body.basic_blocks.len(), self.old_blocks);
         assert_eq!(body.local_decls.len(), self.old_locals);
+        assert!(self.projs.num_projections() >= body.projs.num_projections(), "patch projections must extend the body's");
+        body.projs = self.projs;
         body.basic_blocks.extend(self.blocks);
-        body.local_decls.extend(self.locals);
+        body.local_decls.reserve(self.locals.len());
+        for (ty, source_info) in self.locals {
+            body.local_decls.push_temp(ty, source_info);
+        }
         let mut stmts = self.statements;
         stmts.sort_by_key(|(loc, _)| (loc.block, loc.statement_index));
         let mut last = BasicBlock(0);

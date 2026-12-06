@@ -51,7 +51,7 @@ impl Tcx {
         if prog.def(method).kind == DefKind::AssocFn {
             let imp_sig = self.fn_item_sig(prog, method).ok_or(NoSolution)?;
             let trait_sig = self.fn_item_sig(prog, trait_method).ok_or(NoSolution)?;
-            if (imp_sig.self_kind == 0) != (trait_sig.self_kind == 0) || imp_sig.params.len() != trait_sig.params.len() { return Err(NoSolution); }
+            if (imp_sig.self_kind() == 0) != (trait_sig.self_kind() == 0) || imp_sig.params(&self.tys).len() != trait_sig.params(&self.tys).len() { return Err(NoSolution); }
             // :1910: synthetic and explicitly named type parameters differ.
             for i in 0..own.types_consts.len() - parent.types_consts.len() {
                 let ia = (parent.types_consts.len() + i) as u32;
@@ -60,7 +60,7 @@ impl Tcx {
             }
         }
         if prog.def(method).kind == DefKind::AssocTy && self.own_clauses_of(prog, method).is_empty() { return self.check_type_bounds(prog, method, trait_method); }
-        let mut trait_args = self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args;
+        let mut trait_args = self.tys.list(self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args).to_vec();
         let header = trait_args.clone();
         trait_args.extend_from_slice(a);
         let mut clauses = self.clauses_of(prog, imp);
@@ -89,10 +89,10 @@ impl Tcx {
             DefKind::AssocFn => {
                 let imp_sig = self.fn_item_sig(prog, method).ok_or(NoSolution)?;
                 let trait_sig = self.fn_item_sig(prog, trait_method).ok_or(NoSolution)?;
-                let raw_impl = self.tys.intern(TyKind::FnPtr(self.tys.mk_list(&imp_sig.params), imp_sig.ret, imp_sig.header, imp_sig.bound_regions));
+                let raw_impl = self.tys.intern(TyKind::FnPtr(imp_sig.params, imp_sig.ret, imp_sig.header, imp_sig.bound_regions));
                 let raw_impl = infcx.instantiate_binder_with_infer(raw_impl);
                 let impl_fn = ocx.normalize_ty(&env, raw_impl);
-                let mut trait_types = trait_sig.params.clone(); trait_types.push(trait_sig.ret);
+                let mut trait_types = trait_sig.params(&self.tys).to_vec(); trait_types.push(trait_sig.ret);
                 let raw_trait = self.instantiate_ty(prog, trait_method, &trait_args, self.tys.intern(TyKind::Tuple(self.tys.mk_list(&trait_types))));
                 let raw_trait = dyn_compatibility::liberate_late_bound_regions(self, method, raw_trait);
                 let TyKind::Tuple(trait_types) = self.tys.kind(raw_trait) else { unreachable!() };
@@ -163,7 +163,7 @@ impl Tcx {
         let parent = self.generic_indices_of(prog, imp);
         let own = self.generic_indices_of(prog, item);
         let identity = own.identity_args(&self.tys);
-        let mut args = self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args;
+        let mut args = self.tys.list(self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args).to_vec();
         args.extend_from_slice(&identity[parent.types_consts.len() + parent.lifetimes.len()..]);
         let env = self.param_env_id(prog, item);
         let normalize_env = self.intern_param_env(self.param_env_with_gat_bounds(prog, item)?);
@@ -181,8 +181,8 @@ impl Tcx {
         ocx.register_obligations(obligations);
         ocx.evaluate_obligations_error_on_ambiguity()?;
         // rustc_ty_utils/src/implied_bounds.rs: impl headers are assumed WF.
-        let mut assumed = vec![self.impl_self[&imp]];
-        if let Some(args) = self.impl_trait_args.get(&imp) { assumed.extend_from_slice(args); }
+        let mut assumed = vec![self.impl_self(prog, imp).expect("collected impl")];
+        assumed.extend_from_slice(self.impl_trait_args(prog, imp));
         let mut normalized = Vec::new();
         for &ty in &assumed { normalized.push(ocx.deeply_normalize_ty(&env, ty)?); }
         assumed.extend(normalized);
@@ -222,11 +222,11 @@ impl Tcx {
                 full.push(arg);
             }
             let value = self.instantiate_ty(prog, item, &full, self.type_of(prog, item)?);
-            let mut args = if prog.def(imp).kind == DefKind::Trait { parent.identity_args(&self.tys) } else { self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args };
+            let mut args = if prog.def(imp).kind == DefKind::Trait { parent.identity_args(&self.tys) } else { self.tys.list(self.impl_trait_ref(prog, imp, &parent.identity_args(&self.tys)).args).to_vec() };
             args.extend_from_slice(&full[parent_count..]);
             let projection = self.alias_ty_with_args(AliasTyKind::Projection { def_id: trait_item }, &args);
             if self.tys.set_aliases_to_non_rigid(value) == projection { continue; }
-            clauses.push(Predicate { bound_vars: bound_vars.into(), kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(projection), term: Term::Ty(value) })) });
+            clauses.push(Predicate { bound_vars: self.tys.mk_bound_vars(&bound_vars), kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(projection), term: Term::Ty(value) })) });
         }
         Ok(ParamEnv { clauses: clauses.into() })
     }
@@ -237,21 +237,21 @@ impl Tcx {
     /// specialization_graph query; true for an inherent impl). The query's E0119 went to the
     /// diagnostics of the thread that asked it first.
     pub fn impl_trait_coherent(&self, prog: &Program, imp: DefId) -> bool {
-        let Some(&td) = self.impl_trait.get(&imp) else { return true };
+        let Some(td) = self.impl_trait(prog, imp) else { return true };
         (crate::type_queries::Providers { tcx: self, prog }).specialization_graph((prog.def(imp).krate, td)).expect("coherent trait query")
     }
 
     /// rustc_hir_analysis/src/check/check.rs:1302-1483. Specialization and
     /// unstable default-body attributes are cut; each impl is its own leaf.
     pub fn check_impl_items_against_trait(&self, prog: &Program, imp: DefId) -> Vec<String> {
-        let Some(&td) = self.impl_trait.get(&imp) else { return Vec::new(); };
+        let Some(td) = self.impl_trait(prog, imp) else { return Vec::new(); };
         // check.rs check_item_type: only for a coherent trait (its overlap check, as
         // check_type_bounds asks it): conflicting impls are E0119 alone, not also the struct-tail
         // or item errors of their headers
         if !(crate::type_queries::Providers { tcx: self, prog }).specialization_graph((prog.def(imp).krate, td)).expect("coherent trait query") { return Vec::new(); }
         let indices = self.generic_indices_of(prog, imp);
         let trait_ref = self.impl_trait_ref(prog, imp, &indices.identity_args(&self.tys));
-        if trait_ref.args.iter().any(|arg| match *arg {
+        if self.tys.list(trait_ref.args).iter().any(|arg| match *arg {
             GenericArg::Type(ty) => self.tys.has_error(ty),
             GenericArg::Const(ct) => self.tys.has_error(self.tys.intern(TyKind::Const(ct))),
             GenericArg::Lifetime(_) => false,
@@ -273,7 +273,7 @@ impl Tcx {
             if prog.impl_trait_in_trait_data.contains_key(&item) { continue; }
             if prog.def(item).kind == DefKind::AssocFn {
                 if let (Some(imp_sig), Some(trait_sig)) = (self.fn_item_sig(prog, item), self.fn_item_sig(prog, trait_item)) {
-                    let (actual, expected) = (imp_sig.params.len(), trait_sig.params.len());
+                    let (actual, expected) = (imp_sig.params(&self.tys).len(), trait_sig.params(&self.tys).len());
                     if actual != expected {
                         let unit = if actual == 1 { "parameter" } else { "parameters" };
                         errors.push(error(item, format!("E0050: method `{}` has {actual} {unit} but the declaration in trait `{}` has {expected}",
@@ -306,7 +306,7 @@ impl Tcx {
             if !has_value && !(unsized_self && self.generics_require_sized_self(prog, item)) { missing.push(format!("`{}`", prog.name(item))); }
         }
         if !missing.is_empty() {
-            let self_ty = crate::typeck::ty_to_string(false, prog, self, self.impl_self[&imp]);
+            let self_ty = crate::typeck::ty_to_string(false, prog, self, self.impl_self(prog, imp).expect("collected impl"));
             errors.push(error(imp, format!("E0046: not all trait items implemented, missing: {} -- in `impl {} for {}`",
                 missing.join(", "), prog.def_path(td), self_ty)));
         }
@@ -320,7 +320,7 @@ impl Tcx {
         let infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), imp);
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let env = self.param_env_id(prog, imp);
-        let mut ty = ocx.normalize_ty(&env, self.impl_self[&imp]);
+        let mut ty = ocx.normalize_ty(&env, self.impl_self(prog, imp).expect("collected impl"));
         let limit = infcx.recursion_limit(prog);
         for _ in 0..=limit {
             match self.tys.kind(ty) {

@@ -55,7 +55,7 @@ pub struct ExprUseVisitor<'a, 'tx, D> {
 }
 impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
     fn ast(&self) -> &Ast { &self.cx.prog.files[self.body.file as usize].ast }
-    fn span(&self, e: ExprId) -> Span { let e = self.ast().expr(e); Span { lo: e.lo, hi: e.hi } }
+    fn span(&self, e: ExprId) -> Span { let (lo, hi) = self.ast().expr_span(e); Span { lo, hi } }
     fn local(&self, root: u32, e: ExprId) -> Place {
         Place { root, root_ty: self.body.locals[root as usize].ty, projections: Vec::new(), expr: e.0, span: self.span(e) }
     }
@@ -176,7 +176,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
         self.tcx.lang_items.get(item).is_some_and(|td| self.tcx.evaluate_trait_modulo_regions(self.cx.prog, self.cx, self.body.def, td, t, args).must_apply_modulo_regions())
     }
     fn walk_place(&mut self, e: ExprId, mutable: bool) -> Option<Place> {
-        let kind = self.ast().expr(e).kind;
+        let kind = self.ast().expr(e).kind();
         match kind {
             ExprKind::Path(_) => if let Some(Res::Local(l)) = self.body.res.get(&e.0) { return Some(self.local(*l, e)); },
             ExprKind::Paren(x) => return self.walk_place(x, mutable),
@@ -318,14 +318,14 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
     // Destructuring assignment is a pattern match followed by assignments
     // (rustc_ast_lowering/expr.rs lower_expr_assign). Discards do not consume.
     fn walk_assignee(&mut self, e: ExprId, source: Option<Place>, ty: Type) {
-        match self.ast().expr(e).kind {
+        match self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.walk_assignee(x, source, ty),
             ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false) => (),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 let xs = self.ast().list(xs).to_vec();
                 let array = matches!(self.tcx.resolved_kind(self.cx, ty), TyKind::Array(..));
                 let n = match self.tcx.resolved_kind(self.cx, ty) { TyKind::Array(_, n) => n.try_to_target_usize(&self.tcx.tys).expect("array length in expression use") as usize, _ => self.tcx.place_n_fields(ty, 0) };
-                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (i, x) in xs.iter().enumerate() {
                     if Some(i) == rest { continue; }
                     let fi = if rest.is_some_and(|r| i > r) { n - (xs.len() - i) } else { i } as u32;
@@ -349,7 +349,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                 let vi = match self.body.res.get(&f.0) { Some(Res::Def(d)) if self.cx.prog.def(*d).kind == DefKind::Variant => self.cx.prog.def(*d).sub, _ => 0 };
                 let xs = self.ast().list(xs).to_vec();
                 let n = self.tcx.place_n_fields(ty, vi);
-                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = xs.iter().position(|x| matches!(self.ast().expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (i, x) in xs.iter().enumerate() {
                     if Some(i) == rest { continue; }
                     let fi = if rest.is_some_and(|r| i > r) { n - (xs.len() - i) } else { i } as u32;
@@ -483,7 +483,7 @@ mod tests {
         let sess = &std::sync::Arc::new(crate::Session::default());
         let mut prog = crate::program::Program::new(sess); let tcx = crate::tcx::Tcx::new();
         let pf = crate::parser::parse_owned(sess, b"fn f() { x; }".to_vec(), 2021).unwrap();
-        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::Path(_))).unwrap() as u32);
+        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::Path(_))).unwrap() as u32);
         let n = pf.ast.exprs.len(); prog.files.push(std::sync::Arc::new(pf));
         let t = tcx.tys.intern(TyKind::Ref(true, tcx.tys.bool_, crate::types::RegionId::ERASED));
         let mut b = Body::empty(crate::program::NO_DEF, vec![], 0, tcx.tys.unit);
@@ -507,8 +507,8 @@ mod tests {
         let sess = &std::sync::Arc::new(crate::Session::default());
         let mut prog = crate::program::Program::new(sess); let tcx = crate::tcx::Tcx::new();
         let pf = crate::parser::parse_owned(sess, b"fn f() { x.0; }".to_vec(), 2021).unwrap();
-        let base = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::Path(_))).unwrap() as u32);
-        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind, ExprKind::TupleField(..))).unwrap() as u32);
+        let base = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::Path(_))).unwrap() as u32);
+        let id = ExprId(pf.ast.exprs.iter().position(|e| matches!(e.kind(), ExprKind::TupleField(..))).unwrap() as u32);
         let n = pf.ast.exprs.len(); prog.files.push(std::sync::Arc::new(pf));
         let t = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tcx.tys.bool_])));
         let mut b = Body::empty(crate::program::NO_DEF, vec![], 0, tcx.tys.unit);

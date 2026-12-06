@@ -408,17 +408,17 @@ pub(super) fn decls_naming_removed(u: &Unit, removed: &[DefId], news: &[u32], vi
         match prog.def(d).kind {
             DefKind::Fn | DefKind::AssocFn => {
                 let sig = u.tcx.fn_sig(prog, d)?;
-                sig.params.iter().chain([&sig.ret]).find_map(|&t| of(t))
+                sig.params(&u.tcx.tys).iter().chain([&sig.ret]).find_map(|&t| of(t))
                     .or_else(|| u.tcx.fn_trait_bounds(prog, d).and_then(|b| b.iter().find_map(|(_, t, a)| tr(*t).or_else(|| a.iter().find_map(|&x| of(x))))))
                     .or_else(|| u.tcx.fn_ty_bounds(prog, d).and_then(|b| b.iter().find_map(|(s, t, a)| tr(*t).or_else(|| of(*s)).or_else(|| a.iter().find_map(|&x| of(x))))))
             }
-            DefKind::Impl => u.tcx.impl_trait.get(&d).and_then(|t| tr(*t))
-                .or_else(|| u.tcx.impl_self.get(&d).and_then(|t| of(*t)))
+            DefKind::Impl => u.tcx.impl_trait(&u.prog, d).and_then(|t| tr(t))
+                .or_else(|| u.tcx.impl_self(&u.prog, d).and_then(|t| of(t)))
                 .or_else(|| u.tcx.impl_trait_bounds.get(&d).and_then(|b| b.iter().find_map(|(_, t, a)| tr(*t).or_else(|| a.iter().find_map(|&x| of(x)))))),
             DefKind::Struct | DefKind::Enum | DefKind::Union => u.tcx.adts.get(&d).and_then(|a| a.variants.iter().flat_map(|v| v.fields.iter()).find_map(|f| of(f.ty))),
             DefKind::Const | DefKind::Static | DefKind::AssocConst => u.tcx.const_ty(prog, d).and_then(of),
             // its supertraits (transitively: `trait Loud: Words`)
-            DefKind::Trait => u.tcx.trait_closure.get(&d).and_then(|v| v.iter().find_map(|t| tr(*t))),
+            DefKind::Trait => u.tcx.trait_closure(&u.prog, d).and_then(|v| v.iter().find_map(|t| tr(*t))),
             _ => None,
         }
     };

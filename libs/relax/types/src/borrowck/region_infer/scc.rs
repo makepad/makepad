@@ -1,31 +1,77 @@
 // ported from N:rustc_data_structures/src/graph/scc/mod.rs @8d1a764
-use crate::fxhash::HashSet as FxHashSet;
+use crate::borrowck::constraints::graph::{CsrGraph, CsrSuccessors};
+use crate::borrowck::constraints::{ConstraintSccIndex, RegionVid};
 use crate::borrowck::handle_placeholders::{RegionTracker, SccAnnotations};
-#[derive(Clone, Debug)]
-pub struct ConstraintSccs { scc_indices: Vec<usize>, scc_data: Vec<Vec<usize>> }
+/// The successors of SCC `s` are `scc_targets[scc_starts[s]..scc_starts[s + 1]]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintSccs { scc_indices: Vec<u32>, scc_starts: Vec<u32>, scc_targets: Vec<ConstraintSccIndex> }
+/// The SCC graph reversed, in compressed sparse rows: the SCCs that have `s` as a successor are
+/// `sources[starts[s]..starts[s + 1]]`, in increasing order. Two allocations for any SCC count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReverseSccs { starts: Vec<u32>, sources: Vec<u32> }
+impl ReverseSccs {
+    pub fn num_sccs(&self) -> usize { self.starts.len() - 1 }
+    pub fn predecessors(&self, scc: ConstraintSccIndex) -> &[ConstraintSccIndex] {
+        let scc = scc as usize;
+        &self.sources[self.starts[scc] as usize..self.starts[scc + 1] as usize]
+    }
+}
 impl ConstraintSccs {
-    pub fn new_with_annotation(graph: &[Vec<usize>], annotations: &mut SccAnnotations<'_>) -> Self {
+    pub fn new_with_annotation(graph: &CsrGraph, annotations: &mut SccAnnotations<'_>) -> Self {
         SccsConstruction::construct(graph, annotations)
     }
+    /// The SCCs of a graph without constraints, in the numbering the construction gives it: every
+    /// node is alone in its SCC, numbered in node order, except that `'static` (whose successors
+    /// are all the nodes) completes last, after every other node. O(nodes), no walk.
+    pub fn singletons_with_static(num_nodes: usize, fr_static: RegionVid) -> Self {
+        let fr_static = fr_static as usize;
+        if fr_static >= num_nodes {
+            return Self { scc_indices: (0..num_nodes as u32).collect(), scc_starts: vec![0; num_nodes + 1], scc_targets: Vec::new() };
+        }
+        let last = num_nodes - 1;
+        let scc_indices = (0..num_nodes).map(|r| match r.cmp(&fr_static) {
+            std::cmp::Ordering::Less => r, std::cmp::Ordering::Equal => last, std::cmp::Ordering::Greater => r - 1,
+        } as u32).collect();
+        let mut scc_starts = vec![0u32; num_nodes + 1];
+        scc_starts[num_nodes] = last as u32;
+        Self { scc_indices, scc_starts, scc_targets: (0..last as u32).collect() }
+    }
     pub fn num_vars(&self) -> usize { self.scc_indices.len() }
-    pub fn scc(&self, r: usize) -> usize { self.scc_indices[r] }
-    pub fn num_sccs(&self) -> usize { self.scc_data.len() }
-    pub fn all_sccs(&self) -> std::ops::Range<usize> { 0..self.num_sccs() }
-    pub fn successors(&self, scc: usize) -> &[usize] { &self.scc_data[scc] }
-    pub fn reverse(&self) -> Vec<Vec<usize>> {
-        let mut graph = vec![vec![]; self.num_sccs()];
-        for s in self.all_sccs() { for t in self.successors(s) { graph[*t].push(s); } }
-        graph
+    #[inline]
+    pub fn scc(&self, r: RegionVid) -> ConstraintSccIndex { self.scc_indices[r as usize] }
+    pub fn num_sccs(&self) -> usize { self.scc_starts.len() - 1 }
+    pub fn all_sccs(&self) -> std::ops::Range<ConstraintSccIndex> { 0..self.num_sccs() as ConstraintSccIndex }
+    #[inline]
+    pub fn successors(&self, scc: ConstraintSccIndex) -> &[ConstraintSccIndex] {
+        let scc = scc as usize;
+        &self.scc_targets[self.scc_starts[scc] as usize..self.scc_starts[scc + 1] as usize]
+    }
+    /// A counting sort of the SCC edges by target: O(SCCs + SCC edges).
+    pub fn reverse(&self) -> ReverseSccs {
+        let n = self.num_sccs();
+        let mut starts = vec![0u32; n + 1];
+        for &t in &self.scc_targets { starts[t as usize + 1] += 1; }
+        for i in 0..n { starts[i + 1] += starts[i]; }
+        let mut sources = vec![0u32; self.scc_targets.len()];
+        // `starts[t]` is the fill cursor of `t`: it ends at the start of `t + 1`.
+        for s in self.all_sccs() {
+            for &t in self.successors(s) { let t = t as usize; sources[starts[t] as usize] = s; starts[t] += 1; }
+        }
+        starts.copy_within(0..n, 1);
+        starts[0] = 0;
+        ReverseSccs { starts, sources }
     }
 }
 struct SccsConstruction<'c, 'a, 'd>
 {
-    graph: &'c [Vec<usize>],
+    graph: &'c CsrGraph,
     node_states: Vec<NodeState>,
     node_stack: Vec<usize>,
     successors_stack: Vec<usize>,
-    duplicate_set: FxHashSet<usize>,
-    scc_data: Vec<Vec<usize>>,
+    seen_stamp: Vec<u32>,
+    stamp: u32,
+    scc_starts: Vec<u32>,
+    scc_targets: Vec<ConstraintSccIndex>,
     annotations: &'a mut SccAnnotations<'d>,
 }
 #[derive(Copy, Clone, Debug)]
@@ -42,26 +88,29 @@ enum WalkReturn {
 }
 impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
 {
-    fn construct(graph: &'c [Vec<usize>], annotations: &'a mut SccAnnotations<'d>) -> ConstraintSccs {
-        let num_nodes = graph.len();
+    fn construct(graph: &'c CsrGraph, annotations: &'a mut SccAnnotations<'d>) -> ConstraintSccs {
+        let num_nodes = graph.num_nodes();
+        assert!(num_nodes < u32::MAX as usize, "region count exceeds u32");
         let mut this = Self {
             graph,
             node_states: vec![NodeState::NotVisited; num_nodes],
             node_stack: Vec::with_capacity(num_nodes),
             successors_stack: Vec::new(),
-            scc_data: Vec::new(),
-            duplicate_set: FxHashSet::default(),
+            scc_starts: vec![0],
+            scc_targets: Vec::new(),
+            seen_stamp: vec![0; num_nodes],
+            stamp: 0,
             annotations,
         };
-        let scc_indices = (0..graph.len())
+        let scc_indices = (0..num_nodes)
             .map(|node| match this.start_walk_from(node) {
-                WalkReturn::Complete { scc_index, .. } => scc_index,
+                WalkReturn::Complete { scc_index, .. } => scc_index as u32,
                 WalkReturn::Cycle { min_depth, .. } => {
                     panic!("`start_walk_node({node:?})` returned cycle with depth {min_depth:?}")
                 }
             })
             .collect();
-        ConstraintSccs { scc_indices, scc_data: this.scc_data }
+        ConstraintSccs { scc_indices, scc_starts: this.scc_starts, scc_targets: this.scc_targets }
     }
     fn start_walk_from(&mut self, node: usize) -> WalkReturn {
         self.inspect_node(node).unwrap_or_else(|| self.walk_unvisited_node(node))
@@ -116,7 +165,7 @@ impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
     fn walk_unvisited_node(&mut self, initial: usize) -> WalkReturn {
         struct VisitingNodeFrame<'g> {
             node: usize,
-            successors: Option<std::iter::Copied<std::slice::Iter<'g, usize>>>,
+            successors: Option<CsrSuccessors<'g>>,
             depth: usize,
             min_depth: usize,
             successors_len: usize,
@@ -134,7 +183,7 @@ impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
             successors_len: 0,
             min_cycle_root: initial,
             successor_node: initial,
-            current_component_annotation: self.annotations.new(initial),
+            current_component_annotation: self.annotations.new(initial as RegionVid),
         }];
         let mut return_value = None;
         'recurse: while let Some(frame) = stack.last_mut() {
@@ -161,13 +210,14 @@ impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
                     };
                     self.node_stack.push(node);
                     *successors_len = successors_stack.len();
-                    successors.get_or_insert(self.graph[node].iter().copied())
+                    successors.get_or_insert(self.graph.successors(node as RegionVid))
                 }
             };
             let successors_len = *successors_len;
             let returned_walk =
                 return_value.take().into_iter().map(|walk| (*successor_node, Some(walk)));
             let successor_walk = successors.map(|successor_node| {
+                let successor_node = successor_node as usize;
                 (successor_node, self.inspect_node(successor_node))
             });
             for (successor_node, walk) in returned_walk.chain(successor_walk) {
@@ -201,7 +251,7 @@ impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
                             min_depth: depth,
                             min_cycle_root: successor_node,
                             successor_node,
-                            current_component_annotation: self.annotations.new(successor_node),
+                            current_component_annotation: self.annotations.new(successor_node as RegionVid),
                         });
                         continue 'recurse;
                     }
@@ -214,15 +264,22 @@ impl<'c, 'a, 'd> SccsConstruction<'c, 'a, 'd>
             debug_assert_eq!(frame.node, node);
             debug_assert!(return_value.is_none());
             return_value = Some(if frame.min_depth == depth {
-                let deduplicated_successors = {
-                    let duplicate_set = &mut self.duplicate_set;
-                    duplicate_set.clear();
-                    successors_stack
-                        .drain(successors_len..)
-                        .filter(move |&i| duplicate_set.insert(i))
-                };
-                let scc_index = self.scc_data.len();
-                self.scc_data.push(deduplicated_successors.collect());
+                match &successors_stack[successors_len..] {
+                    [] => {}
+                    [only] => self.scc_targets.push(*only as ConstraintSccIndex),
+                    slice => {
+                        self.stamp = self.stamp.checked_add(1).unwrap_or_else(|| { self.seen_stamp.fill(0); 1 });
+                        for &i in slice {
+                            if self.seen_stamp[i] != self.stamp {
+                                self.seen_stamp[i] = self.stamp;
+                                self.scc_targets.push(i as ConstraintSccIndex);
+                            }
+                        }
+                    }
+                }
+                successors_stack.truncate(successors_len);
+                let scc_index = self.scc_starts.len() - 1;
+                self.scc_starts.push(self.scc_targets.len() as u32);
                 self.annotations.annotate_scc(scc_index, current_component_annotation);
                 self.node_states[node] =
                     NodeState::InCycle { scc_index, annotation: current_component_annotation };

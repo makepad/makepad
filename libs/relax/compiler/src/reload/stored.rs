@@ -20,6 +20,8 @@ pub(crate) fn retired_text(u: &Unit, id: u32) -> Option<String> {
         }
         match &u.fns[s as usize].key {
             FnKey::Inst(d, _) => {
+                // (a body-local definition is in its skeleton owner's text: named by it, not opened)
+                let d = &d.skeleton();
                 if d.0 as usize >= u.prog.defs.len() {
                     return None;
                 }
@@ -65,7 +67,7 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
     }
     let tys = &u.tcx.tys;
     let any = |l: crate::types::TyList| tys.list(l).iter().find_map(|a| retired_hit(u, *a, depth + 1));
-    let gone = |d: DefId| (d.0 as usize) < u.prog.defs.len() && !u.prog.is_current_version(u.prog.def(d).file);
+    let gone = |d: DefId| { let d = d.skeleton(); (d.0 as usize) < u.prog.defs.len() && !u.prog.is_current_version(u.prog.def(d).file) };
     match tys.kind(t).clone() {
         Adt(_, args, _) => any(args),
         Ref(_, x, _) | Ptr(_, x) | Slice(x) | Array(x, _) => retired_hit(u, x, depth + 1),
@@ -101,34 +103,75 @@ pub(super) fn retired_hit(u: &Unit, t: TyId, depth: u32) -> Option<(String, u64)
 }
 
 /// Slot `s`'s hosts: the slots whose code took its body in, as a copy (`inlined_into`) or as an
-/// answer read from it without a copy (`facts`: a callee's nocapture answer, Unit::fact_deps). A
-/// change of its body builds them again, as their next call needs: a caller's sibling call made
-/// on a callee keeping no copy of a frame address would hand a dangling one to a new body that
-/// keeps it.
+/// answer read from it without a copy (`facts`: a callee's nocapture or nounwind answer,
+/// Unit::fact_deps). A change of its body builds them again, as their next call needs: a caller's
+/// sibling call made on a callee keeping no copy of a frame address would hand a dangling one to
+/// a new body that keeps it, and a call made on a callee that cannot unwind has no landing for a
+/// new body that panics.
+///
+/// A host linked from the disk cache or the startup image also stood on the answers of callees
+/// this session has not compiled, whose own answers no list here names yet. Such a host is one of
+/// `s`'s when `s` is in a file its answers reach (`DepGraph::summary_file_hosts`) and one of its
+/// direct nounwind callees is still unbuilt: the chain from it to `s` passes through that callee.
+/// Once every direct callee is built or linked, their own lists carry the chain and the file is
+/// not asked.
 pub(super) fn hosts_of(u: &Unit, s: u32, facts: &crate::fxhash::HashMap<u32, Vec<u32>>) -> Vec<u32> {
     let mut v = u.fns[s as usize].history().inlined_into.clone();
+    let coarse = !u.fact_deps.summary_file_hosts.is_empty();
+    if facts.get(&s).is_none() && !coarse {
+        return v;
+    }
+    let mut have: crate::fxhash::HashSet<u32> = v.iter().copied().collect();
     if let Some(r) = facts.get(&s) {
-        let have: crate::fxhash::HashSet<u32> = v.iter().copied().collect();
-        v.extend(r.iter().copied().filter(|c| !have.contains(c)));
+        v.extend(r.iter().copied().filter(|&c| have.insert(c)));
+    }
+    if coarse {
+        if let Some(file) = slot_source_file(u, s).and_then(|f| u.prog.file_paths.get(f as usize)) {
+            let hosts = u.fact_deps.summary_hosts_for_file(crate::jit::DepGraph::file_path_hash(file));
+            v.extend(hosts.iter().copied().filter(|&h| h != s && have.insert(h)));
+        }
     }
     v
 }
 
-/// Per slot, the slots whose build read its body for an answer (`Unit::fact_deps` the other way
-/// round): one pass per patch.
+/// The source file slot `s`'s body is in (a twin's: its base's). None: a shim or glue.
+fn slot_source_file(u: &Unit, mut s: u32) -> Option<u32> {
+    loop {
+        if s as usize >= u.fns.len() {
+            return None;
+        }
+        match &u.fns[s as usize].key {
+            FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => s = *b,
+            FnKey::Inst(d, _) => return Some(u.prog.def(*d).file),
+            FnKey::Closure(file, ..) => return Some(*file),
+            _ => return None,
+        }
+    }
+}
+
+/// Per slot, the slots whose build stood on an answer read from its body (`Unit::fact_deps`'
+/// nocapture, nounwind and callee-summary lists the other way round; each reader once, in slot
+/// order): one pass per patch.
 pub(super) fn fact_readers(u: &Unit) -> crate::fxhash::HashMap<u32, Vec<u32>> {
     let mut m: crate::fxhash::HashMap<u32, Vec<u32>> = Default::default();
-    for (&caller, deps) in &u.fact_deps {
-        for &d in deps {
-            m.entry(d).or_default().push(caller);
+    for deps in [&u.fact_deps.nocapture, &u.fact_deps.nounwind, &u.fact_deps.ip_summary] {
+        for (&caller, deps) in deps {
+            for &d in deps {
+                m.entry(d).or_default().push(caller);
+            }
         }
+    }
+    for v in m.values_mut() {
+        v.sort_unstable();
+        v.dedup();
     }
     m
 }
 
 /// The code to build again for the closures and async bodies `rebind` pairs (old, new), each old
 /// one marked patched first (never inlined again: a build calls it, and its forwarder runs the new
-/// version): every slot that inlined one (`inlined_into`: its RIR or code holds a copy), their
+/// version): every slot that inlined one (`inlined_into`: its RIR or code holds a copy) or stood on an
+/// answer read from its body (`hosts_of`: the forwarder runs another body), their
 /// twins built from their RIR, and theirs in turn -- a slot `rebuilt` already holds included (built
 /// before the pairing, it may have taken the copy in again). Not the old closures of the rebuilt
 /// parents (rebound: their code is a forwarder; kept: their own old code) nor those parents (their
@@ -143,8 +186,9 @@ pub(super) fn rebound_hosts(u: &Unit, rebind: &[(u32, u32)], rebuilt: &[u32]) ->
     }
     let mut hosts = Vec::new();
     let mut work: Vec<u32> = rebind.iter().map(|x| x.0).collect();
+    let facts = if work.is_empty() { Default::default() } else { fact_readers(u) };
     while let Some(s) = work.pop() {
-        let mut deps = u.fns[s as usize].history().inlined_into.clone();
+        let mut deps = hosts_of(u, s, &facts);
         // (a rebound version's own twins are other builds of its old body, not hosts)
         if !rebind.iter().any(|x| x.0 == s) {
             deps.extend(crate::sandbox::twin_of(u, s));
@@ -322,7 +366,8 @@ pub(super) fn closure_owner_def(u: &Unit, c: u32) -> Option<DefId> {
         match &u.fns[s as usize].key {
             FnKey::Closure(_, _, p) => s = *p,
             FnKey::Sandbox(t) | FnKey::Plain(t) | FnKey::Ctfe(t) => s = *t,
-            FnKey::Inst(d, _) => return ((d.0 as usize) < u.prog.defs.len()).then_some(*d),
+            // (a body-local definition's owning fn is its skeleton owner)
+            FnKey::Inst(d, _) => { let d = d.skeleton(); return ((d.0 as usize) < u.prog.defs.len()).then_some(d) }
             _ => return None,
         }
     }
@@ -486,7 +531,7 @@ pub(super) fn closure_name(u: &Unit, file: u32, e: u32, owner: Option<(DefId, &[
         return format!("the body{} at {}", in_fn, at);
     }
     let x = u.prog.files.get(file as usize).filter(|f| f.ast.has_expr(crate::ast::ExprId(e))).map(|f| f.ast.expr(crate::ast::ExprId(e)));
-    let what = if x.is_some_and(|x| matches!(x.kind, crate::ast::ExprKind::Async(..))) { "the async block" } else { "the closure" };
+    let what = if x.is_some_and(|x| matches!(x.kind(), crate::ast::ExprKind::Async(..))) { "the async block" } else { "the closure" };
     let at = x.map_or_else(|| "source position unknown".to_string(), |x| u.pos_str(file, x.lo));
     format!("{}{} at {}", what, in_fn, at)
 }
@@ -514,7 +559,7 @@ pub(super) fn stored_vtable_type_name(u: &Unit, a: u64) -> Option<String> {
 /// A fn of a trait impl that stays (not in `removed`): its impl and the trait's item it implements.
 pub(super) fn override_of(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: DefId, removed: &[DefId]) -> Option<(DefId, DefId)> {
     let def = prog.def(d);
-    if def.kind != DefKind::AssocFn || def.parent == crate::program::NO_DEF || prog.def(def.parent).kind != DefKind::Impl || !tcx.impl_trait.contains_key(&def.parent) || removed.contains(&def.parent) {
+    if def.kind != DefKind::AssocFn || def.parent == crate::program::NO_DEF || prog.def(def.parent).kind != DefKind::Impl || !tcx.impl_trait(prog, def.parent).is_some() || removed.contains(&def.parent) {
         return None;
     }
     Some((def.parent, *prog.trait_item_def_id.get(&d)?))
@@ -629,4 +674,44 @@ pub(super) fn ty_adts(u: &Unit, t: TyId, out: &mut Vec<DefId>, depth: u32) {
 pub(super) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&UNLOWERED_PARENTS, std::sync::atomic::AtomicU64::new(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An edit of a callee builds again every slot that stood on an answer read from it, though
+    /// the callee holds no copy record of them: its nounwind answer (a new body that panics
+    /// would unwind into a call with no landing) and its nocapture answer, beside the hosts that
+    /// inlined it. A host linked from the cache whose answers reach the edited file through a
+    /// callee not built this session is among them until that callee's own lists exist.
+    #[test]
+    fn dep_graph_separates_answer_readers_into_hosts() {
+        isolated_test!(dep_graph_separates_answer_readers_into_hosts);
+        let (mut u, [a, b, c, d, e, mid, host]) = crate::jit::tests::dep_fixture();
+        let facts = fact_readers(&u);
+        assert_eq!(hosts_of(&u, c, &facts), [a], "an edit of a nounwind callee builds its caller again");
+        assert_eq!(hosts_of(&u, d, &facts), [a], "and an edit of a nocapture callee");
+        assert_eq!(hosts_of(&u, b, &facts), [a], "and an edit of an inlined body, once");
+        assert!(hosts_of(&u, e, &facts).is_empty(), "a callee that may unwind was assumed nothing of");
+        assert!(!facts.contains_key(&b) && !facts.contains_key(&e));
+        // both answers of one callee: the reader is named once
+        u.fact_deps.record_nocapture(a, [c]);
+        assert_eq!(fact_readers(&u).get(&c), Some(&vec![a]));
+        // `host` is linked code: it stood on `mid` not unwinding, and `mid` (not built this
+        // session) on callees in this file
+        let file = crate::jit::DepGraph::file_path_hash(&u.prog.file_paths[slot_source_file(&u, c).unwrap() as usize]);
+        u.restore_linked_summary_deps(host, &[mid], &[], &[file]);
+        let facts = fact_readers(&u);
+        assert_eq!(hosts_of(&u, c, &facts), [a, host], "the linked host is built again while its callee's answers are unknown");
+        assert_eq!(hosts_of(&u, mid, &facts), [host], "its direct callee names it exactly");
+        // `mid` is built: its own list carries the direct chain, and `host` stays covered by the
+        // file backstop (needed for sealed callees, exact-slot cap overflow, and mixed-tier hops).
+        u.fact_deps.record_nounwind(mid, [c]);
+        let facts = fact_readers(&u);
+        assert_eq!(hosts_of(&u, c, &facts), [a, mid, host]);
+        assert_eq!(hosts_of(&u, mid, &facts), [host]);
+        assert_eq!(hosts_of(&u, e, &facts), [host], "e shares the file covered by host's summary backstop");
+        drop(u);
+    }
 }

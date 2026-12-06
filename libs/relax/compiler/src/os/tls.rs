@@ -122,20 +122,43 @@ mod imp {
         TLS_BLOCK.with(|c| c as *const std::cell::Cell<u64> as u64).wrapping_sub(tp) as i64
     }
 
-    /// Linux x86-64: the block pointer lives in a static-TLS cell of this (executable)
-    /// runtime, at a fixed offset from the thread pointer that JIT code reads via fs.
+    /// This (native) runtime's block cell's 8-byte slot index above `tpidr_el0` on AArch64 Linux
+    /// (Variant I static TLS places `.tdata`/`.tbss` at positive offsets above `tpidr_el0`).
+    #[cfg(all(not(relax), target_arch = "aarch64"))]
+    fn cell_slot() -> u64 {
+        let tp: u64;
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nostack, readonly, preserves_flags)) };
+        let off = TLS_BLOCK.with(|c| c as *const std::cell::Cell<u64> as u64).wrapping_sub(tp);
+        if off % 8 != 0 || off / 8 >= 4096 {
+            eprintln!("relax: this runtime's thread-local block cell is {off:#x} above tpidr_el0, out of A64LdrUImm12X reach");
+            std::process::exit(2);
+        }
+        off / 8
+    }
+
+    /// Linux: the block pointer lives in a static-TLS cell of this (executable) runtime, at a
+    /// fixed offset from the thread pointer that JIT code reads via `fs` (x86-64) or `tpidr_el0`
+    /// scaled 8-byte slot index (AArch64).
     #[cfg(not(relax))]
     pub fn jit_offset(_key: u64, _emit: &dyn Fn(&[u8]) -> u64) -> u64 {
         #[cfg(target_arch = "x86_64")]
-        let off = cell_offset();
-        #[cfg(not(target_arch = "x86_64"))]
-        let off: i64 = compile_error!("the JIT does not build for Linux on this CPU: its thread-local fast path has only the x86-64 (fs) reader on Linux");
-        if off < i32::MIN as i64 || off > i32::MAX as i64 {
-            // a plain error: nothing this run does moves the cell
-            eprintln!("relax: this runtime's thread-local block cell is {off:#x} from the thread pointer, out of the reach of JIT code");
-            std::process::exit(2);
+        {
+            let off = cell_offset();
+            if off < i32::MIN as i64 || off > i32::MAX as i64 {
+                // a plain error: nothing this run does moves the cell
+                eprintln!("relax: this runtime's thread-local block cell is {off:#x} from the thread pointer, out of the reach of JIT code");
+                std::process::exit(2);
+            }
+            off as u64
         }
-        off as u64
+        #[cfg(target_arch = "aarch64")]
+        {
+            cell_slot()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            compile_error!("the JIT does not build for Linux on this CPU: its thread-local fast path supports x86-64 and AArch64 on Linux");
+        }
     }
 
     /// The key of word `off` of this runtime's thread-local block, for a runtime it runs under
@@ -408,6 +431,10 @@ mod imp {
 
     /// The inline fast path reads the TSD slot directly: check it sees pthread's value.
     pub fn jit_offset(key: u64, emit: &dyn Fn(&[u8]) -> u64) -> u64 {
+        if key >= 4096 {
+            eprintln!("relax: macOS pthread TSD key {key} exceeds A64LdrUImm12X limit (< 4096)");
+            std::process::exit(2);
+        }
         #[cfg(target_arch = "aarch64")]
         let reader = emit(&relax_backend::arm64::tsd_reader());
         #[cfg(not(target_arch = "aarch64"))]

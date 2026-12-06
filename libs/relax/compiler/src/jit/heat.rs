@@ -2,6 +2,62 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prelink_copy_batch_matches_sequential_sorted_dedup_invariant() {
+        isolated_test!(prelink_copy_batch_matches_sequential_sorted_dedup_invariant);
+        let dir = std::env::temp_dir().join(format!("relax-copy-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.rs"), "#![no_std] fn copied() {} fn guarded() {} fn host<T>(x: T) -> T { x }").unwrap();
+        let (mut u, krates) = crate::cache::tests::unit_over(&dir, &[("app", &[])]);
+        let id = |name| crate::cache::tests::slot(&u, krates["app"], name);
+        let (copied, guarded) = (id("copied"), id("guarded"));
+        let host = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == "host").unwrap();
+        let hosts: Vec<_> = (1..=500).map(|len| {
+            let tys = &u.tcx.tys;
+            u.fn_id(FnKey::Inst(host, vec![tys.mk_array(tys.u8_, tys.const_usize(len))]))
+        }).collect();
+        assert!(hosts.windows(2).all(|w| w[0] < w[1]));
+        assert!(u.patchable(copied));
+        set_patched(&u, guarded);
+        let sym = |id, off| {
+            let s = loop_counter_sym(&u, id);
+            relax_backend::rir::Sym { id: s.id, off: s.off + off }
+        };
+        let guards = [sym(guarded, PATCH_FLAG_OFF), sym(copied, PATCH_FLAG_OFF), sym(guarded, PATCH_FLAG_OFF),
+            sym(hosts[1], COPY_VER_OFF), sym(hosts[0], COPY_VER_OFF), sym(hosts[1], COPY_VER_OFF)];
+        let pairs = hosts.iter().rev().chain(hosts.iter()).map(|&h| (copied, h))
+            .chain([(guarded, hosts[3]), (guarded, hosts[0]), (copied, copied)]);
+        let snapshot = |u: &Unit| (0..u.fns.len()).map(|i| {
+            let h = u.fns[i].history();
+            let version = unsafe { (*tier_rec(&u.slots, i as u32).add((TIER_COPY / 8) as usize)).load(Ordering::Acquire) };
+            (h.inlined_into.clone(), h.copy_hosts.clone(), version)
+        }).collect::<Vec<_>>();
+        let mut batch = PrelinkCopyBatch::new(&u, true);
+        let _slots = crate::zone_alloc::slots();
+        for (c, h) in pairs.clone() { note_inlined_copy_fast(&mut u, c, h, true); }
+        note_guard_reads(&mut u, guards.iter().copied());
+        let expected = snapshot(&u);
+        for i in 0..u.fns.len() {
+            u.fns[i].history = None;
+            unsafe { (*tier_rec(&u.slots, i as u32).add((TIER_COPY / 8) as usize)).store(0, Ordering::Release); }
+        }
+        for (c, h) in pairs { batch.note_inlined_copy(&mut u, c, h); }
+        batch.note_guard_reads(&mut u, &guards);
+        batch.finish(&mut u);
+        let actual = snapshot(&u);
+        for (inlined, copies, _) in &actual {
+            assert!(inlined.windows(2).chain(copies.windows(2)).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(actual, expected);
+        drop(_slots);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 pub(super) fn trace_build(u: &Unit, id: u32, what: &str, build_ns: u64) {
     let (why, at) = TRACE_WHY.lock().unwrap().remove(&id).unwrap_or((255, 0));
     let n = {
@@ -26,20 +82,28 @@ pub(super) fn trace_build(u: &Unit, id: u32, what: &str, build_ns: u64) {
     );
 }
 
-/// Queues slot `id` for its O3 build now, ahead of its counts (if it is still counting): marked
-/// `#[relax(O3)]` (Q_MARKED, rate 0).
-pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) {
-    if matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) { return; }
+/// Explicit O3 promotion supersedes a counting or final verdict. Only the winner queues a build.
+pub(super) unsafe fn queue_now(u: &Unit, id: u32, why: u8, rate: u64) -> bool {
+    if matches!(u.fns[id as usize].key, FnKey::Ctfe(_)) { return false; }
     let rec = tier_rec(&u.slots, id);
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let stub = (*rec.add(2)).load(Ordering::Relaxed);
-    if (*rec.add(3)).compare_exchange(T_COUNTING, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        let s = SlotWord::of(&u.slots, id);
-        let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-        TIER_QUEUED.fetch_add(1, Ordering::Relaxed);
-        tier_push(id, why, rate);
-        queue::start();
+    let state = &*rec.add(3);
+    let from = loop {
+        let from = state.load(Ordering::Acquire);
+        if !matches!(from, T_COUNTING | T_FINAL) { return false; }
+        if state.compare_exchange(from, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_ok() { break from; }
+    };
+    if from == T_FINAL {
+        (*rec.add(5)).fetch_and(!(STORED_PARKED | STORED_FINAL | STORED_RECOUNT), Ordering::Relaxed);
+        FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+    } else {
+        let code = (*rec.add(1)).load(Ordering::Relaxed);
+        let stub = (*rec.add(2)).load(Ordering::Relaxed);
+        let _ = SlotWord::of(&u.slots, id).compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
     }
+    TIER_QUEUED.fetch_add(1, Ordering::Relaxed);
+    tier_push(id, why, rate);
+    queue::start();
+    true
 }
 
 /// The loop counter of slot `id` (its tier record's back-edge word), as the symbol its code names it by.
@@ -69,6 +133,16 @@ pub(crate) fn set_patched(u: &Unit, id: u32) {
     }
 }
 
+/// Slot `id`'s copy record takes `host` (`SlotHistory::inlined_into`, kept sorted: a slot
+/// inlined into thousands of hosts looks one up in a few steps, not a scan per install).
+pub(crate) fn insert_inlined_into(u: &mut Unit, id: u32, host: u32) {
+    if let Err(k) = u.fns[id as usize].history().inlined_into.binary_search(&host) {
+        crate::zone_alloc::slots_with(|| {
+            u.fns[id as usize].history.get_or_insert_with(Default::default).inlined_into.insert(k, host);
+        });
+    }
+}
+
 /// Code of slot `host` holds a copy of slot `c`'s body (its build inlined it): a live patch of `c`
 /// builds `host` again (reload: `inlined_into`). A live session's patchable `c` also notes `host`
 /// among its copy hosts, whose copy versions move when it is patched (set_patched), and one patched
@@ -76,17 +150,224 @@ pub(crate) fn set_patched(u: &Unit, id: u32) {
 /// (relax_codegen::patched), reading no flag of `c` (note_guard_reads), only its exits' copy
 /// version. (Unit lock held, before the code can run.)
 pub(crate) fn note_inlined_copy(u: &mut Unit, c: u32, host: u32) {
-    if !u.fns[c as usize].history().inlined_into.contains(&host) {
-        crate::zone_alloc::slots_with(|| u.fns[c as usize].history.get_or_insert_with(Default::default).inlined_into.push(host));
+    let options = &u.prog.session.options;
+    let guard_live = options.live && !relax_backend::stats::opt_off(options, "-guard");
+    let _slots = crate::zone_alloc::slots();
+    note_inlined_copy_fast(u, c, host, guard_live);
+}
+
+/// The caller holds the slot allocation guard and has read the live guard option.
+pub(super) fn note_inlined_copy_fast(u: &mut Unit, c: u32, host: u32, guard_live: bool) {
+    fn insert_host(hosts: &mut Vec<u32>, host: u32) {
+        if hosts.last().is_none_or(|&last| last < host) {
+            hosts.push(host);
+        } else if let Err(k) = hosts.binary_search(&host) {
+            hosts.insert(k, host);
+        }
     }
-    if c == host || patch_flag(u, c).is_none() {
-        return;
-    }
-    if let Err(k) = u.fns[c as usize].history().copy_hosts.binary_search(&host) {
-        crate::zone_alloc::slots_with(|| u.fns[c as usize].history.get_or_insert_with(Default::default).copy_hosts.insert(k, host));
-    }
+    insert_host(&mut u.fns[c as usize].history.get_or_insert_with(Default::default).inlined_into, host);
+    if c == host || !guard_live || !u.patchable(c) { return; }
+    insert_host(&mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts, host);
     if unsafe { (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0 {
         move_copy_ver(u, host);
+    }
+}
+
+/// Accumulates copy records before startup code can run. Only callees that received
+/// out-of-order hosts need their sorted, duplicate-free history restored at publication.
+pub(super) struct PrelinkCopyBatch<'a> {
+    guard_live: bool,
+    own_files: std::borrow::Cow<'a, [bool]>,
+    dirty_inlined: Vec<u32>,
+    dirty_inlined_bits: Vec<u64>,
+    dirty_copy: Vec<u32>,
+    dirty_copy_bits: Vec<u64>,
+    flags_scratch: Vec<u32>,
+    vers_scratch: Vec<u32>,
+}
+
+impl<'a> PrelinkCopyBatch<'a> {
+    #[cfg(test)]
+    pub(super) fn new(u: &Unit, guard_live: bool) -> Self {
+        let own_files = Self::compute_own_files(u, guard_live);
+        Self::with_files(u, guard_live, std::borrow::Cow::Owned(own_files))
+    }
+
+    /// `new` with the program's own-file flags `compute_own_files` gave (one scan for every block
+    /// of a prelink, not one per block).
+    pub(super) fn new_with_files(u: &Unit, guard_live: bool, own_files: &'a [bool]) -> Self {
+        Self::with_files(u, guard_live, std::borrow::Cow::Borrowed(own_files))
+    }
+
+    fn with_files(u: &Unit, guard_live: bool, own_files: std::borrow::Cow<'a, [bool]>) -> Self {
+        let words = u.fns.len().div_ceil(64);
+        Self { guard_live, own_files, dirty_inlined: Vec::new(), dirty_inlined_bits: vec![0; words],
+            dirty_copy: Vec::new(), dirty_copy_bits: vec![0; words], flags_scratch: Vec::new(), vers_scratch: Vec::new() }
+    }
+
+    /// Whether each of the program's files is its own source (`reload::own_source_file`), on the
+    /// image workers for a large program; empty when the copies are not guarded.
+    pub(super) fn compute_own_files(u: &Unit, guard_live: bool) -> Vec<bool> {
+        if !guard_live { return Vec::new(); }
+        let mut own = vec![false; u.prog.file_paths.len()];
+        Self::extend_own_files(u, &mut own, 0);
+        own
+    }
+
+    /// Fills `own[from..]` (files the program opened since `own` was computed).
+    pub(super) fn extend_own_files(u: &Unit, own: &mut [bool], from: usize) {
+        struct P<'p>(&'p crate::program::Program);
+        unsafe impl Sync for P<'_> {}
+        let prog = P(&u.prog);
+        let part = &mut own[from..];
+        let workers = if part.len() >= 1024 { crate::cache::image_workers() } else { 1 };
+        let per = part.len().div_ceil(workers.max(1)).max(1);
+        let prog = &prog;
+        std::thread::scope(|scope| {
+            for (c, flags) in part.chunks_mut(per).enumerate() {
+                let mut fill = move || {
+                    let prog = prog;
+                    let at = from + c * per;
+                    for (j, f) in flags.iter_mut().enumerate() {
+                        *f = crate::reload::own_source_file(prog.0, (at + j) as u32);
+                    }
+                };
+                if workers <= 1 { fill() } else { scope.spawn(fill); }
+            }
+        });
+    }
+
+    fn push_batched(hosts: &mut Vec<u32>, host: u32, slot: u32, dirty: &mut Vec<u32>, bits: &mut [u64]) {
+        if let Some(&last) = hosts.last() {
+            if last == host { return; }
+            if last > host {
+                let word = &mut bits[slot as usize / 64];
+                let bit = 1u64 << (slot % 64);
+                if *word & bit == 0 {
+                    *word |= bit;
+                    dirty.push(slot);
+                }
+            }
+        }
+        hosts.push(host);
+    }
+
+    pub(super) fn note_inlined_copy(&mut self, u: &mut Unit, c: u32, host: u32) {
+        let history = u.fns[c as usize].history.get_or_insert_with(Default::default);
+        Self::push_batched(&mut history.inlined_into, host, c, &mut self.dirty_inlined, &mut self.dirty_inlined_bits);
+        if c == host || !self.guard_live || !u.patchable_with_files(c, &self.own_files) { return; }
+        let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts;
+        Self::push_batched(hosts, host, c, &mut self.dirty_copy, &mut self.dirty_copy_bits);
+        if unsafe { (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0 {
+            move_copy_ver(u, host);
+        }
+    }
+
+    pub(super) fn note_guard_reads(&mut self, u: &mut Unit, syms: &[relax_backend::rir::Sym]) {
+        if syms.is_empty() { return; }
+        self.flags_scratch.clear();
+        self.vers_scratch.clear();
+        collect_guard_reads(u, syms.iter().copied(), &mut self.flags_scratch, &mut self.vers_scratch);
+        if self.vers_scratch.is_empty() { return; }
+        for &flag in &self.flags_scratch {
+            let patched = unsafe { (*tier_rec(&u.slots, flag).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) } != 0;
+            let hosts = &mut u.fns[flag as usize].history.get_or_insert_with(Default::default).copy_hosts;
+            for &v in &self.vers_scratch {
+                Self::push_batched(hosts, v, flag, &mut self.dirty_copy, &mut self.dirty_copy_bits);
+            }
+            if patched {
+                for &v in &self.vers_scratch { move_copy_ver(u, v); }
+            }
+        }
+    }
+
+    /// Whether the copies are guarded (a live session's): patchable callees note their hosts.
+    pub(super) fn guard_live(&self) -> bool { self.guard_live }
+
+    /// The program's own-file flags the batch reads (`compute_own_files`).
+    pub(super) fn own_files(&self) -> &[bool] { &self.own_files }
+
+    /// What `note_inlined_copy` and `note_guard_reads` followed by `finish` do for a whole batch,
+    /// on `shards` workers: `inlined[chunk][shard]` holds the batch's (callee, host, the host is a
+    /// copy host too: a patchable callee's, `patchable_with_files`) edges and `guards[chunk][shard]`
+    /// its (flag, version) edges, each of chunk `chunk` of the batch, in batch order, scattered by
+    /// `callee % shards` (the flag's). Worker `shard` takes its callees' edges, chunk after chunk,
+    /// and sorts and dedups the host lists it pushed out of order. The lists end as `finish` leaves
+    /// them: sorted, without duplicates, the same set.
+    ///
+    /// SAFETY: the owner holds the unit exclusively (before the program starts) and waits; every
+    /// edge of shard `s` names a slot `id` below `u.fns.len()` with `id % shards == s`, so no two
+    /// workers write one entry, and a worker reads no other entry (the copy-host flag was worked
+    /// out before, read-only). `move_copy_ver` is an atomic of the host's tier record.
+    pub(super) unsafe fn apply_sharded(self, u: &mut Unit, inlined: &[Vec<Vec<(u32, u32, bool)>>], guards: &[Vec<Vec<(u32, u32)>>], shards: usize) {
+        fn push(hosts: &mut Vec<u32>, host: u32) -> bool {
+            let mut dirty = false;
+            if let Some(&last) = hosts.last() {
+                if last == host { return false; }
+                dirty = last > host;
+            }
+            hosts.push(host);
+            dirty
+        }
+        fn settle(hosts: &mut Vec<u32>) {
+            hosts.sort_unstable();
+            hosts.dedup();
+        }
+        struct Shared(*mut Unit);
+        unsafe impl Sync for Shared {}
+        let shared = Shared(u as *mut Unit);
+        std::thread::scope(|scope| {
+            for shard in 0..shards {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let _thread = crate::zone_alloc::compiler_thread();
+                    let _slots = crate::zone_alloc::slots();
+                    let u: &Unit = &*shared.0;
+                    let (mut dirty_inlined, mut dirty_copy) = (Vec::new(), Vec::new());
+                    let patched = |c: u32| (*tier_rec(&u.slots, c).add((TIER_PATCH / 8) as usize)).load(Ordering::Acquire) != 0;
+                    for chunk in 0..inlined.len() {
+                        for &(c, host, copy) in &inlined[chunk][shard] {
+                            let history = (*u.fns.element_ptr(c as usize)).history.get_or_insert_with(Default::default);
+                            if push(&mut history.inlined_into, host) { dirty_inlined.push(c); }
+                            if !copy { continue; }
+                            if push(&mut history.copy_hosts, host) { dirty_copy.push(c); }
+                            if patched(c) { move_copy_ver(u, host); }
+                        }
+                        for &(flag, v) in &guards[chunk][shard] {
+                            debug_assert!((flag as usize) < u.fns.len(), "a guard edge names a slot of this unit (scatter_prelinked filters)");
+                            let history = (*u.fns.element_ptr(flag as usize)).history.get_or_insert_with(Default::default);
+                            if push(&mut history.copy_hosts, v) { dirty_copy.push(flag); }
+                            if patched(flag) { move_copy_ver(u, v); }
+                        }
+                    }
+                    for dirty in [&mut dirty_inlined, &mut dirty_copy] {
+                        dirty.sort_unstable();
+                        dirty.dedup();
+                    }
+                    for c in dirty_inlined {
+                        settle(&mut (*u.fns.element_ptr(c as usize)).history.as_mut().unwrap().inlined_into);
+                    }
+                    for c in dirty_copy {
+                        settle(&mut (*u.fns.element_ptr(c as usize)).history.as_mut().unwrap().copy_hosts);
+                    }
+                });
+            }
+        });
+        // (anything noted through the batch before: as finish)
+        self.finish(u);
+    }
+
+    pub(super) fn finish(self, u: &mut Unit) {
+        for c in self.dirty_inlined {
+            let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().inlined_into;
+            hosts.sort_unstable();
+            hosts.dedup();
+        }
+        for c in self.dirty_copy {
+            let hosts = &mut u.fns[c as usize].history.as_mut().unwrap().copy_hosts;
+            hosts.sort_unstable();
+            hosts.dedup();
+        }
     }
 }
 
@@ -112,6 +393,18 @@ pub(super) fn move_copy_ver(u: &Unit, id: u32) {
 /// The patch flags (their slots) and copy versions (theirs) code names among `syms`.
 pub(super) fn guard_reads(u: &Unit, syms: impl Iterator<Item = relax_backend::rir::Sym>) -> (Vec<u32>, Vec<u32>) {
     let (mut flags, mut vers) = (Vec::new(), Vec::new());
+    collect_guard_reads(u, syms, &mut flags, &mut vers);
+    (flags, vers)
+}
+
+/// `collect_guard_reads` into cleared `flags` and `vers` (read-only: a prelink's scatter, on workers).
+pub(super) fn collect_guard_reads_into(u: &Unit, syms: &[relax_backend::rir::Sym], flags: &mut Vec<u32>, vers: &mut Vec<u32>) {
+    flags.clear();
+    vers.clear();
+    collect_guard_reads(u, syms.iter().copied(), flags, vers);
+}
+
+fn collect_guard_reads(u: &Unit, syms: impl Iterator<Item = relax_backend::rir::Sym>, flags: &mut Vec<u32>, vers: &mut Vec<u32>) {
     for s in syms {
         if s.off != PATCH_FLAG_OFF && s.off != COPY_VER_OFF {
             continue;
@@ -120,11 +413,10 @@ pub(super) fn guard_reads(u: &Unit, syms: impl Iterator<Item = relax_backend::ri
             if s.off == PATCH_FLAG_OFF { flags.push(x) } else { vers.push(x) }
         }
     }
-    for v in [&mut flags, &mut vers] {
+    for v in [flags, vers] {
         v.sort_unstable();
         v.dedup();
     }
-    (flags, vers)
 }
 
 // Append P's missing dependencies for the install's verdict, group and cache checks.
@@ -324,7 +616,12 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
             if run != start {
                 (*rec.add(7)).store(run, Ordering::Relaxed);
             }
-            if !hot || !settle_unfinal(u, id, threshold) {
+            if !hot { return; }
+            if (*rec.add(2)).load(Ordering::Acquire) == 0 {
+                note_pending_stub_unfinal(u, id);
+                return;
+            }
+            if !settle_unfinal(u, id, threshold) {
                 return;
             }
             PGO_LOOP_UNFINALS.fetch_add(1, Ordering::Relaxed);
@@ -339,9 +636,8 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
         }
         tier_charge(rec, chunk);
         note_ui_path(rec);
-        let w5 = (*rec.add(5)).load(Ordering::Acquire);
         let (now, wall) = tier_clocks();
-        if w5 & LOOP_HOT_AT != 0 {
+        if (*rec.add(5)).load(Ordering::Acquire) & LOOP_HOT_AT != 0 {
             // its loop made it hot (word 7: when) and no call came since, which would have queued
             // it (rt_hot): one invocation runs the loop on. Past IN_LOOP_NS it is queued from in
             // here, its O3 build without a counted window (run_o3). (Only its next call would run
@@ -351,7 +647,7 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
             if now.saturating_sub((*rec.add(7)).load(Ordering::Relaxed)) < IN_LOOP_NS {
                 return;
             }
-            match tier_check(rec, threshold, now, wall) {
+            match tier_check_from(rec, threshold, now, wall, true) {
                 Some(rate) => {
                     queue_counting(u, id, rec, Q_LOOP, rate);
                 }
@@ -360,20 +656,22 @@ pub(super) fn rt_loop_hot(counter: u64, fp: u64) {
                 }
             }
             return;
-        }
-        if tier_cost_now(rec, threshold, now).0 < tier_bar(rec, threshold) {
-            return;
-        }
-        (*rec.add(7)).store(now, Ordering::Relaxed);
-        (*rec.add(5)).fetch_or(LOOP_HOT_AT, Ordering::Release);
-        if w5 & LOOP_CHARGED != 0 {
-            return;
+        } else {
+            if tier_cost_now(rec, threshold, now).0 < tier_bar(rec, threshold) {
+                return;
+            }
+            (*rec.add(7)).store(now, Ordering::Relaxed);
+            if (*rec.add(5)).fetch_or(LOOP_HOT_AT, Ordering::Release) & LOOP_CHARGED != 0 {
+                return;
+            }
         }
         // the code tables busy (an install): the callers go uncharged, and the slot's next hot loop
         // walks them
         let mut found = [0u32; LOOP_FRAMES];
         let Some(n) = loop_callers(u, fp, &mut found) else { return };
-        (*rec.add(5)).fetch_or(LOOP_CHARGED, Ordering::Relaxed);
+        if (*rec.add(5)).fetch_or(LOOP_CHARGED, Ordering::Relaxed) & LOOP_CHARGED != 0 {
+            return;
+        }
         if tier1_trace() {
             let mut at = id;
             for &c in &found[..n] {
@@ -453,13 +751,14 @@ pub(super) unsafe fn loop_walk(mut at: u32, threshold: u64, callers: impl Iterat
 /// patch replaced the slot's body; the guards of its inlined copies read it), copy version (a live
 /// session: moves each time a patch sets a flag the slot's code reads; the guards in its code
 /// read it before their flags, copy_ver), the last cost check's wall time (wall_ns: tier_check's
-/// rate is the cost spent over the wall time it took). The budget (signed) is what the
+/// rate is the cost spent over the wall time it took), and the warm confirmation window's
+/// wall_ns anchor (word 13). The budget (signed) is what the
 /// count stub takes each call's weight from (call_weight) and rt_loop_hot each LOOP_CHUNK back
 /// edges' cost from; at or below 0 the next call goes to rt_hot, which decays the cost seen so far,
 /// adds what was spent since and either queues the slot (tier_check) or refills the budget. The
 /// loop counter is the word the slot's own baseline / O1 / O2 code decrements per loop iteration
 /// (profile::loop_counters).
-pub(super) const TIER_REC: usize = 104;
+pub(super) const TIER_REC: usize = 112;
 
 /// the loop counter's offset in the tier record (word 8)
 pub(super) const TIER_LOOP: u64 = 64;
@@ -550,8 +849,136 @@ pub(super) const LOOP_HOT_AT: u64 = 1 << 59;
 /// A counting slot whose own loop has kept it hot this long with no call (LOOP_HOT_AT) is queued
 /// from inside that loop (rt_loop_hot). A slot called again within it is queued by that call, and
 /// its counted window shows its calls; one whose single invocation loops longer than a counted
-/// window (PGO_MS) would show at best a slice of one invocation, from its next call.
-pub(super) const IN_LOOP_NS: u64 = PGO_MS * 1_000_000;
+/// window (PGO_MS) would show at best a slice of one invocation, from its next call. (30 ms: a
+/// startup loop -- a mesh, a font, a script VM run -- entered once gets its O3 build while it
+/// still runs, not a quarter second on.)
+pub(super) const IN_LOOP_NS: u64 = 30_000_000;
+
+/// The JIT's compile jobs running now on its pool workers (ahead, O2, O3, spec / reach, check; not
+/// the tick) and its demand compiles: atomics only, read by the background type check's spare-core
+/// admission (typeck_bg::admit_with).
+pub(crate) fn active_compile_jobs_approx() -> usize {
+    let r = queue::running();
+    r[0] + r[1] + r[2] + r[3] + r[5] + DEMAND_COMPILES.load(Ordering::Relaxed) as usize
+}
+
+/// A body's shape, read off its RIR before its O3 build (classify_static_heat): what decides
+/// whether its O3 build may go ahead without a counted build (DIRECT-O3, run_o3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StaticHeat {
+    /// the deepest loop nest of its reachable, non-cold blocks (0..=3)
+    pub max_loop_depth: u8,
+    /// the extra ways its conditional branches and switches go: each with at least two non-cold
+    /// targets adds its non-cold targets less one (a branch 1, a four-arm switch 3); loop latches
+    /// (an edge back to the header of a loop holding the block) aside
+    pub branch_entropy: u8,
+    /// its calls through a pointer (Callee::Indirect, CIndirect): their targets want the counted
+    /// build's inline caches
+    pub indirect_calls: u8,
+    /// its reachable blocks off the panic and unwind paths (at most 255)
+    pub non_cold_blocks: u8,
+}
+
+impl StaticHeat {
+    /// A straight-line body or one small loop kernel, no indirect call: its counted build would
+    /// show nothing its structure does not (DIRECT-O3).
+    pub(super) fn direct_o3(&self) -> bool {
+        self.indirect_calls == 0 && self.branch_entropy <= 1 && self.non_cold_blocks <= 16
+    }
+}
+
+/// (reachable, cold: a panic / unwind path, loop depth) per block of `f`.
+fn block_shape(f: &relax_backend::rir::Func) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+    let reach = relax_backend::regalloc::reachable(f);
+    let cold = relax_backend::dom::cold_blocks(f, &reach);
+    let depth = relax_backend::regalloc::loop_depths(f, &reach);
+    (reach, cold, depth)
+}
+
+/// `f`'s StaticHeat: one walk of its blocks and instructions (and the loop and cold-path walks
+/// those take, linear too).
+pub(super) fn classify_static_heat(f: &relax_backend::rir::Func) -> StaticHeat {
+    use relax_backend::rir::{Callee, Inst, Term};
+    let mut h = StaticHeat { max_loop_depth: 0, branch_entropy: 0, indirect_calls: 0, non_cold_blocks: 0 };
+    if f.blocks.is_empty() {
+        return h;
+    }
+    let (reach, cold, depth) = block_shape(f);
+    let header = relax_backend::profile::back_edge_targets(f);
+    let sat = |x: &mut u8| *x = x.saturating_add(1);
+    for (b, blk) in f.blocks.iter().enumerate() {
+        if !reach[b] {
+            continue;
+        }
+        for inst in &blk.insts {
+            if matches!(inst, Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _)) {
+                sat(&mut h.indirect_calls);
+            }
+        }
+        if cold[b] {
+            continue;
+        }
+        sat(&mut h.non_cold_blocks);
+        h.max_loop_depth = h.max_loop_depth.max(depth[b].min(3) as u8);
+        if !matches!(blk.term, Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..)) {
+            continue;
+        }
+        let mut warm = 0;
+        let mut latch = false;
+        for t in blk.term.succs() {
+            let t = t as usize;
+            if cold[t] {
+                continue;
+            }
+            warm += 1;
+            latch |= header[t] && depth[t] > 0 && depth[b] >= depth[t];
+        }
+        if warm >= 2 && !latch {
+            h.branch_entropy = h.branch_entropy.saturating_add((warm - 1).min(255) as u8);
+        }
+    }
+    h
+}
+
+/// Block counts from `f`'s structure for a DIRECT-O3 build (no counted build ran): its entry 1, its
+/// loops' blocks 100, its panic and unwind paths (and unreachable blocks) 0, the rest 1. They make
+/// the build a counted root as a PGO build is (profile::has_counts, hot_root's inlining room), with
+/// its loops a hundred times its straight-line code.
+pub(super) fn static_heat_counts(f: &relax_backend::rir::Func) -> Vec<f32> {
+    let (reach, cold, depth) = block_shape(f);
+    (0..f.blocks.len())
+        .map(|b| if b == 0 { 1.0 } else if !reach[b] || cold[b] { 0.0 } else if depth[b] > 0 { 100.0 } else { 1.0 })
+        .collect()
+}
+
+/// Tier record word 5: when its counted code was installed the slot called no other slot whose
+/// O3 build was still to come (queued or counting, not O3: counted_build) and no slot through a
+/// pointer. Its O3 entry ranks one heat doubling up (callee-first, jit_queue `key`): among entries
+/// within 2x of each other's heat the callees are built before their callers, whose builds then
+/// inline their O3 bodies instead of being rebuilt for them.
+pub(super) const CALLEE_LEAF: u64 = 1 << 52;
+
+/// Whether `rir` (slot `id`'s body) waits on no callee's O3 build now (CALLEE_LEAF): no indirect
+/// call, and each other slot it calls directly is at O3 or not queued for it. (Owner, unit lock.)
+pub(super) unsafe fn callee_leaf(u: &Unit, id: u32, rir: &relax_backend::rir::Func) -> bool {
+    use relax_backend::rir::{Callee, Inst};
+    for blk in &rir.blocks {
+        for inst in &blk.insts {
+            let c = match inst {
+                Inst::Call(Callee::Fn(c) | Callee::CFn(c, _), _, _) => *c,
+                Inst::Call(Callee::Indirect(_) | Callee::CIndirect(..), _, _) => return false,
+                _ => continue,
+            };
+            if c == id || c as usize >= u.fns.len() || u.fns[c as usize].o3.load(Ordering::Relaxed) {
+                continue;
+            }
+            if (*tier_rec(&u.slots, c).add(3)).load(Ordering::Relaxed) == T_QUEUED {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// Tier record word 5: the program's main (UI) thread ran the slot's counted calls or loops
 /// (rt_hot, rt_loop_hot): read with its heat (HeatNow)
@@ -655,6 +1082,14 @@ impl HeatNow {
         }
     }
 
+    /// Slot `id` of the tiering unit waits on no hot callee's O3 build (CALLEE_LEAF).
+    pub(super) fn leaf(&self, id: u32) -> bool {
+        match self.hu {
+            Some((u, _)) if (id as usize) < u.fns.len() => unsafe { (*tier_rec(&u.slots, id).add(5)).load(Ordering::Relaxed) & CALLEE_LEAF != 0 },
+            _ => false,
+        }
+    }
+
     /// Slot `id`'s heat and UI mark (`unit` 0: the tiering unit; another unit's slot: none).
     pub(super) fn heat(&self, unit: usize, id: u32) -> (u64, bool) {
         match self.hu {
@@ -740,9 +1175,18 @@ pub(super) unsafe fn tier_record_check(rec: *const AtomicU64, threshold: u64, co
 
 /// A slot's counting starts (again) from nothing at `now` (tier_clock; `wall`: wall_ns).
 pub(super) unsafe fn tier_count_fresh(rec: *const AtomicU64, threshold: u64, now: u64, wall: u64) {
+    (*rec.add(13)).store(wall, Ordering::Release);
     tier_record_check(rec, threshold, 0, now, wall);
     (*rec.add(5)).fetch_and(!LOOP_HOT_AT, Ordering::Relaxed);
 }
+
+/// A settle checkpoint checks the same record as the slot's next call.
+pub(super) unsafe fn tier_check(rec: *const AtomicU64, threshold: u64, now: u64, wall: u64) -> Option<u64> {
+    tier_check_from(rec, threshold, now, wall, false)
+}
+
+/// Minimum wall time between accepted call-heat confirmations after startup.
+pub(super) const WARM_CONFIRM_WINDOW_NS: u64 = 350_000_000;
 
 /// rt_hot's decision for a counting slot whose budget ran out: its cost now (decayed + spent since
 /// the last check, on the tier clock `now`). Over the threshold: Some(rate = the cost spent since
@@ -754,16 +1198,53 @@ pub(super) unsafe fn tier_count_fresh(rec: *const AtomicU64, threshold: u64, now
 /// check, or a settle checkpoint's, landed after this one read its clocks): skipped, None, the
 /// newer record left as it is. Measured against that record, its cost came in no time: with wall
 /// time, a cold load still queued a few slots at 7e10 to 4e12 units/s.
-pub(super) unsafe fn tier_check(rec: *const AtomicU64, threshold: u64, now: u64, wall: u64) -> Option<u64> {
+pub(super) unsafe fn tier_check_from(rec: *const AtomicU64, threshold: u64, now: u64, wall: u64, from_loop: bool) -> Option<u64> {
+    let w5 = &*rec.add(5);
+    // A reader that sees the last confirmation consumed must also see its reset cost.
+    let flags = w5.load(Ordering::Acquire);
     let last = (*rec.add(12)).load(Ordering::Acquire);
     if last >= wall {
         return None;
     }
     let (cost, spent) = tier_cost_now(rec, threshold, now);
-    if cost >= tier_bar(rec, threshold) {
+    let bar = tier_bar(rec, threshold);
+    if cost >= bar {
+        if !from_loop && flags & WARM_CONFIRM_MASK != 0 {
+            let confirm = &*rec.add(13);
+            if !past_startup() {
+                w5.fetch_and(!LOOP_CHARGED, Ordering::Relaxed);
+                if confirm.fetch_max(wall, Ordering::AcqRel) < wall {
+                    tier_record_check(rec, threshold, 0, now, wall);
+                }
+                return None;
+            }
+            let prev = confirm.load(Ordering::Acquire);
+            let anchor = prev.max(FIRST_PRESENT_NS.load(Ordering::Acquire));
+            if wall.saturating_sub(anchor) < WARM_CONFIRM_WINDOW_NS {
+                w5.fetch_and(!LOOP_CHARGED, Ordering::Relaxed);
+                if prev < wall {
+                    tier_record_check(rec, threshold, bar.saturating_sub(1), now, wall);
+                }
+                return None;
+            }
+            // One winner per window. Publish the fresh cost before decrementing the flags.
+            if confirm.compare_exchange(prev, wall, Ordering::AcqRel, Ordering::Acquire).is_err() { return None; }
+            tier_record_check(rec, threshold, 0, now, wall);
+            let mut cur = w5.load(Ordering::Relaxed);
+            loop {
+                let rem = (cur & WARM_CONFIRM_MASK) >> WARM_CONFIRM_SHIFT;
+                if rem == 0 { break; }
+                let next = (cur & !(WARM_CONFIRM_MASK | LOOP_CHARGED)) | ((rem - 1) << WARM_CONFIRM_SHIFT);
+                match w5.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            return None;
+        }
         // a stored decision's recount that rose to its bar: the decision is this run's again
-        if (*rec.add(5)).load(Ordering::Relaxed) & STORED_RECOUNT != 0
-            && (*rec.add(5)).fetch_and(!(STORED_RECOUNT | STORED_FINAL), Ordering::Relaxed) & STORED_RECOUNT != 0
+        if w5.load(Ordering::Relaxed) & STORED_RECOUNT != 0
+            && w5.fetch_and(!(STORED_RECOUNT | STORED_FINAL), Ordering::Relaxed) & STORED_RECOUNT != 0
         {
             RECOUNTS[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -773,11 +1254,15 @@ pub(super) unsafe fn tier_check(rec: *const AtomicU64, threshold: u64, now: u64,
     None
 }
 
-/// The cost a counting slot is queued at: the threshold, STORED_RISE x it for a stored decision's
-/// recount (STORED_RECOUNT). Under the bar a check records the cost; over the threshold the budget
+/// A stored decision's recount uses STORED_RISE thresholds.
+/// Under the bar a check records the cost; over the threshold the budget
 /// refills threshold / REFILL_DIV (tier_refill), so such a recount checks often.
 pub(super) unsafe fn tier_bar(rec: *const AtomicU64, threshold: u64) -> u64 {
-    if (*rec.add(5)).load(Ordering::Relaxed) & STORED_RECOUNT != 0 { threshold.saturating_mul(STORED_RISE) } else { threshold }
+    if (*rec.add(5)).load(Ordering::Relaxed) & STORED_RECOUNT != 0 {
+        threshold.saturating_mul(STORED_RISE)
+    } else {
+        threshold
+    }
 }
 
 /// Charges `cost` to a counting slot's budget (rt_loop_hot): its next call checks it.

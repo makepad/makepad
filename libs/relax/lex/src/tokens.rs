@@ -531,7 +531,7 @@ impl fmt::Display for Literal {
 
 // ---------------------------------------------------------------- flat tokens -> token trees
 
-use crate::lexer::{Tok, T};
+use crate::lexer::{LexToks, Tok, TokenRead, T};
 
 /// The source range of an unmatched delimiter (or an unlexable raw macro body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,16 +556,44 @@ impl std::error::Error for Unbalanced {}
 pub fn from_toks(
     src: &[u8], toks: &[Tok], span_of: &dyn Fn(u32, u32) -> Span,
 ) -> Result<TokenStream, Unbalanced> {
+    from_toks_inner(src, toks, span_of, true)
+}
+
+/// Build token trees without reading gaps or desugaring doc comments. Indexers use this
+/// for tokens in item order, whose byte ranges can alternate between source and expansion text.
+pub fn from_toks_no_docs(
+    src: &[u8], toks: &[Tok], span_of: &dyn Fn(u32, u32) -> Span,
+) -> Result<TokenStream, Unbalanced> {
+    from_toks_inner(src, toks, span_of, false)
+}
+
+/// Build token trees directly from the lexer's parallel columns.
+pub fn from_toks_soa(
+    src: &[u8], toks: &LexToks, span_of: &dyn Fn(u32, u32) -> Span,
+) -> Result<TokenStream, Unbalanced> {
+    from_toks_inner(src, &toks.columns(), span_of, true)
+}
+
+/// The columnar counterpart of `from_toks_no_docs`.
+pub fn from_toks_no_docs_soa(
+    src: &[u8], toks: &LexToks, span_of: &dyn Fn(u32, u32) -> Span,
+) -> Result<TokenStream, Unbalanced> {
+    from_toks_inner(src, &toks.columns(), span_of, false)
+}
+
+fn from_toks_inner(
+    src: &[u8], toks: &(impl TokenRead + ?Sized), span_of: &dyn Fn(u32, u32) -> Span, include_docs: bool,
+) -> Result<TokenStream, Unbalanced> {
     // stack of (delimiter, open token span lo, trees)
     let mut stack: Vec<(Delimiter, u32, Vec<TokenTree>)> = vec![(Delimiter::None, 0, Vec::new())];
-    for i in 0..toks.len() {
-        let t = toks[i];
+    let len = toks.len();
+    for i in 0..len {
+        let t = toks.at(i);
         if t.kind == T::Eof {
             break;
         }
-        // doc comments in the gap before this token (same buffer only)
-        if i > 0 {
-            let prev = toks[i - 1];
+        if include_docs && i > 0 {
+            let prev = toks.span_at(i - 1);
             if prev.hi < t.lo {
                 let gap = &src[prev.hi as usize..t.lo as usize];
                 if gap.windows(2).any(|w| w == b"//" || w == b"/*") {
@@ -577,7 +605,9 @@ pub fn from_toks(
         let text = &src[t.lo as usize..t.hi as usize];
         match t.kind {
             T::Comment => {}
-            T::DocComment => gap_docs(text, t.lo, span_of, &mut stack.last_mut().unwrap().2),
+            T::DocComment => {
+                if include_docs { gap_docs(text, t.lo, span_of, &mut stack.last_mut().unwrap().2); }
+            }
             T::OpenParen | T::OpenBracket | T::OpenBrace => {
                 let d = match t.kind {
                     T::OpenParen => Delimiter::Parenthesis,
@@ -626,7 +656,7 @@ pub fn from_toks(
                     s.hi += t.lo;
                 }
                 // Positions now index the parent source.
-                let inner = from_toks(src, &sub, span_of)?;
+                let inner = from_toks_inner(src, sub.as_slice(), span_of, include_docs)?;
                 stack.last_mut().unwrap().2.extend(inner.trees);
             }
             k if is_keyword(k) => {
@@ -640,7 +670,10 @@ pub fn from_toks(
             _ => {
                 // punctuation: one Punct per char; Joint inside, and on the last char when
                 // punctuation follows immediately (rustc's spacing)
-                let next_joint = i + 1 < toks.len() && toks[i + 1].lo == t.hi && is_punct_kind(toks[i + 1].kind);
+                let next_joint = i + 1 < len && {
+                    let next = toks.at(i + 1);
+                    next.lo == t.hi && is_punct_kind(next.kind)
+                };
                 let n = text.len();
                 let top = &mut stack.last_mut().unwrap().2;
                 for (j, c) in std::str::from_utf8(text).unwrap_or("?").char_indices() {

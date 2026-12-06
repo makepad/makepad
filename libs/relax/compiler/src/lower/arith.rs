@@ -131,7 +131,7 @@ impl<'a> Lcx<'a> {
                     self.goto(join);
                 }
                 self.switch(join);
-                Val::L(vec![res])
+                Val::L(SmallVRegs::single(res))
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let at = self.body_ty(a);
@@ -185,7 +185,7 @@ impl<'a> Lcx<'a> {
                         let bv = self.to_leaves(bv, at);
                         let d = self.f.vreg(Cls::I);
                         self.emit(Inst::FCmp(cond, f64_, d, av[0], bv[0]));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                     // a fat raw pointer (`*const [T]`, `*const dyn Tr`) compares (address, metadata)
                     // like rustc (slice length / vtable included; ordering lexicographic)
@@ -213,7 +213,7 @@ impl<'a> Lcx<'a> {
                         self.emit(Inst::ICmp(cond, false, res, m1, m2));
                         self.goto(join);
                         self.switch(join);
-                        Val::L(vec![res])
+                        Val::L(SmallVRegs::single(res))
                     }
                     TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Ptr(..) | TyKind::FnPtr(..) => {
                         let signed = self.int_ty(at).signed && matches!(self.kind_ref(at), TyKind::Int(_));
@@ -221,7 +221,7 @@ impl<'a> Lcx<'a> {
                         let bv = self.to_leaves(bv, at);
                         let d = self.f.vreg(Cls::I);
                         self.emit(Inst::ICmp(cond, signed, d, av[0], bv[0]));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                     _ => {
                         if cond == Cond::Eq || cond == Cond::Ne {
@@ -229,9 +229,9 @@ impl<'a> Lcx<'a> {
                             if cond == Cond::Ne {
                                 let d = self.f.vreg(Cls::I);
                                 self.emit(Inst::ICmpI(Cond::Eq, false, d, c, 0));
-                                return Val::L(vec![d]);
+                                return Val::L(SmallVRegs::single(d));
                             }
-                            return Val::L(vec![c]);
+                            return Val::L(SmallVRegs::single(c));
                         }
                         // tuples / arrays of primitives (no impl selected): lexicographic, as
                         // core's tuple and array PartialOrd impls (`partial_cmp` per element:
@@ -239,10 +239,10 @@ impl<'a> Lcx<'a> {
                         let pa = self.val_to_place(av);
                         let pb = self.val_to_place(bv);
                         match self.lex_cmp(&pa, &pb, at, cond) {
-                            Some(r) => Val::L(vec![r]),
+                            Some(r) => Val::L(SmallVRegs::single(r)),
                             None => {
                                 self.err(self.pos, "ordering comparison of non-primitive types is not supported yet".to_string());
-                                Val::L(vec![self.iconst(0)])
+                                Val::L(SmallVRegs::single(self.iconst(0)))
                             }
                         }
                     }
@@ -264,7 +264,7 @@ impl<'a> Lcx<'a> {
                     return self.dummy_val(t);
                 }
                 let r = self.arith(op, t, av[0], bv[0], bt);
-                Val::L(vec![r])
+                Val::L(SmallVRegs::single(r))
             }
         }
     }
@@ -617,7 +617,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_wide(&mut self, e: ExprId, t: TyId) -> Val {
         let ast = self.ast();
         let ex = ast.expr(e);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Binary(op, a, b) if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => {
                 let at = self.body_ty(*a);
                 // `&a < &b`: the referenced integers' sign (the loads go through the references)
@@ -628,7 +628,7 @@ impl<'a> Lcx<'a> {
                 let bt = self.body_ty(*b);
                 let bv = self.lower_expr(*b);
                 let y = self.wide_parts(bv, bt);
-                Val::L(vec![self.wide_cmp(*op, signed, x, y)])
+                Val::L(SmallVRegs::single(self.wide_cmp(*op, signed, x, y)))
             }
             ExprKind::Binary(op, a, b) => {
                 let (at, bt) = (self.body_ty(*a), self.body_ty(*b));
@@ -642,7 +642,7 @@ impl<'a> Lcx<'a> {
                 let y = self.wide_parts(bv, bt);
                 if !self.is_wide(t) && matches!(op, BinOp::Shl | BinOp::Shr) {
                     if self.overflow_checks { self.shift_check(*op, self.int_ty(t).bits as u32, (y.0, Some(y.1))); }
-                    return Val::L(vec![self.arith(*op, t, x.0, y.0, bt)]);
+                    return Val::L(SmallVRegs::single(self.arith(*op, t, x.0, y.0, bt)));
                 }
                 // A factor whose value fits one 64-bit word (`a as i128` of a 64-bit or narrower integer,
                 // a literal): `a as i128 * b as i128` never overflows, so it is one widening multiply
@@ -657,16 +657,16 @@ impl<'a> Lcx<'a> {
                     if wa && wb {
                         let lo = self.ibin(IOp::Mul, false, x.0, y.0);
                         let hi = self.ibin(IOp::MulHi, signed, x.0, y.0);
-                        return Val::L(vec![lo, hi]);
+                        return Val::L(SmallVRegs::pair(lo, hi));
                     }
                     if self.overflow_checks && (wa || wb) {
                         let (full, word) = if wb { (x, y.0) } else { (y, x.0) };
                         let (lo, hi) = self.checked_mul_by_word(signed, full, word);
-                        return Val::L(vec![lo, hi]);
+                        return Val::L(SmallVRegs::pair(lo, hi));
                     }
                 }
                 match self.checked_wide_arith(*op, t, x, y) {
-                    Some((lo, hi)) => Val::L(vec![lo, hi]),
+                    Some((lo, hi)) => Val::L(SmallVRegs::pair(lo, hi)),
                     None => {
                         self.err(ex.lo, "128-bit division/remainder is not supported yet -- divide u64 halves".to_string());
                         self.dummy_val(t)
@@ -689,11 +689,11 @@ impl<'a> Lcx<'a> {
                 if !self.is_wide(pt) && matches!(op, BinOp::Shl | BinOp::Shr) {
                     if self.overflow_checks { self.shift_check(*op, self.int_ty(pt).bits as u32, (y.0, Some(y.1))); }
                     let value = self.arith(*op, pt, x.0, y.0, bt);
-                    self.write_place(&pl, pt, Val::L(vec![value]));
+                    self.write_place(&pl, pt, Val::L(SmallVRegs::single(value)));
                     return self.unit();
                 }
                 match self.checked_wide_arith(*op, pt, x, y) {
-                    Some((lo, hi)) => self.write_place(&pl, pt, Val::L(vec![lo, hi])),
+                    Some((lo, hi)) => self.write_place(&pl, pt, Val::L(SmallVRegs::pair(lo, hi))),
                     None => self.err(ex.lo, "128-bit division/remainder is not supported yet -- divide u64 halves".to_string()),
                 }
                 self.unit()
@@ -709,14 +709,14 @@ impl<'a> Lcx<'a> {
                     self.overflow_assert(overflow, "attempt to negate with overflow");
                 }
                 let (lo, hi) = self.wide_arith(BinOp::Sub, true, z, p).unwrap();
-                Val::L(vec![lo, hi])
+                Val::L(SmallVRegs::pair(lo, hi))
             }
             ExprKind::Unary(UnOp::Not, x) => {
                 let xt = self.body_ty(*x);
                 let v = self.lower_expr(*x);
                 let p = self.wide_parts(v, xt);
                 let m = self.iconst(-1);
-                Val::L(vec![self.ibin(IOp::Xor, false, p.0, m), self.ibin(IOp::Xor, false, p.1, m)])
+                Val::L(SmallVRegs::pair(self.ibin(IOp::Xor, false, p.0, m), self.ibin(IOp::Xor, false, p.1, m)))
             }
             ExprKind::Cast(x, _) => {
                 if let Some(discr) = self.variant_path_discr(*x).filter(|_| self.is_wide(t)) {
@@ -731,7 +731,7 @@ impl<'a> Lcx<'a> {
                         let it = self.int_ty(t);
                         let d = self.f.vreg(Cls::I);
                         self.emit(Inst::Conv(Conv::IntToInt(it), d, p.0));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                     (true, TyKind::Float(_)) => {
                         // Convert the complete integer with one rounding step. Converting
@@ -745,11 +745,11 @@ impl<'a> Lcx<'a> {
                         let fs = self.u.syms.intern(crate::syms::SymKind::Rt(name), addr);
                         let d = self.f.vreg(if f64_ { Cls::F64 } else { Cls::F32 });
                         self.emit(Inst::Call(Callee::Host(fs), vec![mode, p.0, p.1], vec![d]));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                     (_, TyKind::Int(_)) if self.is_wide(t) && matches!(self.kind_ref(xt), TyKind::Int(_) | TyKind::Bool | TyKind::Char) => {
                         let (lo, hi) = self.wide_parts(v, xt);
-                        Val::L(vec![lo, hi])
+                        Val::L(SmallVRegs::pair(lo, hi))
                     }
                     (true, TyKind::Int(_)) => v,
                     (false, TyKind::Int(_)) if matches!(self.kind_ref(xt), TyKind::Float(_)) => {
@@ -858,7 +858,7 @@ impl<'a> Lcx<'a> {
                                 (self.ibin(IOp::And, false, l2, keep), self.ibin(IOp::And, false, h2, keep))
                             }
                         };
-                        Val::L(vec![lo, hi])
+                        Val::L(SmallVRegs::pair(lo, hi))
                     }
                     _ => {
                         self.err(ex.lo, "this 128-bit conversion is not supported yet".to_string());
@@ -875,7 +875,7 @@ impl<'a> Lcx<'a> {
 
     /// Leaves of a primitive operand, loading through references to primitives
     /// (`&x + y`, `*a ^ &b`): returns the leaves and the primitive type.
-    pub(super) fn prim_leaves(&mut self, v: Val, t: TyId) -> (Vec<VReg>, TyId) {
+    pub(super) fn prim_leaves(&mut self, v: Val, t: TyId) -> (SmallVRegs, TyId) {
         let mut r = self.to_leaves(v, t);
         let mut t = t;
         while let TyKind::Ref(_, inner, _) = self.kind(t) {
@@ -1013,7 +1013,7 @@ impl<'a> Lcx<'a> {
         let mut negated = false;
         loop {
             let ex = self.ast().expr(expr);
-            match ex.kind {
+            match ex.kind() {
                 ExprKind::Paren(inner) => expr = inner,
                 ExprKind::Unary(UnOp::Neg, inner) if signed && !negated => {
                     negated = true;
@@ -1028,7 +1028,7 @@ impl<'a> Lcx<'a> {
                     return if signed { it.signed || it.bits < 64 } else { !it.signed };
                 }
                 ExprKind::Lit(LitKind::Int) => {
-                    let Some(v) = crate::const_fold::parse_int_lit(&self.src_text(ex.lo, ex.hi)) else { return false };
+                    let Some(v) = crate::const_fold::parse_int_lit(&self.src_text(ex.lo, self.ast().expr_hi(expr))) else { return false };
                     return if negated { v <= 1u128 << 63 } else if signed { v <= i64::MAX as u128 } else { v <= u64::MAX as u128 };
                 }
                 _ => return false,
@@ -1070,7 +1070,7 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn negated_literal(&self, mut expr: ExprId) -> bool {
         loop {
-            match self.ast().expr(expr).kind {
+            match self.ast().expr(expr).kind() {
                 ExprKind::Paren(inner) => expr = inner,
                 ExprKind::Lit(LitKind::Int) => return true,
                 _ => return false,
@@ -1168,7 +1168,7 @@ impl<'a> Lcx<'a> {
     /// `variant_cast_discr` of a cast's operand that is a path (in parentheses or not).
     pub(super) fn variant_path_discr(&self, x: ExprId) -> Option<(Option<DefId>, u32, TyId)> {
         let x = strip_paren(self.ast(), x);
-        if !matches!(self.ast().expr(x).kind, ExprKind::Path(..)) {
+        if !matches!(self.ast().expr(x).kind(), ExprKind::Path(..)) {
             return None;
         }
         let Some(&Res::Def(d)) = self.b.res.get(&x.0) else { return None };
@@ -1194,11 +1194,11 @@ impl<'a> Lcx<'a> {
             None => (self.iconst(offset as i64), self.iconst(0)),
         };
         if self.is_wide(t) {
-            return Val::L(vec![lo, hi]);
+            return Val::L(SmallVRegs::pair(lo, hi));
         }
         let r = self.f.vreg(Cls::I);
         self.emit(Inst::Conv(Conv::IntToInt(self.int_ty(t)), r, lo));
-        Val::L(vec![r])
+        Val::L(SmallVRegs::single(r))
     }
 
     pub(super) fn cast(&mut self, v: Val, from: TyId, to: TyId) -> Val {
@@ -1227,9 +1227,9 @@ impl<'a> Lcx<'a> {
                 let it = self.int_ty(to);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::IntToInt(it), d, r));
-                return Val::L(vec![d]);
+                return Val::L(SmallVRegs::single(d));
             }
-            return Val::L(vec![r]);
+            return Val::L(SmallVRegs::single(r));
         }
         if let TyKind::Adt(d, _, _) = fk {
             if self.u.tcx.adts.get(&d).is_some_and(|a| a.is_enum) {
@@ -1247,7 +1247,7 @@ impl<'a> Lcx<'a> {
                 }
                 let result = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::IntToInt(self.int_ty(to)), result, words[0]));
-                return Val::L(vec![result]);
+                return Val::L(SmallVRegs::single(result));
             }
         }
         let v = self.to_leaves(v, from);
@@ -1260,32 +1260,32 @@ impl<'a> Lcx<'a> {
                 let ff = self.is_f64(from);
                 let tf = self.is_f64(to);
                 if ff == tf {
-                    return Val::L(vec![x]);
+                    return Val::L(SmallVRegs::single(x));
                 }
                 let d = self.f.vreg(if tf { Cls::F64 } else { Cls::F32 });
                 self.emit(Inst::Conv(if tf { Conv::F32ToF64 } else { Conv::F64ToF32 }, d, x));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (TyKind::Float(_), TyKind::Int(_)) => {
                 let ff = self.is_f64(from);
                 let it = self.int_ty(to);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::FToInt(ff, it), d, x));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (TyKind::Int(_), TyKind::Float(_)) | (TyKind::Bool, TyKind::Float(_)) => {
                 let it = self.int_ty(from);
                 let tf = self.is_f64(to);
                 let d = self.f.vreg(if tf { Cls::F64 } else { Cls::F32 });
                 self.emit(Inst::Conv(Conv::IntToF(it, tf), d, x));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (_, TyKind::Int(_)) | (_, TyKind::Char) => {
                 // int/bool/char/pointer -> int: re-extend to the target type
                 let it = self.int_ty(to);
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::IntToInt(it), d, x));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (TyKind::Ref(..), TyKind::Ptr(..)) | (TyKind::Ptr(..), TyKind::Ptr(..)) => {
                 // fat -> thin keeps the data pointer
@@ -1305,13 +1305,13 @@ impl<'a> Lcx<'a> {
                 } else { x };
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::IBinI(IOp::Or, U64, d, x, crate::web::BASE as i64));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (TyKind::Int(_), TyKind::Ptr(..)) if self.pb() == 4 && self.int_ty(from).bits > 32 => {
                 // wasm32: an address is 32 bits; a wider integer truncates (as rustc's inttoptr)
                 let d = self.f.vreg(Cls::I);
                 self.emit(Inst::Conv(Conv::IntToInt(relax_backend::rir::U32), d, x));
-                Val::L(vec![d])
+                Val::L(SmallVRegs::single(d))
             }
             (TyKind::FnPtr(..), _) | (TyKind::Int(_), TyKind::Ptr(..)) => Val::L(v),
             _ => Val::L(v),

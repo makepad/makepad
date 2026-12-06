@@ -160,27 +160,34 @@ impl<'r, 'a> NllTypeRelating<'r, 'a> {
         // combine_ty_args), so the arguments are related in that merged order. An
         // argument without a declaration index keeps its list position after the others.
         let indices = match tcx.tys.kind(a_ty) {
-            TyKind::Adt(..) => tcx.adts.get(&def).map(|a| &a.generic_indices),
-            _ => tcx.fn_item_sig(self.type_checker.prog, def).map(|s| &s.generic_indices),
+            TyKind::Adt(..) => tcx.adts.get(&def).map(|a| a.generic_indices()),
+            _ => tcx.fn_item_sig(self.type_checker.prog, def).map(|s| s.generic_indices()),
         };
-        let mut order: Vec<(u32, bool, usize)> = (0..a_args.0.len())
+        let entries = (0..a_args.0.len())
             .map(|i| (indices.and_then(|x| x.types_consts.get(i)).copied().unwrap_or(u32::MAX), false, i))
-            .chain((0..a_regions.len()).map(|i| (indices.and_then(|x| x.lifetimes.get(i)).copied().unwrap_or(u32::MAX), true, i)))
-            .collect();
+            .chain((0..a_regions.len()).map(|i| (indices.and_then(|x| x.lifetimes.get(i)).copied().unwrap_or(u32::MAX), true, i)));
+        // (the usual argument list is ordered on the stack)
+        let count = a_args.0.len() + a_regions.len();
+        let (mut stack, mut heap) = ([(0u32, false, 0usize); 8], Vec::new());
+        let order: &mut [(u32, bool, usize)] = if count <= 8 {
+            for (slot, entry) in stack.iter_mut().zip(entries) { *slot = entry; }
+            &mut stack[..count]
+        } else { heap.extend(entries); &mut heap };
         // (built types first, then lifetimes, each by index: the whole tuple is that order)
         order.sort_unstable();
+        let order = &*order;
         if self.ambient_variance == V::Inv {
-            for &(_, region, i) in &order {
+            for &(_, region, i) in order {
                 if region { self.relate_regions_with_variance(V::Inv, a_regions[i], b_regions[i]); }
                 else { self.relate_with_variance(V::Inv, a_args.0[i], b_args.0[i])?; }
             }
             return Ok(());
         }
         // Variances are in declaration order. A missing declaration is invariant, as in variance.rs.
-        let variances = if matches!(tcx.tys.kind(a_ty), TyKind::FnDef(..)) { tcx.fn_def_variances(self.type_checker.prog, def) } else { tcx.variances_of(self.type_checker.prog, def).to_vec() };
+        let variances = if matches!(tcx.tys.kind(a_ty), TyKind::FnDef(..)) { tcx.fn_def_variances(self.type_checker.prog, def) } else { tcx.variances_of(self.type_checker.prog, def) };
         let variance = |full: u32| variances.get(full as usize).copied().unwrap_or(V::Inv);
         let mut has_unconstrained_bivariant_arg = false;
-        for &(full, region, i) in &order {
+        for &(full, region, i) in order {
             let v = variance(full);
             if region {
                 self.relate_regions_with_variance(v, a_regions[i], b_regions[i]);
@@ -265,8 +272,8 @@ impl<'r, 'a> NllTypeRelating<'r, 'a> {
             },
             (ConstKind::Alias(ar, a), ConstKind::Alias(br, b)) => {
                 debug_assert_eq!(ar, br);
-                if a.kind != b.kind || a.args.len() != b.args.len() { return Err(NoSolution); }
-                for (&a, &b) in a.args.iter().zip(b.args.iter()) { self.arg(a, b)?; }
+                if a.kind != b.kind || tys.list(a.args).len() != tys.list(b.args).len() { return Err(NoSolution); }
+                for (&a, &b) in tys.list(a.args).iter().zip(tys.list(b.args).iter()) { self.arg(a, b)?; }
                 Ok(())
             }
             _ => Err(NoSolution),

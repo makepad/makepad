@@ -7,6 +7,11 @@ makepad_font_core::intern::INTERNER	content-keyed Arc<str> interner
 makepad_font_core::system_fonts::font_scan::INDEX	the machine's fonts
 makepad_font_core::system_fonts::font_scan::PREWARMED	one-shot prewarm of the machine's font index
 makepad_font_core::system_fonts::imp::FC	handle of the system font library
+makepad_network_api::ui_signal::UI_WAKER	host wake callback; the loader installs none (each app installs its own JIT copy)
+makepad_network_api::ui_signal::SIGNAL_SOURCES	frame-source trace counters (MAKEPAD_FRAME_TRACE=1 only), drained by take_signal_sources
+makepad_network_api::ui_signal::SIGNALS	process-level UI signal flags; the loader never polls them (each app polls its own JIT copy)
+makepad_network_api::ui_signal::signal_trace_on::ON	env MAKEPAD_FRAME_TRACE read once, nothing sets it
+makepad_network_api::ui_signal::signal_clock_ns::BASE	clock epoch of this process
 makepad_hal::BACKGROUND_HOOK	native hook set by android_host (boot.rs:137), set once
 makepad_hal::GLOBAL	HAL world stays with window and device
 makepad_hal::VIRTUAL_READ	one-shot host hook
@@ -193,9 +198,9 @@ relax_api::APP_CALL	host's call wrapper fn, "once per process" (relax_api lib.rs
 relax_api::section::ANCHOR	section anchor in this binary, constant
 relax_api::section::START	linker section bound of this binary
 relax_api::section::STOP	linker section bound of this binary
-makepad_remote::cmd::START	clock epoch of this process
-makepad_remote::conn::mono_ns::START	clock epoch of this process
-makepad_remote::conn::LIVE	the process's live connections, as weak pointers: they outlive a run as its endpoints do (carrier::loopback::SERVED), an exec shuts each down (shut_down_all), and one that ended goes at the next connection's start
+makepad_remote_core::cmd::START	clock epoch of this process
+makepad_remote_core::conn::mono_ns::START	clock epoch of this process
+makepad_remote_core::conn::LIVE	the process's live connections, as weak pointers: they outlive a run as its endpoints do (carrier::loopback::SERVED), an exec shuts each down (shut_down_all), and one that ended goes at the next connection's start
 makepad_run::HOST	host of the process
 makepad_run::hal_run::COMPILE	the compile closure of this process, the same for each run
 makepad_run::hal_run::ENVIRONMENT	safe area, appearance and a11y of the host shell, kept current, not the app (hal_run.rs:410, lib.rs:96)
@@ -670,6 +675,7 @@ relax_compiler::jit::history::EMPTY	empty constant returned when a slot has no h
 relax_compiler::jit::hot_align::A	env RELAX_OPT read once, nothing sets it
 relax_compiler::jit::install_ice_hook::DONE	one-shot hook install
 relax_compiler::jit::interp_trace::ON	env RELAX_MAIN_COMPILE_LOG read once, nothing sets it
+relax_compiler::jit::lower_ahead::ahead_cap::CAP	env RELAX_AHEAD_CAP read once for the process's speculative type checking
 relax_compiler::jit::rt_names::NAMES	env RELAX_RT_THREADS read once, nothing sets it
 relax_compiler::jit::job_rows::SINCE	rows freed by guard or TLS drop, diagnostics only
 relax_compiler::jit::job_rows::TID	rows freed by guard or TLS drop, diagnostics only
@@ -974,9 +980,10 @@ relax_api_phase::sync::macos::os_sync::WAIT_TIMEOUT	cached OS fn pointers; cfg-o
 relax_api_phase::sync::macos::os_sync::WAKE_ALL	cached OS fn pointers; cfg-off: apple
 relax_api_phase::sync::macos::os_sync::WAKE_ONE	cached OS fn pointers; cfg-off: apple
 relax_trace::T	env memo
-relax_types::borrowck::check::verify_polonius_sample::COUNTER	one-in-N sample counter, any start value is right (check.rs:179)
-relax_types::borrowck::check::verify_polonius_sample::RATE	env RELAX_POLONIUS_VERIFY read once, nothing sets it
+relax_types::borrowck::check::VERIFY_POLONIUS_COUNTER	one-in-N sample counter, any start value is right (check.rs:182)
+relax_types::borrowck::check::verify_polonius_rate::RATE	env RELAX_POLONIUS_VERIFY read once, nothing sets it
 relax_types::borrowck::event::CHECK_ALL	`makepad check` only
+relax_types::borrowck::fast_path::PHASE_STATS_ON	env RELAX_BORROWCK_PHASE_STATS is fixed for the process; per-class timings reset each run
 relax_types::borrowck::infer_ctxt::nosolution_trace::ON	env RELAX_NOSOLUTION_TRACE read once, nothing sets it
 relax_types::borrowck::lazy::DISABLED	set by `makepad check`, serve and tests only, none restart in place
 relax_types::borrowck::lazy::NEXT_SUB	ids are never reused
@@ -987,6 +994,7 @@ relax_types::borrowck::lazy::WAKE	wake handle
 relax_types::borrowck::lazy::front_trace::ON	env RELAX_FRONT_TRACE read once, nothing sets it
 relax_types::borrowck::lazy::worker::COUNTS	env RELAX_BODY_COUNTS read once, nothing sets it
 relax_types::borrowck::type_check::binder_scope::SCOPE_CLOSES	scope closes by outcome for `makepad check`'s summary (check.rs), only incremented; no run reads it
+relax_types::borrowck::type_check::binder_scope::SCOPE_ROLLBACKS	cumulative telemetry for reclaimed and retained binder scopes, only read for reporting and tests
 relax_types::feature_gate::stability_table::TABLE	table from include_str in the binary (feature_gate.rs:1231)
 relax_types::lint::cmdline::FLAGS	env RELAX_LINT_FLAGS read once, nothing sets it
 relax_types::lint_table::GROUPS	constant table
@@ -1015,7 +1023,7 @@ makepad_live_id::live_id::with_table::ONCE	seeds IDMAP once
 makepad_script_audio_aot::boundary::SHADER_COMPILE	WorkerOnly registers its per-run counter reset on first use on a UI thread
 makepad_script_audio_aot::wasm::RECORDING	wasm export only
 makepad_script_audio_aot::wasm::recorded::Q	wasm export only
-makepad_shader::shader_ir_spirv::spirv_val::SEQ	names validation files, only grows
+makepad_shader::shader_ir_spirv::run_spirv_val::SEQ	names validation files, only grows
 makepad_shader::shader_schema::POD_SWIZZLES	constant table
 relax_compiler::jit::RUNS_ENDED	counts the ends a staying thread compares with: never goes back
 relax_compiler::run_end::leftovers::ON	a test mode: set once, from the process's start
@@ -1047,14 +1055,15 @@ makepad_hal::confine::client::CLIENT	the socket to the broker of the process's O
 makepad_hal::drag_promise::WAITER	the process's drag promise waiter thread and its channel (each side its own, relax_api per_side): a drop's wait queued across a run in place still answers its window system, which stays with the HAL (X11 and Wayland wake their loop, Win32 sets its event)
 makepad_hal::user_input::OPEN	the device reader's open devices as it last said: the reader outlives a run
 makepad_live_id::live_id::NAMES_REPLACED	a generation of the process's name table: it only grows, a reader compares two readings
-makepad_remote::carrier::loopback::OWN	the process's own loopback secret, made with its first endpoint
-makepad_remote::carrier::loopback::SERVED	the process's loopback endpoints, which outlive a run
-makepad_remote::carrier::unix::C_PATHS	the process's socket and discovery file, for the signal handler's withdraw
-makepad_remote::served::ASKED_NS	the process's served/asked CPU counts: readers take differences
-makepad_remote::served::SERVED_NS	the process's served/asked CPU counts: readers take differences
-makepad_remote::served::runtime_cpu_ns::READ	the loader's symbol, looked up once
-makepad_remote::served::runtime_waited_ns::READ	the loader's symbol, looked up once
-makepad_remote::served::served::AT	the loader's symbol, looked up once
+makepad_remote_core::carrier::loopback::OWN	the process's own loopback secret, made with its first endpoint
+makepad_remote_core::carrier::loopback::SERVED	the process's loopback endpoints, which outlive a run
+makepad_remote_core::carrier::unix::C_PATHS	the process's socket and discovery file, for the signal handler's withdraw
+makepad_remote_core::carrier::unix::USE_TEST_ROOT	stays false outside makepad-remote unit tests; set once by remote tests to isolate sockets from the live JIT
+makepad_remote_core::served::ASKED_NS	the process's served/asked CPU counts: readers take differences
+makepad_remote_core::served::SERVED_NS	the process's served/asked CPU counts: readers take differences
+makepad_remote_core::served::runtime_cpu_ns::READ	the loader's symbol, looked up once
+makepad_remote_core::served::runtime_waited_ns::READ	the loader's symbol, looked up once
+makepad_remote_core::served::served::AT	the loader's symbol, looked up once
 makepad_run::quit_signal::native::SENDER	the first quit signal of the process, which ends it
 makepad_run::quit_signal::native::SIGNAL	the first quit signal of the process, which ends it
 relax_api::env::PROGRAM_READ	the host's reader of the program's environment, set once at start
@@ -1111,6 +1120,11 @@ relax_compiler::jit::RT_DONE_WAKE	a lock and condvar with no state of their own
 relax_compiler::jit::compile_tier1::LOOP_TRACE	env read once, nothing sets it
 relax_compiler::jit::test_signal_in_compile::FIRED	a test's env hook: fires once per process
 relax_compiler::jit::test_signal_in_compile::WANT	a test's env hook read once, nothing sets it
+relax_compiler::lower::drop_plan::enabled::ON	env RELAX_NO_DROP_PLAN read once, nothing sets it
+relax_compiler::lower::drop_plan::verify_on::ON	env RELAX_SHAPE_VERIFY read once, nothing sets it
+relax_compiler::lower::mono_fold::enabled::ON	env RELAX_NO_MONO_FOLD read once, nothing sets it
+relax_compiler::lower::shape::enabled::ON	env RELAX_NO_SPCS read once, nothing sets it
+relax_compiler::lower::shape::stats_on::ON	env RELAX_SPCS_STATS read once, nothing sets it
 relax_compiler::os::fault::unix::abort::HANDOVER	the fault reporter's handover, which serves the process's one abort
 relax_compiler::os::fault::unix::abort::HOLD	the fault reporter's lock hold, which serves the process's one abort
 relax_compiler::os::fault::unix::abort::OWNER_CLOCK	the fault reporter's clocks, which serve the process's one abort
@@ -1141,8 +1155,10 @@ relax_compiler::store::FLIGHTS	first-load flights this process leads; each lands
 relax_compiler::test_pkg::stop::CHILD	the test command's child and the signal that ended it: one command per process
 relax_compiler::test_pkg::stop::SIGNAL	the test command's child and the signal that ended it: one command per process
 relax_front::unitgraph::USE_LOCKS	shared use locks on build dirs, held for the process's life
+relax_front::def_collector::replay::VERIFY	env RELAX_VERIFY_PRE_DEFS read once, nothing sets it
 relax_types::borrowck::lazy::specv_trace::TRACE	env RELAX_SPECV_TRACE read once, nothing sets it
 relax_types::lint::REPORT_SEQ	report sequence numbers: never repeated in the process
 relax_types::lint_table::LATE	an immutable table
 relax_types::types::scratch::NEXT_TYPES_ID	monotonic Types instance ids: never repeated in the process
 makepad_hal::backend::apple::media::permission::SCREEN_CAPTURE_ASKED	macOS TCC remembers CGRequestScreenCaptureAccess per process
+makepad_hal::desktop_capture::windows::AFFINITIES	HWND display affinity is process-wide; overlapping capture workers restore the previous value and free the table on last release

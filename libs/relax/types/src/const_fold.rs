@@ -73,14 +73,14 @@ pub(crate) fn eval_query_expr(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: 
     let bits = bytes * 8;
     let mask = u128::MAX >> (128 - bits);
     let fits = |v: i128| wrap_int(v, bytes, signed) == v;
-    match &ex.kind {
+    match &ex.kind() {
         ExprKind::Paren(x) => eval_query_expr(cx, prog, tcx, file, module, *x, ty),
         ExprKind::Block(block, _) | ExprKind::ConstBlock(block) => match f.ast.stmts(*block) {
             [crate::ast::Stmt::Expr(false, x)] => eval_query_expr(cx, prog, tcx, file, module, *x, ty),
             _ => None,
         },
         ExprKind::Lit(LitKind::Int) if integral => {
-            let text = std::str::from_utf8(f.bytes(ex.lo, ex.hi)).ok()?;
+            let text = std::str::from_utf8(f.bytes(ex.lo, f.ast.expr_hi(e))).ok()?;
             if let Some(suffix) = int_suffix(text) {
                 if prim_int(&tcx.tys, suffix) != Some((bytes, signed)) { return None; }
             }
@@ -91,16 +91,16 @@ pub(crate) fn eval_query_expr(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: 
         }
         ExprKind::Lit(LitKind::Bool(value)) if boolean => Some(*value as i128),
         ExprKind::Lit(LitKind::Char) if matches!(tcx.tys.kind(ty), TyKind::Char) => {
-            let text = std::str::from_utf8(f.bytes(ex.lo, ex.hi)).ok()?;
+            let text = std::str::from_utf8(f.bytes(ex.lo, f.ast.expr_hi(e))).ok()?;
             Some(crate::lit::unescape_str(text).chars().next()? as i128)
         }
         ExprKind::Unary(UnOp::Neg, x) if integral && signed => {
             // Negative literals include MIN; THIR folds their sign into the literal.
             let mut literal = *x;
-            while let ExprKind::Paren(inner) = f.ast.expr(literal).kind { literal = inner; }
+            while let ExprKind::Paren(inner) = f.ast.expr(literal).kind() { literal = inner; }
             let operand = f.ast.expr(literal);
-            if matches!(operand.kind, ExprKind::Lit(LitKind::Int)) {
-                let text = std::str::from_utf8(f.bytes(operand.lo, operand.hi)).ok()?;
+            if matches!(operand.kind(), ExprKind::Lit(LitKind::Int)) {
+                let text = std::str::from_utf8(f.bytes(operand.lo, f.ast.expr_hi(literal))).ok()?;
                 if let Some(suffix) = int_suffix(text) {
                     if prim_int(&tcx.tys, suffix) != Some((bytes, signed)) { return None; }
                 }
@@ -163,8 +163,8 @@ pub(crate) fn eval_query_expr(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: 
         // name the discriminants of its own variants (`Y = Foo::X as isize - 3`)
         ExprKind::Cast(x, _) if integral => {
             let mut inner = *x;
-            while let ExprKind::Paren(i) = f.ast.expr(inner).kind { inner = i; }
-            let ExprKind::Path(path) = &f.ast.expr(inner).kind else { return None };
+            while let ExprKind::Paren(i) = f.ast.expr(inner).kind() { inner = i; }
+            let ExprKind::Path(path) = &f.ast.expr(inner).kind() else { return None };
             if !path.no_qself() { return None; }
             let segments = crate::program::path_segs(prog, file, path);
             if segments.len() < 2 { return None; }

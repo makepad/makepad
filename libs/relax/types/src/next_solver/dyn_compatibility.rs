@@ -10,7 +10,7 @@ impl Tcx {
         let Some(sized) = self.lang_items.get(LangItem::Sized) else { return false; };
         for p in self.clauses_of(prog, def) { for p in self.supertraits_unfiltered(prog, p) {
             if let PredicateKind::Clause(ClauseKind::Trait(t)) = p.kind {
-                if t.trait_ref.def_id == sized && matches!(t.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(self.tys.kind(*t), TyKind::Param(0))) { return true; }
+                if t.trait_ref.def_id == sized && matches!(self.tys.list(t.trait_ref.args).first(), Some(GenericArg::Type(t)) if matches!(self.tys.kind(*t), TyKind::Param(0))) { return true; }
             }
         } }
         false
@@ -19,7 +19,7 @@ impl Tcx {
     /// query: Tcx::dyn_compatibility_violations, type_queries.rs).
     pub(crate) fn dyn_compatibility_violations_uncached(&self, prog: &Program, def: DefId) -> Vec<DefId> {
         let mut violations = Vec::new();
-        let identity = collect::trait_predicate(def, self.generic_indices_of(prog, def).identity_args(&self.tys));
+        let identity = collect::trait_predicate(&self.tys, def, &self.generic_indices_of(prog, def).identity_args(&self.tys));
         let mut supers = Vec::new();
         for p in self.supertraits_unfiltered(prog, identity) { if let PredicateKind::Clause(ClauseKind::Trait(t)) = p.kind { if !supers.contains(&t.trait_ref.def_id) { supers.push(t.trait_ref.def_id); } } }
         for td in supers {
@@ -37,9 +37,9 @@ impl Tcx {
                     }
                     DefKind::AssocFn => {
                         let sig = self.fn_item_sig(prog, item).expect("trait method signature");
-                        if sig.self_kind == 0 { violations.push(item); continue; }
+                        if sig.self_kind() == 0 { violations.push(item); continue; }
                         let mut illegal = sig.header.c_variadic || sig.n_generics > sig.n_parent_generics || self.async_fns.get(&item).is_some();
-                        for &t in &sig.params[1..] { illegal |= contains_illegal_self_type_reference(self, prog, td, t, true); }
+                        for &t in &sig.params(&self.tys)[1..] { illegal |= contains_illegal_self_type_reference(self, prog, td, t, true); }
                         illegal |= contains_illegal_self_type_reference(self, prog, td, sig.ret, true);
                         struct IllegalRpititVisitor<'a> { prog: &'a Program, illegal: bool }
                         impl TypeFolder for IllegalRpititVisitor<'_> {
@@ -55,13 +55,13 @@ impl Tcx {
                         for predicate in self.own_clauses_of(prog, item) {
                             match &predicate.kind {
                                 PredicateKind::Clause(ClauseKind::TypeOutlives(..)) => continue,
-                                PredicateKind::Clause(ClauseKind::Trait(t)) if eval_ctxt::trait_is_auto(prog, t.trait_ref.def_id)
-                                    && matches!(t.trait_ref.args.first(), Some(GenericArg::Type(s)) if matches!(self.tys.kind(*s), TyKind::Param(0))) => continue,
+                                PredicateKind::Clause(ClauseKind::Trait(t)) if self.trait_is_auto(prog, t.trait_ref.def_id)
+                                    && matches!(self.tys.list(t.trait_ref.args).first(), Some(GenericArg::Type(s)) if matches!(self.tys.kind(*s), TyKind::Param(0))) => continue,
                                 _ => {}
                             }
                             illegal |= predicate_contains_illegal_self_type_reference(self, prog, td, &predicate, true);
                         }
-                        let receiver = liberate_late_bound_regions(self, item, sig.params[0]);
+                        let receiver = liberate_late_bound_regions(self, item, sig.params(&self.tys)[0]);
                         if !matches!(self.tys.kind(receiver), TyKind::Param(0)) { illegal |= !self.receiver_is_dispatchable(prog, item, receiver); }
                         if illegal { violations.push(item); }
                     }
@@ -79,9 +79,9 @@ impl Tcx {
         let target = self.instantiate_ty(prog, method, &args, receiver);
         let td = prog.def(method).parent;
         let mut clauses = self.clauses_of(prog, method);
-        clauses.push(collect::trait_predicate(unsize, vec![GenericArg::Type(self.tys.intern(TyKind::Param(0))), GenericArg::Type(u)]));
+        clauses.push(collect::trait_predicate(&self.tys, unsize, &[GenericArg::Type(self.tys.intern(TyKind::Param(0))), GenericArg::Type(u)]));
         let mut trait_args = self.generic_indices_of(prog, td).identity_args(&self.tys); trait_args[0] = GenericArg::Type(u);
-        clauses.push(collect::trait_predicate(td, trait_args.clone()));
+        clauses.push(collect::trait_predicate(&self.tys, td, &trait_args));
         for p in self.clauses_of(prog, td) { clauses.push(self.instantiate_predicate(prog, td, &trait_args, &p)); }
         let _scratch = self.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(self, prog, crate::tcx::TypingMode::non_body_analysis(), method);
@@ -93,20 +93,20 @@ impl Tcx {
             self.dcx.report(infcx.cause, "requires `meta_sized` lang item".into());
             return false;
         };
-        clauses.push(collect::trait_predicate(meta_sized, vec![GenericArg::Type(u)]));
+        clauses.push(collect::trait_predicate(&self.tys, meta_sized, &[GenericArg::Type(u)]));
         let env = super::param_env::normalize_param_env_or_error(self, prog,
             ParamEnv { clauses: clauses.into() }, infcx.cause);
         let env = self.intern_param_env(env);
-        let goal = Goal { param_env: env, predicate: collect::trait_predicate(dispatch, vec![GenericArg::Type(receiver), GenericArg::Type(target)]) };
+        let goal = Goal { param_env: env, predicate: collect::trait_predicate(&self.tys, dispatch, &[GenericArg::Type(receiver), GenericArg::Type(target)]) };
         infcx.evaluate_root_goal(prog, goal, None).is_ok_and(|r| r.certainty.is_yes())
     }
 }
 fn predicate_references_self(tcx: &Tcx, prog: &Program, td: DefId, p: &Predicate, allow: bool) -> bool {
     let args = match &p.kind {
-        PredicateKind::Clause(ClauseKind::Trait(t)) => t.trait_ref.args[1..].to_vec(),
+        PredicateKind::Clause(ClauseKind::Trait(t)) => tcx.tys.list(t.trait_ref.args)[1..].to_vec(),
         PredicateKind::Clause(ClauseKind::Projection(p)) => match &p.projection_term {
             AliasTerm::Ty(t) => { let TyKind::Alias(_, a) = tcx.tys.kind(*t) else { unreachable!() }; tcx.complete_args(prog, a.kind.def_id(), tcx.tys.list(a.args), a.regions)[1..].to_vec() }
-            AliasTerm::Const(a) => a.args[1..].to_vec(),
+            AliasTerm::Const { args, .. } => tcx.tys.list(*args)[1..].to_vec(),
         },
         PredicateKind::Clause(ClauseKind::ConstArgHasType(_, t)) => vec![GenericArg::Type(*t)],
         _ => return false,
@@ -130,8 +130,8 @@ struct IllegalSelfTypeVisitor<'a> { tcx: &'a Tcx, prog: &'a Program, supers: Vec
 impl<'a> IllegalSelfTypeVisitor<'a> {
     fn new(tcx: &'a Tcx, prog: &'a Program, td: DefId, allow: bool) -> Self {
         let mut supers = Vec::new();
-        for p in tcx.supertraits_unfiltered(prog, collect::trait_predicate(td, tcx.generic_indices_of(prog, td).identity_args(&tcx.tys))) {
-            if let PredicateKind::Clause(ClauseKind::Trait(mut p)) = p.kind { erase_args(&tcx.tys, &mut p.trait_ref.args); supers.push(p.trait_ref); }
+        for p in tcx.supertraits_unfiltered(prog, collect::trait_predicate(&tcx.tys, td, &tcx.generic_indices_of(prog, td).identity_args(&tcx.tys))) {
+            if let PredicateKind::Clause(ClauseKind::Trait(mut p)) = p.kind { let mut args = tcx.tys.list(p.trait_ref.args).to_vec(); erase_args(&tcx.tys, &mut args); p.trait_ref.args = tcx.tys.mk_list(&args); supers.push(p.trait_ref); }
         }
         IllegalSelfTypeVisitor { tcx, prog, supers, allow, illegal: false }
     }
@@ -146,7 +146,7 @@ impl TypeFolder for IllegalSelfTypeVisitor<'_> {
                 let mut args = self.tcx.complete_args(self.prog, def_id, tys.list(a.args), a.regions);
                 let n = self.tcx.generic_indices_of(self.prog, parent); args.truncate(n.types_consts.len() + n.lifetimes.len());
                 erase_args(tys, &mut args);
-                if self.supers.contains(&TraitRef { def_id: parent, args }) { return t; }
+                if self.supers.contains(&TraitRef { def_id: parent, args: tys.mk_list(&args) }) { return t; }
             }
         } }
         super_fold_ty(tys, t, self, depth)

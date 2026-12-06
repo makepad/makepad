@@ -26,7 +26,7 @@ enum OrphanCheckEarlyExit { NormalizationFailure(NoSolutionOrRerunNonErased), Un
 /// any error.
 pub fn orphan_check_trait_ref(tcx: &crate::tcx::Tcx, prog: &Program, tr: &TraitRef, local_crate:u32, in_crate:InCrate,
     lazily_normalize_ty: &mut dyn FnMut(TyId) -> (TyId, Result<TyId, NoSolutionOrRerunNonErased>)) -> Result<Result<(),OrphanCheckErr>,NoSolutionOrRerunNonErased> {
-    assert!(!tr.args.iter().any(|arg| match *arg { GenericArg::Type(t) => tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM), _ => false }), "orphan check only expects inference variables");
+    assert!(!tcx.tys.list(tr.args).iter().any(|arg| match *arg { GenericArg::Type(t) => tcx.tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM), _ => false }), "orphan check only expects inference variables");
     let mut checker = OrphanChecker { tcx,prog,lazily_normalize_ty,local_crate,in_crate,in_self_ty:true,search_first_local_ty:false,non_local_tys:Vec::new() };
     Ok(match checker.visit_trait_ref(tr) {
         ControlFlow::Continue(()) => Err(OrphanCheckErr::NonLocalInputType(checker.non_local_tys)),
@@ -62,7 +62,7 @@ struct OrphanChecker<'a> {
 }
 impl OrphanChecker<'_> {
     fn visit_trait_ref(&mut self,tr:&TraitRef)->ControlFlow<OrphanCheckEarlyExit> {
-        for &arg in &tr.args { if let GenericArg::Type(t)=arg { self.visit_ty(t)?; } }
+        for &arg in self.tcx.tys.list(tr.args) { if let GenericArg::Type(t)=arg { self.visit_ty(t)?; } }
         ControlFlow::Continue(())
     }
     fn def_id_is_local(&self,def:DefId)->bool { matches!(self.in_crate,InCrate::Local) && self.prog.def(def).krate==self.local_crate }

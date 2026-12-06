@@ -6,7 +6,7 @@
 //! (`report_lit_error`), which a cfg-stripped construct never reaches: those errors go to the
 //! parser (`validate` answers them) instead of failing the file.
 
-use crate::lexer::{Tok, T};
+use crate::lexer::{Span32, Tok, TokenRead, T};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,7 @@ impl Mode {
 }
 
 type VErr = (u32, Cow<'static, str>);
+pub(crate) type Validation = Result<Vec<VErr>, VErr>;
 
 fn err<T>(pos: usize, msg: impl Into<Cow<'static, str>>) -> Result<T, VErr> {
     Err((pos as u32, msg.into()))
@@ -58,7 +59,7 @@ fn char_at(src: &[u8], i: usize) -> Option<char> {
 
 /// rustc_parse lexer `cook_doc_comment`: a doc comment holds no bare CR (one not followed by LF).
 /// The comments are the gaps between tokens (and after the last one).
-fn doc_comment_crs(src: &[u8], toks: &[Tok]) -> Result<(), VErr> {
+fn doc_comment_crs(src: &[u8], toks: &(impl TokenRead + ?Sized)) -> Result<(), VErr> {
     let mut prev_hi = 0usize;
     let check = |lo: usize, hi: usize| -> Result<(), VErr> {
         let hi = hi.min(src.len());
@@ -97,49 +98,91 @@ fn doc_comment_crs(src: &[u8], toks: &[Tok]) -> Result<(), VErr> {
         }
         Ok(())
     };
-    for t in toks {
-        check(prev_hi, t.lo as usize)?;
-        prev_hi = t.hi as usize;
+    for i in 0..toks.len() {
+        let span = toks.span_at(i);
+        check(prev_hi, span.lo as usize)?;
+        prev_hi = span.hi as usize;
     }
     check(prev_hi, src.len())
 }
 
 /// `toks[name]` is the single-segment name right after an attribute's `#[` or `#![`.
-fn attr_start(toks: &[Tok], name: usize) -> bool {
-    name >= 2 && toks[name].kind == T::Ident && toks[name - 1].kind == T::OpenBracket && (toks[name - 2].kind == T::Pound || (name >= 3 && toks[name - 2].kind == T::Not && toks[name - 3].kind == T::Pound))
+fn attr_start(toks: &(impl TokenRead + ?Sized), name: usize) -> bool {
+    name >= 2
+        && toks.kind_at(name) == T::Ident
+        && toks.kind_at(name - 1) == T::OpenBracket
+        && (toks.kind_at(name - 2) == T::Pound
+            || (name >= 3 && toks.kind_at(name - 2) == T::Not && toks.kind_at(name - 3) == T::Pound))
 }
 
 /// Validates the tokens of `src`: the first lexer error fails it; the literal errors rustc reports
 /// where it lowers a literal are the answer, by position, for the parser to report those outside
 /// cfg-stripped code.
 pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<Vec<VErr>, VErr> {
+    validate_impl(src, toks, edition)
+}
+
+pub fn validate_soa(src: &[u8], kinds: &[T], spans: &[Span32], edition: u16) -> Result<Vec<VErr>, VErr> {
+    validate_impl(src, &(kinds, spans), edition)
+}
+
+/// The validation of a skeleton lex's `T::LazyBody` once its body is lexed (`validate_soa` skips
+/// the body's bytes): `src` is the body's text and `toks` its lex, positions relative to it; the
+/// answer's positions are the file's (`base_offset`: where the body starts). A fn body's tokens
+/// stand at parse level as at the file's validation, so the answers are the ones it would give.
+pub fn validate_body_soa(src: &[u8], toks: &crate::lexer::LexToks, edition: u16, base_offset: u32) -> (Option<crate::lexer::LexError>, Vec<(u32, String)>) {
+    match validate_soa(src, &toks.kinds, &toks.spans, edition) {
+        Ok(lowers) => (None, lowers.into_iter().map(|(pos, msg)| (pos + base_offset, msg.into_owned())).collect()),
+        Err((pos, msg)) => (Some(crate::lexer::LexError { pos: pos + base_offset, msg }), Vec::new()),
+    }
+}
+
+/// The lexical errors of `src[body_lo..body_hi]` (a `T::LazyBody` that is never parsed: a
+/// cfg-stripped fn's body): rustc lexes and cooks every token of a file, stripped or not. The
+/// literal lowering errors are not lexical (a stripped literal is never lowered) and are dropped.
+pub fn validate_lazy_slice(src: &[u8], body_lo: u32, body_hi: u32, edition: u16) -> Option<crate::lexer::LexError> {
+    let body = &src[body_lo as usize..body_hi as usize];
+    let mut toks = crate::lexer::LexToks::with_capacity(body.len() / 4);
+    if let Err(e) = crate::lexer::lex_soa_keep_shebang(body, edition, &mut toks) {
+        return Some(crate::lexer::LexError { pos: e.pos + body_lo, msg: e.msg });
+    }
+    validate_body_soa(body, &toks, edition, body_lo).0
+}
+
+fn validate_impl(src: &[u8], toks: &(impl TokenRead + ?Sized), edition: u16) -> Validation {
+    let len = toks.len();
     // rustc_span source_map `read_file`: a source file is read as a `String`
     if let Err(e) = std::str::from_utf8(src) {
         return err(e.valid_up_to(), "stream did not contain valid UTF-8");
     }
     doc_comment_crs(src, toks)?;
+    let text_at = |i| {
+        let span = toks.span_at(i);
+        &src[span.lo as usize..span.hi as usize]
+    };
     // Delimiter stack: true inside a macro invocation/definition or an attribute, whose tokens are
     // not literals yet. rustc cooks a literal's value and suffix when the parser consumes it
     // (`report_lit_error`), so those checks are skipped there; the lexer's own (escapes, digits of a
     // base, exponents, `_` suffix, token starts) apply everywhere.
     let mut stack: Vec<bool> = Vec::new();
     let mut lowers = Vec::new();
-    for (k, t) in toks.iter().enumerate() {
+    for k in 0..len {
+        let t = toks.at(k);
         let (lo, hi) = (t.lo as usize, t.hi as usize);
         // (`#[name = value]`: rustc parses the value as an expression)
-        let parse_level = !stack.last().copied().unwrap_or(false) || (k >= 2 && toks[k - 1].kind == T::Eq && attr_start(toks, k - 2));
+        let parse_level = !stack.last().copied().unwrap_or(false) || (k >= 2 && toks.kind_at(k - 1) == T::Eq && attr_start(toks, k - 2));
         match t.kind {
             T::OpenParen | T::OpenBracket | T::OpenBrace => {
-                let prev = |n: usize| if k >= n { Some(toks[k - n].kind) } else { None };
+                let prev = |n: usize| if k >= n { Some(toks.kind_at(k - n)) } else { None };
                 let bang = prev(1) == Some(T::Not) || (prev(2) == Some(T::Not) && matches!(prev(1), Some(T::Ident)));
                 let attr = t.kind == T::OpenBracket && (prev(1) == Some(T::Pound) || (prev(1) == Some(T::Not) && prev(2) == Some(T::Pound)));
                 // (the std macros that parse their arguments as expressions consume the literals)
-                let parsed_args = bang && prev(1) == Some(T::Not) && k >= 2 && toks[k - 2].kind == T::Ident && matches!(&src[toks[k - 2].lo as usize..toks[k - 2].hi as usize],
+                let parsed_args = bang && prev(1) == Some(T::Not) && k >= 2 && toks.kind_at(k - 2) == T::Ident && matches!(text_at(k - 2),
                     b"println" | b"print" | b"eprintln" | b"eprint" | b"format" | b"format_args" | b"write" | b"writeln" | b"panic" | b"assert" | b"assert_eq" | b"assert_ne"
                     | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne" | b"vec" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg"
                     | b"concat" | b"env" | b"option_env" | b"include" | b"include_str" | b"include_bytes" | b"compile_error" | b"cfg");
                 // (rustc parses `#[cfg(..)]` as a predicate; any other attribute's list is its macro's tokens)
-                let cfg = t.kind == T::OpenParen && prev(1) == Some(T::Ident) && &src[toks[k - 1].lo as usize..toks[k - 1].hi as usize] == b"cfg" && attr_start(toks, k - 1);
+                let cfg = t.kind == T::OpenParen && prev(1) == Some(T::Ident) && text_at(k - 1) == b"cfg" && attr_start(toks, k - 1);
                 stack.push(!cfg && (!parse_level || (bang && !parsed_args) || attr));
             }
             T::CloseParen | T::CloseBracket | T::CloseBrace => {
@@ -161,7 +204,8 @@ pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<Vec<VErr>, VEr
                     // an ASCII identifier directly followed by a quote is a reserved prefix
                     // (rustc_lexer `UnknownPrefix`; an error from edition 2021)
                     if edition >= 2021 && t.kind == T::Ident {
-                        if let Some(n) = toks.get(k + 1) {
+                        if k + 1 < len {
+                            let n = toks.at(k + 1);
                             if n.lo as usize == hi && matches!(n.kind, T::Str | T::Char) {
                                 return err(lo, format!("prefix `{}` is unknown", String::from_utf8_lossy(&src[lo..hi])));
                             }

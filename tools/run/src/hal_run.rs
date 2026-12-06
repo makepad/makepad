@@ -13,7 +13,7 @@ use relax_compiler::{
     diag::Diagnostic,
     domain::{AppSpec, DomainState},
     postframe::Activity,
-    run_state::{self, Mode, ParkedPanic, Phase, State},
+    run_state::{self, HostUpdate, HostUpdatePhase, Mode, ParkedPanic, Phase, State},
 };
 use relax_runner::changed_since;
 use relax_session::sync::{Condvar, Mutex, MutexGuard};
@@ -970,6 +970,7 @@ pub fn next_run() -> bool {
     EXIT.store(0, Ordering::Release);
     PANICS_CHANGED.store(false, Ordering::Release);
     let start_screen = LEAVING.swap(false, Ordering::SeqCst);
+    LENT_TO_APP.store(false, Ordering::Release);
     QUIT.store(false, Ordering::Release);
     UPDATES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     post(Update::NextRun { start_screen });
@@ -1499,6 +1500,9 @@ static GEOMETRY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// The restart itself has begun: the window goes to the start screen.
 static LEAVING: AtomicBool = AtomicBool::new(false);
+/// The app has the window (the pump's `lent_to_app`). False before its first frame and between
+/// runs: the window then shows the boot field or a halted view of the run's own, never the app.
+static LENT_TO_APP: AtomicBool = AtomicBool::new(false);
 /// The window shows the start screen (or cannot): the restart goes on.
 static LEFT: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
 /// The app's content fades to the start screen in this time, and in from it.
@@ -1519,8 +1523,52 @@ pub fn restart_begins() {
     *LEFT.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
     LEAVING.store(true, Ordering::SeqCst);
     Hal::global().wake_session(HOST);
+    // no app content to cover (a click in the update view before the app started, a failed
+    // boot's restart): the window shows the run's own screen already, and the next run goes on
+    // from the start screen all the same (LEAVING). Nothing to wait for.
+    if !LENT_TO_APP.load(Ordering::Acquire) {
+        return;
+    }
     let left = LEFT.0.lock().unwrap_or_else(|e| e.into_inner());
     let _ = LEFT.1.wait_timeout_while(left, VEIL_IN * 3, |left| !*left);
+}
+
+/// The loader's own update for the run's window, from `reload::host`'s state alone (locks, no
+/// file or process: it is read on the UI thread each turn). `clicked`: the restart was asked
+/// for and the worker has yet to start its build.
+fn host_update_snapshot(clicked: bool) -> HostUpdate {
+    use relax_compiler::reload::host;
+    let (phase, since, cannot_build, confined) = host::ui_phase();
+    let progress = host::build_progress();
+    let building = HostUpdate {
+        phase: HostUpdatePhase::Building,
+        done: progress.done,
+        total: progress.total,
+        building: progress.building,
+        waiting: progress.waiting,
+        elapsed_secs: since.as_secs(),
+        detail: String::new(),
+    };
+    match phase {
+        host::Phase::Building => building,
+        _ if cannot_build || confined => {
+            let reason = host::cannot_build_reason();
+            let by_hand = relax_compiler::srchash::rebuild_command(&relax_compiler::srchash::args_lossy());
+            let detail = if reason.is_empty() {
+                format!("This JIT cannot rebuild itself · rebuild it by hand: {by_hand}")
+            } else {
+                format!("This JIT cannot rebuild itself ({reason}) · rebuild it by hand: {by_hand}")
+            };
+            HostUpdate { phase: HostUpdatePhase::CannotBuild, detail, ..HostUpdate::default() }
+        }
+        host::Phase::Idle if clicked => HostUpdate { elapsed_secs: 0, ..building },
+        host::Phase::Restarting => HostUpdate { phase: HostUpdatePhase::Restarting, elapsed_secs: since.as_secs(), ..HostUpdate::default() },
+        host::Phase::Failed => {
+            let detail = host::failure().lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            HostUpdate { phase: HostUpdatePhase::Failed, detail, ..HostUpdate::default() }
+        }
+        host::Phase::Idle => HostUpdate::default(),
+    }
 }
 
 /// The rect the run remembers for its window: the one it has while restored. A fullscreen,
@@ -1557,8 +1605,10 @@ pub fn prepare_exec() -> Vec<(String, String)> {
     env.extend(makepad_hal::wm_prepare_exec());
     #[cfg(target_os = "macos")]
     env.extend(makepad_hal::restack_handover());
-    // the window went to the start screen: the new run goes on from it
-    env.push((RESTART_SCREEN.to_string(), if LEAVING.load(Ordering::SeqCst) { "1" } else { "0" }.to_string()));
+    // the window went to the start screen, or never left it for an app: the new run goes on from
+    // it (it has no app frame to keep up while it compiles)
+    let start_screen = LEAVING.load(Ordering::SeqCst) || !LENT_TO_APP.load(Ordering::Acquire);
+    env.push((RESTART_SCREEN.to_string(), if start_screen { "1" } else { "0" }.to_string()));
     env
 }
 
@@ -1972,6 +2022,11 @@ fn pump(
     let mut patch_notice: Option<String> = None;
     let mut action_failed = false;
     let mut update_ready = false;
+    // the update view's Restart was taken and the worker has yet to start the build
+    let mut update_clicked = false;
+    // a cold boot rebuilds the loader by itself: the boot field stays, saying how far it is
+    let mut boot_updating = false;
+    LENT_TO_APP.store(false, Ordering::Release);
     let mut overlay_dismissed = false;
     let mut active = true;
     let mut diagnostics = Vec::new();
@@ -2044,6 +2099,7 @@ fn pump(
                     arrive_at = None;
                     inspect_open = false;
                     view_shown = None;
+                    LENT_TO_APP.store(false, Ordering::Release);
                 }
                 Update::Begin => {
                     stage = Stage::Running;
@@ -2065,6 +2121,8 @@ fn pump(
                     patch_notice = None;
                     action_failed = false;
                     update_ready = false;
+                    update_clicked = false;
+                    boot_updating = false;
                     overlay_dismissed = false;
                     active = true;
                 }
@@ -2111,7 +2169,11 @@ fn pump(
                         enqueue(&mut work_pending, Work::WatchAppDirs(dirs, since));
                     }
                 }
-                Update::Relaunched => ring_clicked = false,
+                Update::Relaunched => {
+                    ring_clicked = false;
+                    // (the worker took the click: the build's own phase says the rest)
+                    update_clicked = false;
+                }
                 Update::Message(message) => {
                     diagnostics.push(Diagnostic::new("run", "", 0, 0, message));
                     diagnostics_dirty = true;
@@ -2188,7 +2250,22 @@ fn pump(
                     {
                         active = false;
                         update_ready = true;
+                        // (a boot's own update that could not go on: the update view says why)
+                        boot_updating = false;
                         overlay_dismissed = false;
+                        data.domain = message;
+                        data.current.clear();
+                        if let Some(r) = state().as_mut() {
+                            r.initial_failed = false;
+                        }
+                    }
+                    // the build's phase or cargo's progress changed: this turn reads it again
+                    run_state::Event::HostUpdate => {}
+                    // the boot field stays up and turning while the loader builds itself
+                    run_state::Event::BootUpdating { message } => {
+                        active = true;
+                        update_ready = false;
+                        boot_updating = true;
                         data.domain = message;
                         data.current.clear();
                         if let Some(r) = state().as_mut() {
@@ -2296,6 +2373,7 @@ fn pump(
             app_frames = presentations;
             layer_behind = behind;
             lent_to_app = lent == domain && domain != 0;
+            LENT_TO_APP.store(lent_to_app, Ordering::Release);
             app_frame = borrower_frame && lent == domain && domain != 0;
             may_present = !borrower_frame || lent == 0;
             if let Some(geom) = remembered_rect(geom, geom_state) {
@@ -2703,6 +2781,34 @@ fn pump(
             selected = next;
             host.select(selected);
         }
+        // the loader's own update, as the update view and the boot field say it: state reads
+        // only, each turn; a second's tick while it builds (cargo is quiet while it links)
+        if update_ready || boot_updating {
+            let next = Some(host_update_snapshot(update_clicked || boot_updating));
+            if data.host_update != next {
+                data.host_update = next;
+                dirty = true;
+            }
+            let hu = data.host_update.as_ref().expect("set above");
+            if matches!(hu.phase, HostUpdatePhase::Building | HostUpdatePhase::Restarting) {
+                const TICK: Duration = Duration::from_secs(1);
+                wake_in = Some(wake_in.map_or(TICK, |w: Duration| w.min(TICK)));
+            }
+            if boot_updating {
+                // the field follows cargo's units
+                let (done, total) = (Some(hu.done as u64), (hu.total > 0).then_some(hu.total as u64));
+                if (data.done, data.total) != (done, total) {
+                    data.done = done;
+                    data.total = total;
+                    dirty = true;
+                }
+            }
+            if update_clicked && relax_compiler::reload::host::status().0 != relax_compiler::reload::host::Phase::Idle {
+                update_clicked = false;
+            }
+        } else if data.host_update.take().is_some() {
+            dirty = true;
+        }
         if dirty {
             data.can_retry = !update_ready && (initial_failed || (failed && domain != 0));
             data.can_restart = update_ready || domain != 0;
@@ -2911,7 +3017,16 @@ fn pump(
             // Both input paths use these checks and the existing action worker.
             match action {
                 Some(Action::Restart) if update_ready => {
-                    enqueue(&mut work_pending, Work::Relaunch(if keyed { "the R key in the update view" } else { "a click on the update view's Restart" }.into()));
+                    // a build on its way, or one this process cannot make: nothing to ask twice
+                    let busy = matches!(
+                        data.host_update.as_ref().map(|h| h.phase),
+                        Some(HostUpdatePhase::Building | HostUpdatePhase::Restarting | HostUpdatePhase::CannotBuild)
+                    );
+                    if !busy {
+                        update_clicked = true;
+                        dirty = true;
+                        enqueue(&mut work_pending, Work::Relaunch(if keyed { "the R key in the update view" } else { "a click on the update view's Restart" }.into()));
+                    }
                 }
                 Some(Action::Restart) if data.can_retry || data.can_restart => match retry(failed, keyed) {
                     Ok(()) => failed = false,

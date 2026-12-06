@@ -67,7 +67,7 @@ pub(crate) fn test_package_env() -> (&'static str, Option<std::ffi::OsString>) {
     (makepad_remote::hot::TEST_PACKAGE_ENV, TEST_PACKAGE.load(std::sync::atomic::Ordering::Relaxed).then(|| "1".into()))
 }
 
-#[cfg(test)]
+/// This process is a target of `makepad test` (test_pkg.rs: a target it runs in its own process).
 pub(crate) fn set_test_package(on: bool) {
     TEST_PACKAGE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -555,6 +555,102 @@ pub fn later_into(out: *mut u32) {
         assert_eq!(call(entries.1), 27, "later(1) through its evicted code");
         drops.release();
         // the harness's threads may still be retiring: the unit outlives them, as the CLI's does
+        Box::leak(u);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const POOLED: &str = r#"
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+extern "C" { fn pthread_self() -> usize; }
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+static BAD: AtomicU32 = AtomicU32::new(0);
+static OS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+static IDS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+static HELD: Mutex<u32> = Mutex::new(0);
+struct Counted;
+impl Drop for Counted { fn drop(&mut self) { DROPPED.fetch_add(1, SeqCst); } }
+thread_local! {
+    static PLAIN: Cell<usize> = const { Cell::new(0) };
+    static LAZY: Cell<usize> = Cell::new(7);
+    static COUNTED: Counted = Counted;
+}
+fn body(name: &str, dropped_before: usize) {
+    if PLAIN.with(|c| c.get()) != 0 { BAD.fetch_or(1, SeqCst); }
+    if LAZY.with(|c| c.get()) != 7 { BAD.fetch_or(2, SeqCst); }
+    if DROPPED.load(SeqCst) != dropped_before { BAD.fetch_or(4, SeqCst); }
+    if std::thread::current().name() != Some(name) { BAD.fetch_or(8, SeqCst); }
+    PLAIN.with(|c| c.set(41));
+    LAZY.with(|c| c.set(9));
+    COUNTED.with(|_| {});
+    IDS.lock().unwrap().push(std::thread::current().id());
+    OS.lock().unwrap().push((name.to_string(), unsafe { pthread_self() }));
+}
+#[test] fn a_first() { body("a_first", 0); }
+#[test] #[should_panic(expected = "on purpose")] fn b_panics() { body("b_panics", 1); panic!("on purpose"); }
+#[test] fn c_after_panic() { body("c_after_panic", 2); }
+#[test] fn d_leaves_a_thread() {
+    body("d_leaves_a_thread", 3);
+    std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(50)));
+}
+#[test] fn e_after_leak() { body("e_after_leak", 4); }
+#[test] fn f_keeps_a_lock() { body("f_keeps_a_lock", 5); std::mem::forget(HELD.lock().unwrap()); }
+#[test] fn g_after_lock() { body("g_after_lock", 6); }
+pub fn report(out: *mut [u64; 4]) {
+    let os = OS.lock().unwrap();
+    let at = |n: &str| os.iter().find(|e| e.0 == n).map_or(0, |e| e.1);
+    let ids = IDS.lock().unwrap();
+    let distinct = (0..ids.len()).all(|i| (0..i).all(|j| ids[i] != ids[j]));
+    let reused = at("a_first") != 0 && at("a_first") == at("b_panics") && at("b_panics") == at("c_after_panic") && at("c_after_panic") == at("d_leaves_a_thread");
+    let after_leak = at("e_after_leak") != at("d_leaves_a_thread");
+    let after_lock = at("g_after_lock") != at("f_keeps_a_lock") && at("f_keeps_a_lock") == at("e_after_leak");
+    unsafe { *out = [BAD.load(SeqCst) as u64, reused as u64 | (after_leak as u64) << 1 | (after_lock as u64) << 2, distinct as u64, ids.len() as u64] };
+}
+"#;
+
+    /// Pooled test workers (std::relax::test, RELAX_TEST_POOLED): each test on a reused worker
+    /// sees its thread-locals at their initial values, the previous test's destructors already
+    /// run, `thread::current()` named after it with a new id; a `#[should_panic]` test leaves the
+    /// worker clean, a test that leaves a thread running or a lock held retires it and the next
+    /// one runs on a new worker. (A thread-local destructor that panics aborts, as under rustc:
+    /// LocalKey's destructor is `extern "C"`.)
+    #[test]
+    fn pooled_test_worker_resets_tls_and_thread_name() {
+        isolated_test!(pooled_test_worker_resets_tls_and_thread_name);
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        std::env::remove_var("RELAX_TEST_POOLED");
+        let dir = std::env::temp_dir().join(format!("relax-harness-pooled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lib.rs");
+        std::fs::write(&path, POOLED).unwrap();
+        let mut session = crate::Session::default();
+        session.options.tier1 = false;
+        session.options.tyck_ahead = false;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "pooled_fixture", true).unwrap();
+        crate::layout::set_root_crate(krate);
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        let up = &mut *u as *mut Unit;
+        unsafe { jit::UNIT = up };
+        jit::set_program_args(vec![b"pooled".to_vec(), b"--test-threads=1".to_vec()]);
+        assert_eq!(run(&mut u, up, &[("pooled".into(), krate)]), 0, "every test passes");
+        let entry = crate::owner::call(crate::owner::Class::Program, || {
+            let d = find_fn(&u, "pooled_fixture::report").expect("report");
+            let id = u.fn_id(FnKey::Inst(d, Vec::new()));
+            u.entry(id)
+        });
+        let mut out = [0u64; 4];
+        unsafe { jit::call_jit(up, entry, &mut out as *mut [u64; 4] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        assert_eq!(out[0], 0, "a test saw a thread-local not at its initial value (1, 2), the last test's destructor not run (4) or the wrong thread name (8)");
+        assert_eq!(out[1] & 1, 1, "the first four tests (a should_panic among them) shared one worker");
+        assert_eq!(out[1] & 2, 2, "the test after a leaked thread ran on a new worker");
+        assert_eq!(out[1] & 4, 4, "the test after one that kept a lock ran on a new worker");
+        assert_eq!((out[2], out[3]), (1, 7), "each of the 7 tests had a ThreadId of its own");
         Box::leak(u);
         let _ = std::fs::remove_dir_all(&dir);
     }

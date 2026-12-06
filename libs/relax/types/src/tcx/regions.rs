@@ -66,13 +66,15 @@ impl RegionEnv {
 }
 impl Tcx {
     pub(super) fn lifetime_path_is_parameter(&self, prog: &Program, mut owner: DefId, name: crate::program::Sym) -> bool {
+        let text = prog.syms.str(name);
         loop {
             let def = prog.def(owner);
-            if def.kind == DefKind::Trait && prog.syms.str(name) == "Self" { return true; }
+            if def.kind == DefKind::Trait && text == "Self" { return true; }
             let generics = super::resolve_bound_vars::owner_generics(prog, owner);
             let file = &prog.files[def.file as usize];
+            // (an owner without parameters, most of them, has no name to compare)
             for param in file.ast.list(generics.params) {
-                if !matches!(param.kind, GenericParamKind::Lifetime(_)) && file.text(param.name) == prog.syms.str(name) { return true; }
+                if !matches!(param.kind, GenericParamKind::Lifetime(_)) && file.text(param.name) == text { return true; }
             }
             if !matches!(def.kind, DefKind::AssocFn | DefKind::AssocTy | DefKind::AssocConst) { return false; }
             owner = def.parent;
@@ -99,7 +101,14 @@ impl Tcx {
     }
 
     pub(crate) fn bound_region_env(&self, prog: &Program, owner: DefId) -> RegionEnv {
-        let table = self.resolve_bound_vars(prog, owner);
+        Self::region_env_of(owner, self.resolve_bound_vars(prog, owner))
+    }
+    /// `bound_region_env` for the readers of `owner`'s body: a lazily parsed fn body's own
+    /// lifetimes and binders are in its table (opening the body).
+    pub(crate) fn bound_region_env_for_body(&self, prog: &Program, owner: DefId) -> RegionEnv {
+        Self::region_env_of(owner, self.resolve_bound_vars_with_body(prog, owner))
+    }
+    fn region_env_of(owner: DefId, table: std::sync::Arc<super::resolve_bound_vars::ResolveBoundVars>) -> RegionEnv {
         let mut env = RegionEnv { owner: Some(owner), enabled: true, next_param: (table.generic_indices.lifetimes.len() + table.generic_indices.types_consts.len()) as u32,
             table: Some(table.clone()), binder: Some(BinderId::Item), ..Default::default() };
         for declaration in table.names.inherited.iter().chain(&table.names.declarations) {
@@ -426,33 +435,33 @@ mod tests {
         for name in ["named", "elided", "alias", "get"] {
             let s = sig(name);
             assert_eq!(s.bound_regions, 1, "{name}");
-            assert_eq!(region(s.params[0]), RegionKind::ReBound(0, BoundVar(0)), "{name}");
+            assert_eq!(region(s.params(&tcx.tys)[0]), RegionKind::ReBound(0, BoundVar(0)), "{name}");
             assert_eq!(region(s.ret), RegionKind::ReBound(0, BoundVar(0)), "{name}");
             assert!(tcx.tys.eq_mod_regions(s.ret, tcx.tys.erase_all_regions(s.ret)));
         }
         assert_eq!(region(sig("early").ret), RegionKind::ReEarlyParam(0));
         assert_eq!(region(sig("output").ret), RegionKind::ReEarlyParam(0));
         assert_eq!(region(sig("parent").ret), RegionKind::ReEarlyParam(2));
-        assert_eq!(region(sig("inherited").params[0]), RegionKind::ReEarlyParam(1));
+        assert_eq!(region(sig("inherited").params(&tcx.tys)[0]), RegionKind::ReEarlyParam(1));
         let nested = sig("nested");
-        let TyKind::FnPtr(ps, _, _, n) = tcx.tys.kind(nested.params[1]) else { panic!("expected fn pointer") };
+        let TyKind::FnPtr(ps, _, _, n) = tcx.tys.kind(nested.params(&tcx.tys)[1]) else { panic!("expected fn pointer") };
         assert_eq!(*n, 0);
         assert_eq!(region(tcx.tys.list(*ps)[0]), RegionKind::ReBound(1, BoundVar(0)));
         let objects = sig("objects");
-        let TyKind::Adt(_, args, rs) = tcx.tys.kind(objects.params[1]) else { panic!("expected ADT") };
+        let TyKind::Adt(_, args, rs) = tcx.tys.kind(objects.params(&tcx.tys)[1]) else { panic!("expected ADT") };
         let r = tcx.tys.region_args(*rs)[0];
         let TyKind::Dyn(_, _, _, _, object_r, _, _) = tcx.tys.kind(tcx.tys.list(*args)[0]) else { panic!("expected dyn") };
         assert_eq!(r, *object_r);
         let elided = sig("elided_object");
         assert_eq!(elided.bound_regions, 1);
         assert_eq!(region(elided.ret), RegionKind::ReBound(0, BoundVar(0)));
-        let TyKind::Ptr(_, object) = tcx.tys.kind(elided.params[0]) else { panic!("ptr") };
+        let TyKind::Ptr(_, object) = tcx.tys.kind(elided.params(&tcx.tys)[0]) else { panic!("ptr") };
         let TyKind::Dyn(_, _, _, rs, _, n, _) = tcx.tys.kind(*object) else { panic!("dyn") };
         assert_eq!(*n, 0);
         assert_eq!(tcx.tys.region_kind(tcx.tys.region_args(*rs)[0]), RegionKind::ReBound(1, BoundVar(0)));
         let higher = sig("higher");
         assert_eq!(higher.bound_regions, 2);
-        let TyKind::Ref(_, object, _) = tcx.tys.kind(higher.params[1]) else { panic!("ref") };
+        let TyKind::Ref(_, object, _) = tcx.tys.kind(higher.params(&tcx.tys)[1]) else { panic!("ref") };
         let TyKind::Dyn(_, args, bindings, regions, _, n, _) = tcx.tys.kind(*object) else { panic!("dyn") };
         assert_eq!(*n, 1);
         assert_eq!(tcx.tys.region_kind(tcx.tys.region_args(*regions)[0]), RegionKind::ReBound(0, BoundVar(0)));
@@ -462,14 +471,14 @@ mod tests {
         let TyKind::Dyn(_, _, erased_bindings, _, _, erased_n, _) = tcx.tys.kind(tcx.tys.erase_all_regions(*object)) else { panic!("dyn") };
         assert_eq!(*erased_n, 0);
         assert_eq!(tcx.tys.list(*erased_bindings)[0].2, 0);
-        let TyKind::Ref(_, object, _) = tcx.tys.kind(sig("callable").params[0]) else { panic!("ref") };
+        let TyKind::Ref(_, object, _) = tcx.tys.kind(sig("callable").params(&tcx.tys)[0]) else { panic!("ref") };
         let TyKind::Dyn(_, args, bindings, _, _, n, _) = tcx.tys.kind(*object) else { panic!("dyn") };
         assert_eq!(*n, 1);
         let TyKind::Tuple(ps) = tcx.tys.kind(tcx.tys.list(*args)[0]) else { panic!("Args tuple") };
         assert_eq!(region(tcx.tys.list(*ps)[0]), RegionKind::ReBound(0, BoundVar(0)));
         assert_eq!(tcx.tys.list(*bindings)[0].2, 1);
         assert_eq!(region(tcx.tys.list(*bindings)[0].1), RegionKind::ReBound(0, BoundVar(0)));
-        let TyKind::Ref(_, object, _) = tcx.tys.kind(sig("substituted").params[1]) else { panic!("ref") };
+        let TyKind::Ref(_, object, _) = tcx.tys.kind(sig("substituted").params(&tcx.tys)[1]) else { panic!("ref") };
         let TyKind::Dyn(_, args, bindings, _, _, n, _) = tcx.tys.kind(*object) else { panic!("dyn") };
         assert_eq!(*n, 1);
         assert_eq!(region(tcx.tys.list(*args)[0]), RegionKind::ReBound(1, BoundVar(0)));

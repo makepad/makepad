@@ -40,7 +40,7 @@ impl Skeleton<'_> {
         match def.kind {
             DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy => match self.prog.def(def.parent).kind {
                 DefKind::Trait => return self.visibility(def.parent),
-                DefKind::Impl => if let Some(&tr) = self.tcx.impl_trait.get(&def.parent) { return self.visibility(tr) },
+                DefKind::Impl => if let Some(tr) = self.tcx.impl_trait(self.prog, def.parent) { return self.visibility(tr) },
                 _ => {}
             },
             DefKind::Variant => return self.visibility(def.parent),
@@ -77,7 +77,7 @@ impl Skeleton<'_> {
         for p in preds {
             let PredicateKind::Clause(c) = &p.kind else { continue };
             let stop = match c {
-                ClauseKind::Trait(t) => { let TraitRef { def_id, args } = &t.trait_ref; self.trait_ref(*def_id, args) }
+                ClauseKind::Trait(t) => { let TraitRef { def_id, args } = t.trait_ref; let tcx = self.tcx; self.trait_ref(def_id, tcx.tys.list(args)) }
                 ClauseKind::Projection(pc) => {
                     (match pc.term { Term::Ty(t) => self.ty(t), Term::Const(_) => false })
                         || match &pc.projection_term { crate::next_solver::AliasTerm::Ty(t) => self.ty(*t), _ => false }
@@ -106,12 +106,12 @@ impl Skeleton<'_> {
                 if self.def_id(d, "type", &shown) { return true; }
                 // (a fn item's signature is part of its type: `fn() -> Priv {f}` is private)
                 if let Some(sig) = tcx.fn_sig(prog, d).cloned() {
-                    if self.tys(&sig.params) || self.ty(sig.ret) { return true; }
+                    if self.tys(sig.params(&tcx.tys)) || self.ty(sig.ret) { return true; }
                 }
                 // (an inherent associated fn's type has no self type in its args)
                 let def = prog.def(d);
                 if def.kind == DefKind::AssocFn && prog.def(def.parent).kind == DefKind::Impl {
-                    if let Some(&st) = tcx.impl_self.get(&def.parent) {
+                    if let Some(st) = tcx.impl_self(prog, def.parent) {
                         if self.ty(st) { return true; }
                     }
                 }
@@ -214,7 +214,7 @@ impl<'a> crate::ast_visit::Visitor<'a> for BodyVisitor<'a> {
 
     fn expr(&mut self, e: ExprId) {
         if self.expr_type(e) { return; }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             // (no duplicate errors for `x = y` and `match x { .. }`)
             ExprKind::Assign(_, rhs) | ExprKind::Match(rhs, _) => if self.expr_type(rhs) { return },
             ExprKind::MethodCall(..) => {
@@ -253,7 +253,7 @@ pub fn check_item(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     match def.kind {
         DefKind::Fn | DefKind::AssocFn => {
             if let Some(sig) = tcx.fn_sig(prog, d).cloned() {
-                let _ = s.tys(&sig.params) || s.ty(sig.ret);
+                let _ = s.tys(sig.params(&tcx.tys)) || s.ty(sig.ret);
             }
         }
         DefKind::Struct | DefKind::Union | DefKind::Enum => {
@@ -280,12 +280,12 @@ pub fn check_item(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             if let Ok(t) = tcx.type_of(prog, d) { s.ty(t); }
         }
         DefKind::Impl => {
-            if let Some(&st) = tcx.impl_self.get(&d) {
+            if let Some(st) = tcx.impl_self(prog, d) {
                 if !s.ty(st) {
-                    if let Some(&tr) = tcx.impl_trait.get(&d) {
+                    if let Some(tr) = tcx.impl_trait(prog, d) {
                         // (the self type was visited above)
                         if !s.def_id(tr, "trait", &|s: &Skeleton| s.prog.def_path(tr)) {
-                            if let Some(args) = tcx.impl_trait_args.get(&d).cloned() { s.tys(&args); }
+                            s.tys(tcx.impl_trait_args(prog, d));
                         }
                     }
                 }

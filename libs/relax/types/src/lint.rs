@@ -375,37 +375,175 @@ fn parse_cmdline(v: &str) -> CmdLine {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+pub fn reset_sink() {
+    SINK.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    FULFILLED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    REPORT_SEQ.store(0, Ordering::Relaxed);
+}
+
 static SINK: Mutex<Vec<Reported>> = Mutex::new(Vec::new());
 static REPORT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// One report of the check: its level, the lint (`""`: a hard error of the check, no lint), the
 /// definition whose scope it was reported in (its place in rustc's order: the body owner of a
 /// body's lint, the module of an item's), when it was reported (`seq`: in report order on each
-/// thread -- a body's lints are reported by one) and its line.
+/// thread -- a body's lints are reported by one), its line and where the line points (file,
+/// position: a stored body verdict keeps it relative to its owner, body_facts.rs StoredReport).
+#[derive(Clone)]
 pub struct Reported {
     pub level: Level,
     pub lint: &'static str,
     pub def: DefId,
     pub seq: u32,
     pub line: String,
+    pub at: (u32, u32),
 }
+
+/// The next report's sequence number: a replayed body's reports take theirs in their stored order.
+pub(crate) fn next_seq() -> u32 {
+    REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The text a report's line holds after its place (`path:line:col: `), the place as `file` and
+/// `pos` give it now; None: the line does not start there.
+pub(crate) fn line_tail<'a>(prog: &Program, line: &'a str, file: u32, pos: u32) -> Option<&'a str> {
+    let path = prog.file_paths.get(file as usize)?;
+    let (l, c) = prog.files.get(file as usize)?.error_line_col(pos);
+    let rest = line.strip_prefix(path.as_str())?.strip_prefix(':')?;
+    let rest = rest.strip_prefix(l.to_string().as_str())?.strip_prefix(':')?;
+    rest.strip_prefix(c.to_string().as_str())?.strip_prefix(": ")
+}
+
+/// A report's line at `pos` of `file` with the text `tail` after its place.
+pub(crate) fn line_at(prog: &Program, file: u32, pos: u32, tail: &str) -> String {
+    let (l, c) = prog.files[file as usize].error_line_col(pos);
+    format!("{}:{}:{}: {}", prog.file_paths[file as usize], l, c, tail)
+}
+
+/// A report kept with its place relative to its definition's item (a resident check's kept item
+/// lints, check.rs): an edit elsewhere in the file moves it with the item (`relocated`).
+#[derive(Clone)]
+pub struct Placed {
+    r: Reported,
+    rel: i64,
+    tail: String,
+}
+
+/// The item a definition's report can be placed relative to: an item of the file's own text.
+fn anchor(prog: &Program, d: crate::program::DefId) -> Option<(u32, u32)> {
+    use crate::program::DefKind as K;
+    if d == crate::program::NO_DEF { return None; }
+    let def = prog.def(d);
+    // (a crate root's module has no item of its own)
+    if def.kind == K::Mod && def.parent == crate::program::NO_DEF { return None; }
+    if !matches!(def.kind, K::Fn | K::AssocFn | K::Struct | K::Union | K::Enum | K::Const | K::Static | K::Trait | K::Impl
+        | K::TypeAlias | K::AssocConst | K::AssocTy | K::ForeignFn | K::ForeignStatic | K::ForeignTy | K::Mod) { return None; }
+    let pf = &prog.files[def.file as usize];
+    let lo = pf.ast.item(def.item).lo;
+    (lo < pf.src_len).then_some((def.file, lo))
+}
+
+/// The file and item range of definition `d`'s item, when it has one in its file's own text
+/// (`place` anchors reports there).
+pub fn item_range(prog: &Program, d: crate::program::DefId) -> Option<(u32, u32, u32)> {
+    let (file, lo) = anchor(prog, d)?;
+    let def = prog.def(d);
+    Some((file, lo, prog.files[file as usize].ast.item(def.item).hi))
+}
+
+/// `r` placed relative to its definition's item; None: it is not in that item's file text (in
+/// another file, in code a macro wrote, outside the item's range: an outer attribute, whose
+/// distance from the item text a comment between them can change unseen) or its line does not
+/// start at its place.
+pub fn place(prog: &Program, r: &Reported) -> Option<Placed> {
+    let (file, lo, hi) = item_range(prog, r.def)?;
+    let (f, pos) = r.at;
+    if f != file || pos >= prog.files[file as usize].src_len || pos < lo || pos > hi { return None; }
+    let tail = line_tail(prog, &r.line, file, pos)?.to_string();
+    Some(Placed { r: r.clone(), rel: pos as i64 - lo as i64, tail })
+}
+
+/// The report `p` where its definition's item is now; None: that is outside the file's text.
+pub fn relocated(prog: &Program, p: &Placed) -> Option<Reported> {
+    let (file, lo) = anchor(prog, p.r.def)?;
+    let pos = u32::try_from(lo as i64 + p.rel).ok().filter(|&x| x < prog.files[file as usize].src_len)?;
+    Some(Reported { line: line_at(prog, file, pos, &p.tail), at: (file, pos), ..p.r.clone() })
+}
+
+/// A lint's name as the lint table has it, for a stored report naming it; None: no such lint.
+pub(crate) fn static_name(name: &str) -> Option<&'static str> {
+    crate::lint_table::LINTS.iter().find(|l| l.0 == name).map(|l| l.0)
+}
+
+/// Whether file `f` is among `files` (None: every file): the passes a resident check runs on
+/// the files a body edit changed only (check.rs) take such a filter.
+pub fn in_files(files: Option<&std::collections::HashSet<u32>>, f: u32) -> bool { files.is_none_or(|s| s.contains(&f)) }
 
 /// `makepad check` collects lints (nothing else does).
 pub fn enable() { ENABLED.store(true, Ordering::Relaxed); }
 pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) && !SUPPRESSED.with(|s| s.get()) }
+fn emitting() -> bool { enabled() && !crate::body_facts::discarding() }
 
 thread_local! {
     static SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// while `capture` runs on this thread: its reports, kept out of the sink
     static CAPTURED: std::cell::RefCell<Option<Vec<Reported>>> = const { std::cell::RefCell::new(None) };
+    /// while `capture_scoped` runs on this thread or on the one that handed it this task
+    /// (`par_each`): where reports and met expectations go instead of the sinks
+    static BUCKET: std::cell::RefCell<Option<std::sync::Arc<LintBucket>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A report to this thread's `capture`, its body owner, or the global sink, in that order.
+/// What a `capture_scoped` pass reported and which expectations its reports met (each with
+/// the file the report would have been in), from every thread it ran on.
+#[derive(Default)]
+pub struct LintBucket {
+    pub reported: Mutex<Vec<Reported>>,
+    pub fulfilled: Mutex<Vec<(AttrKey, u32)>>,
+}
+
+/// This thread's bucket made `b` until the guard drops (a pool task runs in its spawner's).
+struct BucketGuard(Option<Option<std::sync::Arc<LintBucket>>>);
+impl BucketGuard {
+    fn enter(b: Option<std::sync::Arc<LintBucket>>) -> Self { BucketGuard(Some(BUCKET.with(|c| c.replace(b)))) }
+}
+impl Drop for BucketGuard {
+    fn drop(&mut self) { if let Some(prev) = self.0.take() { BUCKET.with(|c| *c.borrow_mut() = prev); } }
+}
+
+fn current_bucket() -> Option<std::sync::Arc<LintBucket>> { BUCKET.with(|c| c.borrow().clone()) }
+
+/// `f`, with what it reported and the expectations its reports met -- on this thread and on the
+/// pool tasks `par_each` / `par_split` hand its work to -- kept out of the sinks: a resident
+/// check keeps a file's item lints and replays them (`replay_reported_and_fulfilled`) while
+/// the file is unchanged.
+pub fn capture_scoped<R>(f: impl FnOnce() -> R) -> (R, Vec<Reported>, Vec<(AttrKey, u32)>) {
+    let bucket = std::sync::Arc::new(LintBucket::default());
+    let r = { let _g = BucketGuard::enter(Some(bucket.clone())); f() };
+    let reported = std::mem::take(&mut *bucket.reported.lock().unwrap_or_else(|e| e.into_inner()));
+    let fulfilled = std::mem::take(&mut *bucket.fulfilled.lock().unwrap_or_else(|e| e.into_inner()));
+    (r, reported, fulfilled)
+}
+
+/// Reports and met expectations a `capture_scoped` pass kept, as the pass would have left them:
+/// each report numbered after every report made so far, in its kept order.
+pub fn replay_reported_and_fulfilled(reported: &[Reported], fulfilled: &[AttrKey]) {
+    if !reported.is_empty() {
+        let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+        for r in reported { let mut r = r.clone(); r.seq = next_seq(); sink.push(r); }
+    }
+    if !fulfilled.is_empty() { FULFILLED.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(fulfilled); }
+}
+
+/// A report to this thread's `capture`, its `capture_scoped` bucket, its body owner, or the
+/// global sink, in that order.
 fn sink(r: Reported) {
     let mut r = CAPTURED.with(|c| match c.borrow_mut().as_mut() {
         Some(v) => { v.push(r); None }
         None => Some(r),
     });
+    if r.is_some() {
+        if let Some(b) = current_bucket() { b.reported.lock().unwrap_or_else(|e| e.into_inner()).push(r.take().unwrap()); return; }
+    }
     if r.is_some() && !crate::body_facts::record(|f| f.reported.push(r.take().unwrap())) { SINK.lock().unwrap_or_else(|e| e.into_inner()).push(r.unwrap()); }
 }
 
@@ -445,12 +583,12 @@ pub fn emit(prog: &Program, def: DefId, lint: &Lint, file: u32, pos: u32, msg: &
 /// A hard error of the check that is no lint (rustc's attribute parsing errors, `E0539` ..): no
 /// level applies to it.
 pub fn hard_error(prog: &Program, file: u32, pos: u32, msg: &str) {
-    if !enabled() { return; }
+    if !emitting() { return; }
     let (l, c) = prog.files[file as usize].error_line_col(pos);
     let line = format!("{}:{}:{}: error: {}", prog.file_paths[file as usize], l, c, msg);
     let _k = crate::zone_alloc::kept();
     let seq = REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    sink(Reported { level: Level::Deny, lint: "", def: NO_DEF, seq, line });
+    sink(Reported { level: Level::Deny, lint: "", def: NO_DEF, seq, line, at: (file, pos) });
 }
 
 /// The level `emit_in` reports `lint` at, at `pos` of `file` in `def`'s scope: under the
@@ -469,7 +607,7 @@ pub fn level_at(prog: &Program, def: DefId, inner: &[Attr], lint: &Lint, file: u
 /// `emit` under the attributes `inner` of a node inside `def`'s body; none given: those around
 /// `pos` in it (attrs_at).
 pub fn emit_in(prog: &Program, def: DefId, inner: &[Attr], lint: &Lint, file: u32, pos: u32, msg: &str) {
-    if !enabled() { return; }
+    if !emitting() { return; }
     let spec = level_at(prog, def, inner, lint, file, pos);
     report(prog, def, lint, spec, file, pos, msg)
 }
@@ -479,7 +617,7 @@ pub fn emit_in(prog: &Program, def: DefId, inner: &[Attr], lint: &Lint, file: u3
 /// machine.rs: the level at the outermost frame's lint root, the span of what the evaluator is
 /// interpreting, which can be in a function the constant calls).
 pub fn emit_scoped(prog: &Program, scope: (DefId, u32, u32), lint: &Lint, file: u32, pos: u32, msg: &str) {
-    if !enabled() { return; }
+    if !emitting() { return; }
     let spec = level_at(prog, scope.0, &[], lint, scope.1, scope.2);
     report(prog, scope.0, lint, spec, file, pos, msg)
 }
@@ -488,12 +626,12 @@ pub fn emit_scoped(prog: &Program, scope: (DefId, u32, u32), lint: &Lint, file: 
 /// progress warning (const_eval machine.rs LongRunningWarn, shown even under `--cap-lints`),
 /// ordered as `lint`'s reports are. The check prints identical lines once (rustc prints each).
 pub fn progress_warning(prog: &Program, def: DefId, lint: &Lint, file: u32, pos: u32, msg: &str) {
-    if !enabled() { return; }
+    if !emitting() { return; }
     let (l, c) = prog.files[file as usize].error_line_col(pos);
     let line = format!("{}:{}:{}: warning: {}", prog.file_paths[file as usize], l, c, msg);
     let _k = crate::zone_alloc::kept();
     let seq = REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    sink(Reported { level: Level::Warn, lint: lint.name, def, seq, line });
+    sink(Reported { level: Level::Warn, lint: lint.name, def, seq, line, at: (file, pos) });
 }
 
 /// `emit_in`'s report at the level `spec` resolved.
@@ -501,7 +639,8 @@ fn report(prog: &Program, def: DefId, lint: &Lint, spec: Resolved, file: u32, po
     let level = spec.level;
     if level == Level::Allow {
         if let Some(k) = spec.expect {
-            if !crate::body_facts::record(|f| f.fulfilled.push(k)) { FULFILLED.lock().unwrap_or_else(|e| e.into_inner()).push(k); }
+            if let Some(b) = current_bucket() { b.fulfilled.lock().unwrap_or_else(|e| e.into_inner()).push((k, file)); }
+            else if !crate::body_facts::record(|f| f.fulfilled.push(k)) { FULFILLED.lock().unwrap_or_else(|e| e.into_inner()).push(k); }
         }
         return;
     }
@@ -510,7 +649,7 @@ fn report(prog: &Program, def: DefId, lint: &Lint, spec: Resolved, file: u32, po
     let line = format!("{}:{}:{}: {}: {} [{}]", prog.file_paths[file as usize], l, c, kind, msg, lint.name);
     let _k = crate::zone_alloc::kept();
     let seq = REPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    sink(Reported { level, lint: lint.name, def, seq, line });
+    sink(Reported { level, lint: lint.name, def, seq, line, at: (file, pos) });
 }
 
 /// `f` on each of `items` on the pool's workers (RELAX_JOBS), the next free worker taking
@@ -521,8 +660,11 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     let jobs = crate::preload::jobs().min(items.len());
     if jobs < 2 { return items.iter().map(&f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // (a task reports where its spawner does: `capture_scoped`)
+    let bucket = current_bucket();
     let parts: Vec<(usize, R)> = crate::pool::scope(|sc| {
         let hs: Vec<_> = (0..jobs).map(|_| sc.spawn(|| {
+            let _g = BucketGuard::enter(bucket.clone());
             let mut out = Vec::new();
             loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -613,15 +755,15 @@ pub fn check_literals(prog: &Program, tcx: &crate::tcx::Tcx, body: &crate::typec
     for i in 0..n {
         let e = body.expr_at(i);
         if !body.expr_typed.get(i) { continue; }
-        if let ExprKind::Unary(UnOp::Neg, x) = ast.expr(e).kind { negated.insert(x.0, ast.expr(e).lo); }
+        if let ExprKind::Unary(UnOp::Neg, x) = ast.expr(e).kind() { negated.insert(x.0, ast.expr(e).lo); }
     }
     for i in 0..n {
         let e = body.expr_at(i);
         if !body.expr_typed.get(i) { continue; }
         let ex = ast.expr(e);
-        let kind = match ex.kind { ExprKind::Lit(k @ (LitKind::Int | LitKind::Float)) => k, _ => continue };
+        let kind = match ex.kind() { ExprKind::Lit(k @ (LitKind::Int | LitKind::Float)) => k, _ => continue };
         let t = body.expr_ty[i];
-        let text = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).unwrap_or("");
+        let text = std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(e))).unwrap_or("");
         let neg_at = negated.get(&e.0).copied();
         let neg = neg_at.is_some();
         match (kind, tcx.tys.kind(t)) {
@@ -887,7 +1029,7 @@ pub fn attrs_at(prog: &Program, def: DefId, file: u32, lo: u32, hi: u32) -> Vec<
             if self.binding.is_some() { return; }
             let x = self.ast.expr(e);
             // (pre-order: a node inside one that holds the span comes later and is deeper)
-            if x.lo <= self.lo && if self.hi > self.lo { self.hi <= x.hi } else { self.lo < x.hi } {
+            if x.lo <= self.lo && if self.hi > self.lo { self.hi <= self.ast.expr_hi(e) } else { self.lo < self.ast.expr_hi(e) } {
                 self.expr = Some(self.stack.clone());
             }
             ast_visit::walk_expr(self, e);
@@ -964,7 +1106,7 @@ pub const AMBIGUOUS_GLOB_IMPORTS: Lint = lint("ambiguous_glob_imports");
 /// `ambiguous_glob_imports` (emitted here under the levels in force at `pos`).
 pub fn privacy_diag(prog: &Program, file: u32, pos: u32, e: &crate::program::PrivacyError) -> Option<String> {
     if !e.lint { return Some(prog.privacy_message(e)); }
-    if enabled() {
+    if emitting() {
         let def = def_at(prog, file, pos);
         let n = prog.syms.str(e.name);
         emit(prog, def, &AMBIGUOUS_GLOB_IMPORTS, file, pos, &format!("`{n}` is ambiguous"));

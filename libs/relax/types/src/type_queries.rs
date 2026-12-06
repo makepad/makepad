@@ -89,6 +89,9 @@ pub struct QueryCx {
     variances: QueryTable<DefId, Vec<crate::types::variance::V>>,
     lifetime_names: QueryTable<DefId, (u64, std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution>)>,
     resolved_bound_vars: QueryTable<DefId, (u64, std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars>)>,
+    /// a lazily parsed fn's bound variables with its body's (`resolved_bound_vars` holds its
+    /// signature's alone, so no signature query opens the body)
+    resolved_body_bound_vars: QueryTable<DefId, (u64, std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars>)>,
     pub(crate) opaque_hidden_type: QueryTable<DefId, Result<TyId, crate::next_solver::NoSolution>>,
     /// rustc_middle/src/query/mod.rs codegen_select_candidate (PseudoCanonicalInput<TraitRef>)
     /// (with the post-boot loader's misses of its computation: they travel with the cached
@@ -166,6 +169,7 @@ impl QueryCx {
         let mut out = Vec::new();
         let mut p = |name: &str, (n, b): (usize, usize)| out.push((format!("qt {} ({})", name, n), b as u64));
         p("resolved_bound_vars", self.resolved_bound_vars.mem_stats(&|_, v| { let (a, b) = v.1.heap_bytes_split(); if std::sync::Arc::strong_count(&v.1) > 1 { 8 } else { 16 + std::mem::size_of::<crate::tcx::resolve_bound_vars::ResolveBoundVars>() + a + b } }));
+        p("resolved_body_bound_vars", self.resolved_body_bound_vars.mem_stats(&|_, v| { let (a, b) = v.1.heap_bytes_split(); if std::sync::Arc::strong_count(&v.1) > 1 { 8 } else { 16 + std::mem::size_of::<crate::tcx::resolve_bound_vars::ResolveBoundVars>() + a + b } }));
         p("lifetime_names Arc<LifetimeResolution>", self.lifetime_names.mem_stats(&|_, v| if std::sync::Arc::strong_count(&v.1) > 2 { 8 } else { 16 + v.1.heap_bytes() }));
         out.extend(self.solver.mem_lines());
         {
@@ -230,7 +234,7 @@ impl QueryCx {
         let mut engine = QueryEngine::new();
         engine.register_input(DECLARATIONS.kind, DECLARATIONS.key, Fingerprint::from_bytes(b"declarations")).unwrap();
         engine.set_input(DECLARATIONS.kind, DECLARATIONS.key, Fingerprint::from_bytes(&0u64.to_le_bytes())).unwrap();
-        Self { file_count: 0, crate_count: 0, type_param_clauses: QueryTable::new(20, type_param_key_fp, item_bounds_fp), specialization_graph: QueryTable::new(18, coherence_key_fp, property_bool_fp), inherent_overlap: QueryTable::new(19, opaque_def_fp, property_bool_fp), opaque_generics: QueryTable::new(15, opaque_def_fp, opaque_generics_fp), variances: QueryTable::new(17, opaque_def_fp, variances_fp), lifetime_names: QueryTable::new(13, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_bound_vars: QueryTable::new(14, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), param_env: QueryTable::new(12, opaque_def_fp, param_env_fp), compare_impl_item: QueryTable::new(11, opaque_def_fp, |r| property_bool_fp(&r.is_ok())), typeck: QueryTable::new(10, opaque_def_fp, typeck_fp), opaque_hidden_type: QueryTable::new(9, opaque_def_fp, opaque_ty_fp), engine, declarations: crate::next_solver::sizedness::DeclarationQueries::new(), solver: Default::default(), drop: QueryTable::new(1, type_fp, property_bool_fp), freeze: QueryTable::new(2, type_fp, property_bool_fp), normalize: QueryTable::new(3, type_fp, property_ty_fp),
+        Self { file_count: 0, crate_count: 0, type_param_clauses: QueryTable::new(20, type_param_key_fp, item_bounds_fp), specialization_graph: QueryTable::new(18, coherence_key_fp, property_bool_fp), inherent_overlap: QueryTable::new(19, opaque_def_fp, property_bool_fp), opaque_generics: QueryTable::new(15, opaque_def_fp, opaque_generics_fp), variances: QueryTable::new(17, opaque_def_fp, variances_fp), lifetime_names: QueryTable::new(13, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_bound_vars: QueryTable::new(14, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), resolved_body_bound_vars: QueryTable::new(27, opaque_def_fp, |v| Fingerprint::from_bytes(&v.0.to_le_bytes())), param_env: QueryTable::new(12, opaque_def_fp, param_env_fp), compare_impl_item: QueryTable::new(11, opaque_def_fp, |r| property_bool_fp(&r.is_ok())), typeck: QueryTable::new(10, opaque_def_fp, typeck_fp), opaque_hidden_type: QueryTable::new(9, opaque_def_fp, opaque_ty_fp), engine, declarations: crate::next_solver::sizedness::DeclarationQueries::new(), solver: Default::default(), drop: QueryTable::new(1, type_fp, property_bool_fp), freeze: QueryTable::new(2, type_fp, property_bool_fp), normalize: QueryTable::new(3, type_fp, property_ty_fp),
             const_eval: QueryTable::new(4, const_key_fp, const_value_fp),
             codegen_select: QueryTable::new(22, hash_fp, hash_fp), resolve_instance: QueryTable::new(23, hash_fp, hash_fp),
             dyn_compatibility: QueryTable::new(24, opaque_def_fp, hash_fp), own_vtable_entries: QueryTable::new(25, opaque_def_fp, hash_fp),
@@ -277,6 +281,8 @@ impl QueryCx {
         // a body with errors is kept: recomputing it would report the taint message instead of its
         // errors (the diagnostics context drops repeated reports)
         let mut values = self.typeck.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1 || !v.1.errors.is_empty());
+        // before resolved_bound_vars and lifetime_names: a body's values are made from theirs
+        values += self.resolved_body_bound_vars.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
         values += self.resolved_bound_vars.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
         // after resolved_bound_vars: its values hold the lifetime resolutions
         values += self.lifetime_names.retire(&|_, v| std::sync::Arc::strong_count(&v.1) > 1);
@@ -286,6 +292,39 @@ impl QueryCx {
         let entries = retired.cached_len();
         let _ = crate::run_threads::spawn("run-solver-free", move || drop(retired));
         (values, entries)
+    }
+
+    /// A check finished every body of crate `krate`: the solver's proof trees go, which are read
+    /// while one diagnostic or opaque type is worked out and then never again (a reader has its
+    /// own copy, so this is safe beside the other crates' checks). Returns how many went.
+    ///
+    /// The crate's bound-variable and lifetime-name resolutions stay, though nothing of the crate
+    /// reads them again: a body of a later crate that asked for one would derive it anew, and be
+    /// the first to read that item's text (body_facts.rs `item_text`). A check's stored verdicts
+    /// rest on the owners phase having computed every such cell, so that no import use depends
+    /// on which bodies ran (check_reuse_tests: "items resolved in a body").
+    pub(crate) fn release_crate_memos(&self, _prog: &Program, _krate: u32) -> usize {
+        self.solver.clear_proof_trees()
+    }
+
+    /// Between two waves of a check's bodies, with no thread inside the type context: once the
+    /// solver cache holds `max_bytes` or more (approximately) it is dropped whole, as a
+    /// declaration edit drops it (`collected_with_solver`), and with it the instance and impl
+    /// selections the next wave derives again. Body facts, errors, signatures, ADTs and types are
+    /// other tables' and stay. Returns (solver entries dropped, query values retired); (0, 0)
+    /// under the cap.
+    pub(crate) fn check_wave_checkpoint(&mut self, max_bytes: usize) -> (usize, usize) {
+        if self.solver.approx_bytes() < max_bytes {
+            return (0, 0);
+        }
+        let retired = std::mem::take(&mut self.solver);
+        let entries = retired.len();
+        let values = self.resolve_instance.retire(&|_, _| false) + self.codegen_select.retire(&|_, _| false);
+        // (freed off the check's thread: the next wave starts meanwhile)
+        if entries > 4096 {
+            let _ = crate::run_threads::spawn("run-solver-free", move || drop(retired));
+        }
+        (entries, values)
     }
 
     /// Drops the stored type checks of the fns `done` names that nothing reads again
@@ -369,7 +408,7 @@ impl QueryCx {
 
     fn read_trait_ref_declarations(&self, tcx: &Tcx, prog: &Program, env: TypingEnv, tr: &crate::next_solver::TraitRef) -> Result<(), QueryError> {
         let mut types = Vec::new();
-        for arg in &tr.args {
+        for arg in tcx.tys.list(tr.args) {
             match arg {
                 GenericArg::Type(ty) => types.push(*ty),
                 GenericArg::Const(c) => types.push(tcx.tys.intern(TyKind::Const(*c))),
@@ -380,6 +419,8 @@ impl QueryCx {
     }
 
     pub(crate) fn read_def_declarations(&self, prog: &Program, def: DefId) -> Result<Fingerprint, QueryError> {
+        // (a body-local definition reads its own crate's, as its owner)
+        let def = def.skeleton();
         if (def.0 as usize) >= prog.defs.len() { return self.read_declarations(); }
         self.read_crate_declarations(prog.def(def).krate)
     }
@@ -430,6 +471,7 @@ impl Providers<'_> {
             17 => { self.variances_of(q.variances.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
             13 => { self.resolve_lifetime_names(q.lifetime_names.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
             14 => { self.resolve_bound_vars(q.resolved_bound_vars.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
+            27 => { self.resolve_bound_vars_with_body(q.resolved_body_bound_vars.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
             1 => { self.needs_drop(q.drop.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
             2 => { self.is_freeze(q.freeze.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
             12 => { self.param_env(q.param_env.key(id.key).ok_or(QueryError::MissingQuery(id))?)?; }
@@ -505,11 +547,26 @@ impl Providers<'_> {
         Ok(vars)
     }
 
+    /// The bound variables of `def` with its body's: those of `resolve_bound_vars` unless `def`
+    /// is a fn whose body is lazily parsed, whose signature's are extended with its body's here.
+    fn resolve_bound_vars_with_body(&self, def: DefId) -> Result<std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars>, QueryError> {
+        if !self.prog.fn_is_lazy(def) { return self.resolve_bound_vars(def); }
+        let q = &self.tcx.queries;
+        let (_, vars) = q.resolved_body_bound_vars.get(&q.engine, def, &mut |def| {
+            q.read_owner(self.prog, def)?;
+            let sig = self.resolve_bound_vars(def)?;
+            let vars = crate::tcx::resolve_bound_vars::extend_bound_vars_with_fn_body(self.tcx, self.prog, def, &sig);
+            Ok((self.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst), vars.share()))
+        }, &|id| self.force(id))?;
+        Ok(vars)
+    }
+
     fn type_param_clauses(&self, key: (DefId, u32, crate::program::Sym)) -> Result<Vec<crate::next_solver::Predicate>, QueryError> {
         let q = &self.tcx.queries;
         q.type_param_clauses.get(&q.engine, key, &mut |(owner, param, assoc)| {
             q.read_def_declarations(self.prog, owner)?;
-            Ok(self.tcx.compute_type_param_clauses(self.prog, owner, param, assoc))
+            Ok(crate::body_facts::item_text(self.prog, owner, crate::body_facts::ItemCell::Declaration,
+                || self.tcx.compute_type_param_clauses(self.prog, owner, param, assoc)))
         }, &|id| self.force(id))
     }
 
@@ -592,7 +649,8 @@ impl Providers<'_> {
         let (_, body) = q.typeck.get(&q.engine, def, &mut |def| {
             q.read_owner(self.prog, def)?;
             test_typeck_panic(self.prog, def);
-            Ok((self.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst), std::sync::Arc::new(self.check_body(def))))
+            Ok((self.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::Arc::new(crate::body_facts::with_typeck_owner(self.prog, def, || self.check_body(def)))))
         }, &|id| self.force(id))?;
         // the post-boot loader's misses travel with the cached failure (Body::deferred_misses)
         if !body.deferred_misses.is_empty() { crate::program::note_misses(&body.deferred_misses); }
@@ -607,7 +665,7 @@ impl Providers<'_> {
     fn typeck_unstored(&self, def: DefId) -> std::sync::Arc<crate::typeck::Body> {
         let q = &self.tcx.queries;
         if let Some((_, body)) = q.typeck.peek(&q.engine, &def) { return body; }
-        std::sync::Arc::new(self.check_body(def))
+        std::sync::Arc::new(crate::body_facts::with_typeck_owner(self.prog, def, || self.check_body(def)))
     }
 
     /// The typeck provider's work for `def`.
@@ -615,7 +673,17 @@ impl Providers<'_> {
         let _scratch = self.tcx.tys.enter_scratch();
         BODIES_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mark = crate::program::missing_mark();
+        // a lazily parsed body's definitions are made when it opens: what their collection
+        // reports (a generic parameter in a constant, an invalid legacy const generic argument)
+        // is this body's to report, as the eager collection reports it for the program
+        let collected: Vec<String> = if self.prog.fn_is_lazy(def) {
+            match relax_front::def_collector::ensure_body_defs(self.prog, def) {
+                Ok(b) => b.errors.to_vec(),
+                Err(e) => vec![e],
+            }
+        } else { Vec::new() };
         let mut body = crate::typeck::check_fn(self.prog, self.tcx, def);
+        for e in collected { if !body.errors.contains(&e) { body.errors.push(e); } }
         // run mode (no lints: `makepad run` / `test` / `live`): the unsafety and impl-soundness
         // errors `makepad check` reports are the body's errors too, for the crates the borrow
         // checker covers -- safe code may not dereference raw pointers or forge Send/Sync.
@@ -628,7 +696,7 @@ impl Providers<'_> {
         // depend on its impl checks. (The next other body starts them; the app check checks the
         // impls on its own.)
         let evaluable = match self.prog.def(def).kind {
-            crate::program::DefKind::Fn | crate::program::DefKind::AssocFn => self.tcx.fn_sig(self.prog, def).is_some_and(|s| s.is_const),
+            crate::program::DefKind::Fn | crate::program::DefKind::AssocFn => self.tcx.fn_sig(self.prog, def).is_some_and(|s| s.is_const()),
             _ => true,
         };
         if body.errors.is_empty() && !crate::lint::enabled() && crate::borrowck::event::admit(self.prog, self.prog.def(def).krate) {
@@ -801,7 +869,7 @@ fn read_barrier_note(prog: &Program, def: DefId) {
 /// const's type is that body's, never fed, so its own typeck failed `anonymous const type`.
 pub fn typeck_root_def_id(prog: &Program, mut def: DefId) -> DefId {
     while prog.def(def).kind == crate::program::DefKind::Closure
-        || matches!(prog.def_id_to_node_id.get(&def), Some((_, relax_front::def_collector::NodeId::InlineConst(_)))) {
+        || matches!(prog.def_node(def), Some((_, relax_front::def_collector::NodeId::InlineConst(_)))) {
         def = prog.def(def).parent;
     }
     def
@@ -843,8 +911,13 @@ impl Tcx {
     /// The typeck roots whose stored body is read after their own check: the owners of anonymous
     /// constants, whose passes ask the owner's body what it typed.
     pub fn body_holders(prog: &Program) -> crate::fxhash::HashSet<DefId> {
-        (0..prog.defs.len() as u32).map(DefId)
-            .filter(|&d| prog.def(d).kind == DefKind::AnonConst)
+        Self::body_holders_of(prog, (0..prog.defs.len() as u32).map(DefId))
+    }
+
+    /// The same roots for the crates being released. An anonymous constant and its
+    /// root owner always belong to the same crate.
+    pub fn body_holders_of(prog: &Program, active_defs: impl Iterator<Item = DefId>) -> crate::fxhash::HashSet<DefId> {
+        active_defs.filter(|&d| prog.def(d).kind == DefKind::AnonConst)
             .map(|d| crate::borrowck::body::root_owner(prog, d))
             .collect()
     }
@@ -1084,6 +1157,216 @@ mod tests {
     fn adt(prog: &Program, tcx: &Tcx, name: &str, args: Vec<TyId>) -> TyId {
         tcx.tys.intern(TyKind::Adt(named(prog, name), tcx.tys.mk_list(&args), RegionArgsId::EMPTY))
     }
+
+    // Body capture and import recording are process-wide. Other type tests run in parallel.
+    fn body_facts_child(test: &str) -> bool {
+        if std::env::var("RELAX_BODY_FACTS_TEST").as_deref() == Ok(test) { return true; }
+        let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("type_queries::tests::{test}"), "--nocapture", "--test-threads=1"])
+            .env("RELAX_BODY_FACTS_TEST", test));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    #[test]
+    fn body_facts_nested_typeck_unwind_restores_caller_owner() {
+        if !body_facts_child("body_facts_nested_typeck_unwind_restores_caller_owner") { return; }
+        use crate::body_facts as facts;
+        let (prog, _) = program(b"#![no_std] fn caller_body() {} fn callee_body() {}");
+        let a = named(&prog, "caller_body");
+        let b = named(&prog, "callee_body");
+        let k = prog.def(a).krate;
+        for fresh in [true, false] {
+            facts::begin(&vec![fresh; prog.crates.len()]);
+            facts::open();
+            facts::with_owner(&prog, a, || {
+                assert!(facts::record(|f| f.method_traits.push((k, a))));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    facts::with_typeck_owner(&prog, b, || {
+                        assert!(facts::record(|f| f.method_traits.push((k, b))));
+                        panic!("unwind a nested body");
+                    });
+                }));
+                assert!(result.is_err());
+                assert!(facts::record(|f| f.method_traits.push((k, a))));
+            });
+            facts::close();
+            let owners = facts::take();
+            let caller = &owners.iter().find(|(d, _)| *d == a).unwrap().1;
+            let callee = owners.iter().find(|(d, _)| *d == b).map(|(_, f)| f.method_traits.as_slice());
+            assert_eq!(caller.method_traits, [(k, a), (k, a)]);
+            assert_eq!(callee, fresh.then_some(&[(k, b)][..]));
+            assert_eq!(facts::escaped(), 0);
+        }
+    }
+
+    #[test]
+    fn body_facts_nested_typeck_fresh_crate_routes_to_callee_owner() {
+        if !body_facts_child("body_facts_nested_typeck_fresh_crate_routes_to_callee_owner") { return; }
+        use crate::body_facts as facts;
+        let src = "mod inner { pub struct Item; } use inner::Item;
+            fn needs_send<T: Send>(_: T) {}
+            fn caller_body() { needs_send(callee_body()); }
+            fn callee_body() -> impl Sized { Item }";
+        let (mut prog, _, user) = crate::borrowck::mir_source_tests::load_source(src, 2021, "fact_owner");
+        crate::program::set_record_import_uses(true);
+        let find = |name| (0..prog.defs.len()).map(|i| DefId(i as u32))
+            .find(|&d| prog.def(d).krate == user && prog.name(d) == name).unwrap();
+        let (a, b) = (find("caller_body"), find("callee_body"));
+        let import = (prog.def(b).scope, prog.syms.intern("Item"), false);
+        let mut first: Option<[facts::BodyFacts; 2]> = None;
+        for order in [[a, b], [b, a]] {
+            let mut tcx = Tcx::new();
+            tcx.collect(&prog);
+            let mut fresh = vec![false; prog.crates.len()];
+            fresh[user as usize] = true;
+            facts::begin(&fresh);
+            facts::open();
+            for d in order {
+                let body = tcx.typeck(&prog, d);
+                assert!(body.errors.is_empty(), "{:?}", body.errors);
+                if d == a { assert!(tcx.typeck_peek(&prog, b).is_some(), "opaque Send obligation checked the callee"); }
+            }
+            facts::close();
+            let owners = facts::take();
+            let got = [a, b].map(|d| {
+                let f = &owners.iter().find(|(owner, _)| *owner == d).unwrap().1;
+                assert_eq!(f.import_uses.import.contains(&import), d == b);
+                // Compare exactly what check_bodies stores. Prelude lookups in unchecked
+                // sysroot crates can be made by whichever query resolves a name first.
+                let mut stored = f.stored(&prog, user).unwrap();
+                stored.retain_uses(&prog, |c| c == user);
+                stored.canonical()
+            });
+            if let Some(previous) = first.as_ref() {
+                for (prior, current) in previous.iter().zip(&got) {
+                    assert_eq!(prior.first_difference(&prog, current), None, "stored verdict depends on body order");
+                }
+            }
+            first = Some(got);
+            assert_eq!(facts::escaped(), 0);
+        }
+    }
+
+    #[test]
+    fn body_facts_nested_typeck_reused_middle_keeps_inner_fresh_lints() {
+        if !body_facts_child("body_facts_nested_typeck_reused_middle_keeps_inner_fresh_lints") { return; }
+        use crate::{body_facts as facts, lint};
+        let session = std::sync::Arc::new(crate::Session::default());
+        let mut prog = Program::new(&session);
+        let cfg = || crate::cfg::CfgSet::host(&session, &[]);
+        let core = prog.load_crate("core", concat!(env!("CARGO_MANIFEST_DIR"), "/../compiler/std/core/lib.rs"),
+            2021, cfg(), Vec::new()).unwrap();
+        let core_dep = (prog.syms.intern("core"), core);
+        let dir = std::env::temp_dir().join(format!("relax-nested-typeck-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut dependency = None;
+        for (name, src) in [
+            ("crate_b", "#![no_std]
+                mod inner { pub struct Item; }
+                use inner::Item;
+                pub fn make_b() -> impl Sized { let _ = 0u32 as u32; Item }
+                pub fn bad_b(s: &[u8]) -> impl Sized { let _unsized = *s; Item }"),
+            ("crate_a", "#![no_std]
+                fn check_send<T: Send>(v: T) -> T { v }
+                pub fn make_a() -> impl Sized {
+                    let ok = check_send(crate_b::make_b());
+                    let _ = check_send(crate_b::bad_b(&[]));
+                    ok
+                }"),
+            ("crate_c", "#![no_std]
+                fn needs_send<T: Send>(_: T) {}
+                pub fn caller_c() { needs_send(crate_a::make_a()); }"),
+        ] {
+            let path = dir.join(format!("{name}.rs"));
+            std::fs::write(&path, src).unwrap();
+            let mut deps = vec![core_dep];
+            deps.extend(dependency);
+            let k = prog.load_crate(name, path.to_str().unwrap(), 2021, cfg(), deps).unwrap();
+            prog.crates[k as usize].validate = true;
+            dependency = Some((prog.syms.intern(name), k));
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        prog.prelude_crate = Some(core);
+        prog.resolve_imports();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let (b, bad, a, c) = (named(&prog, "make_b"), named(&prog, "bad_b"), named(&prog, "make_a"), named(&prog, "caller_c"));
+        let fresh = [false, true, false, true];
+        assert_eq!([core, prog.def(b).krate, prog.def(a).krate, prog.def(c).krate], [0, 1, 2, 3]);
+        lint::enable();
+        crate::program::set_record_import_uses(true);
+        let emit = |d| lint::emit(&prog, d, &lint::lint("dead_code"), prog.def(d).file, 0, "nested scope");
+        for suppressed in [false, true] {
+            let _outer = suppressed.then(lint::Suppress::new);
+            let scope = |discard| {
+                assert_eq!(lint::enabled(), !suppressed, "a fact owner changed check mode");
+                assert_eq!(facts::discarding(), discard);
+            };
+            facts::begin(&fresh);
+            facts::open();
+            facts::with_owner(&prog, c, || {
+                scope(false);
+                facts::with_typeck_owner(&prog, a, || {
+                    scope(true);
+                    emit(a);
+                    assert!(lint::take_reported().is_empty());
+                    assert!(lint::capture(|| emit(a)).1.is_empty(), "a reused body's lint reached a capture");
+                    facts::with_typeck_owner(&prog, b, || { scope(false); emit(b); });
+                    scope(true);
+                    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        facts::with_typeck_owner(&prog, b, || panic!("unwind fresh B"));
+                    }));
+                    assert!(unwind.is_err());
+                    scope(true);
+                });
+                scope(false);
+            });
+            facts::close();
+            let owners = facts::take();
+            assert!(owners.iter().all(|(d, _)| *d != a));
+            assert!(owners.iter().find(|(d, _)| *d == c).unwrap().1.reported.is_empty());
+            let reports = &owners.iter().find(|(d, _)| *d == b).unwrap().1.reported;
+            if suppressed { assert!(reports.is_empty()); }
+            else { assert!(matches!(reports.as_slice(), [r] if r.def == b && r.lint == "dead_code")); }
+            assert!(lint::take_reported().is_empty());
+            assert_eq!(facts::escaped(), 0);
+        }
+
+        let mut nested: Option<facts::BodyFacts> = None;
+        for order in [[c, b, bad], [b, bad, c]] {
+            let mut tcx = Tcx::new();
+            tcx.collect(&prog);
+            assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+            facts::begin(&fresh);
+            facts::open();
+            for d in order {
+                tcx.typeck(&prog, d);
+                if d == c && order[0] == c {
+                    for forced in [a, b, bad] {
+                        assert!(tcx.typeck_peek(&prog, forced).is_some(), "caller_c did not force {}", prog.name(forced));
+                    }
+                }
+            }
+            facts::close();
+            let errors = &tcx.typeck_peek(&prog, bad).unwrap().errors;
+            assert!(errors.iter().any(|e| e.contains("E0277")), "bad_b lost its unsized-binding error: {errors:?}");
+            assert!(!tcx.typeck_peek(&prog, b).unwrap().coercion_casts.is_empty(), "make_b lost its coercion cast");
+            let owners = facts::take();
+            assert!(owners.iter().all(|(d, _)| *d != a), "reused make_a published facts");
+            let b_crate = prog.def(b).krate;
+            let mut stored = owners.iter().find(|(d, _)| *d == b).unwrap().1.stored(&prog, b_crate).unwrap();
+            stored.retain_uses(&prog, |k| k == b_crate);
+            let got = stored.canonical();
+            if let Some(first) = &nested {
+                assert_eq!(first.first_difference(&prog, &got), None, "make_b's verdict depends on typeck order");
+            }
+            nested = Some(got);
+            assert_eq!(facts::escaped(), 0);
+        }
+    }
+
     #[test]
     fn round31_normalization_query_separates_limit_values() {
         use crate::tcx::RecursionLimit;
@@ -1232,7 +1515,7 @@ mod tests {
         let def = named(&prog, "A");
         let ty = tcx.tys.intern(TyKind::Infer(0));
         let nested = tcx.tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
-            kind: AliasConstKind::Free { def_id: def }, args: vec![GenericArg::Type(ty)].into(),
+            kind: AliasConstKind::Free { def_id: def }, args: tcx.tys.mk_list(&[GenericArg::Type(ty)]),
         }));
         let _ = tcx.const_eval_resolve(&prog, TypingEnv::fully_monomorphized(&prog), def, &[GenericArg::Const(nested)]);
     }
@@ -1280,9 +1563,9 @@ mod tests {
             struct S<T: Tr> { value: T::A }
         "#);
         let param = tcx.tys.intern(TyKind::Param(0));
-        let predicates = ParamEnv { clauses: vec![crate::next_solver::collect::trait_predicate(named(&prog, "Copy"), vec![GenericArg::Type(param)])].into() };
+        let predicates = ParamEnv { clauses: vec![crate::next_solver::collect::trait_predicate(&tcx.tys, named(&prog, "Copy"), &[GenericArg::Type(param)])].into() };
         // the struct's own environment: `T: Tr` (its declared item bound makes T::A: Copy)
-        let struct_env = ParamEnv { clauses: vec![crate::next_solver::collect::trait_predicate(named(&prog, "Tr"), vec![GenericArg::Type(param)])].into() };
+        let struct_env = ParamEnv { clauses: vec![crate::next_solver::collect::trait_predicate(&tcx.tys, named(&prog, "Tr"), &[GenericArg::Type(param)])].into() };
         for mode in [TypingMode::Typeck { defining_opaque_types_and_generators: Default::default() }, TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: Default::default() }, TypingMode::PostAnalysis] {
             let empty = TypingEnv { limit: Default::default(), param_env: Default::default(), mode };
             assert!(tcx.needs_drop(&prog, empty, param));
@@ -1360,7 +1643,7 @@ mod tests {
         let projection = tcx.tys.intern(TyKind::Alias(crate::consts::IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: named(&prog, "A") }, args: tcx.tys.mk_list(&[reference]), regions: RegionArgsId::EMPTY }));
         let erased_projection = tcx.tys.erase_regions(projection);
         let predicates = ParamEnv { clauses: vec![
-            crate::next_solver::collect::trait_predicate(named(&prog, "Tr"), vec![GenericArg::Type(erased)]),
+            crate::next_solver::collect::trait_predicate(&tcx.tys, named(&prog, "Tr"), &[GenericArg::Type(erased)]),
             crate::next_solver::Predicate::dummy(crate::next_solver::PredicateKind::Clause(crate::next_solver::ClauseKind::Projection(crate::next_solver::ProjectionClause {
                 projection_term: crate::next_solver::AliasTerm::Ty(erased_projection), term: crate::next_solver::Term::Ty(tcx.tys.char_) }))),
         ].into() };
@@ -1451,17 +1734,17 @@ impl Tcx {
     }
     /// The first_method_vtable_slot query (provider: first_method_vtable_slot_uncached).
     pub fn first_method_vtable_slot(&self, prog: &Program, key: &crate::next_solver::TraitRef) -> usize {
-        let mut key = key.clone();
-        self.erase_re_infer_args(&mut key.args);
-        if self.args_have_infer_or_scratch(&key.args) {
+        let mut key = *key;
+        key.args = self.erase_re_infer_args(key.args);
+        if key.args.is_scratch() || self.args_have_infer_or_scratch(self.tys.list(key.args)) {
             return self.first_method_vtable_slot_uncached(prog, &key);
         }
         Providers { tcx: self, prog }.first_method_vtable_slot(key).expect("first_method_vtable_slot query")
     }
     /// The codegen_select_candidate query (provider: codegen_select_candidate_uncached).
     pub fn codegen_select_candidate(&self, prog: &Program, typing_env: TypingEnv, mut trait_ref: crate::next_solver::TraitRef) -> Result<crate::next_solver::select::ImplSource, crate::next_solver::codegen::CodegenObligationError> {
-        self.erase_re_infer_args(&mut trait_ref.args);
-        if typing_env.param_env.is_scratch() || self.args_have_infer_or_scratch(&trait_ref.args) {
+        trait_ref.args = self.erase_re_infer_args(trait_ref.args);
+        if typing_env.param_env.is_scratch() || trait_ref.args.is_scratch() || self.args_have_infer_or_scratch(self.tys.list(trait_ref.args)) {
             return self.codegen_select_candidate_uncached(prog, typing_env, trait_ref);
         }
         Providers { tcx: self, prog }.codegen_select_candidate((typing_env, trait_ref)).expect("codegen_select_candidate query")
@@ -1488,8 +1771,16 @@ impl Tcx {
             GenericArg::Lifetime(r) => self.tys.is_re_var(r),
         })
     }
-    fn erase_re_infer_args(&self, args: &mut [GenericArg]) {
-        for arg in args {
+    /// The arguments with their region inference variables erased (the same list when they hold none).
+    fn erase_re_infer_args(&self, list: crate::types::List<GenericArg>) -> crate::types::List<GenericArg> {
+        let needs = |arg: &GenericArg| match *arg {
+            GenericArg::Type(t) => t.is_scratch() || self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_RE_INFER),
+            GenericArg::Const(c) => c.is_scratch(),
+            GenericArg::Lifetime(r) => self.tys.is_re_var(r),
+        };
+        if !self.tys.list(list).iter().any(needs) { return list; }
+        let mut args = self.tys.list(list).to_vec();
+        for arg in &mut args {
             match *arg {
                 GenericArg::Type(t) if t.is_scratch() || self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_RE_INFER) => {
                     *arg = GenericArg::Type(self.tys.erase_regions(t));
@@ -1503,6 +1794,7 @@ impl Tcx {
                 _ => {}
             }
         }
+        self.tys.mk_list(&args)
     }
 }
 
@@ -1512,6 +1804,17 @@ impl Tcx {
     }
     pub(crate) fn resolve_bound_vars(&self, prog: &Program, owner: DefId) -> std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars> {
         Providers { tcx: self, prog }.resolve_bound_vars(bound_vars_owner(prog, owner)).expect("bound-variable resolution query")
+    }
+    /// `resolve_bound_vars` with a lazily parsed fn body's own (opening the body): for the
+    /// readers of a body (its type check, its constants), never for a signature.
+    pub(crate) fn resolve_bound_vars_with_body(&self, prog: &Program, owner: DefId) -> std::sync::Arc<crate::tcx::resolve_bound_vars::ResolveBoundVars> {
+        Providers { tcx: self, prog }.resolve_bound_vars_with_body(bound_vars_owner(prog, owner)).expect("body bound-variable resolution query")
+    }
+    /// `resolve_lifetime_names` with a lazily parsed fn body's own (opening the body).
+    pub(crate) fn resolve_lifetime_names_with_body(&self, prog: &Program, owner: DefId) -> std::sync::Arc<crate::tcx::lifetime_resolve::LifetimeResolution> {
+        let owner = bound_vars_owner(prog, owner);
+        if !prog.fn_is_lazy(owner) { return self.resolve_lifetime_names(prog, owner); }
+        self.resolve_bound_vars_with_body(prog, owner).names().clone()
     }
 }
 
@@ -1552,14 +1855,14 @@ impl Tcx {
         let mut traits_of: Vec<Vec<DefId>> = vec![Vec::new(); prog.crates.len()];
         let mut seen: crate::fxhash::HashSet<(u32, DefId)> = Default::default();
         for im in &prog.impls {
-            let Some(&td)=self.impl_trait.get(&im.def) else { continue };
+            let Some(td)=self.impl_trait(prog, im.def) else { continue };
             let krate=prog.def(im.def).krate;
             if seen.insert((krate,td)) { traits_of[krate as usize].push(td); }
         }
         for krate in 0..prog.crates.len() as u32 {
             if matches!(prog.syms.str(prog.crates[krate as usize].name),"core"|"alloc"|"std"|"proc_macro") { continue; }
             if crates.is_some_and(|c| !c.contains(&krate)) { continue; }
-            let graph = |td: &DefId| { Providers { tcx: self, prog }.specialization_graph_with((krate,*td), Some(&self.trait_impls_of[td])).expect("coherence query"); };
+            let graph = |td: &DefId| { Providers { tcx: self, prog }.specialization_graph_with((krate,*td), Some(self.trait_impls_of(prog, *td))).expect("coherence query"); };
             // a check of named crates (`makepad check`): their traits' graphs on the pool, each
             // trait's its own (the check's sort orders what they report by place and text); a
             // run's coherence stays on the thread asked

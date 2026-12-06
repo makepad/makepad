@@ -82,6 +82,9 @@ impl ResolveBoundVars {
         let mut table = TRIVIAL.lock().unwrap_or_else(|e| e.into_inner());
         table.get_or_insert_with(Default::default).entry(self.generic_indices.clone()).or_insert_with(|| std::sync::Arc::new(self)).clone()
     }
+    /// The lifetime resolution these bound variables were made from (with any opaque-capture
+    /// declarations they added).
+    pub(crate) fn names(&self) -> &std::sync::Arc<LifetimeResolution> { &self.names }
     /// memory report: (names owned here, other maps) heap bytes; shared names count as 0
     pub(crate) fn heap_bytes_split(&self) -> (usize, usize) {
         fn hm<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize { m.capacity() * (std::mem::size_of::<(K, V)>() + 1) * 8 / 7 }
@@ -116,6 +119,8 @@ struct BoundVarContext<'a> {
     rbv: ResolveBoundVars,
     scopes: Vec<Scope>,
     capture_errors: Vec<u32>,
+    /// the names and declarations this owner's paths resolved already
+    paths: std::cell::RefCell<super::lifetime_resolve::PathCache>,
 }
 
 impl BoundVarContext<'_> {
@@ -329,7 +334,7 @@ impl BoundVarContext<'_> {
         self.rbv.opaque_captured_lifetimes.entry(opaque).or_default();
         let ast = &self.prog.files[self.file as usize].ast;
         let span = ast.item(self.prog.def(self.owner).item).lo;
-        if opaque_captures_all_in_scope_lifetimes(self.tcx, self.prog, self.owner, bounds, matches!(self.prog.def_id_to_node_id.get(&opaque), Some((_, relax_front::def_collector::NodeId::AsyncReturn(_))))) {
+        if opaque_captures_all_in_scope_lifetimes(self.tcx, self.prog, self.owner, bounds, matches!(self.prog.def_node(opaque), Some((_, relax_front::def_collector::NodeId::AsyncReturn(_))))) {
             let mut depth = 0;
             let mut captures = vec![opaque];
             for i in (0..self.scopes.len()).rev() {
@@ -578,7 +583,15 @@ pub(crate) fn owner_generics(prog: &Program, owner: DefId) -> ast::Generics {
     }
 }
 
+/// The bound variables of `owner`: of its signature alone when it is a fn whose body is lazily
+/// parsed (the body's go on with `extend_bound_vars_with_fn_body`), else of the whole owner.
 pub(crate) fn resolve_bound_vars(tcx: &Tcx, prog: &Program, owner: DefId, parent: Option<&ResolveBoundVars>) -> ResolveBoundVars {
+    resolve_bound_vars_mode(tcx, prog, owner, parent, !prog.fn_is_lazy(owner))
+}
+
+/// `resolve_bound_vars`; `include_body` as the owner's lifetime resolution (`resolve_lifetimes`):
+/// a fn's parameter patterns and body block too.
+pub(crate) fn resolve_bound_vars_mode(tcx: &Tcx, prog: &Program, owner: DefId, parent: Option<&ResolveBoundVars>, include_body: bool) -> ResolveBoundVars {
     let def = prog.def(owner);
     let ast = &prog.files[def.file as usize].ast;
     let names = tcx.resolve_lifetime_names(prog, owner);
@@ -657,17 +670,61 @@ pub(crate) fn resolve_bound_vars(tcx: &Tcx, prog: &Program, owner: DefId, parent
         rbv: ResolveBoundVars { names, named_variable_map: Default::default(), late_bound_vars_map,
             opaque_captured_lifetimes: Default::default(), early_indices, generic_indices: indices },
         scopes: vec![Scope::Root { parent: inherited }, Scope::Binder { bound_vars, scope_type: BinderScopeType::Normal, id: BinderId::Item, apit: false }],
+        paths: Default::default(),
     };
     if function.is_none() { visitor.scopes.push(Scope::TraitRefBoundary); }
-    visitor.visit_item(&apits);
+    visitor.visit_item(&apits, include_body);
     for captures in visitor.rbv.opaque_captured_lifetimes.values() {
         for (i, &(_, captured)) in captures.iter().enumerate() { visitor.rbv.early_indices.insert(captured, index + i as u32); }
     }
     visitor.rbv
 }
 
+/// Extend the signature-only bound variables of lazily parsed fn `owner` with its parameter
+/// patterns and body block (`sig_rbv` is not changed: its values are copied once). The body's
+/// lifetime declarations follow the signature's and its opaques' captures
+/// (`lifetime_resolve::extend_with_fn_body` starts from `sig_rbv.names`), so no id is reused;
+/// the scopes are those the one-pass walk has at the body: the root, the item's binder (its
+/// early- and late-bound parameters as the signature pass bound them), the body.
+pub(crate) fn extend_bound_vars_with_fn_body(tcx: &Tcx, prog: &Program, owner: DefId, sig_rbv: &ResolveBoundVars) -> ResolveBoundVars {
+    let def = prog.def(owner);
+    let ast = &prog.files[def.file as usize].ast;
+    let mut names = (*sig_rbv.names).clone();
+    super::lifetime_resolve::extend_with_fn_body(tcx, prog, owner, &mut names);
+    let late = sig_rbv.late_bound_vars_map.get(&BinderId::Item).map_or(&[][..], Vec::as_slice);
+    let mut bound_vars = Vec::new();
+    for declaration in &names.declarations {
+        if declaration.binder != BinderId::Item { continue; }
+        let arg = match late.iter().position(|v| *v == BoundVariableKind::Region(BoundRegionKind::Named(declaration.id))) {
+            Some(index) => ResolvedArg::LateBound(0, BoundVar(index as u32), declaration.id),
+            None => ResolvedArg::EarlyBound(declaration.id),
+        };
+        bound_vars.push((declaration.id, arg));
+    }
+    let inherited = names.inherited.iter().map(|d| d.id).collect();
+    let rbv = ResolveBoundVars {
+        names: names.share(),
+        named_variable_map: sig_rbv.named_variable_map.clone(),
+        late_bound_vars_map: sig_rbv.late_bound_vars_map.clone(),
+        opaque_captured_lifetimes: sig_rbv.opaque_captured_lifetimes.clone(),
+        early_indices: sig_rbv.early_indices.clone(),
+        generic_indices: sig_rbv.generic_indices.clone(),
+    };
+    let mut visitor = BoundVarContext {
+        tcx, prog, owner, file: def.file, module: tcx.item_module(prog, owner), capture_errors: Vec::new(), rbv,
+        scopes: vec![Scope::Root { parent: inherited }, Scope::Binder { bound_vars, scope_type: BinderScopeType::Normal, id: BinderId::Item, apit: false }, Scope::Body(owner)],
+        paths: Default::default(),
+    };
+    if let ItemKind::Fn(sig, _, _) = ast.item(def.item).kind {
+        let sig = ast.fn_sig(sig);
+        for param in ast.list(sig.params) { visitor.visit_pat(param.pat); }
+        if let Some(body) = prog.fn_body(def.file, def.item).expect("collected body") { visitor.visit_block(body); }
+    }
+    visitor.rbv
+}
+
 impl BoundVarContext<'_> {
-    fn visit_item(&mut self, apits: &[ast::TyId]) {
+    fn visit_item(&mut self, apits: &[ast::TyId], include_body: bool) {
         let def = self.prog.def(self.owner);
         let ast = &self.prog.files[self.file as usize].ast;
         let generics = owner_generics(self.prog, self.owner);
@@ -692,11 +749,12 @@ impl BoundVarContext<'_> {
                 }
                 for param in ast.list(sig.params) { self.visit_ty(param.ty); }
                 // (ast_lowering of a foreign fn ignores `async`, rejected by ast validation: no opaque)
-                if let Some(&opaque) = sig.asyncness.then(|| self.prog.node_id_to_def_id.get(&(self.file, relax_front::def_collector::NodeId::AsyncReturn(def.item)))).flatten() {
+                if let Some(opaque) = sig.asyncness.then(|| self.prog.node_def_in_owner(None, self.file, relax_front::def_collector::NodeId::AsyncReturn(def.item))).flatten() {
                     self.visit_opaque_ty(opaque, Default::default(), sig.ret.get());
                 } else if let Some(ty) = sig.ret.get() { self.visit_ty(ty); }
                 self.scopes.pop();
-                if let Some(body) = self.prog.fn_body(self.file, def.item).expect("collected body") {
+                // (a lazily parsed body's signature: extend_bound_vars_with_fn_body walks the body)
+                if let Some(body) = include_body.then(|| self.prog.fn_body(self.file, def.item).expect("collected body")).flatten() {
                     self.scopes.push(Scope::Body(self.owner));
                     for param in ast.list(sig.params) { self.visit_pat(param.pat); }
                     self.visit_block(body);
@@ -721,15 +779,16 @@ impl BoundVarContext<'_> {
                 if let Some(path) = trait_.get() { self.visit_path(&path, false); }
                 self.visit_ty(self_ty);
             }
-            ItemKind::Const(ty, _) => {
+            // (an initializer is never lazily parsed: read from the item, not as a demanded body)
+            ItemKind::Const(ty, value) => {
                 if let Some(ty) = ty.get() { self.visit_ty(ty); }
-                if let Some(expr) = self.prog.const_body(self.file, def.item).expect("collected constant") {
+                if let Some(expr) = value.get() {
                     self.scopes.push(Scope::Body(self.owner)); self.visit_expr(expr); self.scopes.pop();
                 }
             }
-            ItemKind::Static(_, ty, _) => {
+            ItemKind::Static(_, ty, value) => {
                 self.visit_ty(ty);
-                if let Some(expr) = self.prog.const_body(self.file, def.item).expect("collected static") {
+                if let Some(expr) = value.get() {
                     self.scopes.push(Scope::Body(self.owner)); self.visit_expr(expr); self.scopes.pop();
                 }
             }
@@ -855,7 +914,7 @@ impl BoundVarContext<'_> {
                 self.scopes.pop();
             }
             ast::Ty::Path(path) => {
-                let trait_object = self.tcx.lifetime_path_def(self.prog, self.owner, self.file, self.module, &path).is_some_and(|def| self.prog.def(def).kind == DefKind::Trait);
+                let trait_object = self.paths.borrow_mut().path_def(self.tcx, self.prog, self.owner, self.file, self.module, &path).is_some_and(|def| self.prog.def(def).kind == DefKind::Trait);
                 if trait_object {
                     self.scopes.push(Scope::TraitRefBoundary);
                     self.push_binder(BinderId::Trait(path.segs.lo), Vec::new(), BinderScopeType::Normal, false);
@@ -875,7 +934,7 @@ impl BoundVarContext<'_> {
                 }
             }
             ast::Ty::ImplTrait(bounds) => {
-                if let Some(&opaque) = self.prog.node_id_to_def_id.get(&(self.file, relax_front::def_collector::NodeId::OpaqueTy(ty))) {
+                if let Some(opaque) = self.prog.node_def_in_owner(None, self.file, relax_front::def_collector::NodeId::OpaqueTy(ty)) {
                     self.visit_opaque_ty(opaque, bounds, None);
                 }
             }
@@ -894,7 +953,7 @@ impl BoundVarContext<'_> {
     }
     fn visit_anon_const(&mut self, expr: ast::ExprId) {
         self.scopes.push(Scope::LateBoundary { what: "constant", deny_late_regions: true });
-        let owner = self.prog.node_id_to_def_id[&(self.file, relax_front::def_collector::NodeId::AnonConst(expr))];
+        let owner = self.prog.node_def_in_owner(Some(self.owner), self.file, relax_front::def_collector::NodeId::AnonConst(expr)).expect("anonymous constant definition");
         self.scopes.push(Scope::Body(owner));
         self.visit_expr(expr);
         self.scopes.pop(); self.scopes.pop();
@@ -947,10 +1006,10 @@ impl BoundVarContext<'_> {
         }
     }
     fn visit_expr(&mut self, e: ast::ExprId) {
-        match self.prog.files[self.file as usize].ast.expr(e).kind {
+        match self.prog.files[self.file as usize].ast.expr(e).kind() {
             ast::ExprKind::Repeat(v, n) => { self.visit_expr(v); self.visit_anon_const(n); }
             ast::ExprKind::ConstBlock(b) => {
-                let owner = self.prog.node_id_to_def_id[&(self.file, relax_front::def_collector::NodeId::InlineConst(e))];
+                let owner = self.prog.node_def_in_owner(Some(self.owner), self.file, relax_front::def_collector::NodeId::InlineConst(e)).expect("inline const definition");
                 self.scopes.push(Scope::Body(owner));
                 self.visit_block(b);
                 self.scopes.pop();
@@ -962,14 +1021,14 @@ impl BoundVarContext<'_> {
                 for p in self.prog.files[self.file as usize].ast.list(params) { if let Some(t) = p.ty.get() { self.visit_ty(t); } }
                 self.scopes.pop();
                 if let Some(t) = ret.get() { self.visit_ty(t); }
-                let owner = self.prog.node_id_to_def_id[&(self.file, relax_front::def_collector::NodeId::Closure(e))];
+                let owner = self.prog.node_def_in_owner(Some(self.owner), self.file, relax_front::def_collector::NodeId::Closure(e)).expect("closure definition");
                 self.scopes.push(Scope::Body(owner));
                 for p in self.prog.files[self.file as usize].ast.list(params) { self.visit_pat(p.pat); }
                 self.visit_expr(body); self.scopes.pop(); self.scopes.pop();
             }
             ast::ExprKind::Async(_, b) => {
                 self.push_binder(BinderId::Closure(e.0), Vec::new(), BinderScopeType::Normal, false);
-                let owner = self.prog.node_id_to_def_id[&(self.file, relax_front::def_collector::NodeId::Closure(e))];
+                let owner = self.prog.node_def_in_owner(Some(self.owner), self.file, relax_front::def_collector::NodeId::Closure(e)).expect("closure definition");
                 self.scopes.push(Scope::Body(owner));
                 self.visit_block(b); self.scopes.pop(); self.scopes.pop();
             }
@@ -1120,7 +1179,11 @@ impl BoundVarContext<'_> {
                 let own_has_lifetimes = matches!(ast.gargs_kind(own_args), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_))));
                 // (rustc's segment arguments hold the elided lifetimes of an inferred path too)
                 let has_lifetimes = !lifetimes.is_empty() || inferred && elided
-                    .get_or_insert_with(|| super::lifetime_resolve::elided_path_lifetimes(self.tcx, self.prog, self.owner, self.file, self.module, path))
+                    .get_or_insert_with(|| {
+                        let mut segments = Vec::new();
+                        super::lifetime_resolve::elided_path_lifetimes(self.tcx, self.prog, self.owner, self.file, self.module, path, &mut self.paths.borrow_mut(), &mut segments);
+                        segments
+                    })
                     .iter().any(|&(s, _)| s == i);
                 self.scopes.push(Scope::ObjectLifetimeDefault(if has_lifetimes || own_has_lifetimes { None } else { Some(ResolvedArg::StaticLifetime) }));
                 let supertrait_vars = container.map(|def| self.supertrait_hrtb_vars(def, name)).unwrap_or_default();
@@ -1147,7 +1210,7 @@ impl BoundVarContext<'_> {
     /// eligible segments supply object defaults. Variant parameters belong to
     /// their enum even when written on the variant segment.
     fn eligible_container(&self, path: &ast::Path, segment: usize) -> Option<DefId> {
-        let def = self.tcx.lifetime_path_def(self.prog, self.owner, self.file, self.module, path)?;
+        let def = self.paths.borrow_mut().path_def(self.tcx, self.prog, self.owner, self.file, self.module, path)?;
         let reverse = path.segs.len() - segment - 1;
         match self.prog.def(def).kind {
             DefKind::AssocTy => match reverse {
@@ -1300,7 +1363,7 @@ impl BoundVarContext<'_> {
                     let super_def = clause.trait_ref.def_id;
                     if visited.insert(super_def) {
                         let mut next = vars.clone();
-                        next.extend_from_slice(&predicate.bound_vars);
+                        next.extend(self.tcx.tys.list(predicate.bound_vars).iter().map(|v| v.unpack()));
                         stack.push((super_def, next));
                     }
                 }
@@ -1326,6 +1389,229 @@ mod tests {
     fn named(prog: &Program, name: &str) -> DefId {
         (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap()
     }
+    /// `text` (no `#![no_std]`: it is a module) as a lazily parsed file of a `no_std` crate: its fn
+    /// bodies are skipped at load (`Program::fn_is_lazy`) and open on their first reader. Also the
+    /// lazily parsed file's index.
+    fn lazy_source(text: &str) -> (Program, Tcx, u32) {
+        lazy_source_in(crate::Session::default(), text)
+    }
+    fn lazy_source_in(session: crate::Session, text: &str) -> (Program, Tcx, u32) {
+        let dir = std::env::temp_dir().join(format!("relax-r2-lazy-{}-{}", std::process::id(), crate::conc::thread_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("lib.rs");
+        std::fs::write(&root, "#![no_std]\n").unwrap();
+        let mut prog = Program::new(&std::sync::Arc::new(session));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        let krate = prog.load_crate("probe", root.to_str().unwrap(), 2021, cfg.clone(), vec![]).unwrap();
+        assert!(!prog.has_lazy_files, "an eager load has no lazily parsed file");
+        let path = dir.join("lazy.rs");
+        let path = path.to_str().unwrap();
+        let parse = |prog: &Program| {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("probe", path, "probe", &cfg));
+            let scope = relax_front::macros::MacroScope::new(prog.macros.clone());
+            let (pf, _) = crate::parser::parse_owned_ctx(&prog.session, text.as_bytes().to_vec(), None, 2021, Some(scope), "probe", Some(ctx), true).unwrap();
+            assert!(pf.lazy.is_some() && pf.part.get().is_none());
+            pf
+        };
+        let module = prog.crates[krate as usize].root_mod;
+        let file = prog.add_generated_file(path, parse(&prog), krate, module).unwrap();
+        assert!(prog.has_lazy_files);
+        prog.resolve_imports();
+        // (collecting a generated file without its preload scan parsed its bodies' part: a fresh
+        // parse of the same text, as a boot from a collected image has, before any reader)
+        let mut fresh = parse(&prog);
+        fresh.bind_sources(path, &prog.sources).unwrap();
+        prog.files[file as usize] = std::sync::Arc::new(fresh);
+        assert_eq!(prog.opened_body_defs().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut tcx = Tcx::new(); tcx.collect(&prog); tcx.publish_collected();
+        (prog, tcx, file)
+    }
+    /// Whether lazily parsed file `file` has had a body opened (parsing any parses its part).
+    fn opened(prog: &Program, file: u32) -> bool {
+        prog.files[file as usize].part.get().is_some() || prog.opened_body_defs().count() != 0
+    }
+    /// The bound variables of `owner` as an id-free shape: the item's early- and late-bound
+    /// lifetimes, its generic indices, and each opaque's captures (by opaque name).
+    fn shape(prog: &Program, rbv: &ResolveBoundVars) -> (usize, usize, GenericIndices, Vec<(String, usize)>) {
+        let late = rbv.late_bound_vars_map.get(&BinderId::Item).map_or(0, |v| v.len());
+        let mut opaques: Vec<(String, usize)> = rbv.opaque_captured_lifetimes.iter().map(|(&d, caps)| (prog.def_path(d), caps.len())).collect();
+        opaques.sort();
+        (rbv.early_indices.len(), late, rbv.generic_indices.clone(), opaques)
+    }
+    fn sig_text(prog: &Program, tcx: &Tcx, d: DefId) -> String {
+        let sig = tcx.fn_sig(prog, d).expect("a fn signature");
+        let params: Vec<String> = tcx.tys.list(sig.params).iter().map(|&t| crate::typeck::ty_to_string(false, prog, tcx, t)).collect();
+        format!("({}) -> {} [{} bound, {} generics]", params.join(", "), crate::typeck::ty_to_string(false, prog, tcx, sig.ret), sig.bound_regions, sig.n_generics)
+    }
+
+    /// Slice R2 (W2.3b-3) leaks 1-4: a lazily parsed fn's signature, parameter environment,
+    /// bound variables, lifetime names and opaque generics, and whether a trait method has a
+    /// default body, are all answered without opening its body, and equal an eager program's.
+    #[test]
+    fn lazy_fn_sig_and_solver_do_not_open_lazy_body() {
+        let text = "pub trait Tr { fn m(&self) -> u32 { let _c = |x: u32| x; 1 } }\n\
+            impl<T> Tr for T {}\n\
+            pub struct S;\n\
+            pub fn rpit<'a, T: Tr>(x: &'a T) -> impl Tr + 'a { let _c = |r: &u32| *r; x }\n\
+            pub trait Tr2<'x> {}\n\
+            pub fn elided(x: &S, y: u32) -> &S { let _o: &dyn for<'b> Tr2<'b>; let _ = y; x }\n";
+        let (prog, tcx, file) = lazy_source(text);
+        let (eager, etcx) = source(&format!("#![no_std]\n{text}"), 2021);
+        let fns = ["m", "rpit", "elided"];
+        for name in fns {
+            let (d, e) = (named(&prog, name), named(&eager, name));
+            assert!(prog.fn_is_lazy(d) && !eager.fn_is_lazy(e), "`{name}` is lazily parsed only in the lazy program");
+            assert_eq!(sig_text(&prog, &tcx, d), sig_text(&eager, &etcx, e), "`{name}`'s signature");
+            tcx.param_env(&prog, d);
+            assert_eq!(shape(&prog, &tcx.resolve_bound_vars(&prog, d)), shape(&eager, &etcx.resolve_bound_vars(&eager, e)), "`{name}`'s bound variables");
+            let (names, enames) = (tcx.resolve_lifetime_names(&prog, d), etcx.resolve_lifetime_names(&eager, e));
+            assert_eq!(names.binders.get(&BinderId::Item).map(Vec::len), enames.binders.get(&BinderId::Item).map(Vec::len), "`{name}`'s own lifetimes");
+            assert!(names.binders.keys().all(|b| !matches!(b, BinderId::Closure(_) | BinderId::Trait(_))), "`{name}`'s signature pass has no body binder");
+        }
+        let m = named(&prog, "m");
+        assert!(tcx.associated_item_has_value(&prog, m), "the default body counts without being opened");
+        let opaque = (0..prog.defs.len() as u32).map(DefId).find(|&o| prog.def(o).kind == DefKind::OpaqueTy && prog.def(o).parent == named(&prog, "rpit")).expect("rpit's opaque");
+        let eopaque = (0..eager.defs.len() as u32).map(DefId).find(|&o| eager.def(o).kind == DefKind::OpaqueTy && eager.def(o).parent == named(&eager, "rpit")).unwrap();
+        let (og, eog) = (tcx.opaque_generics(&prog, opaque), etcx.opaque_generics(&eager, eopaque));
+        assert_eq!((og.parent, og.captured_lifetimes.len()), (eog.parent, eog.captured_lifetimes.len()), "the opaque captures `'a` as eagerly");
+        assert!(!opened(&prog, file), "no signature or solver query opened a lazily parsed body");
+        // the bodies' readers open them: the same typeck as the eager program's
+        for name in fns {
+            let (body, ebody) = (tcx.typeck(&prog, named(&prog, name)), etcx.typeck(&eager, named(&eager, name)));
+            assert!(body.errors.is_empty() && ebody.errors.is_empty(), "`{name}`: {:?} / {:?}", body.errors, ebody.errors);
+        }
+        assert!(opened(&prog, file));
+        assert_eq!(tcx.dcx.err_count(), 0);
+    }
+
+    /// The body's lifetime declarations follow the signature's and the opaque captures the
+    /// signature's bound-variable pass appended: every id is its own index, none is reused.
+    #[test]
+    fn lazy_fn_rpit_opaque_and_body_closure_no_lifetime_id_collision() {
+        // (a body holding `fn` stays eager, body_outline's "item inside": the body's binders are
+        // a closure's and a higher-ranked trait object's)
+        let text = "pub trait Tr {}\nimpl<T> Tr for T {}\npub trait Tr2<'x> {}\n\
+            pub fn f<'a>(x: &'a u32) -> impl Tr + 'a { let _c = |r: &u32| -> &u32 { r }; let _o: &dyn for<'b> Tr2<'b>; x }\n";
+        let (prog, tcx, file) = lazy_source(text);
+        let (eager, etcx) = source(&format!("#![no_std]\n{text}"), 2021);
+        let (f, ef) = (named(&prog, "f"), named(&eager, "f"));
+        assert!(prog.fn_is_lazy(f));
+        let sig = tcx.resolve_bound_vars(&prog, f);
+        assert!(!opened(&prog, file));
+        let opaque_ids: Vec<LifetimeId> = sig.opaque_captured_lifetimes.values().flatten().map(|&(_, id)| id).collect();
+        assert!(!opaque_ids.is_empty(), "the opaque captures `'a`");
+        let body = tcx.resolve_bound_vars_with_body(&prog, f);
+        assert!(opened(&prog, file));
+        let decls = &body.names.declarations;
+        for (i, d) in decls.iter().enumerate() { assert_eq!((d.id.owner, d.id.local), (f, i as u32), "declaration {i} is its own index"); }
+        assert_eq!(&decls[..sig.names.declarations.len()].iter().map(|d| d.id).collect::<Vec<_>>(), &sig.names.declarations.iter().map(|d| d.id).collect::<Vec<_>>(), "the signature's declarations come first, unchanged");
+        assert!(decls[sig.names.declarations.len()..].iter().all(|d| matches!(d.binder, BinderId::Closure(_) | BinderId::Trait(_))), "the body adds its binders' lifetimes after the opaque captures");
+        assert!(decls.iter().any(|d| matches!(d.binder, BinderId::Closure(_))) && decls.iter().any(|d| matches!(d.binder, BinderId::Trait(_))));
+        assert_eq!(body.opaque_captured_lifetimes, sig.opaque_captured_lifetimes);
+        assert_eq!(shape(&prog, &body), shape(&eager, &etcx.resolve_bound_vars(&eager, ef)), "the opaque captures and indices are the eager program's");
+        // the body pass resolved every use the one-pass walk resolves
+        assert_eq!(body.names.uses.len(), etcx.resolve_bound_vars(&eager, ef).names.uses.len());
+        assert_eq!(body.named_variable_map.len(), etcx.resolve_bound_vars(&eager, ef).named_variable_map.len());
+        let typeck = tcx.typeck(&prog, f);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        assert!(std::sync::Arc::ptr_eq(&body, &tcx.resolve_bound_vars_with_body(&prog, f)), "the body's resolution is one query value");
+        assert_eq!(tcx.dcx.err_count(), 0);
+    }
+
+    /// A lazily parsed body's own constants (an inline `const` block holding a closure's
+    /// binder, an array repeat count) see the body's lifetimes and binders: their environment is
+    /// the body's. (A repeat count's block with a `let` does not evaluate without `core`, eager
+    /// or lazy: the count here is a literal.)
+    #[test]
+    fn lazy_fn_body_local_inline_const_eval_sees_body_lifetimes() {
+        let text = "pub fn f() -> usize { let n = const { let _g = |x: &u8| *x; 42usize }; let _a = [0u8; 4]; n }\n";
+        let (prog, tcx, file) = lazy_source(text);
+        let (eager, etcx) = source(&format!("#![no_std]\n{text}"), 2021);
+        let f = named(&prog, "f");
+        assert!(prog.fn_is_lazy(f) && !opened(&prog, file));
+        let body = tcx.typeck(&prog, f);
+        let ebody = etcx.typeck(&eager, named(&eager, "f"));
+        assert!(body.errors.is_empty() && ebody.errors.is_empty(), "{:?} / {:?}", body.errors, ebody.errors);
+        let consts: Vec<DefId> = prog.opened_body_defs().filter(|(_, d)| d.kind == DefKind::AnonConst).map(|(d, _)| d).collect();
+        assert_eq!(consts.len(), 2, "the inline const and the repeat count are body-local");
+        let with_body = tcx.resolve_bound_vars_with_body(&prog, f);
+        assert!(with_body.names.declarations.iter().any(|d| matches!(d.binder, BinderId::Closure(_))), "the inline constant's closure binder");
+        for d in consts {
+            assert!(d.is_body_local());
+            let env = tcx.item_env(&prog, d);
+            assert_eq!(env.regions.next_param, tcx.bound_region_env_for_body(&prog, f).next_param);
+            let _ = crate::const_eval::fold_without_execution(&tcx, &prog, crate::tcx::TypingEnv::fully_monomorphized(&prog), d);
+        }
+        assert_eq!(tcx.dcx.err_count(), 0);
+    }
+
+    /// P1-3: a body-only edit of a lazily parsed fn drops its body-local definitions' declaration
+    /// rows (the reopened body's definitions take the same ids) and leaves other owners'; the
+    /// edited owner's bound variables are made again from the new text.
+    #[test]
+    fn lazy_body_edit_clears_body_decl_rows_and_recomputes_body_bound_vars() {
+        let text = "pub fn f(x: &u32) -> u32 { let _c = |r: &u32| *r; *x }\npub fn g() -> u32 { let _k = || 2u32; 2 }\n";
+        let (mut prog, mut tcx, old) = lazy_source(text);
+        let (f, g) = (named(&prog, "f"), named(&prog, "g"));
+        for d in [f, g] { assert!(tcx.typeck(&prog, d).errors.is_empty()); }
+        let closures: Vec<DefId> = prog.opened_body_defs().filter(|(_, d)| d.kind == DefKind::Closure).map(|(d, _)| d).collect();
+        assert_eq!(closures.len(), 2);
+        for &c in &closures { tcx.declarations.touch_body_decl(&prog, c); }
+        assert_eq!(tcx.declarations.body_decl_owners(), vec![f, g]);
+        let before = tcx.resolve_bound_vars_with_body(&prog, f);
+        let closure_decls = |rbv: &ResolveBoundVars| rbv.names.declarations.iter().filter(|d| matches!(d.binder, BinderId::Closure(_))).count();
+        assert_eq!(closure_decls(&before), 1);
+        // f's closure takes a second reference: a lifetime more in its binder
+        let edited = text.replace("let _c = |r: &u32| *r;", "let _c = |r: &u32, s: &u32| *r + *s;");
+        let version = prog.parse_version(old, "lazy.rs", edited.into_bytes()).unwrap();
+        let pairs: Vec<_> = (0..version.pf.ast.items.len() as u32).map(|i| (i, i)).collect();
+        let new = prog.commit_body_version(version, &pairs).unwrap();
+        prog.lower_body_declarations(&[f], &[new]);
+        tcx.clear_body_owner_declarations(&[f]);
+        tcx.publish_file_bodies(&[old, new]);
+        assert_eq!(tcx.declarations.body_decl_owners(), vec![g], "the edited owner's rows went, another's stayed");
+        let after = tcx.resolve_bound_vars_with_body(&prog, f);
+        assert!(!std::sync::Arc::ptr_eq(&before, &after), "the body's bound variables are made again");
+        assert_eq!(closure_decls(&after), 2, "from the new body");
+        let body = tcx.typeck(&prog, f);
+        assert!(body.errors.is_empty(), "{:?}", body.errors);
+        assert_eq!(body.file, new);
+    }
+    /// One name written many times in an owner resolves as each use resolved on its own: a type
+    /// with a lifetime parameter elides one per use, a parameter of the owner shadows the item of
+    /// its name, and a block's own item of that name is another module's answer. (The body of a
+    /// dependency's fn is still walked: skipping one that is not parsed yet would leave the cached
+    /// resolution without the body the JIT type-checks later.)
+    #[test]
+    fn chk3_lifetime_resolve_cached_paths_and_dep_body_skip() {
+        let text = "#![no_std] struct MyRef<'a>(&'a u8); struct Plain; enum Opt<T> { None, Some(T) } \
+            fn f(a: f64, b: f64, c: Opt<f64>, d: MyRef, e: MyRef, p: Plain, q: Opt<MyRef>, r: Plain) -> f64 { let _x: MyRef = d; let _y: Plain = p; let _z: f64 = b; a } \
+            fn g<MyRef>(x: MyRef, y: MyRef, z: Plain) { loop {} } \
+            fn h(a: MyRef) { struct MyRef; let _v: MyRef = MyRef; let _w: MyRef = MyRef; } \
+            fn k() { let _c = |x: &u8| *x; }";
+        let (prog, tcx) = source(text, 2021);
+        let path_uses = |name: &str| tcx.resolve_lifetime_names(&prog, named(&prog, name)).uses.keys().filter(|key| matches!(key, LifetimeKey::Path(..))).count();
+        let item_params = |name: &str| tcx.resolve_lifetime_names(&prog, named(&prog, name)).binders.get(&BinderId::Item).map_or(0, |ids| ids.len());
+        // d, e and q's argument in the signature, `_x` in the body; f64, Opt and Plain elide none
+        assert_eq!(path_uses("f"), 4, "every `MyRef` of f elides one lifetime, each use on its own");
+        assert_eq!(item_params("f"), 3, "the three in the signature are fresh parameters of f");
+        assert_eq!(path_uses("g"), 0, "g's parameter `MyRef` shadows the struct at every use");
+        assert_eq!(path_uses("h"), 1, "the block's own `MyRef` has no lifetime; the signature's has one");
+        // a fresh resolution with the same parent answers what the query cached
+        for name in ["f", "g", "h"] {
+            let owner = named(&prog, name);
+            let cached = tcx.resolve_lifetime_names(&prog, owner);
+            let fresh = crate::tcx::lifetime_resolve::resolve_lifetimes(&tcx, &prog, owner, None);
+            assert_eq!(cached.uses, fresh.uses, "{name}");
+        }
+        for name in ["f", "g", "h", "k"] { tcx.resolve_bound_vars(&prog, named(&prog, name)); }
+        // the body is part of the resolution: the closure's `&u8` binds a lifetime of the closure
+        let closure_params: usize = tcx.resolve_lifetime_names(&prog, named(&prog, "k")).binders.iter().filter(|(binder, _)| matches!(binder, BinderId::Closure(_))).map(|(_, ids)| ids.len()).sum();
+        assert_eq!(closure_params, 1, "k's body is walked");
+        assert_eq!(tcx.dcx.err_count(), 0);
+    }
+
     #[test]
     fn round49_file_body_inputs_recompute_siblings_and_preserve_other_files() {
         // Whole-owner query results contain file-relative node ids, so growing
@@ -1688,8 +1974,8 @@ mod tests {
             let (prog, tcx) = source(text, 2021);
             let sig = tcx.fn_sig(&prog, named(&prog, "f")).unwrap();
             let region = |t: TyId| match tcx.tys.kind(t) { TyKind::Ref(_, _, r) => *r, _ => panic!("reference") };
-            assert_eq!(region(sig.ret) == region(sig.params[0]), from_self, "{text}");
-            assert_eq!(region(sig.ret) == region(sig.params[1]), !from_self, "{text}");
+            assert_eq!(region(sig.ret) == region(sig.params(&tcx.tys)[0]), from_self, "{text}");
+            assert_eq!(region(sig.ret) == region(sig.params(&tcx.tys)[1]), !from_self, "{text}");
             assert_eq!(tcx.dcx.err_count(), 0, "{text}");
         }
     }

@@ -583,8 +583,8 @@ fn const_into(prog: &Program, tcx: &Tcx, ct: crate::consts::Const, h: &mut Sip12
             h.u8(match alias.kind { AliasConstKind::Projection { .. } => 0, AliasConstKind::InherentSelf { .. } => 1,
                 AliasConstKind::InherentImpl { .. } => 2, AliasConstKind::Free { .. } => 3, AliasConstKind::Anon { .. } => 4 });
             def_ident(prog, alias.kind.def_id(), h);
-            h.u32(alias.args.len() as u32);
-            for arg in &*alias.args {
+            h.u32(tcx.tys.list(alias.args).len() as u32);
+            for arg in tcx.tys.list(alias.args) {
                 match *arg {
                     GenericArg::Type(ty) => { h.u8(0); type_into(prog, tcx, ty, h, depth + 1); }
                     GenericArg::Const(ct) => { h.u8(1); const_into(prog, tcx, ct, h, depth + 1); }

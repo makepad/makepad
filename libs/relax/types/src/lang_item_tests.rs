@@ -59,7 +59,7 @@ fn lang_item_flags_and_destructors() {
         let adt = named(&prog, name);
         let dtor = tcx.adt_destructor(adt).unwrap();
         assert_eq!(prog.name(dtor.did), "release");
-        assert_eq!(tcx.impl_trait[&prog.def(dtor.did).parent], tcx.lang_items.require(LangItem::Drop).unwrap());
+        assert_eq!(tcx.impl_trait(&prog, prog.def(dtor.did).parent).unwrap(), tcx.lang_items.require(LangItem::Drop).unwrap());
     }
     assert!(tcx.adt_destructor(named(&prog, "Plain")).is_none());
     assert!(tcx.adts[&named(&prog, "Open")].is_variant_list_non_exhaustive());
@@ -160,7 +160,7 @@ fn relax_std_provides_coerce_unsized_for_pointers_and_smart_pointers() {
     let adt = |d, t| tys.intern(TyKind::Adt(d, tys.mk_list(&[t, global]), crate::types::RegionArgsId::EMPTY));
     let infcx = crate::infer::InferCtxt::new(&tcx, crate::tcx::TypingMode::PostAnalysis, Default::default());
     let holds = |from, to| infcx.evaluate_obligation(&prog, Goal { param_env: crate::tcx::ParamEnvId::EMPTY,
-        predicate: collect::trait_predicate(coerce, vec![GenericArg::Type(from), GenericArg::Type(to)]) }).must_apply_modulo_regions();
+        predicate: collect::trait_predicate(tys, coerce, &[GenericArg::Type(from), GenericArg::Type(to)]) }).must_apply_modulo_regions();
     let reference = |m, t| tys.intern(TyKind::Ref(m, t, r));
     assert!(holds(reference(false, array), reference(false, slice)));
     assert!(holds(reference(true, array), reference(false, slice)));

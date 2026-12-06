@@ -19,32 +19,33 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
 
     let item_msg;
     let reason;
-    match (the_place_err.projection.as_slice(), the_place_err.projection.last()) {
+    let err_elems = cx.body.projs.elems(the_place_err.proj);
+    match (err_elems, err_elems.last()) {
         ([], _) => {
             item_msg = access_place_desc;
-            if access_place.projection.is_empty() {
+            if access_place.proj.is_empty() {
                 reason = ", as it is not declared as mutable".to_string();
             } else {
                 let name = cx.local_name(the_place_err.local).unwrap_or("value");
                 reason = format!(", as `{name}` is not declared as mutable");
             }
         }
-        ([PlaceElem::Deref], _) if matches!(cx.body.local_decls[the_place_err.local.0 as usize].local_info, LocalInfo::StaticRef { .. }) => {
-            if access_place.projection.len() == 1 {
+        ([PlaceElem::Deref], _) if cx.body.local_decls.is_ref_to_static(the_place_err.local) => {
+            if cx.body.projs.len(access_place.proj) == 1 {
                 item_msg = format!("immutable static item {access_place_desc}");
                 reason = String::new();
             } else {
                 item_msg = access_place_desc;
-                let LocalInfo::StaticRef { def_id, .. } = cx.body.local_decls[the_place_err.local.0 as usize].local_info else { unreachable!() };
-                reason = format!(", as `{}` is an immutable static item", cx.prog.name(def_id));
+                let LocalInfo::StaticRef { def_id, .. } = cx.body.local_decls.local_info(the_place_err.local) else { unreachable!() };
+                reason = format!(", as `{}` is an immutable static item", cx.prog.name(*def_id));
             }
         }
-        ([PlaceElem::Deref], _) if matches!(cx.body.local_decls[the_place_err.local.0 as usize].local_info, LocalInfo::User(BindingForm::RefForGuard(_))) => {
+        ([PlaceElem::Deref], _) if matches!(cx.body.local_decls.local_info(the_place_err.local), LocalInfo::User(BindingForm::RefForGuard(_))) => {
             item_msg = access_place_desc;
             reason = ", as it is immutable for the pattern guard".to_string();
         }
         (_, Some(PlaceElem::Deref)) => {
-            let base = Place { local: the_place_err.local, projection: the_place_err.projection[..the_place_err.projection.len() - 1].to_vec() };
+            let base = the_place_err.prefix(&cx.body.projs, err_elems.len() - 1);
             let pointer_type = match cx.tcx.tys.kind(cx.place_ty(&base)) {
                 TyKind::Ptr(false, _) => "a `*const` pointer".to_string(),
                 TyKind::Ref(false, ..) => "a `&` reference".to_string(),
@@ -77,8 +78,8 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
     };
     // The label goes on the use; a binding that is the primary span (several mutable borrows
     // of one immutable binding) is labeled "not mutable".
-    let decl_span = cx.body.local_decls[the_place_err.local.0 as usize].source_info.span;
-    if the_place_err.projection.is_empty() && span == decl_span && !mutate {
+    let decl_span = cx.body.local_decls.source_info(the_place_err.local).span;
+    if the_place_err.proj.is_empty() && span == decl_span && !mutate {
         err.span_label(span, "not mutable");
     } else {
         err.span_label(span, format!("cannot {act}"));
@@ -88,17 +89,17 @@ pub fn report_mutability_error(cx: &DiagCx<'_>, error: &BorrowckError) -> Diag {
 
 /// conflict_errors.rs report_illegal_reassignment (E0384).
 fn report_illegal_reassignment(cx: &DiagCx<'_>, place: &Place, span: Span, err_place: &Place, init: Option<usize>) -> Diag {
-    let local = err_place.projection.is_empty().then_some(err_place.local);
-    let from_arg = local.is_some_and(|l| cx.body.local_decls[l.0 as usize].kind == LocalKind::Arg);
+    let local = err_place.proj.is_empty().then_some(err_place.local);
+    let from_arg = local.is_some_and(|l| cx.body.local_decls.kind(l) == LocalKind::Arg);
     let assigned_span = init.map(|i| match cx.moves.inits[i].location {
-        crate::mir::move_paths::InitLocation::Argument(l) => cx.body.local_decls[l.0 as usize].source_info.span,
+        crate::mir::move_paths::InitLocation::Argument(l) => cx.body.local_decls.source_info(l).span,
         crate::mir::move_paths::InitLocation::Statement(at) => cx.span_at(at),
     }).unwrap_or(span);
     // If the root local is initialized immediately (everything apart from `let PATTERN;`) the
     // error refers to that local, rather than the place being assigned later.
-    let (place_description, assigned_span) = match local.map(|l| &cx.body.local_decls[l.0 as usize]) {
-        Some(decl) if matches!(&decl.local_info, LocalInfo::User(BindingForm::Var(VarBindingForm { opt_match_place: Some(_), .. }))) =>
-            (cx.describe_any_place(err_place), decl.source_info.span),
+    let (place_description, assigned_span) = match local.map(|l| cx.body.local_decls.meta(l)) {
+        Some(meta) if matches!(&meta.local_info, LocalInfo::User(BindingForm::Var(var)) if var.opt_match_place.is_some()) =>
+            (cx.describe_any_place(err_place), meta.source_info.span),
         _ => (cx.describe_any_place(place), assigned_span),
     };
     let msg = if from_arg { "to immutable argument" } else { "twice to immutable variable" };
@@ -107,7 +108,7 @@ fn report_illegal_reassignment(cx: &DiagCx<'_>, place: &Place, span: Span, err_p
         err.span_label(assigned_span, format!("first assignment to {place_description}"));
     }
     err.span_label(span, if from_arg { "cannot assign to immutable argument" } else { "cannot assign twice to immutable variable" });
-    if local.is_some_and(|l| cx.body.local_decls[l.0 as usize].can_be_made_mutable()) {
+    if local.is_some_and(|l| cx.body.local_decls.can_be_made_mutable(l)) {
         err.help(format!("consider making this binding mutable: `mut {}`", cx.describe_any_place(err_place).trim_matches('`')));
     }
     err

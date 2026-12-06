@@ -95,8 +95,7 @@ impl<'a> Parser<'a> {
         for (variant, fields) in &groups {
             for f in fields {
                 let (Some(fname), Some(e)) = (f.name.get(), f.default.get()) else { continue };
-                let ex = self.ast.expr(e);
-                let (lo, hi) = (ex.lo, ex.hi);
+                let (lo, hi) = self.ast.expr_span(e);
                 let fname = String::from_utf8_lossy(self.bytes(fname.lo, fname.hi)).trim_start_matches("r#").to_string();
                 tg!(&mut g; #[allow(non_upper_case_globals)] const #word(&default_const_name(&name, variant.as_deref(), &fname)) :);
                 self.copy_bytes(&mut g, tok_lo, f.ty_span.0, f.ty_span.1);

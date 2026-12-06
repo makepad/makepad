@@ -206,9 +206,9 @@ mod tests {
 
     #[test]
     fn let_annotation_holes_are_canonical_variables() {
-        let (_, _, body) = body_of("#![no_std]\nstruct V<T>(T); fn f() { let _v: V<_> = V(1u8); }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nstruct V<T>(T); fn f() { let _v: V<_> = V(1u8); }", "f");
         let ty_annotation = annotations(&body).into_iter().find(|(k, _)| matches!(k, UserTypeKey::Type(_))).expect("the let annotation");
-        assert_eq!(ty_annotation.1.var_kinds.len(), 1, "{:?}", ty_annotation.1);
+        assert_eq!(tcx.tys.list(ty_annotation.1.var_kinds).len(), 1, "{:?}", ty_annotation.1);
     }
 
     #[test]
@@ -229,12 +229,12 @@ mod tests {
 
     #[test]
     fn turbofish_with_a_hole_is_saved() {
-        let (_, _, body) = body_of("#![no_std]\nstruct V<T>(T); fn mk<T>(t: T) -> V<T> { V(t) } fn f() { let _ = mk::<V<_>>(V(1u8)); }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nstruct V<T>(T); fn mk<T>(t: T) -> V<T> { V(t) } fn f() { let _ = mk::<V<_>>(V(1u8)); }", "f");
         let paths: Vec<_> = annotations(&body).into_iter().filter(|(k, _)| matches!(k, UserTypeKey::Expr(_))).collect();
         assert_eq!(paths.len(), 1, "{:?}", annotations(&body));
         let UserTypeKind::TypeOf(_, user) = &paths[0].1.value.kind else { panic!() };
         assert_eq!(user.args.len(), 1);
-        assert_eq!(paths[0].1.var_kinds.len(), 1);
+        assert_eq!(tcx.tys.list(paths[0].1.var_kinds).len(), 1);
     }
 
     #[test]
@@ -297,10 +297,10 @@ mod tests {
 
     #[test]
     fn elided_region_in_a_let_annotation_is_a_canonical_variable() {
-        let (_, _, body) = body_of("#![no_std]\nfn f(x: &u8) { let _y: &u8 = x; }", "f");
+        let (_, tcx, body) = body_of("#![no_std]\nfn f(x: &u8) { let _y: &u8 = x; }", "f");
         let all = annotations(&body);
         assert_eq!(all.len(), 1, "{all:?}");
-        assert!(all[0].1.var_kinds.iter().any(|k| matches!(k, crate::next_solver::canonical::CanonicalVarKind::Region(_))), "{:?}", all[0].1);
+        assert!(tcx.tys.list(all[0].1.var_kinds).iter().any(|k| matches!(k.unpack(), crate::next_solver::canonical::CanonicalVarKind::Region(_))), "{:?}", all[0].1);
     }
 
     #[test]

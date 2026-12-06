@@ -784,7 +784,8 @@ impl Drop for ReadScope {
 
 #[derive(Default)]
 struct ReadEntry {
-    bytes: OnceLock<Result<Arc<[u8]>, (io::ErrorKind, String)>>,
+    // Keep the spelling used for a direct disk open, even if alias() later moves the entry.
+    bytes: OnceLock<Result<(Arc<[u8]>, Option<String>), (io::ErrorKind, String)>>,
     calls: std::sync::atomic::AtomicUsize,
     opens: std::sync::atomic::AtomicUsize,
 }
@@ -837,18 +838,24 @@ impl ReadSnapshot {
             if self.profile { paths.retired.push((key, entry)); }
         }
     }
-    fn read_shared(&self, path: &std::path::Path) -> io::Result<Arc<[u8]>> {
-        let key = Self::key(&path.to_string_lossy());
-        let (key, entry) = {
+    fn read_shared_with_origin(&self, path: &std::path::Path) -> io::Result<(Arc<[u8]>, bool)> {
+        let orig_key = Self::key(&path.to_string_lossy());
+        let (key, aliased, entry) = {
             let mut paths = self.paths.lock().unwrap();
-            let key = paths.aliases.get(&key).cloned().unwrap_or(key);
+            let aliased = paths.aliases.contains_key(&orig_key);
+            let key = paths.aliases.get(&orig_key).cloned().unwrap_or(orig_key);
             let entry = paths.files.entry(key.clone()).or_default().clone();
-            (key, entry)
+            (key, aliased, entry)
         };
         if self.profile { entry.calls.fetch_add(1, Ordering::Relaxed); }
-        entry.bytes.get_or_init(|| read_uncached(std::path::Path::new(&key), self.profile.then_some(&entry))
-            .map(Arc::from).map_err(|e| (e.kind(), e.to_string())))
-            .as_ref().map(Arc::clone).map_err(|(kind, message)| io::Error::new(*kind, message.clone()))
+        entry.bytes.get_or_init(|| {
+            read_uncached(std::path::Path::new(&key), self.profile.then_some(&entry))
+                .map(|(bytes, direct)| (Arc::from(bytes), direct.then_some(key)))
+                .map_err(|e| (e.kind(), e.to_string()))
+        }).as_ref().map(|(bytes, disk_key)| {
+            let direct = !aliased && disk_key.as_deref().is_some_and(|k| path.to_str() == Some(k));
+            (bytes.clone(), direct)
+        }).map_err(|(kind, message)| io::Error::new(*kind, message.clone()))
     }
     pub fn report(&self) {
         if !self.profile { return; }
@@ -884,13 +891,19 @@ fn read_disk(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Ve
 /// Immutable file bytes, sharing a bound load snapshot's allocation. Callers
 /// that keep authored sources need not copy the snapshot into another Arc.
 pub fn read_shared(path: impl AsRef<std::path::Path>) -> io::Result<Arc<[u8]>> {
+    read_shared_with_origin(path).map(|(bytes, _)| bytes)
+}
+
+/// Whether these bytes came from a disk open at the requested path. Held, mounted and
+/// redirected inputs still share the normal read snapshot, but cannot back a disk source image.
+pub fn read_shared_with_origin(path: impl AsRef<std::path::Path>) -> io::Result<(Arc<[u8]>, bool)> {
     let path = path.as_ref();
-    if let Some(held) = landing_read(path) { return held.ok_or_else(|| not_found(&path.to_string_lossy())); }
+    if let Some(held) = landing_read(path) { return held.map(|bytes| (bytes, false)).ok_or_else(|| not_found(&path.to_string_lossy())); }
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
     let result = if let Some(snapshot) = read_snapshot() {
-        snapshot.read_shared(path)
+        snapshot.read_shared_with_origin(path)
     } else {
-        read_uncached(path, None).map(Arc::from)
+        read_uncached(path, None).map(|(bytes, direct)| (Arc::from(bytes), direct))
     };
     if result.is_ok() { crate::why::read(path); }
     result
@@ -907,12 +920,16 @@ pub fn read(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
 pub fn read_unheld(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
     let path = path.as_ref();
     if whiteout(&path.to_string_lossy()) { return Err(not_found(&path.to_string_lossy())); }
-    let result = if let Some(snapshot) = read_snapshot() { snapshot.read_shared(path).map(|bytes| bytes.to_vec()) } else { read_uncached(path, None) };
+    let result = if let Some(snapshot) = read_snapshot() {
+        snapshot.read_shared_with_origin(path).map(|(bytes, _)| bytes.to_vec())
+    } else {
+        read_uncached(path, None).map(|(bytes, _)| bytes)
+    };
     if result.is_ok() { crate::why::read(path); }
     result
 }
 
-fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Vec<u8>> {
+fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<(Vec<u8>, bool)> {
     let r = read_uncached_inner(path, entry);
     if r.is_ok() {
         note(b'f', path);
@@ -920,23 +937,23 @@ fn read_uncached(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Resul
     r
 }
 
-fn read_uncached_inner(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<Vec<u8>> {
+fn read_uncached_inner(path: &std::path::Path, entry: Option<&ReadEntry>) -> io::Result<(Vec<u8>, bool)> {
     if !ANY.load(Ordering::Acquire) {
-        return read_disk(path, entry);
+        return read_disk(path, entry).map(|b| (b, true));
     }
     let s = path.to_string_lossy();
-    if let Some(p) = folder_path(&s) { return read_disk(&p, entry); }
+    if let Some(p) = folder_path(&s) { return read_disk(&p, entry).map(|b| (b, false)); }
     if whiteout(&s) { return Err(not_found(&s)); }
     match find(&s) {
-        None => read_disk(path, entry),
-        Some(_) if edited_file(&s).is_some() => read_disk(&edited_file(&s).unwrap(), entry),
+        None => read_disk(path, entry).map(|b| (b, true)),
+        Some(_) if edited_file(&s).is_some() => read_disk(&edited_file(&s).unwrap(), entry).map(|b| (b, false)),
         Some((m, rel)) => {
             let e = m.file(&rel).ok_or_else(|| not_found(&s))?;
             if e.mode == 0o160000 {
                 return Err(not_found(&s));
             }
             match m.store.object(&e.oid)? {
-                Some((_, data)) => Ok(data),
+                Some((_, data)) => Ok((data, false)),
                 None => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{s}: object missing from {}", m.store.path.display()))),
             }
         }
@@ -2256,11 +2273,53 @@ mod tests {
         (release, reader)
     }
 
+    #[test]
+    fn read_shared_with_origin_tracks_disk_vs_overlays_and_snapshot() {
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("relax-vfs-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = normalize_path(&dir.join("a").to_string_lossy());
+        let b = normalize_path(&dir.join("b").to_string_lossy());
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let check = |path: &str, expected: &[u8], direct| {
+            let (bytes, origin) = read_shared_with_origin(path).unwrap();
+            assert_eq!((&*bytes, origin), (expected, direct), "{path}");
+        };
+        let root = normalize_path(&dir.join("mount").to_string_lossy());
+        mount_folder(&root, &dir);
+        for bound in [false, true] {
+            let snapshot = ReadSnapshot::new(false);
+            let _scope = bound.then(|| snapshot.bind());
+            for _ in 0..2 {
+                check(&a, b"a", true);
+                check(&format!("{root}/a"), b"a", false);
+            }
+            if bound { check(&format!("{a}/."), b"a", false); }
+            hold_read(&a, Some(Arc::from(&b"held"[..])));
+            check(&a, b"held", false);
+            release_read(Some(&a));
+            check(&a, b"a", true);
+        }
+        for first in [None, Some(&a), Some(&b)] {
+            let snapshot = ReadSnapshot::new(false);
+            let _scope = snapshot.bind();
+            if let Some(first) = first { check(first, if first == &a { b"a" } else { b"b" }, true); }
+            snapshot.alias(a.as_ref(), b.as_ref());
+            let moved = first == Some(&a);
+            check(&a, if moved { b"a" } else { b"b" }, false);
+            check(&b, if moved { b"a" } else { b"b" }, !moved);
+        }
+        FOLDER_MOUNTS.write().unwrap().retain(|m| m.0 != root);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A held landing's files read as they were before it: changed, removed (still there) and
     /// added (not there yet) alike, through every read; the live watch reads them as they are; a
     /// release gives the disk back.
     #[test]
     fn a_held_landings_files_read_as_they_were_before_it() {
+        let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("relax-vfs-landing-hold-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (changed, removed, added) = (dir.join("changed.rs"), dir.join("removed.rs"), dir.join("added.rs"));
@@ -2284,7 +2343,6 @@ mod tests {
         // A read-only open of a held file under a folder mount reads what every other read gives
         // (std reads the held copy): no disk file while it is held, the disk's after the release.
         {
-            let _one = EDITS_TEST.lock().unwrap_or_else(|e| e.into_inner());
             let root = normalize_path(&dir.join("vfs/share/held").to_string_lossy());
             mount_folder(&root, &dir);
             let virt = format!("{root}/changed.rs");

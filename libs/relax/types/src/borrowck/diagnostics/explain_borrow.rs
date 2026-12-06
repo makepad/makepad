@@ -76,15 +76,14 @@ impl BorrowExplanation {
                 }
             }
             BorrowExplanation::UsedLaterWhenDropped { drop_loc, dropped_local, should_note_order } => {
-                let local_decl = &body.local_decls[dropped_local.0 as usize];
-                let ty = local_decl.ty;
+                let ty = body.local_decls.ty(*dropped_local);
                 let (dtor_desc, type_desc) = match cx.tcx.tys.kind(ty) {
                     // An ADT that implements Drop is reported by name.
                     TyKind::Adt(adt, ..) if cx.tcx.adt_destructor(*adt).is_some() && !cx.tcx.adts[adt].is_box() =>
                         ("`Drop` code", format!("type `{}`", cx.prog.def_path(*adt))),
                     TyKind::Closure(..) if cx.tcx.is_coroutine(ty) => ("destructor", "coroutine".to_owned()),
                     TyKind::Closure(..) => ("destructor", "closure".to_owned()),
-                    _ => ("destructor", format!("type `{}`", cx.ty_string(local_decl.ty))),
+                    _ => ("destructor", format!("type `{}`", cx.ty_string(ty))),
                 };
                 let drop_span = cx.span_at(*drop_loc);
                 match cx.local_name(*dropped_local) {
@@ -94,7 +93,7 @@ impl BorrowExplanation {
                         if *should_note_order { diag.note("values in a scope are dropped in the opposite order they are defined"); }
                     }
                     None => {
-                        diag.span_label(local_decl.source_info.span, format!("a temporary with access to the {borrow_desc}borrow is created here ..."));
+                        diag.span_label(body.local_decls.source_info(*dropped_local).span, format!("a temporary with access to the {borrow_desc}borrow is created here ..."));
                         diag.span_label(drop_span, format!(
                             "... and the {borrow_desc}borrow might be used here, when that temporary is dropped and runs the {dtor_desc} for {type_desc}"));
                     }
@@ -152,7 +151,7 @@ pub fn explain_why_borrow_contains_point(cx: &DiagCx<'_>, location: Location, bo
             let mut should_note_order = false;
             if cx.local_name(local).is_some() {
                 if let Some((AccessKind::StorageDeadOrDrop, place)) = kind_place {
-                    if place.projection.is_empty() && cx.local_name(place.local).is_some() && local != place.local { should_note_order = true; }
+                    if place.proj.is_empty() && cx.local_name(place.local).is_some() && local != place.local { should_note_order = true; }
                 }
             }
             BorrowExplanation::UsedLaterWhenDropped { drop_loc: at, dropped_local: local, should_note_order }
@@ -210,8 +209,8 @@ pub fn approx_universal_upper_bound(cx: &DiagCx<'_>, r: RegionVid) -> RegionVid 
         let new_lub = postdom_upper_bound(lub, ur);
         if ur != static_r && lub != static_r && new_lub == static_r {
             // Prefer the region with an external name (early-bound); else the lower index.
-            if regioncx.definitions[ur].external_name.is_some() { lub = ur; }
-            else if regioncx.definitions[lub].external_name.is_some() {}
+            if regioncx.definitions[ur as usize].external_name.is_some() { lub = ur; }
+            else if regioncx.definitions[lub as usize].external_name.is_some() {}
             else { lub = lub.min(ur); }
         } else { lub = new_lub; }
     }
@@ -256,8 +255,8 @@ pub fn find_use(cx: &DiagCx<'_>, region_vid: RegionVid, start: Location) -> Opti
         let block = &body.basic_blocks[p.block.0 as usize];
         let mut visitor = DefUseVisitor { cx, region_vid, result: None };
         let is_statement = p.statement_index < block.statements.len();
-        if is_statement { visitor.visit_statement(&block.statements[p.statement_index], p); }
-        else { visitor.visit_terminator(block.terminator.as_ref().unwrap(), p); }
+        if is_statement { visitor.visit_statement(&body.projs, &block.statements[p.statement_index], p); }
+        else { visitor.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), p); }
         match visitor.result {
             Some(DefUseResult::Def) => {}
             Some(DefUseResult::UseLive(local)) => return Some(Cause::LiveVar(local, p)),
@@ -268,7 +267,7 @@ pub fn find_use(cx: &DiagCx<'_>, region_vid: RegionVid, start: Location) -> Opti
                     struct Targets(Vec<BasicBlock>);
                     impl Visitor for Targets { fn visit_target(&mut self, b: &BasicBlock, unwind: bool, _: Location) { if !unwind { self.0.push(*b); } } }
                     let mut t = Targets(vec![]);
-                    t.visit_terminator(block.terminator.as_ref().unwrap(), p);
+                    t.visit_terminator(&body.projs, block.terminator.as_ref().unwrap(), p);
                     queue.extend(t.0.into_iter().map(|bb| Location { block: bb, statement_index: 0 }));
                 }
             }
@@ -280,7 +279,7 @@ enum DefUseResult { Def, UseLive(Local), UseDrop(Local) }
 struct DefUseVisitor<'a, 'b> { cx: &'a DiagCx<'b>, region_vid: RegionVid, result: Option<DefUseResult> }
 impl Visitor for DefUseVisitor<'_, '_> {
     fn visit_local(&mut self, local: &Local, context: PlaceContext, _: Location) {
-        let ty = self.cx.body.local_decls[local.0 as usize].ty;
+        let ty = self.cx.body.local_decls.ty(*local);
         if !mentions_region(self.cx, ty, self.region_vid) { return; }
         self.result = match categorize(context) {
             Some(DefUse::Def) => Some(DefUseResult::Def),
@@ -295,7 +294,7 @@ pub fn mentions_region(cx: &DiagCx<'_>, ty: TyId, region_vid: RegionVid) -> bool
     let tys = &cx.tcx.tys;
     let found = std::cell::Cell::new(false);
     tys.map_regions(ty, &|r, _| {
-        if let RegionKind::ReVar(v) = tys.region_kind(r) { if v as usize == region_vid { found.set(true); } }
+        if let RegionKind::ReVar(v) = tys.region_kind(r) { if v == region_vid { found.set(true); } }
         r
     }, 0);
     found.get()
@@ -311,12 +310,12 @@ fn later_use_kind(cx: &DiagCx<'_>, borrow: &BorrowInfo, span: Span, location: Lo
             Operand::Constant(c) => c.span,
             Operand::RuntimeChecks(_) => span,
             Operand::Copy(place) | Operand::Move(place) => {
-                if place.projection.is_empty() && cx.local_name(place.local).is_none() { body.local_decls[place.local.0 as usize].source_info.span } else { span }
+                if place.proj.is_empty() && cx.local_name(place.local).is_none() { body.local_decls.source_info(place.local).span } else { span }
             }
         }
     };
     let kind = if let Some(Statement { kind: StatementKind::FakeRead(FakeReadCause::ForLet(_), place), .. }) = block.statements.get(location.statement_index) {
-        if place.projection.is_empty() && matches!(cx.tcx.tys.kind(body.local_decls[place.local.0 as usize].ty), TyKind::Closure(..)) { LaterUseKind::ClosureCapture }
+        if place.proj.is_empty() && matches!(cx.tcx.tys.kind(body.local_decls.ty(place.local)), TyKind::Closure(..)) { LaterUseKind::ClosureCapture }
         else { LaterUseKind::FakeLetRead }
     } else if was_captured_by_trait_object(cx, borrow) {
         LaterUseKind::TraitCapture
@@ -336,7 +335,7 @@ fn was_captured_by_trait_object(cx: &DiagCx<'_>, borrow: &BorrowInfo) -> bool {
     let location = borrow.reserve_location;
     let block = &body.basic_blocks[location.block.0 as usize];
     let Some(Statement { kind: StatementKind::Assign(place, _), .. }) = block.statements.get(location.statement_index) else { return false };
-    if !place.projection.is_empty() { return false; }
+    if !place.proj.is_empty() { return false; }
     let mut target = place.local;
     let mut queue = vec![location];
     while let Some(current) = queue.pop() {
@@ -344,15 +343,15 @@ fn was_captured_by_trait_object(cx: &DiagCx<'_>, borrow: &BorrowInfo) -> bool {
         if current.statement_index < block.statements.len() {
             let stmt = &block.statements[current.statement_index];
             if let StatementKind::Assign(place, rvalue) = &stmt.kind {
-                let into = if place.projection.is_empty() { Some(place.local) }
-                    else if place.projection == [PlaceElem::Deref] { Some(place.local) } else { None };
+                let into = if place.proj.is_empty() { Some(place.local) }
+                    else if body.projs.elems(place.proj) == [PlaceElem::Deref] { Some(place.local) } else { None };
                 let Some(into) = into else { queue.push(Location { statement_index: current.statement_index + 1, ..current }); continue; };
                 match rvalue {
                     Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
-                        if p.projection.is_empty() && p.local == target { target = into; }
+                        if p.proj.is_empty() && p.local == target { target = into; }
                     }
                     Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), Operand::Copy(p) | Operand::Move(p), ty) => {
-                        if p.projection.is_empty() && p.local == target {
+                        if p.proj.is_empty() && p.local == target {
                             return match cx.tcx.tys.kind(*ty) {
                                 TyKind::Ref(_, inner, _) => matches!(cx.tcx.tys.kind(*inner), TyKind::Dyn(..)),
                                 TyKind::Adt(d, args, _) if cx.tcx.adts[d].is_box() => cx.tcx.tys.list(*args).first().is_some_and(|&a| matches!(cx.tcx.tys.kind(a), TyKind::Dyn(..))),
@@ -368,8 +367,8 @@ fn was_captured_by_trait_object(cx: &DiagCx<'_>, borrow: &BorrowInfo) -> bool {
             }
             queue.push(Location { statement_index: current.statement_index + 1, ..current });
         } else if let Some(Terminator { kind: TerminatorKind::Call { destination, target: Some(next), args, .. }, .. }) = &block.terminator {
-            if destination.projection.is_empty() {
-                let found = args.iter().any(|a| matches!(a, Operand::Move(p) if p.projection.is_empty() && p.local == target));
+            if destination.proj.is_empty() {
+                let found = args.iter().any(|a| matches!(a, Operand::Move(p) if p.proj.is_empty() && p.local == target));
                 if found { target = destination.local; queue.push(Location { block: *next, statement_index: 0 }); }
             }
         }

@@ -114,9 +114,9 @@ fn a_slot_live_around_a_loop_keeps_its_storage() {
             use_slot(&mut f, exit, c, x);
             f.blocks[exit].term = Term::Jump(4);
             f.blocks[4].term = Term::Ret(vec![]);
-            // enough slots for a baseline body to be coloured at all
+            // enough slots and bytes (>= 4 KiB) for a baseline body to be coloured at all
             for _ in 0..8 {
-                let (_, p) = slot(&mut f, 4, 8);
+                let (_, p) = slot(&mut f, 4, 512);
                 use_slot(&mut f, 4, p, x);
             }
             assert!(!share(&f, outer, inner), "against {against} baseline {baseline}: live through the loop");
@@ -140,7 +140,7 @@ fn born_slots_of_a_baseline_loop_share_within_an_iteration() {
         f.blocks[1].term = Term::Branch(x, 1, 2);
         f.blocks[2].term = Term::Ret(vec![]);
         for _ in 0..8 {
-            let (_, p) = slot(&mut f, 2, 8);
+            let (_, p) = slot(&mut f, 2, 512);
             use_slot(&mut f, 2, p, x);
         }
         f.slots[s0 as usize].born = born;

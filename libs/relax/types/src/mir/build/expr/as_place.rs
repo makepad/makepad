@@ -246,9 +246,9 @@ impl Builder<'_> {
             // We need to create fake borrows to ensure that the bounds check that we just did stays valid. Since we
             // can't assign to unsized values, we only need to ensure that none of the pointers up to the base place
             // change.
-            for i in (0..base_place.projection.len()).rev() {
-                let prefix = Place { local: base_place.local, projection: base_place.projection[..i].to_vec() };
-                match &base_place.projection[i] {
+            for i in (0..self.projs.len(base_place.proj)).rev() {
+                let prefix = base_place.prefix(&self.projs, i);
+                match &self.projs.elems(base_place.proj)[i] {
                     PlaceElem::Deref => {
                         let fake_borrow_deref_ty = self.place_ty(&prefix)?.ty;
                         let fake_borrow_ty = tcx.tys.intern(TyKind::Ref(false, fake_borrow_deref_ty, crate::types::RegionId::ERASED));

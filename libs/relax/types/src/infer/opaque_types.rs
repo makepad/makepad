@@ -1,13 +1,21 @@
 // ported from N:rustc_infer/src/infer/opaque_types/table.rs @8d1a764
+use crate::next_solver::scratch::{recycle_map, recycle_vec};
 use crate::consts::GenericArg;
 use crate::program::DefId;
-use crate::types::TyId;
+use crate::types::{List, TyId};
 use crate::fxhash::HashMap;
 use super::snapshot::undo_log::{InferCtxtUndoLogs, UndoLog};
-use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OpaqueTypeKey { pub def_id: DefId, pub args: Arc<[GenericArg]> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct OpaqueTypeKey { pub def_id: DefId, pub args: List<GenericArg> }
+const _: () = assert!(std::mem::size_of::<OpaqueTypeKey>() == 8);
+impl OpaqueTypeKey {
+    #[inline]
+    pub fn new(tys: &crate::types::Types, def_id: DefId, args: &[GenericArg]) -> Self { Self { def_id, args: tys.mk_list(args) } }
+    #[inline(always)]
+    pub fn args(self, tys: &crate::types::Types) -> &[GenericArg] { tys.list(self.args) }
+}
 
 /// The hidden type of a use of an opaque type, with where it was registered (`span`: the source range of the
 /// location being type-checked, set by borrowck's type ops; empty before).
@@ -26,7 +34,7 @@ pub struct OpaqueTypeStorage {
     duplicate_entries: Vec<(OpaqueTypeKey, ProvisionalHiddenType)>,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpaqueTypeStorageEntries { opaque_types: usize, duplicate_entries: usize }
 
 impl OpaqueTypeStorageEntries {
@@ -34,6 +42,12 @@ impl OpaqueTypeStorageEntries {
 }
 
 impl OpaqueTypeStorage {
+    pub(crate) fn reset_for_pool(&mut self) {
+        recycle_vec(&mut self.opaque_types, 32);
+        recycle_vec(&mut self.duplicate_entries, 32);
+        recycle_map(&mut self.indices, 0);
+    }
+
     pub(crate) fn remove(&mut self, key: OpaqueTypeKey, previous: Option<ProvisionalHiddenType>) {
         let index = self.indices[&key];
         if let Some(previous) = previous { self.opaque_types[index].1 = previous; }

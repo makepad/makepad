@@ -114,7 +114,7 @@ pub(super) fn closure_shape(u: &Unit, slot: u32) -> Option<(TyId, Vec<TyId>, TyI
     }
     let body = u.body_of(parent, file)?;
     let ast = &u.prog.files[file as usize].ast;
-    if !matches!(ast.expr(crate::ast::ExprId(ce)).kind, crate::ast::ExprKind::Closure { .. }) {
+    if !matches!(ast.expr(crate::ast::ExprId(ce)).kind(), crate::ast::ExprKind::Closure { .. }) {
         return None;
     }
     if !body.has_expr(crate::ast::ExprId(ce)) {
@@ -165,9 +165,9 @@ impl ClosureTree {
             let e = body.expr_at(i);
             if pf.ast.has_expr(e) {
                 let x = pf.ast.expr(e);
-                if matches!(x.kind, crate::ast::ExprKind::Closure { .. }) {
+                if matches!(x.kind(), crate::ast::ExprKind::Closure { .. }) {
                     exprs.push(e.0);
-                    spans.push((x.lo, x.hi));
+                    spans.push((x.lo, pf.ast.expr_hi(e)));
                 }
             }
         }
@@ -481,7 +481,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 continue;
             }
             let f = &(&*up).fns[id as usize];
-            if f.compiled || f.building || f.inflight || matches!(f.key, FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
+            if f.compiled || f.building || f.inflight.load(std::sync::atomic::Ordering::Acquire) || matches!(f.key, FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
                 continue;
             }
             wave.push(id);

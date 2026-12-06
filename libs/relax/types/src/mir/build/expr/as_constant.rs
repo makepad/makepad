@@ -82,10 +82,10 @@ impl Builder<'_> {
         let tys = &tcx.tys;
         let pf = &self.root.cx.prog.files[self.root.typeck.file as usize];
         let ex = pf.ast.expr(lit);
-        let AstExprKind::Lit(kind) = ex.kind else {
+        let AstExprKind::Lit(kind) = ex.kind() else {
             return Err(self.error(span, UnsupportedReason::UnresolvedFact("literal expression is not a literal")));
         };
-        let text = String::from_utf8_lossy(pf.bytes(ex.lo, ex.hi)).into_owned();
+        let text = String::from_utf8_lossy(pf.bytes(ex.lo, pf.ast.expr_hi(lit))).into_owned();
         let bad = |this: &Self| this.error(span, UnsupportedReason::UnresolvedFact("invalid literal/type combination"));
         let ty_kind = tys.kind(ty).clone();
         let int_scalar = |bits: u128, size: u8| ConstValue::Scalar(Scalar::Int { bits, size });

@@ -55,7 +55,7 @@ use makepad_hal::{
 use makepad_script::{id, LiveId};
 pub use relax_base::{
     diag::Diagnostic,
-    run_state::{Mode, State},
+    run_state::{HostUpdate, HostUpdatePhase, Mode, State},
 };
 use std::{
     path::PathBuf,
@@ -754,6 +754,7 @@ impl Boot {
                 || state.parked != self.state.parked
                 || state.can_retry != self.state.can_retry
                 || state.can_restart != self.state.can_restart
+                || state.host_update != self.state.host_update
                 || !Arc::ptr_eq(&state.diagnostics, &self.state.diagnostics);
         }
         self.state = state;
@@ -2124,6 +2125,12 @@ impl Boot {
         }
         if layered && renderer.layer.want() == Some(LayerWant::Waiting) {
             status = Some(format!("Updating {app}"));
+        }
+        // a cold boot rebuilds the loader by itself: the field says how far cargo is
+        if self.state.mode == Mode::Boot {
+            if let Some(update) = &self.state.host_update {
+                status = Some(layout::format_host_update(update));
+            }
         }
         if veil.is_some() && self.restart_begun {
             status = Some(format!("Restarting {app}"));

@@ -49,45 +49,60 @@ pub fn borrow_conflicts_with_place(
     access: AccessDepth,
     bias: PlaceConflictBias,
 ) -> bool {
-    if borrow_place.local != access_place.local {
+    borrow_conflicts_with_elems(tcx, body, (borrow_place.local, body.projs.elems(borrow_place.proj)), borrow_kind,
+        (access_place.local, body.projs.elems(access_place.proj)), access, bias)
+}
+
+/// `borrow_conflicts_with_place` for places given as their elements, which need not be interned
+/// in the body (lib.rs `check_for_invalidation_at_exit`'s `*thread_local`, field-view parts).
+pub fn borrow_conflicts_with_elems(
+    tcx: &Tcx,
+    body: &Body,
+    (borrow_local, borrow_elems): (crate::mir::Local, &[PlaceElem]),
+    borrow_kind: BorrowKind,
+    (access_local, access_elems): (crate::mir::Local, &[PlaceElem]),
+    access: AccessDepth,
+    bias: PlaceConflictBias,
+) -> bool {
+    if borrow_local != access_local {
         return false;
     }
-    if borrow_place.projection.is_empty() && access_place.projection.is_empty() {
+    if borrow_elems.is_empty() && access_elems.is_empty() {
         return true;
     }
-    place_components_conflict(tcx, body, borrow_place, borrow_kind, access_place, access, bias)
+    place_components_conflict(tcx, body, borrow_local, borrow_elems, borrow_kind, access_elems, access, bias)
 }
 
 fn place_components_conflict(
     tcx: &Tcx,
     body: &Body,
-    borrow_place: &Place,
+    borrow_local: crate::mir::Local,
+    borrow_elems: &[PlaceElem],
     borrow_kind: BorrowKind,
-    access_place: &Place,
+    access_elems: &[PlaceElem],
     access: AccessDepth,
     bias: PlaceConflictBias,
 ) -> bool {
     use AccessDepth::*;
     use PlaceElem::*;
-    assert_eq!(borrow_place.local, access_place.local);
     // Like PlaceRef::ty in nightly, type only the prefixes the rule actually needs.
     // Typing a final subslice eagerly would require evaluating an unused array length.
     let base_ty = |len| {
-        borrow_place.projection[..len]
+        borrow_elems[..len]
             .iter()
-            .try_fold(PlaceTy::from_ty(body.local_decls[borrow_place.local.0 as usize].ty), |ty, elem| ty.projection_ty(tcx, elem))
+            .try_fold(PlaceTy::from_ty(body.local_decls.ty(borrow_local)), |ty, elem| ty.projection_ty(tcx, elem))
             .expect("invalid borrow place")
             .ty
     };
     // Equal-or-disjoint projections are compared in lockstep; union overlap terminates early.
-    for (i, (borrow_c, access_c)) in borrow_place.projection.iter().zip(&access_place.projection).enumerate() {
+    for (i, (borrow_c, access_c)) in borrow_elems.iter().zip(access_elems).enumerate() {
         match place_projection_conflict(tcx, || base_ty(i), borrow_c, access_c, bias) {
             Overlap::Arbitrary => return true,
             Overlap::Disjoint => return false,
             Overlap::EqualOrDisjoint => {}
         }
     }
-    for (i, elem) in borrow_place.projection.iter().enumerate().skip(access_place.projection.len()) {
+    for (i, elem) in borrow_elems.iter().enumerate().skip(access_elems.len()) {
         match (elem, tcx.tys.kind(base_ty(i)), access) {
             (_, _, Shallow(Some(ArtificialField::ArrayLength | ArtificialField::FakeBorrow))) => return false,
             (Deref, _, Shallow(None)) => return false,
@@ -98,7 +113,7 @@ fn place_components_conflict(
             _ => {}
         }
     }
-    !(borrow_kind == BorrowKind::Fake(FakeBorrowKind::Shallow) && borrow_place.projection.len() < access_place.projection.len())
+    !(borrow_kind == BorrowKind::Fake(FakeBorrowKind::Shallow) && borrow_elems.len() < access_elems.len())
 }
 
 fn place_projection_conflict(

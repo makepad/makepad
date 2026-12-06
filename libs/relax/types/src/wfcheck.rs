@@ -59,7 +59,7 @@ impl Collector<'_> {
         match self.tcx.tys.const_kind(c) {
             ConstKind::Alias(..) if !self.include_nonconstraining => {}
             ConstKind::Param(p) => { if let Some(&full) = self.indices.types_consts.get(p.index as usize) { self.out.push(full); } }
-            ConstKind::Alias(_, alias) => for &arg in alias.args.iter() { self.arg(arg); },
+            ConstKind::Alias(_, alias) => for &arg in self.tcx.tys.list(alias.args).iter() { self.arg(arg); },
             _ => {}
         }
     }
@@ -112,19 +112,19 @@ impl Tcx {
                         // an attempt to project out an associated type of the impl's own trait ref
                         let same = impl_trait_ref.is_some_and(|tr| {
                             // the whole trait ref: type and const arguments, then lifetimes
-                            let tc: Vec<TyId> = tr.args.iter().filter_map(|x| match *x {
+                            let tc: Vec<TyId> = self.tys.list(tr.args).iter().filter_map(|x| match *x {
                                 GenericArg::Type(t) => Some(t),
                                 GenericArg::Const(c) => Some(self.tys.intern(TyKind::Const(c))),
                                 GenericArg::Lifetime(_) => None,
                             }).collect();
-                            let lts: Vec<crate::types::RegionId> = tr.args.iter().filter_map(|x| if let GenericArg::Lifetime(r) = *x { Some(r) } else { None }).collect();
+                            let lts: Vec<crate::types::RegionId> = self.tys.list(tr.args).iter().filter_map(|x| if let GenericArg::Lifetime(r) = *x { Some(r) } else { None }).collect();
                             let regions = self.tys.region_args(a.regions);
                             tr.def_id == self.assoc_trait(prog, a.kind.def_id()) && self.tys.list(a.args).len() >= tc.len() && self.tys.list(a.args)[..tc.len()] == tc[..]
                                 && regions.len() >= lts.len() && regions[..lts.len()] == lts[..]
                         });
                         (inputs, same)
                     }
-                    AliasTerm::Const(_) => { j += 1; continue; }
+                    AliasTerm::Const { .. } => { j += 1; continue; }
                 };
                 if !same_trait && inputs.iter().all(|p| input.contains(p)) {
                     let determined = match &projection.term {
@@ -143,19 +143,19 @@ impl Tcx {
     /// trait ref or self type, or is fixed by a projection predicate (E0207); a lifetime
     /// parameter too when an associated type's value uses it.
     pub fn check_impl_params_constrained(&self, prog: &Program, imp: DefId) -> Vec<String> {
-        let Some(&self_ty) = self.impl_self.get(&imp) else { return Vec::new() };
+        let Some(self_ty) = self.impl_self(prog, imp) else { return Vec::new() };
         if self.tys.has_error(self_ty) { return Vec::new(); }
         let def = prog.def(imp);
         let ast = &prog.files[def.file as usize].ast;
         let Some(item) = ast.as_impl(&ast.item(def.item).kind) else { return Vec::new() };
         let indices = self.generic_indices_of(prog, imp).clone();
-        let of_trait = self.impl_trait.contains_key(&imp);
+        let of_trait = self.impl_trait(prog, imp).is_some();
         let trait_ref = of_trait.then(|| self.identity_impl_trait_ref(prog, imp));
         if let Some(tr) = &trait_ref {
-            if tr.args.iter().any(|a| matches!(*a, GenericArg::Type(t) if self.tys.has_error(t))) { return Vec::new(); }
+            if self.tys.list(tr.args).iter().any(|a| matches!(*a, GenericArg::Type(t) if self.tys.has_error(t))) { return Vec::new(); }
         }
         let mut input: HashSet<Parameter> = match &trait_ref {
-            Some(tr) => self.parameters_for_args(&indices, &tr.args, false),
+            Some(tr) => self.parameters_for_args(&indices, self.tys.list(tr.args), false),
             None => self.parameters_for_ty(&indices, self_ty, false),
         }.into_iter().collect();
         let predicates = self.own_clauses_of(prog, imp).to_vec();
@@ -286,12 +286,12 @@ impl Tcx {
         if !matches!(f.ast.fn_sig(sig_id).self_param.get(), Some(crate::ast::SelfParam::Typed(..))) { return Vec::new(); }
         let parent = prog.def(def.parent);
         let self_ty = match parent.kind {
-            DefKind::Impl => match self.impl_self.get(&def.parent) { Some(&t) => t, None => return Vec::new() },
+            DefKind::Impl => match self.impl_self(prog, def.parent) { Some(t) => t, None => return Vec::new() },
             DefKind::Trait => self.tys.intern(TyKind::Param(0)),
             _ => return Vec::new(),
         };
         let Some(sig) = self.fn_sig(prog, m) else { return Vec::new() };
-        let Some(&recv) = sig.params.first() else { return Vec::new() };
+        let Some(&recv) = sig.params(&self.tys).first() else { return Vec::new() };
         let (recv_full, self_full) = (crate::next_solver::dyn_compatibility::liberate_late_bound_regions(self, m, recv), self_ty);
         let (recv, self_ty) = (self.tys.erase_all_regions(recv), self.tys.erase_all_regions(self_ty));
         for t in [recv, self_ty] {
@@ -317,7 +317,7 @@ impl Tcx {
                     // (a trait object implements no `LegacyReceiver`; asking would need the dyn
                     // compatibility of a trait whose own signature is being checked)
                     if matches!(self.tys.kind(cur), TyKind::Dyn(..)) { break; }
-                    let goal = Goal { param_env: env.clone(), predicate: collect::trait_predicate(legacy, vec![GenericArg::Type(cur)]) };
+                    let goal = Goal { param_env: env.clone(), predicate: collect::trait_predicate(&self.tys, legacy, &[GenericArg::Type(cur)]) };
                     if !infcx.evaluate_obligation(prog, goal).must_apply_modulo_regions() { break; }
                 }
                 let next = match self.tys.kind(cur_full) {
@@ -345,9 +345,9 @@ impl Tcx {
                 let mut wf: Vec<TyId> = Vec::new();
                 if parent.kind == DefKind::Impl {
                     wf.push(self_full);
-                    if let Some(args) = self.impl_trait_args.get(&def.parent) { wf.extend_from_slice(args); }
+                    wf.extend_from_slice(self.impl_trait_args(prog, def.parent));
                 }
-                wf.extend(sig.params.iter().map(|&t| crate::next_solver::dyn_compatibility::liberate_late_bound_regions(self, m, t)));
+                wf.extend(sig.params(&self.tys).iter().map(|&t| crate::next_solver::dyn_compatibility::liberate_late_bound_regions(self, m, t)));
                 wf.push(crate::next_solver::dyn_compatibility::liberate_late_bound_regions(self, m, sig.ret));
                 if !infcx.resolve_regions(prog, env.clone(), &wf).is_empty() {
                     let pos = self_param_pos(prog, def.file, item.lo, item.name.hi);
@@ -460,7 +460,7 @@ pub mod obligations {
             match tcx.tys.region_kind(r) {
                 RegionKind::ReLateParam(_, LateParamKind::Named(_)) => true,
                 RegionKind::ReEarlyParam(_) => {
-                    let contract = tcx.fn_sig(prog, def).map(|s| &s.region_contract).or_else(|| tcx.nominal_region_contracts.get(&def));
+                    let contract = tcx.fn_sig(prog, def).map(|s| s.region_contract()).or_else(|| tcx.nominal_region_contracts.get(&def));
                     contract.and_then(|c| c.regions.iter().find(|(_, x)| *x == r)).map_or(true, |(n, _)| n != "'_")
                 }
                 _ => false,
@@ -485,8 +485,9 @@ pub mod obligations {
         at: DefId,
         /// errors of checks that are not obligations (region outlives)
         extra: Vec<String>,
-        /// rustc `assumed_wf_types`: the types whose well-formedness the item's regions may assume
-        assumed_wf: Vec<TyId>,
+        /// rustc `assumed_wf_types`: the types whose well-formedness the item's regions may assume,
+        /// made when the outlives environment first asks for them (most items never do)
+        assumed_wf: Option<Vec<TyId>>,
         /// the normalized form of each type already normalized (one fresh region variable set per type, as rustc's wfcx shares)
         normalized: std::collections::HashMap<TyId, TyId>,
     }
@@ -511,6 +512,9 @@ pub mod obligations {
         /// WfCheckingCtxt::register_wf_obligation: the obligations that make `term` well formed
         /// (rustc_trait_selection wf.rs), expanded here so a failure names the unmet bound.
         fn register_wf(&mut self, ty: TyId, pos: u32) {
+            // a structurally well-formed type (a primitive, a type without parameters or predicates, a
+            // reference to one) has the declared arity and only obligations that hold
+            if crate::next_solver::eval_ctxt::fast_path::trivially_wf(self.infcx, self.prog, ty) { return; }
             if self.tcx.tys.has_error(ty) || !arity_ok(self.tcx, self.prog, ty) { return; }
             if let Ok(Some(goals)) = crate::next_solver::wf::unnormalized_obligations(self.infcx, self.prog, &self.env, Term::Ty(ty)) {
                 for g in goals {
@@ -524,13 +528,16 @@ pub mod obligations {
         fn register_bound(&mut self, ty: TyId, trait_def: Option<DefId>, pos: u32) {
             if self.tcx.tys.has_error(ty) { return; }
             let Some(td) = trait_def else { return };
-            let goal = Goal { param_env: self.env.clone(), predicate: collect::trait_predicate(td, vec![GenericArg::Type(ty)]) };
+            let goal = Goal { param_env: self.env.clone(), predicate: collect::trait_predicate(&self.tcx.tys, td, &[GenericArg::Type(ty)]) };
             self.register(goal, pos);
         }
 
         fn sized(&mut self, ty: TyId, pos: u32) {
-            let sized = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized);
-            self.register_bound(ty, sized, pos);
+            if self.tcx.tys.has_error(ty) { return; }
+            let Some(sized) = self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return };
+            // (the rule fulfillment's fast path proves the goal by when it is registered)
+            if crate::next_solver::eval_ctxt::fast_path::sizedness_holds(self.infcx, self.prog, self.env.clone(), sized, false, ty) { return; }
+            self.register_bound(ty, Some(sized), pos);
         }
 
         /// wf.rs clause_obligations: what makes one where-clause well formed.
@@ -542,7 +549,7 @@ pub mod obligations {
                 PredicateKind::Clause(ClauseKind::Trait(t)) => {
                     if t.polarity == ClausePolarity::Negative { return; }
                     let def = t.trait_ref.def_id;
-                    let args = &t.trait_ref.args;
+                    let args = tys.list(t.trait_ref.args);
                     // wf.rs nominal_obligations: the trait's own predicates at these arguments
                     // (the `Self: Sized`-like predicates of a `?Sized`-declaring trait included)
                     if self.tcx.lang_items.get(crate::lang_items::LangItem::Sized) != Some(def) {
@@ -550,7 +557,7 @@ pub mod obligations {
                             // (bounds on the supertraits' associated types, `Super<Assoc: Bound>`, are implied
                             // predicates rustc elaborates into the environment; this one's elaboration stops
                             // at `Self: Super`)
-                            if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(u.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(self.tcx.tys.kind(*t), TyKind::Alias(..)))) { continue; }
+                            if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(tys.list(u.trait_ref.args).first(), Some(GenericArg::Type(t)) if matches!(self.tcx.tys.kind(*t), TyKind::Alias(..)))) { continue; }
                             let q = self.tcx.instantiate_predicate(self.prog, def, args, &q);
                             if crate::next_solver::wf::predicate_has_escaping_bound_vars(tys, &q) { continue; }
                             self.register(Goal { param_env: self.env.clone(), predicate: q }, pos);
@@ -623,7 +630,7 @@ pub mod obligations {
             }
             // wfcheck.rs `resolve_regions_and_report_errors`: the region obligations the well-formedness goals registered,
             // under the item's outlives environment and the types it may assume well formed.
-            if fulfilled {
+            if fulfilled && self.regions_to_resolve() {
                 let outlives = self.outlives_environment();
                 let errors = self.infcx.resolve_regions_with_outlives_env(self.prog, &outlives);
                 if !errors.is_empty() && !self.infcx.tainted_by_errors() {
@@ -636,6 +643,17 @@ pub mod obligations {
             out
         }
 
+        /// Whether region resolution has anything to decide: a region obligation or constraint the
+        /// checks registered, or assumed types whose normalization or implied bounds could add one.
+        /// With none, `resolve_regions_with_outlives_env` has no constraint and no verify to fail
+        /// (verifys are made from the region obligations, by that resolution only), so the outlives
+        /// environment is not built.
+        fn regions_to_resolve(&self) -> bool {
+            if self.assumed_wf.is_some() || !assumed_wf_is_inert(self.prog, self.tcx, self.def) { return true; }
+            let mut inner = self.infcx.inner.borrow_mut();
+            !inner.region_obligations().is_empty() || !inner.unwrap_region_constraints().constraints().is_empty()
+        }
+
         fn region_error_messages(&self, errors: Vec<crate::infer::lexical_region_resolve::RegionResolutionError>) -> Vec<(u32, String)> {
             region_error_messages(self.prog, self.tcx, self.infcx, self.def, errors)
         }
@@ -643,7 +661,8 @@ pub mod obligations {
         /// rustc `OutlivesEnvironment::new` of a well-formedness check: the item's outlives clauses (an ADT's
         /// `inferred_outlives_of` among them) and the bounds the assumed well-formed types imply, those the contracts
         /// of the types they name give (RFC 2093 included) next to the ones the implied-bounds query finds.
-        fn outlives_environment(&self) -> crate::infer::outlives::env::OutlivesEnvironment {
+        fn outlives_environment(&mut self) -> crate::infer::outlives::env::OutlivesEnvironment {
+            if self.assumed_wf.is_none() { let def = self.def; self.assumed_wf = Some(assumed_wf_types(self, def)); }
             use crate::infer::outlives::env::{OutlivesBound, OutlivesEnvironment};
             use crate::tcx::outlives::OutlivesPredicate;
             let tcx = self.tcx;
@@ -651,7 +670,7 @@ pub mod obligations {
             let param_env = tcx.param_env_by_id(self.env.clone()).clone();
             let known: Vec<Predicate> = param_env.clauses.iter().filter(|p| matches!(p.kind, PredicateKind::Clause(ClauseKind::TypeOutlives(..)))).cloned().collect();
             let mut bounds = Vec::new();
-            for &ty in &self.assumed_wf { bounds.extend(crate::next_solver::implied_outlives_bounds::implied_outlives_bounds(self.infcx, self.prog, &self.env, ty)); }
+            for &ty in self.assumed_wf.as_deref().unwrap_or_default() { bounds.extend(crate::next_solver::implied_outlives_bounds::implied_outlives_bounds(self.infcx, self.prog, &self.env, ty)); }
             // (region variables the query's equalities unified are one: the region of an obligation resolves the same way)
             let mut resolver = crate::infer::resolve::DeepVariableResolver::new(self.infcx);
             use crate::types::fold::TypeFolder;
@@ -751,14 +770,38 @@ pub mod obligations {
 
     /// rustc_ty_utils implied_bounds.rs `assumed_wf_types`: a fn assumes its liberated inputs and output (and its impl's
     /// header), an impl its header (the self type and trait arguments), an associated item its parent's.
+    /// Whether `assumed_wf_types(def)` can add nothing to the regions of a check: no type among them
+    /// has an alias to normalize (normalization may relate regions), and the impl header's types
+    /// (which the item's own checks do not register) name no parameter and no region, so the
+    /// obligations their implied bounds prove relate none of the item's regions.
+    fn assumed_wf_is_inert(prog: &Program, tcx: &Tcx, def: DefId) -> bool {
+        use crate::types::TypeFlags;
+        if let Some(&relax_front::assoc::ImplTraitInTraitData::Trait { fn_def_id, .. }) = prog.impl_trait_in_trait_data.get(&def) { return assumed_wf_is_inert(prog, tcx, fn_def_id); }
+        let d = prog.def(def);
+        let alias_free = |t: TyId| !tcx.tys.has_assoc(t) && !tcx.tys.flags(t).intersects(TypeFlags::HAS_ALIAS | TypeFlags::HAS_TY_OPAQUE | TypeFlags::HAS_TY_PROJECTION);
+        let closed = |t: TyId| alias_free(t) && !tcx.tys.flags(t).intersects(TypeFlags::HAS_PARAM | TypeFlags::HAS_REGIONS | TypeFlags::HAS_ANY_INFER | TypeFlags::HAS_PLACEHOLDER | TypeFlags::HAS_BOUND_VARS | TypeFlags::HAS_ERROR);
+        let header = |imp: DefId| tcx.impl_self(prog, imp).is_none_or(|t| closed(t)) && tcx.impl_trait_args(prog, imp).iter().all(|&t| closed(t));
+        let parent_impl = (d.parent != crate::program::NO_DEF && prog.def(d.parent).kind == DefKind::Impl).then_some(d.parent);
+        match d.kind {
+            DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn => parent_impl.is_none_or(header)
+                && tcx.fn_sig(prog, def).is_none_or(|sig| sig.params(&tcx.tys).iter().all(|&t| alias_free(t)) && alias_free(sig.ret)),
+            DefKind::Impl => header(def),
+            DefKind::AssocConst | DefKind::AssocTy => parent_impl.is_none_or(header),
+            _ => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chk3_assumed_wf_is_inert(prog: &Program, tcx: &Tcx, def: DefId) -> bool { assumed_wf_is_inert(prog, tcx, def) }
+
     fn assumed_wf_types(w: &mut Wfcx<'_, '_>, def: DefId) -> Vec<TyId> {
         let (prog, tcx) = (w.prog, w.tcx);
         let d = prog.def(def);
         let mut out = Vec::new();
         let header = |imp: DefId| -> Vec<TyId> {
             let mut v = vec![];
-            if let Some(&t) = tcx.impl_self.get(&imp) { v.push(t); }
-            if let Some(args) = tcx.impl_trait_args.get(&imp) { v.extend_from_slice(args); }
+            if let Some(t) = tcx.impl_self(prog, imp) { v.push(t); }
+            v.extend_from_slice(tcx.impl_trait_args(prog, imp));
             v
         };
         // a trait's RPITIT associated type assumes its fn's types, the fn's late-bound lifetimes
@@ -788,7 +831,7 @@ pub mod obligations {
                 if let Some(imp) = parent_impl { out.extend(header(imp)); }
                 if let Some(sig) = tcx.fn_sig(prog, def) {
                     let liberate = |t: TyId| crate::next_solver::dyn_compatibility::liberate_late_bound_regions(tcx, def, t);
-                    out.extend(sig.params.iter().map(|&t| liberate(t)));
+                    out.extend(sig.params(&tcx.tys).iter().map(|&t| liberate(t)));
                     out.push(liberate(sig.ret));
                 }
             }
@@ -810,8 +853,7 @@ pub mod obligations {
         let _scratch = tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), def);
         let env = tcx.param_env_id(prog, def);
-        let mut w = Wfcx { prog, tcx, infcx: &infcx, ocx: ObligationCtxt::new(&infcx, prog), env, def, at: item, extra: Vec::new(), assumed_wf: Vec::new(), normalized: Default::default() };
-        w.assumed_wf = assumed_wf_types(&mut w, def);
+        let mut w = Wfcx { prog, tcx, infcx: &infcx, ocx: ObligationCtxt::new(&infcx, prog), env, def, at: item, extra: Vec::new(), assumed_wf: None, normalized: Default::default() };
         if def == item { w.check_false_global_bounds(); }
         f(&mut w);
         w.finish(prog.def(item).file)
@@ -996,7 +1038,7 @@ pub mod obligations {
         let fsig = ast.fn_sig(*s);
         let has_body = body.is_some() || fsig.lazy_body.is_some();
         let liberate = |t: TyId| crate::next_solver::dyn_compatibility::liberate_late_bound_regions(w.tcx, w.def, t);
-        let params: Vec<TyId> = sig.params.iter().map(|&t| liberate(t)).collect();
+        let params: Vec<TyId> = sig.params(&w.tcx.tys).iter().map(|&t| liberate(t)).collect();
         let ret = liberate(sig.ret);
         let own = ast.list(fsig.params);
         let skip = params.len().saturating_sub(own.len());
@@ -1021,7 +1063,7 @@ pub mod obligations {
         let static_super = tcx.clauses_of(prog, tr.def_id).iter().any(|q| matches!(&q.kind, PredicateKind::Clause(ClauseKind::TypeOutlives(t, r))
             if matches!(tcx.tys.kind(*t), TyKind::Param(0)) && tcx.tys.region_kind(*r) == crate::types::RegionKind::ReStatic));
         if !static_super { return; }
-        let Some(GenericArg::Type(self_ty)) = tr.args.first().copied() else { return };
+        let Some(GenericArg::Type(self_ty)) = tcx.tys.list(tr.args).first().copied() else { return };
         fn regions(tcx: &Tcx, t: TyId, out: &mut Vec<crate::types::RegionId>, depth: u32) -> bool {
             if depth > 16 { return false; }
             match tcx.tys.kind(t).clone() {
@@ -1056,21 +1098,21 @@ pub mod obligations {
         if imp.negative { return; }
         let indices = w.tcx.generic_indices_of(w.prog, w.def);
         let args = indices.identity_args(&w.tcx.tys);
-        if w.tcx.impl_trait.contains_key(&w.def) {
+        if w.tcx.impl_trait(w.prog, w.def).is_some() {
             let trait_ref = w.tcx.impl_trait_ref(w.prog, w.def, &args);
-            if trait_ref.args.iter().any(|a| matches!(*a, GenericArg::Type(t) if w.tcx.tys.has_error(t))) { return; }
+            if w.tcx.tys.list(trait_ref.args).iter().any(|a| matches!(*a, GenericArg::Type(t) if w.tcx.tys.has_error(t))) { return; }
             let self_pos = ty_pos(ast, imp.self_ty).unwrap_or(item.lo);
             impl_static_supertrait(w, &trait_ref, self_pos);
             // wf.rs trait_obligations: the trait's own predicates at the impl's arguments, and each
             // argument well formed
-            let p = collect::trait_predicate(trait_ref.def_id, trait_ref.args.clone());
+            let p = trait_ref.to_predicate();
             let PredicateKind::Clause(ClauseKind::Trait(tc)) = &p.kind else { unreachable!() };
             let def = trait_ref.def_id;
             for q in w.tcx.clauses_of(w.prog, def) {
                 // a clause on a projection is left out, except a supertrait's associated type bound
                 // (`trait B: A<X: Copy>`), which the impl meets as in rustc
-                if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(u.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(w.tcx.tys.kind(*t), TyKind::Alias(_, a) if !matches!(a.kind, crate::types::AliasTyKind::Projection { def_id } if w.prog.def(def_id).parent != def)))) { continue; }
-                let q = w.tcx.instantiate_predicate(w.prog, def, &tc.trait_ref.args, &q);
+                if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(w.tcx.tys.list(u.trait_ref.args).first(), Some(GenericArg::Type(t)) if matches!(w.tcx.tys.kind(*t), TyKind::Alias(_, a) if !matches!(a.kind, crate::types::AliasTyKind::Projection { def_id } if w.prog.def(def_id).parent != def)))) { continue; }
+                let q = w.tcx.instantiate_predicate(w.prog, def, w.tcx.tys.list(tc.trait_ref.args), &q);
                 if crate::next_solver::wf::predicate_has_escaping_bound_vars(&w.tcx.tys, &q) { continue; }
                 // rustc predicates_of adds `Self: Trait` to a trait's predicates: the impl's own trait
                 // ref is proven (with the impl's where clauses as the environment). Its elaboration is
@@ -1085,10 +1127,10 @@ pub mod obligations {
                     w.register(Goal { param_env: w.env.clone(), predicate: e }, self_pos);
                 }
             }
-            for a in &trait_ref.args {
+            for a in w.tcx.tys.list(trait_ref.args) {
                 if let GenericArg::Type(t) = a { let t = w.normalize(*t); w.register_wf(t, self_pos); }
             }
-        } else if let Some(&self_ty) = w.tcx.impl_self.get(&w.def) {
+        } else if let Some(self_ty) = w.tcx.impl_self(w.prog, w.def) {
             let self_ty = w.normalize(self_ty);
             w.register_wf(self_ty, ty_pos(ast, imp.self_ty).unwrap_or(item.lo));
         }
@@ -1212,14 +1254,14 @@ pub mod obligations {
         let (prog, tcx) = (w.prog, w.tcx);
         let def = prog.def(w.def);
         let parent = def.parent;
-        if def.kind != DefKind::AssocTy || prog.def(parent).kind != DefKind::Impl || !tcx.impl_trait.contains_key(&parent) { return; }
+        if def.kind != DefKind::AssocTy || prog.def(parent).kind != DefKind::Impl || !tcx.impl_trait(prog, parent).is_some() { return; }
         let mut need = Vec::new();
         if wf_region_pairs(tcx, ty, &mut need, 0).is_none() || need.is_empty() { return; }
         let indices = tcx.generic_indices_of(prog, parent);
         let args = indices.identity_args(&tcx.tys);
         let tr = tcx.impl_trait_ref(prog, parent, &args);
         let mut known: Vec<(crate::types::RegionId, crate::types::RegionId)> = Vec::new();
-        for a in tr.args.iter() {
+        for a in tcx.tys.list(tr.args).iter() {
             if let GenericArg::Type(t) = a { let t = w.normalize(*t); if wf_region_pairs(tcx, t, &mut known, 0).is_none() { return; } }
         }
         for q in tcx.clauses_of(prog, w.def) {
@@ -1291,7 +1333,7 @@ pub mod obligations {
         let env = ParamEnvId::EMPTY;
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let ret = ocx.normalize_ty(&env, sig.ret);
-        ocx.register_obligation(Goal { param_env: env.clone(), predicate: collect::trait_predicate(term, vec![GenericArg::Type(ret)]) });
+        ocx.register_obligation(Goal { param_env: env.clone(), predicate: collect::trait_predicate(&tcx.tys, term, &[GenericArg::Type(ret)]) });
         let bad = ocx.try_evaluate_obligations().into_iter().any(|e| matches!(e, NextSolverError::TrueError(_)));
         let pos = ast.fn_sig(*s).ret.get().and_then(|t| ty_pos(ast, t)).unwrap_or(item.name.lo);
         if !bad {
@@ -1314,9 +1356,9 @@ pub mod obligations {
     /// rustc_hir_analysis/src/coherence/builtin.rs visit_implementation_of_drop: `Drop` is implemented
     /// for structs, enums and unions of the crate only (E0120).
     fn check_drop_impl(prog: &Program, tcx: &Tcx, imp: DefId, ast: &ast::Ast, item: &ast::Item) -> Vec<String> {
-        let Some(&td) = tcx.impl_trait.get(&imp) else { return Vec::new() };
+        let Some(td) = tcx.impl_trait(prog, imp) else { return Vec::new() };
         if tcx.lang_items.get(crate::lang_items::LangItem::Drop) != Some(td) { return Vec::new(); }
-        let Some(&self_ty) = tcx.impl_self.get(&imp) else { return Vec::new() };
+        let Some(self_ty) = tcx.impl_self(prog, imp) else { return Vec::new() };
         let def = prog.def(imp);
         match tcx.tys.kind(self_ty) {
             TyKind::Error => Vec::new(),
@@ -1377,8 +1419,8 @@ pub mod obligations {
         // the impl's parameters are inference variables, bound by equating its self type with the
         // type at the impl's own arguments
         let fresh = infcx.fresh_args_for_item(prog, imp);
-        let fresh_self = tcx.instantiate_ty(prog, imp, &fresh, tcx.impl_self[&imp]);
-        let mut goals = match infcx.at(prog, env.clone()).eq(tcx.impl_self[&imp], fresh_self) {
+        let fresh_self = tcx.instantiate_ty(prog, imp, &fresh, tcx.impl_self(prog, imp).expect("collected impl"));
+        let mut goals = match infcx.at(prog, env.clone()).eq(tcx.impl_self(prog, imp).expect("collected impl"), fresh_self) {
             Ok(goals) => goals,
             Err(_) => return Vec::new(),
         };
@@ -1510,6 +1552,8 @@ pub mod obligations {
         impl TypeFolder for V<'_> {
             fn fold_ty(&mut self, tys: &Types, t: TyId, depth: u32) -> TyId {
                 if !self.ok { return t; }
+                // (no arguments to count and nothing inside)
+                if matches!(tys.kind(t), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never | TyKind::Param(_) | TyKind::Placeholder(_) | TyKind::Bound(..) | TyKind::IntVar(_) | TyKind::FloatVar(_)) { return t; }
                 let (def, n, r) = match tys.kind(t) {
                     TyKind::Adt(d, a, r) | TyKind::FnDef(d, a, r) => (Some(*d), tys.list(*a).len(), tys.region_args(*r).len()),
                     TyKind::Alias(_, a) if matches!(a.kind, AliasTyKind::Projection { .. }) => (Some(a.kind.def_id()), tys.list(a.args).len(), tys.region_args(a.regions).len()),
@@ -1524,7 +1568,8 @@ pub mod obligations {
                     if ix.types_consts.len() != n || ix.lifetimes.len() != r { self.ok = false; return t; }
                     // each slot's kind (type or const) must match the declaration's
                     let args = match tys.kind(t) { TyKind::Adt(_, a, _) | TyKind::FnDef(_, a, _) => Some(*a), TyKind::Alias(_, a) => Some(a.args), _ => None };
-                    if let Some(a) = args {
+                    // (without arguments there is no slot whose kind could differ)
+                    if let Some(a) = args.filter(|a| !tys.list(*a).is_empty()) {
                         let decl = self.tcx.declaration_env(self.prog, d);
                         let off = if matches!(tys.kind(t), TyKind::Alias(..)) { 0 } else { 0 };
                         for (i, &arg) in tys.list(a).iter().enumerate() {
@@ -1602,5 +1647,44 @@ pub mod obligations {
         let mut c = C(Default::default());
         fold_predicate(tys, p, &mut c);
         c.0.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::program::{DefId, Program};
+    use crate::tcx::Tcx;
+
+    /// The fast paths report what the full check reports: an unmet bound, a type that may not
+    /// outlive a region, an unsized tuple prefix and a lifetime bound that cannot hold are still
+    /// errors, and items whose types are structurally well formed have none. Only an item whose
+    /// assumed types add nothing to its regions leaves the outlives environment unbuilt.
+    #[test]
+    fn chk3_wfcheck_trivially_wf_and_lazy_outlives_env_parity() {
+        let text = "#![no_std]\n#[lang = \"sized\"] pub trait Sized {}\npub trait Tr {}\npub struct Bound<T: Tr>(T);\npub struct Bad(Bound<u8>);\npub trait Has<'a, T> { type Assoc; }\nimpl<'a, T> Has<'a, T> for u8 { type Assoc = &'a T; }\npub struct Tup(([u8], u8));\npub struct W<'a, T: 'a>(&'a T);\npub struct V<'b>(W<'static, &'b u8>);\npub struct Clean { a: u32, b: (u8, u16), c: [u8; 4] }\npub struct Uses(Clean, &'static Clean, fn(Clean) -> u8);\npub fn free(x: Clean, y: u32) -> Clean { x }\npub fn refs<'a>(x: &'a Clean) -> &'a Clean { x }\nimpl Clean { pub fn method(&self, other: Clean) -> u32 { 0 } }\npub fn generic<'a, T>(x: W<'a, T>) { loop {} }\n";
+        let path = std::env::temp_dir().join(format!("relax-chk3-wfcheck-{}-{}.rs", std::process::id(), crate::conc::thread_id()));
+        std::fs::write(&path, text).unwrap();
+        let mut prog = Program::new(&std::sync::Arc::new(crate::Session::default()));
+        let cfg = crate::cfg::CfgSet::host(&prog.session, &[]);
+        prog.load_crate("probe", path.to_str().unwrap(), 2021, cfg, vec![]).unwrap();
+        let mut tcx = Tcx::new(); tcx.collect(&prog); tcx.publish_collected();
+        std::fs::remove_file(path).unwrap();
+        // (the last definition of a name: the impl's associated type, after the trait's)
+        let named = |name: &str| (0..prog.defs.len()).rev().map(|i| DefId(i as u32)).find(|d| prog.name(*d) == name).unwrap();
+        let errors = |name: &str| super::obligations::check_def(&prog, &tcx, named(name));
+        let has = |name: &str, code: &str| { let e = errors(name); assert!(e.iter().any(|m| m.contains(code)), "{name} reports {code}: {e:?}"); };
+        has("Bad", "E0277");
+        has("Assoc", "E0309");
+        has("Tup", "E0277");
+        assert!(!errors("V").is_empty(), "`&'b u8: 'static` cannot hold");
+        for name in ["Clean", "Uses", "free", "refs", "method", "generic", "W", "Bound"] {
+            let e = errors(name);
+            assert!(e.is_empty(), "{name} is well formed: {e:?}");
+        }
+        // which checks may leave the outlives environment unbuilt
+        assert!(super::obligations::chk3_assumed_wf_is_inert(&prog, &tcx, named("Clean")), "a struct assumes no type");
+        assert!(super::obligations::chk3_assumed_wf_is_inert(&prog, &tcx, named("free")), "closed types without aliases");
+        assert!(super::obligations::chk3_assumed_wf_is_inert(&prog, &tcx, named("method")), "its impl's header is `Clean`");
+        assert!(!super::obligations::chk3_assumed_wf_is_inert(&prog, &tcx, named("Assoc")), "its impl's header names `T`");
     }
 }

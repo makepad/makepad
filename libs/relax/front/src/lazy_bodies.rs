@@ -6,6 +6,7 @@
 //! base tokens the parse changes in place (`>>` split by eat_gt, restored by a macro fragment
 //! match). Every read sees exactly what one contiguous copy of base + suffix would hold.
 use super::*;
+use crate::lexer::{LexToks, Span32};
 use crate::packed::PackedToks;
 use std::cmp::Ordering;
 use std::ops::{Index, Range};
@@ -227,30 +228,24 @@ impl TokSeq for PackedToks {
     fn slice(&self, lo: usize, hi: usize) -> Option<std::borrow::Cow<'_, [Tok]>> { (lo <= hi && hi <= self.len()).then(|| std::borrow::Cow::Owned(self.range(lo, hi))) }
 }
 
-/// What a parse's token array continues: nothing, tokens of a working array, or a published
-/// file's packed tokens (read in place).
+/// What a parse's token array continues: nothing, tokens of a working array (rows or
+/// columns), or a published file's packed tokens (read in place).
 #[derive(Clone, Copy, Default)]
 enum TokBase<'a> {
     #[default]
     None,
     Slice(&'a [Tok]),
+    Soa(&'a [T], &'a [Span32]),
     Packed(&'a PackedToks),
 }
 
 impl TokBase<'_> {
     #[inline]
-    fn len(&self) -> usize {
-        match self {
-            TokBase::None => 0,
-            TokBase::Slice(s) => s.len(),
-            TokBase::Packed(p) => p.len(),
-        }
-    }
-    #[inline]
     fn at(&self, i: usize) -> Tok {
         match self {
             TokBase::None => unreachable!(),
             TokBase::Slice(s) => s[i],
+            TokBase::Soa(k, s) => Tok { kind: k[i], lo: s[i].lo, hi: s[i].hi },
             TokBase::Packed(p) => p.at(i),
         }
     }
@@ -259,6 +254,7 @@ impl TokBase<'_> {
         match self {
             TokBase::None => unreachable!(),
             TokBase::Slice(s) => s[i].kind,
+            TokBase::Soa(k, _) => k[i],
             TokBase::Packed(p) => p.kind_at(i),
         }
     }
@@ -267,23 +263,37 @@ impl TokBase<'_> {
 /// The parser's token array: the tokens of a published file (or of a working array) it
 /// continues, then the tokens this parse appended, plus the base tokens this parse changed in
 /// place (index -> token; `patched` marks them, one bit per base token). Tokens are read by
-/// value: a packed base has no `Tok` to lend.
+/// value: a packed base has no `Tok` to lend. The appended tokens are two columns (lexer
+/// LexToks): a kind-only scan reads one byte per token.
 #[derive(Default)]
 pub struct Toks<'a> {
     base: TokBase<'a>,
     /// the base's length (every lookahead splits on it: not matched out of `base` each time)
     nb: usize,
-    own: Vec<Tok>,
+    own_kinds: Vec<T>,
+    own_spans: Vec<Span32>,
+    authored_n: u32,
+    authored_edits: Vec<(u32, Tok, Tok)>,
     patched: Vec<u64>,
     patches: crate::fxhash::HashMap<u32, Tok>,
 }
 
+impl From<LexToks> for Toks<'_> {
+    fn from(v: LexToks) -> Self {
+        Self { authored_n: v.len() as u32, own_kinds: v.kinds, own_spans: v.spans, ..Default::default() }
+    }
+}
+
 impl From<Vec<Tok>> for Toks<'_> {
-    fn from(v: Vec<Tok>) -> Self { Self { own: v, ..Default::default() } }
+    fn from(v: Vec<Tok>) -> Self { LexToks::from_aos(&v).into() }
 }
 
 impl<'a> From<&'a [Tok]> for Toks<'a> {
     fn from(base: &'a [Tok]) -> Self { Self { base: TokBase::Slice(base), nb: base.len(), ..Default::default() } }
+}
+
+impl<'a> From<&'a LexToks> for Toks<'a> {
+    fn from(base: &'a LexToks) -> Self { Self { base: TokBase::Soa(&base.kinds, &base.spans), nb: base.len(), ..Default::default() } }
 }
 
 impl<'a> From<&'a PackedToks> for Toks<'a> {
@@ -291,29 +301,46 @@ impl<'a> From<&'a PackedToks> for Toks<'a> {
 }
 
 impl<'a> Toks<'a> {
+    /// Fold speculative edits and their undos against the token from the original lex.
+    pub fn take_authored_patches(&mut self) -> (u32, Box<[(u32, Tok)]>) {
+        if self.authored_edits.is_empty() { return (self.authored_n, Box::default()); }
+        let mut edits = std::mem::take(&mut self.authored_edits);
+        edits.sort_by_key(|e| e.0);
+        let patches = edits.chunk_by(|a, b| a.0 == b.0).filter_map(|run| {
+            let (index, original, _) = run[0];
+            let last = run.last().unwrap().2;
+            (last != original).then_some((index, last))
+        }).collect();
+        (self.authored_n, patches)
+    }
     #[inline]
-    pub fn len(&self) -> usize { self.nb + self.own.len() }
+    pub fn len(&self) -> usize { self.nb + self.own_kinds.len() }
     #[inline]
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     #[inline]
     pub fn get(&self, i: usize) -> Option<Tok> { (i < self.len()).then(|| self.at(i)) }
     pub fn last(&self) -> Option<Tok> { self.len().checked_sub(1).map(|i| self.at(i)) }
     #[inline]
-    pub fn push(&mut self, t: Tok) { self.own.push(t) }
-    pub fn base_len(&self) -> usize { self.base.len() }
-    /// The tokens this parse appended (the whole array when it continues nothing).
-    pub fn into_own(self) -> Vec<Tok> { self.own }
-    /// The whole array as one slice: only a parse that continues no published file has it.
-    pub fn as_slice(&self) -> &[Tok] {
-        assert!(self.base.len() == 0, "Toks::as_slice on a parse continuing a published file");
-        &self.own
+    pub fn push(&mut self, t: Tok) {
+        self.own_kinds.push(t.kind);
+        self.own_spans.push(Span32 { lo: t.lo, hi: t.hi });
     }
+    pub fn base_len(&self) -> usize { self.nb }
+    /// The tokens this parse appended (the whole array when it continues nothing), packed as a
+    /// published file holds them: straight from the columns, no row copy.
+    pub fn into_packed(self) -> PackedToks { PackedToks::encode_soa(&self.own_kinds, &self.own_spans) }
+    /// The kinds of the whole array as one slice: only a parse that continues nothing has it
+    /// (every file parse; a part parse continues its file).
+    #[inline(always)]
+    pub fn own_kinds_slice(&self) -> Option<&[T]> { (self.nb == 0).then_some(&self.own_kinds[..]) }
     /// Token `i`.
     #[inline(always)]
     pub fn at(&self, i: usize) -> Tok {
         let nb = self.nb;
         if i >= nb {
-            return self.own[i - nb];
+            let k = i - nb;
+            let s = self.own_spans[k];
+            return Tok { kind: self.own_kinds[k], lo: s.lo, hi: s.hi };
         }
         self.base_at(i)
     }
@@ -324,12 +351,12 @@ impl<'a> Toks<'a> {
         }
         self.base.at(i)
     }
-    /// The kind of token `i`: `at(i).kind` without decoding the positions of a packed base token.
+    /// The kind of token `i`: `at(i).kind` without reading its positions.
     #[inline(always)]
     pub fn kind_at(&self, i: usize) -> T {
         let nb = self.nb;
         if i >= nb {
-            return self.own[i - nb].kind;
+            return self.own_kinds[i - nb];
         }
         self.base_kind_at(i)
     }
@@ -340,12 +367,34 @@ impl<'a> Toks<'a> {
         }
         self.base.kind_at(i)
     }
+    /// The positions of token `i`: `at(i)` without reading its kind.
+    #[inline(always)]
+    pub fn span_at(&self, i: usize) -> Span32 {
+        let nb = self.nb;
+        if i >= nb {
+            return self.own_spans[i - nb];
+        }
+        let t = self.base_at(i);
+        Span32 { lo: t.lo, hi: t.hi }
+    }
+    #[inline(always)]
+    pub fn lo_at(&self, i: usize) -> u32 { self.span_at(i).lo }
     /// Changes token `i` in place (a base token's original stays in the base).
     #[inline]
     pub fn edit(&mut self, i: usize, f: impl FnOnce(&mut Tok)) {
-        let nb = self.base.len();
+        let nb = self.nb;
         if i >= nb {
-            return f(&mut self.own[i - nb]);
+            let k = i - nb;
+            let s = self.own_spans[k];
+            let before = Tok { kind: self.own_kinds[k], lo: s.lo, hi: s.hi };
+            let mut after = before;
+            f(&mut after);
+            self.own_kinds[k] = after.kind;
+            self.own_spans[k] = Span32 { lo: after.lo, hi: after.hi };
+            if nb == 0 && i < self.authored_n as usize && after != before {
+                self.authored_edits.push((i as u32, before, after));
+            }
+            return;
         }
         if self.patched.is_empty() {
             self.patched = vec![0; nb.div_ceil(64)];
@@ -354,24 +403,20 @@ impl<'a> Toks<'a> {
         let base = self.base.at(i);
         f(self.patches.entry(i as u32).or_insert(base))
     }
-    /// Tokens [lo, hi) (borrowed unless they include a base token or a changed base token).
+    /// Tokens [lo, hi) (borrowed only from an unchanged working base slice; macro and derive
+    /// boundaries take them, never the parser's per-token scans).
     pub fn range(&self, lo: usize, hi: usize) -> std::borrow::Cow<'_, [Tok]> {
-        let nb = self.base.len();
-        if lo >= nb {
-            return std::borrow::Cow::Borrowed(&self.own[lo - nb..hi - nb]);
-        }
         if let TokBase::Slice(s) = self.base {
-            if hi <= nb && (self.patches.is_empty() || !(lo..hi).any(|i| self.is_patched(i))) {
+            if hi <= self.nb && (self.patches.is_empty() || !(lo..hi).any(|i| self.is_patched(i))) {
                 return std::borrow::Cow::Borrowed(&s[lo..hi]);
             }
         }
         std::borrow::Cow::Owned((lo..hi).map(|i| self.at(i)).collect())
     }
     pub fn iter(&self) -> impl Iterator<Item = Tok> + '_ { (0..self.len()).map(move |i| self.at(i)) }
-    /// slice::partition_point over the tokens
+    /// slice::partition_point over the tokens: std's search, step for step, over the tokens as
+    /// they read now
     pub fn partition_point(&self, mut pred: impl FnMut(&Tok) -> bool) -> usize {
-        if self.base.len() == 0 { return self.own.partition_point(pred); }
-        // std's search, step for step, over the tokens as they read now
         let mut size = self.len();
         if size == 0 { return 0; }
         let mut base = 0usize;
@@ -397,8 +442,7 @@ impl TokSeq for Toks<'_> {
     fn slice(&self, lo: usize, hi: usize) -> Option<std::borrow::Cow<'_, [Tok]>> { (lo <= hi && hi <= self.len()).then(|| self.range(lo, hi)) }
 }
 
-/// The parser's tokens and text as cfg evaluation reads them (cfg::Src): plain slices while
-/// the parse continues no published file, else through this view.
+/// The parser's tokens and text as cfg evaluation reads them (cfg::Src).
 pub struct TokView<'b> {
     src: &'b [u8],
     toks: &'b Toks<'b>,
@@ -411,10 +455,9 @@ impl<'b> TokView<'b> {
         let toks: &'b Toks<'b> = toks;
         Self { src, toks, ext: ext.view() }
     }
+    /// (The tokens are columns: cfg reads them through this view, which reads text past the
+    /// source in `ext` as a plain view does.)
     pub fn src(&self) -> crate::cfg::Src<'_> {
-        if self.toks.base.len() == 0 && self.ext.base.is_empty() {
-            return crate::cfg::Src { src: self.src, plain: &self.toks.own, ext: self.ext.own, parts: None };
-        }
         crate::cfg::Src { src: self.src, plain: &[], ext: &[], parts: Some(self) }
     }
 }
@@ -469,10 +512,11 @@ mod tests {
                 }
                 let toks: Vec<Tok> = v.iter().map(|x| Tok { kind: crate::lexer::T::Ident, lo: x.0, hi: x.0 + 1 }).collect();
                 for cut in 0..=len {
-                    // the base is a working slice, or the file's packed tokens
+                    // the base is a working slice (rows or columns), or the file's packed tokens
                     let packed = PackedToks::encode(&toks[..cut]);
-                    for use_packed in [false, true] {
-                        let mut t = if use_packed { Toks::from(&packed) } else { Toks::from(&toks[..cut]) };
+                    let columns = LexToks::from_aos(&toks[..cut]);
+                    for base in 0..3 {
+                        let mut t = match base { 0 => Toks::from(&toks[..cut]), 1 => Toks::from(&columns), _ => Toks::from(&packed) };
                         for &x in &toks[cut..] { t.push(x); }
                         let mut whole = toks.clone();
                         if cut > 1 {
@@ -484,9 +528,66 @@ mod tests {
                             assert_eq!(t.partition_point(|x| x.lo <= key), whole.partition_point(|x| x.lo <= key));
                         }
                         assert_eq!(&t.range(0, len)[..], &whole[..]);
-                        assert_eq!(t.into_own(), toks[cut..].to_vec());
+                        assert_eq!(t.into_packed().words(), PackedToks::encode(&toks[cut..]).words());
                     }
                 }
+            }
+        }
+    }
+
+    /// A file parse's token columns publish what its token rows did: the packed words of the
+    /// row encoding, authored patches that turn the file's lex into the parse's tokens (`>>`
+    /// splits, edits undone by a failed lookahead), and compact image words that read back the
+    /// same tokens whether encoded from those patches or from a re-lex.
+    #[test]
+    fn soa_toks_authored_patches_and_compact_toks_bit_identical() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let path = "soa.rs";
+        let sources: [(&str, Option<bool>); 3] = [
+            // nested generic closers split by eat_gt in authored tokens
+            ("pub fn nested(v: Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> { let w: Vec<Vec<u8>> = v; if w.len() >= 1 && w[0].len() >> 1 > 0 { Some(w) } else { None } }\n", Some(true)),
+            // comparisons beside generic arguments and a split compound `>>=` (whatever patches they
+            // leave, the lex patched is the parse)
+            ("fn spec(a: u32, b: u32, c: bool) -> bool { let x = a < b; let y: Option<Option<u32>>= None; c && x || a as u32 >= b && y.is_none() }\nfn g<T>(t: T) -> T { t }\n", None),
+            // macro output appended past the authored tokens, and lazily parsed bodies
+            ("macro_rules! mk { ($n:ident, $t:ty) => { pub fn $n(x: $t) -> Vec<Vec<$t>> { let v: Vec<Vec<$t>> = vec![vec![x]]; v } }; }\nmk!(one, u8);\nmk!(two, Option<Vec<u16>>);\n#[r#inline] pub fn tail(x: u32) -> u32 { if x >= 2 { x >> 1 } else { x } }\n", Some(true)),
+        ];
+        for (src, patched) in sources {
+            let mut rows = Vec::new();
+            crate::lexer::lex(src.as_bytes(), 2021, &mut rows).unwrap();
+            for lazy in [false, true] {
+                let parse = |pre: Option<LexToks>| {
+                    let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+                    let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+                    crate::parser::parse_owned_ctx(sess, src.as_bytes().to_vec(), pre, 2021, Some(scope), "test", Some(ctx), lazy).unwrap().0
+                };
+                // lexed by the parse, or handed over by a scan (rows turned columns)
+                let pf = parse(None);
+                let handed = parse(Some(LexToks::from_aos(&rows)));
+                assert_eq!(pf.toks.words(), handed.toks.words(), "{src}: tokens differ with the scan's lex");
+                assert_eq!((pf.authored_n, &pf.authored_patches), (handed.authored_n, &handed.authored_patches), "{src}: patches differ with the scan's lex");
+                // the packed words are the row encoding of the same tokens
+                let parsed = pf.toks.to_vec();
+                assert_eq!(pf.toks.words(), PackedToks::encode(&parsed).words(), "{src}: column encoding differs from the row encoding");
+                // the patches turn the file's lex into the parse's authored tokens
+                assert_eq!(pf.authored_n as usize, rows.len(), "{src}: authored token count");
+                if let Some(patched) = patched {
+                    assert_eq!(!pf.authored_patches.is_empty(), patched, "{src}: authored patches {:?}", pf.authored_patches);
+                }
+                let mut want = rows.clone();
+                for &(i, t) in pf.authored_patches.iter() { want[i as usize] = t; }
+                assert_eq!(&parsed[..want.len()], &want[..], "{src}: patched lex differs from the parse's tokens");
+                // compact image words: from the patches, as from a re-lex, reading back the tokens
+                let authored = &pf.src[..pf.src_len as usize];
+                let relexed = crate::compact_toks::encode_compact(&pf.toks, &pf.ast, 0, Some((authored, pf.edition)), None, Some(&pf.src[..]));
+                let patches = Some((pf.authored_n, pf.authored_patches.as_ref(), pf.edition, pf.src_len));
+                let compact = crate::compact_toks::encode_compact(&pf.toks, &pf.ast, 0, None, patches, Some(&pf.src[..]));
+                assert_eq!(compact, relexed, "{src}: compact words differ between patches and re-lex");
+                let leaked: &'static [u32] = Box::leak(compact.into_boxed_slice());
+                let restored = crate::compact_toks::mapped_compact(leaked, Some(pf.src.clone()), Some(pf.src_len), false).unwrap();
+                assert!(restored.same_tokens(&pf.toks), "{src}: compact tokens read back differently");
+                assert_eq!(restored.to_vec(), parsed);
             }
         }
     }

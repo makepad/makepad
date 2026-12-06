@@ -284,7 +284,7 @@ impl Builder<'_> {
             }
             ExprKind::Index { .. } | ExprKind::Deref { .. } | ExprKind::Field { .. } => {
                 // A "fake" temporary variable so that we check that the value is Sized (box exprs have no such check).
-                if !destination.projection.is_empty() {
+                if !destination.proj.is_empty() {
                     self.new_local(expr_ty, Mutability::Mut, crate::mir::LocalKind::Temp, LocalInfo::Boring, expr_span);
                 }
                 let place = unpack!(block, self.as_place(block, expr_id));
@@ -364,8 +364,8 @@ impl Builder<'_> {
 
     fn local_place_ty(&self, place: &Place) -> BuildResult<crate::types::TyId> {
         let tcx = self.root.cx.tcx;
-        let mut ty = crate::mir::PlaceTy::from_ty(self.local_decls[place.local.0 as usize].ty);
-        for elem in &place.projection {
+        let mut ty = crate::mir::PlaceTy::from_ty(self.local_decls.ty(place.local));
+        for elem in self.projs.elems(place.proj) {
             ty = ty.projection_ty(tcx, elem).ok_or_else(|| self.error(Span::default(), UnsupportedReason::UnresolvedFact("ill-typed place projection")))?;
         }
         Ok(ty.ty)

@@ -278,6 +278,7 @@ mod unix {
     /// a stale code pointer, a profiler's perf map / symbol table written for that unit --
     /// can be taken for another unit's code (backend2's glyph_cache profile named the program's
     /// hot loop after the freed macro world's HashMap::resize at the same address).
+    #[cfg_attr(feature = "makepados", allow(dead_code))] // MakepadOS: the kernel does this itself
     pub fn retire(addr: u64, len: usize) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const MAP_FIXED_NORESERVE: i32 = 0x10 | 0x4000;
@@ -325,6 +326,7 @@ mod unix {
     /// page as they are first written (a block about to be filled whole: the startup image's
     /// code and data). Linux 5.14+ (MADV_POPULATE_WRITE); elsewhere, or on an older kernel,
     /// the pages fault in as before.
+    #[cfg_attr(feature = "makepados", allow(dead_code))] // MakepadOS: the kernel does this itself
     pub fn prefault(addr: u64, len: usize) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -343,7 +345,15 @@ mod unix {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// MakepadOS (os/makepados.rs): the kernel hands out a unit's code views; everything else is
+/// the unix half on that system's C library layer.
+#[cfg(all(feature = "makepados", target_os = "linux"))]
+mod imp {
+    pub use super::unix::{alloc_rw, commit, free, guard_page, mem_fns, CODE_TAIL};
+    pub use crate::os::makepados::mem::*;
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(all(feature = "makepados", target_os = "linux"))))]
 mod imp {
     pub use super::unix::{alloc_rw, commit, free, guard_page, mem_fns, CODE_TAIL};
     use super::unix::{mmap, mprotect, munmap, PROT_RW};

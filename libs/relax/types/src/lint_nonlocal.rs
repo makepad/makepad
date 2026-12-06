@@ -113,11 +113,11 @@ impl<'a> Paths<'a> {
     }
 }
 
-/// Runs the pass over the impls of the checked crates marked in `own`.
-pub fn check(prog: &Program, tcx: &Tcx, own: &[bool]) {
+/// Runs the pass over the impls of the checked crates marked in `own` the files `files` hold (None: all).
+pub fn check_in(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::Impl || !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if d.kind != DefKind::Impl || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         let id = DefId(i as u32);
         // the bodies around the impl
         let mut depth = 0;

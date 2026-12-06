@@ -44,7 +44,7 @@ fn fnhdr_identity_relations_and_folding() {
         fn binder(f: for<'a> unsafe extern "C" fn(&'a u32)) {}
     "#);
     assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
-    let ps = &tcx.fn_sig(&prog, named(&prog, "probe")).unwrap().params;
+    let ps = tcx.fn_sig(&prog, named(&prog, "probe")).unwrap().params(&tcx.tys);
     let state = EvalState::new();
     let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
     for i in 0..ps.len() {
@@ -59,7 +59,7 @@ fn fnhdr_identity_relations_and_folding() {
         assert!(matches!(tcx.tys.kind(folded), TyKind::FnPtr(_, _, h, _) if *h == header));
         assert_eq!(header.is_fn_trait_compatible(), i == 0);
     }
-    let t = tcx.fn_sig(&prog, named(&prog, "binder")).unwrap().params[0];
+    let t = tcx.fn_sig(&prog, named(&prog, "binder")).unwrap().params(&tcx.tys)[0];
     let erased = tcx.tys.erase_regions(t);
     assert!(matches!(tcx.tys.kind(erased), TyKind::FnPtr(_, _, FnHeader { safety: Safety::Unsafe, abi: Abi::C, c_variadic: false }, 1)));
 }
@@ -131,7 +131,7 @@ fn fnhdr_x86_64_abis_follow_the_target() {
                 let errors = tcx.signature_errors(&prog, probe);
                 assert!(errors.is_empty(), "{target}: {errors:?}");
                 let sig = tcx.fn_sig(&prog, probe).unwrap();
-                let header = match sig.params.first() {
+                let header = match sig.params(&tcx.tys).first() {
                     Some(ty) => match tcx.tys.kind(*ty) { TyKind::FnPtr(_, _, h, _) => *h, _ => panic!() },
                     None => sig.header,
                 };
@@ -159,7 +159,7 @@ fn fnhdr_x86_64_abis_keep_distinct_pointer_types() {
     "#, "x86_64-unknown-linux-gnu");
     let probe = named(&prog, "probe");
     assert!(tcx.signature_errors(&prog, probe).is_empty());
-    let ps = &tcx.fn_sig(&prog, probe).unwrap().params;
+    let ps = tcx.fn_sig(&prog, probe).unwrap().params(&tcx.tys);
     let state = EvalState::new();
     let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
     for (i, &a) in ps.iter().enumerate() {

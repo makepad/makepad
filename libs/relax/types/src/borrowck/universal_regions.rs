@@ -11,13 +11,25 @@ pub struct UniversalRegions {
     pub fr_static: RegionVid,
     pub fr_fn_body: Option<RegionVid>,
     regions: Vec<(RegionVid, RegionClassification)>,
+    vid_to_region: Vec<Option<RegionId>>,
     /// UniversalRegionIndices::indices: the universal regions by their original region.
     pub indices: Vec<(crate::types::RegionId, RegionVid)>,
 }
 impl UniversalRegions {
     pub fn new(fr_static: RegionVid, fr_fn_body: Option<RegionVid>, regions: Vec<(RegionVid, RegionClassification)>) -> Self {
         assert!(regions.contains(&(fr_static, RegionClassification::Global)));
-        Self { fr_static, fr_fn_body, regions, indices: Vec::new() }
+        Self { fr_static, fr_fn_body, regions, indices: Vec::new(), vid_to_region: Vec::new() }
+    }
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { fr_static: 0, fr_fn_body: None, regions: Vec::new(), indices: Vec::new(), vid_to_region: Vec::new() }
+    }
+    pub fn external_name(&self, vid: RegionVid) -> Option<RegionId> {
+        if self.vid_to_region.is_empty() {
+            self.indices.iter().find(|(_, v)| *v == vid).map(|x| x.0)
+        } else {
+            self.vid_to_region.get(vid as usize).copied().flatten()
+        }
     }
     /// universal_regions.rs to_region_vid: region variables are themselves, universal
     /// regions map through their indices.
@@ -67,7 +79,7 @@ impl DefiningTy {
         match *self {
             Self::FnDef(d, body) => {
                 let sig = tcx.fn_item_sig(prog, d).unwrap();
-                let mut inputs = sig.params.clone();
+                let mut inputs = sig.params(&tcx.tys).to_vec();
                 let mut bound_regions = sig.bound_regions;
                 if body && sig.header.c_variadic {
                     let region = tcx.tys.intern_region(RegionKind::ReBound(0, BoundVar(bound_regions)));
@@ -314,7 +326,7 @@ impl SignatureRegions {
         let c = &mut self.contract;
         c.predicates.iter_mut().for_each(p);
         c.caller_predicates.iter_mut().for_each(p);
-        for t in c.assumed_wf.iter_mut().chain(c.trait_types.iter_mut()).chain(c.self_ty.iter_mut()) { *t = s(*t); }
+        for t in c.assumed_wf.iter_mut().chain(c.trait_types.iter_mut()) { *t = s(*t); }
         for cs in &mut c.callable_signatures { cs.signature = s(cs.signature); }
         self
     }
@@ -323,7 +335,7 @@ impl SignatureRegions {
     pub fn function_call(tcx: &Tcx, prog: &Program, owner: DefId) -> Option<Self> { Self::function_signature(tcx,prog,owner,false) }
     fn function_signature(tcx: &Tcx, prog: &Program, owner: DefId, body: bool) -> Option<Self> {
         let (defining_ty,contract) = if let Some(sig) = tcx.fn_sig(prog, owner).or_else(|| tcx.ctor_sigs.get(&owner)) {
-            (DefiningTy::FnDef(owner,body),sig.region_contract.clone())
+            (DefiningTy::FnDef(owner,body),sig.region_contract().clone())
         } else { tcx.const_ty(prog, owner)?;
             (DefiningTy::Const(owner),tcx.const_region_contract(prog, owner).cloned().unwrap_or_default()) };
         Some(UniversalRegionsBuilder { tcx,prog,defining_ty,parent:None,contract }.build())
@@ -334,7 +346,7 @@ impl SignatureRegions {
     /// parameters, local, with the root's where clauses. The root's signature (late-bound regions,
     /// assumed well-formed types) is not part of it.
     pub fn anon_const(tcx: &Tcx, prog: &Program, root: DefId) -> Self {
-        let mut contract = if let Some(sig) = tcx.fn_sig(prog, root).or_else(|| tcx.ctor_sigs.get(&root)) { sig.region_contract.clone() }
+        let mut contract = if let Some(sig) = tcx.fn_sig(prog, root).or_else(|| tcx.ctor_sigs.get(&root)) { sig.region_contract().clone() }
             else { tcx.const_region_contract(prog, root).cloned().unwrap_or_default() };
         contract.regions.retain(|(_, r)| matches!(tcx.tys.region_kind(*r), RegionKind::ReEarlyParam(_)));
         contract.callable_signatures.clear();
@@ -441,6 +453,8 @@ impl UniversalRegions {
             }
         }
         let mut universals = Self::new(fr_static.expect("'static is the first universal region"), fr_fn_body, regions);
+        universals.vid_to_region.resize(indices.iter().map(|&(_, vid)| vid as usize + 1).max().unwrap_or(0), None);
+        for &(r, vid) in &indices { universals.vid_to_region[vid as usize] = Some(r); }
         universals.indices = indices;
         universals
     }

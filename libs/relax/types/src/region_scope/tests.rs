@@ -27,8 +27,8 @@ fn expr(prog: &Program, body: &Body, text: &str) -> ExprId {
     // Include lazy-body arenas through typeck's recorded expression ranges.
     for (lo, n) in [(body.expr_lo, body.expr_n1), (body.expr_lo2, body.expr_ty.len() as u32 - body.expr_n1)] {
         for i in lo..lo.saturating_add(n) {
-            let e = pf.ast.expr(ExprId(i));
-            if pf.bytes(e.lo, e.hi) == text.as_bytes() { return ExprId(i); }
+            let (lo, hi) = pf.ast.expr_span(ExprId(i));
+            if pf.bytes(lo, hi) == text.as_bytes() { return ExprId(i); }
         }
     }
     panic!("missing expression {text}")
@@ -93,9 +93,8 @@ fn region_scope_tail_editions() {
             let y = t.var_scope(local(&b, &p, "y")).unwrap();
             assert_eq!(t.is_subscope_of(t.temporary_scope(e).unwrap(), y), ed == 2024);
             let ast = &p.files[b.file as usize].ast;
-            let outer = ast.expr(expr(&p, &b, tail));
-            assert_eq!(t.expr_span(ast, e), (outer.lo, outer.hi));
-            assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind, ExprKind::Paren(_)))));
+            assert_eq!(t.expr_span(ast, e), ast.expr_span(expr(&p, &b, tail)));
+            assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind(), ExprKind::Paren(_)))));
         }
     }
 }
@@ -162,7 +161,7 @@ fn region_scope_closure_body_is_separate() {
         assert!(!t.is_subscope_of(x, arguments));
         assert!(t.is_subscope_of(y, arguments));
         let ast = &p.files[b.file as usize].ast;
-        assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind, ExprKind::Paren(_)))));
+        assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind(), ExprKind::Paren(_)))));
     }
 }
 
@@ -207,16 +206,14 @@ fn cross_check(source: &str, edition: u16, extended: bool, tail: bool) -> bool {
     } else if tail && edition == 2024 {
         assert_eq!(data.node, Node::Expr(expr(&p, &b, "f().0").0));
         // rustc's cleanup span is the end point of the scope's node (builder/scope.rs `end_point`).
-        let e = pf.ast.expr(temp_expr);
-        assert!(endings[0].lo >= e.hi - 1, "{:?}", endings);
+        assert!(endings[0].lo >= pf.ast.expr_hi(temp_expr) - 1, "{:?}", endings);
         let Node::Expr(id) = data.node else { panic!("{data:?}") };
         let (_, hi) = tree.expr_span(&pf.ast, ExprId(id));
         assert_eq!((endings[0].lo, endings[0].hi), (hi - 1, hi));
     } else {
         assert!(matches!(data.node, Node::Statement(_)), "{data:?}");
         // rustc's cleanup span is the end point of the statement (its `;`).
-        let e = pf.ast.expr(temp_expr);
-        assert!(endings[0].lo >= e.hi - 1, "{:?}", endings);
+        assert!(endings[0].lo >= pf.ast.expr_hi(temp_expr) - 1, "{:?}", endings);
     }
     true
 }
@@ -248,7 +245,7 @@ fn region_scope_destructuring_assignment_rhs() {
         let t = region_scope_tree(&p, &b).unwrap();
         assert!(matches!(scope_of(&t, expr(&p, &b, "f()")).node, Node::Synthetic(_, Synthetic::AssignLet)));
         let ast = &p.files[b.file as usize].ast;
-        assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind, ExprKind::Paren(_)))));
+        assert!(t.scopes.iter().all(|s| !matches!(s.node, Node::Expr(id) if matches!(ast.expr(ExprId(id)).kind(), ExprKind::Paren(_)))));
     }
 }
 #[test]
@@ -307,7 +304,7 @@ fn region_scope_for_and_yield_syntax() {
     v.enter_body(Node::Block(root.0), false); v.block(root, true);
     let t = v.tree;
     let mut head = None;
-    for (i, e) in pf.ast.exprs.iter().enumerate() { if matches!(e.kind, ExprKind::Call(..)) { head = Some(ExprId(i as u32)); } }
+    for (i, e) in pf.ast.exprs.iter().enumerate() { if matches!(e.kind(), ExprKind::Call(..)) { head = Some(ExprId(i as u32)); } }
     let scope = t.temporary_scope(head.unwrap()).unwrap();
     assert!(matches!(t.scopes[scope.0 as usize].node, Node::Synthetic(_, Synthetic::ForMatch)));
 }

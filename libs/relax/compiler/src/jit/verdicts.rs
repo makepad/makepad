@@ -491,6 +491,16 @@ pub(super) fn note_linked_provisional(up: *mut Unit, id: u32, level: u8) {
     crate::zone_alloc::kept_with(|| LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((up as usize, id), level));
 }
 
+pub(super) fn note_linked_provisional_batch(up: *mut Unit, items: &[(u32, u8)]) {
+    if items.is_empty() { return; }
+    crate::zone_alloc::kept_with(|| {
+        let mut linked = LINKED_PROVISIONAL.lock().unwrap_or_else(|e| e.into_inner());
+        let linked = linked.get_or_insert_with(Default::default);
+        linked.reserve(items.len());
+        linked.extend(items.iter().map(|&(id, level)| ((up as usize, id), level)));
+    });
+}
+
 /// o2_build_install: a build starting for slot `id` (`o1`: a verified O1 rebuild), counted when
 /// the slot's code was linked from a provisional entry (LINKED_PROVISIONAL_BUILDS).
 pub(super) fn count_linked_provisional_build(up: *mut Unit, id: u32, o1: bool) {
@@ -597,6 +607,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
     IN_SWEEP.with(|c| c.set(true));
     let _in_sweep = InSweep;
     let mut relower = Vec::new();
+    let mut relower_fix: Vec<u32> = Vec::new();
     let mut verified = Vec::new();
     let mut failed = Vec::new();
     let mut at = 0;
@@ -621,7 +632,10 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                     }
                     // D3: the installed code lacks the verdict's disjoint-index checks; O3 code built
                     // while unverified lacks its noalias facts: built again
-                    if f.compiled && (f.o3.load(Ordering::Relaxed) || !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(id as u32).is_some()) {
+                    if f.compiled && !f.d3_lowered.load(Ordering::Relaxed) && u.disjoint_checks(id as u32).is_some() {
+                        // (its run-time checks are correctness: built at its pick, hot or not)
+                        relower_fix.push(id as u32);
+                    } else if f.compiled && f.o3.load(Ordering::Relaxed) {
                         relower.push(id as u32);
                     } else {
                         if f.compiled { crate::cache::warm_count::add(crate::cache::warm_count::SPECV_LATE, 1); }
@@ -672,19 +686,19 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             // (unverified callers of hot twins that were waiting for this)
             let mut a = TWIN_AWAIT.lock().unwrap_or_else(|e| e.into_inner());
             a.retain(|&(k, c)| {
-                if k != up as usize || !verified.contains(&c) && !relower.contains(&c) {
+                if k != up as usize || !verified.contains(&c) && !relower.contains(&c) && !relower_fix.contains(&c) {
                     return k == up as usize;
                 }
                 if specv_trace() {
                     eprintln!("specv @{:.3} awaited twin caller verified #{} {}", wall_ns() as f64 / 1e9, c, short_name(&u.fns[c as usize].name));
                 }
-                if !relower.contains(&c) && !tc.below.contains(&c) && !tc.o3.contains(&c) {
+                if !relower.contains(&c) && !relower_fix.contains(&c) && !tc.below.contains(&c) && !tc.o3.contains(&c) {
                     if u.fns[c as usize].o3.load(Ordering::Relaxed) { tc.o3.push(c) } else { tc.below.push(c) }
                 }
                 false
             });
         }
-        relower.extend(tc.o3.iter().copied());
+        relower.extend(tc.o3.iter().copied().filter(|c| !relower_fix.contains(c)));
         // O3 builds whose snapshot left out a callee as unverified: built again now that it is
         // verified (it inlines); a root not at O3 yet checks at its install
         let mut again = Vec::new();
@@ -694,10 +708,10 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
                 if k != up as usize {
                     return false;
                 }
-                if !verified.contains(&c) && !relower.contains(&c) || !u.fns[r as usize].o3.load(Ordering::Relaxed) {
+                if !verified.contains(&c) && !relower.contains(&c) && !relower_fix.contains(&c) || !u.fns[r as usize].o3.load(Ordering::Relaxed) {
                     return true;
                 }
-                if !again.contains(&r) && !relower.contains(&r) {
+                if !again.contains(&r) && !relower.contains(&r) && !relower_fix.contains(&r) {
                     again.push(r);
                 }
                 false
@@ -717,6 +731,12 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             complete_provisional(up);
         }
         for &id in &relower { tier_push(id, Q_RETIER, 0); }
+        // D3: built for its run-time checks at its pick, hot or not (o3_pick_cold never leaves
+        // it), without spending the slot's retiers
+        for &id in &relower_fix {
+            (*tier_rec(&u.slots, id).add(5)).fetch_or(RETIER_FIX, Ordering::Relaxed);
+            tier_push(id, Q_RETIER, 0);
+        }
         for &r in &rejected_in {
             if specv_trace() {
                 eprintln!("specv @{:.3} O3 #{} {} built again: it inlined a callee the borrow checker rejected", wall_ns() as f64 / 1e9, r, short_name(&u.fns[r as usize].name));
@@ -729,10 +749,10 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
             }
             (&mut *up).retier(r);
         }
-        if (!verified.is_empty() || !relower.is_empty() || !failed.is_empty()) && crate::inspect::flightrec::on() {
+        if (!verified.is_empty() || !relower.is_empty() || !relower_fix.is_empty() || !failed.is_empty()) && crate::inspect::flightrec::on() {
             // (why code is rebuilt right after: the recorder's answer to a verdict-driven change)
-            let first = relower.iter().chain(tc.below.iter()).take(4).map(|&c| short_name(&u.fns[c as usize].name).to_string()).collect::<Vec<_>>().join(", ");
-            crate::inspect::flightrec::event("specv.sweep", &format!("{} verified late, {} O3 rebuilt, {} twin callers to O2, {} rejected; {} bases run twin code so far: {}", verified.len(), relower.len(), tc.below.len(), failed.len(), SPECV_BORROWS.load(Ordering::Relaxed), first), verified.len() as u64, relower.len() as u64);
+            let first = relower.iter().chain(relower_fix.iter()).chain(tc.below.iter()).take(4).map(|&c| short_name(&u.fns[c as usize].name).to_string()).collect::<Vec<_>>().join(", ");
+            crate::inspect::flightrec::event("specv.sweep", &format!("{} verified late, {} O3 rebuilt, {} twin callers to O2, {} rejected; {} bases run twin code so far: {}", verified.len(), relower.len() + relower_fix.len(), tc.below.len(), failed.len(), SPECV_BORROWS.load(Ordering::Relaxed), first), verified.len() as u64, (relower.len() + relower_fix.len()) as u64);
         }
         let released: Vec<(u32, Await)> = {
             let mut a = AWAIT_VERDICT.lock().unwrap_or_else(|e| e.into_inner());
@@ -763,8 +783,7 @@ pub(super) fn sweep_verdicts_body(sweep_at: &'static AtomicU64) {
 /// slots one publish of sweep_verdicts looks at
 pub(super) const SWEEP_CHUNK: usize = 4096;
 
-/// SPEC-V: slot `id` runs borrowed twin code: its own build in the background (O2 worker: the
-/// cache's entry when it has one, else an O2 build). Owner thread.
+/// Queue the borrowed base for its own O2 build.
 pub(super) unsafe fn borrow_build_enqueue(up: *mut Unit, id: u32) {
     if !queue::takes_jobs() { return; }
     // (an O2 build: marked hot, as o2_base marks the slots it queues)
@@ -812,40 +831,42 @@ pub(crate) fn twin_kept_summary() -> Option<String> {
 /// Owner thread.
 pub(super) unsafe fn twin_base_build(up: *mut Unit, t: u32, hot: bool) -> bool {
     let u = &*up;
+    if !queue::takes_jobs() || u.cache.is_none() { return false; }
     let FnKey::Plain(b) = u.fns[t as usize].key else { return false };
     if (b as usize) >= u.fns.len() || relax_backend::stats::opt_off(&u.prog.session.options, "-twinlink") {
         return false;
     }
     let f = &u.fns[b as usize];
-    if f.compiled || f.build_err.is_some() || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)) || matches!(u.verdict_state(b), Verdict::Failed(_)) {
+    let already_fast = f.compiled && (!hot || f.o3.load(Ordering::Relaxed) || f.cached_o2.load(Ordering::Relaxed));
+    if already_fast || f.build_err.is_some() || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..)) || matches!(u.verdict_state(b), Verdict::Failed(_)) {
         return false;
     }
+    let queued = o2_twin_base(up, b);
+    if hot && !f.o3.load(Ordering::Relaxed) {
+        if !queued && f.compiled && f.rir_from == RIR_TIER_UP {
+            take_twin_o3_base(up, b);
+            take_twin_heat(u, b, t);
+            return queue_now(u, b, Q_MARKED, 0);
+        }
+        let key = (up as usize, b);
+        crate::zone_alloc::kept_with(|| {
+            let mut bases = TWIN_O3_BASES.lock().unwrap_or_else(|e| e.into_inner());
+            if !bases.contains(&key) { bases.push(key); }
+        });
+    }
+    if !queued { return false; }
     TWIN_BASE_BUILDS.fetch_add(1, Ordering::Relaxed);
     if specv_trace() {
         eprintln!("specv @{:.3} #{} {}: base of {}twin #{} built in the background", wall_ns() as f64 / 1e9, b, short_name(&u.fns[b as usize].name), if hot { "hot " } else { "" }, t);
     }
-    if hot {
-        crate::zone_alloc::kept_with(|| TWIN_O3_BASES.lock().unwrap_or_else(|e| e.into_inner()).push((up as usize, b)));
-    }
-    o2_twin_base(up, b);
     true
 }
 
-/// SPEC-V: twin `t`'s stored code is linked (startup image, disk cache, speculative link; `o3`: O3
-/// code): its base is asked for as a fresh O3 build's install asks (twin_base_build), unless it has
-/// code or a stored entry (clean callers' links then go to it: twin_link_target). Twins are cached,
-/// so a store whose first session ended before the base had an entry linked the twin on every
-/// later launch and never asked again: the callers' links kept their twin calls ("base has no code
-/// and no entry"), and the twins' own calls stay twin calls ("caller is a twin"), session after
-/// session. With the base's entry the next launch's links of those callers call the base, and the
-/// base's code calls bases. Stored O3 code proves the body hot (the base gets O3 too); below O3
-/// the base gets an O2 build, O3 only by its own heat. A link before the startup released its
-/// workers asks at the release (release_base), as a running baseline slot's O2 build waits for it:
-/// asked at the link, a warm launch's startup image queued the bases' builds before main ran, and a
-/// program that ended within its startup (a CLI tool, the warm-statics fixture) type-checked and
-/// lowered bodies at every launch that no launch recorded, since none lasted until those builds
-/// ended. Owner thread.
+/// Stored O3 code proves the twin ran hot in an earlier session. Give its base its own build
+/// after startup so a later image can retarget clean callers. Other links may be speculative
+/// and leave the base to borrow_twin or a subsequent tier-up. Owner thread.
 pub(super) unsafe fn twin_stored(up: *mut Unit, t: u32, o3: bool) {
+    if !o3 { return; }
     let u = &mut *up;
     let FnKey::Plain(b) = u.fns[t as usize].key else { return };
     if (b as usize) >= u.fns.len() || u.fns[b as usize].compiled {
@@ -866,6 +887,190 @@ pub(super) unsafe fn twin_stored(up: *mut Unit, t: u32, o3: bool) {
     }
     if twin_base_build(up, t, o3) {
         TWIN_BASE_STORED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_prelinked_twin(o3: bool) {
+        use crate::cache::{Cache, CacheCell, Mode};
+        crate::borrowck::lazy::disable_gandalf();
+        let (mut u, ids) = crate::jit::tests::unit_of("prelink_twin", "#![no_std] pub fn body() {}", &["body"], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-prelink-twin-{}", std::process::id()));
+        owner::call(owner::Class::Program, || unsafe {
+            let base = ids[0];
+            let t = u.plain_twin(base);
+            let (code, pc, relocs) = compile_fn(&mut *u, t).unwrap();
+            let mut c = Cache::open_in(&u, Mode::ReadOnly, root.clone()).unwrap();
+            c.mode = Mode::On;
+            if o3 {
+                let digest = crate::gate::CodeDigest { own: crate::gate::Dg::Unknown, ctx: Box::default() };
+                let p = c.defer_record_o3(&u, t, &code, &relocs, &pc, &[], &[], std::sync::Arc::new(digest)).unwrap();
+                c.record_pending(&u, &p);
+            } else {
+                c.record(&u, t, &code, &relocs, &pc);
+            }
+            assert!(c.record_manifest(&u, 0, &[t], 1, &|| false));
+            c.flush().unwrap();
+            drop(c);
+            let mut c = Cache::open_in(&u, Mode::ReadOnly, root.clone()).unwrap();
+            c.load_manifest(0);
+            u.cache = Some(Box::new(CacheCell::new(c)));
+            assert_eq!(prelink_startup(&mut *u), 1, "the image installed the twin");
+            let t = u.plain_twin_of(base).unwrap();
+            assert!(u.fns[t as usize].compiled);
+            assert_eq!(u.fns[t as usize].o3.load(Ordering::Relaxed), o3);
+            assert_eq!(BASE.lock().unwrap().twins.len(), usize::from(o3), "only O3 waits for release");
+            release_base(&mut *u);
+            // Demand and speculative links also report cold twins directly.
+            if !o3 { twin_stored(&mut *u, t, false); }
+            assert_eq!(installed_o2(&u, base), o3, "O2 admission for the base");
+            assert_eq!(take_twin_o3_base(&mut *u, base), o3, "O3 follow-up for the hot base");
+        });
+        if !o3 {
+            let base = ids[0];
+            CODE_CACHE_EMPTY.store(false, Ordering::Relaxed);
+            owner::call(owner::Class::Program, || {
+                u.borrow_callees(std::iter::once(base));
+                assert!(!u.fns[base as usize].borrowed, "a cached twin waits for a cache link");
+            });
+            let before = LAZY_FRONTS.load(Ordering::Relaxed);
+            unsafe { compile_slot(&mut *u, base); }
+            assert!(u.cache.as_ref().unwrap().is_linked(base), "demand links the twin entry for the base");
+            assert_eq!(SPECV_BORROWS.load(Ordering::Relaxed), 0);
+            assert_eq!(LAZY_FRONTS.load(Ordering::Relaxed), before);
+            assert!(!installed_o2(&u, base));
+        }
+        drop(u);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prelink_cold_twin_does_not_queue_o2_twin_base() {
+        isolated_test!(prelink_cold_twin_does_not_queue_o2_twin_base);
+        check_prelinked_twin(false);
+    }
+
+    #[test]
+    fn prelink_o3_twin_still_queues_hot_twin_base() {
+        isolated_test!(prelink_o3_twin_still_queues_hot_twin_base);
+        check_prelinked_twin(true);
+    }
+
+    #[test]
+    fn borrow_build_skips_twin_fallback_and_builds_o2_with_callees() {
+        isolated_test!(borrow_build_skips_twin_fallback_and_builds_o2_with_callees);
+        use crate::cache::{Cache, CacheCell, Mode, tests::{slot, unit_over}};
+        crate::borrowck::lazy::disable_gandalf();
+        let root = std::env::temp_dir().join(format!("relax-borrowed-base-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dep = root.join("dep.rs");
+        std::fs::write(&dep, "#![no_std] pub fn input() -> u32 { 1 }").unwrap();
+        std::fs::write(root.join("app.rs"), "#![no_std]
+            #[inline(never)] pub fn callee(x: u32) -> u32 { x + 1 }
+            #[inline(never)] pub fn other(x: u32) -> u32 { x ^ 3 }
+            pub fn fresh(x: u32) -> u32 { callee(x) ^ other(x) }
+            pub fn stale() {}").unwrap();
+        let crates: &[(&str, &[&str])] = &[("dep", &[]), ("app", &["dep"])];
+        let (mut writer, index) = unit_over(&root, crates);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        HEADLESS.store(true, Ordering::Release);
+        let cache_dir = root.join("cache");
+        owner::call(owner::Class::Program, || unsafe {
+            let mut c = Cache::open_in(&writer, Mode::ReadOnly, cache_dir.clone()).unwrap();
+            c.mode = Mode::On;
+            for name in ["fresh", "stale"] {
+                let b = slot(&writer, index["app"], name);
+                let t = writer.plain_twin(b);
+                let (code, pc, relocs) = compile_fn(&mut *writer, t).unwrap();
+                c.record(&writer, t, &code, &relocs, &pc);
+                if name == "stale" {
+                    let dep = slot(&writer, index["dep"], "input");
+                    writer.body_deps.insert(b, vec![dep]);
+                    c.record(&writer, b, &code, &relocs, &pc);
+                }
+            }
+            c.flush().unwrap();
+        });
+        std::fs::write(dep, "#![no_std] pub fn input() -> u32 { 2 }").unwrap();
+        let (mut u, index) = unit_over(&root, crates);
+        let up: *mut Unit = &mut *u;
+        let mut c = Cache::open_in(&u, Mode::ReadOnly, cache_dir).unwrap();
+        c.mode = Mode::On;
+        u.cache = Some(Box::new(CacheCell::new(c)));
+        let callee = slot(&u, index["app"], "callee");
+        let other = slot(&u, index["app"], "other");
+        owner::call(owner::Class::Program, || unsafe {
+            let t = u.plain_twin(other);
+            let (code, pc, relocs) = compile_fn(up, t).unwrap();
+            u.install(t, &code, &relocs, pc, 0).unwrap();
+        });
+        for (name, stale) in [("fresh", false), ("stale", true)] {
+            let b = slot(&u, index["app"], name);
+            let mut work = owner::call(owner::Class::Program, || unsafe {
+                let t = u.plain_twin(b);
+                assert!(u.has_stored_entry(t));
+                assert_eq!(u.has_stored_entry(b), stale);
+                let (code, pc, relocs) = compile_fn(up, t).unwrap();
+                u.install(t, &code, &relocs, pc, 0).unwrap();
+                let queued = queue::o2_non_verified_pending();
+                assert!(u.borrow_twin(b).is_some());
+                assert!(installed_o2(&u, b));
+                assert_eq!(queue::o2_non_verified_pending(), queued + 1);
+                assert!(!queue::cancel_o2(up as usize, b), "a borrow stays queued for its own entry");
+                let rejected = u.cache.as_ref().unwrap().stats.cert_rejects;
+                let w = borrow_begin(up, b).expect("only the base's own valid code can satisfy its borrow");
+                assert!(!w.o1 && !w.prep.func.baseline);
+                assert!(u.fns[b as usize].borrowed && !u.fns[b as usize].compiled);
+                assert_eq!(u.cache.as_ref().unwrap().stats.cert_rejects - rejected, u64::from(stale));
+                u.fns[callee as usize].ran_before.store(true, Ordering::Relaxed);
+                w
+            });
+            work.kind = queue::O2Kind::Borrow; // run_o2 stamps the dequeued kind
+            unsafe { o2_build_install(up, work); }
+            owner::call(owner::Class::Program, || unsafe {
+                assert!(u.fns[b as usize].compiled && !u.fns[b as usize].borrowed);
+                assert!(u.fns[callee as usize].compiled, "callee built ahead of the borrow install");
+                assert!(u.fns[other as usize].borrowed && installed_o2(&u, other),
+                    "callee running its twin borrowed and queued for O2");
+                assert!(!O1V_SEEN.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(up as usize, other))),
+                    "borrowed callee already queued for O2 is not duplicated as O1v");
+                u.flush_cache_records();
+                assert_eq!(u.cache.as_mut().unwrap().slot_entry_rank(&*up, b), Some(Some(crate::cache::RANK_O1 + 2)));
+            });
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hot_twin_base_build_promotes_baseline_compiled_base() {
+        isolated_test!(hot_twin_base_build_promotes_baseline_compiled_base);
+        let (mut u, ids) = crate::jit::tests::unit_of("hot_twin_base", "#![no_std] pub fn body() {}", &["body"], false);
+        queue::stop_workers(std::time::Duration::from_secs(1));
+        let root = std::env::temp_dir().join(format!("relax-hot-twin-base-{}", std::process::id()));
+        owner::call(owner::Class::Program, || unsafe {
+            let c = crate::cache::Cache::open_in(&u, crate::cache::Mode::ReadOnly, root.clone()).unwrap();
+            u.cache = Some(Box::new(crate::cache::CacheCell::new(c)));
+            let base = ids[0];
+            let t = u.plain_twin(base);
+            u.fns[base as usize].compiled = true;
+            let up: *mut Unit = &mut *u;
+            assert!(!twin_base_build(up, t, false));
+            assert!(twin_base_build(up, t, true));
+            assert!(!twin_base_build(up, t, true), "unique O2 job");
+            assert!(installed_o2(&u, base) && take_twin_o3_base(up, base));
+            assert!(!take_twin_o3_base(up, base), "unique O3 follow-up");
+            o2_forget(up, base);
+            u.fns[base as usize].cached_o2.store(true, Ordering::Relaxed);
+            assert!(!twin_base_build(up, t, true));
+            u.fns[base as usize].cached_o2.store(false, Ordering::Relaxed);
+            u.fns[base as usize].o3.store(true, Ordering::Relaxed);
+            assert!(!twin_base_build(up, t, true));
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -931,13 +1136,18 @@ pub(super) unsafe fn prebuild_callees(up: *mut Unit, relocs: &[relax_backend::ri
         let reached: Vec<u32> = owner::publish(|| {
             let u = &mut *up;
             cands.into_iter().filter(|&c| {
-                (c as usize) < u.fns.len() && !u.fns[c as usize].compiled && u.fns[c as usize].build_err.is_none()
-                    && matches!(u.fns[c as usize].key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Glue(..))
-                    && (!u.fns[c as usize].twin_ran.load(Ordering::Relaxed) || u.borrow_twin(c).is_none())
-                    // ran inside other code (inlined there, in twin code, or in the startup
-                    // image's session), so the replacement's first calls reach it: its stored
-                    // entry is linked now, else it is built below
-                    && (u.fns[c as usize].ran_before.load(Ordering::Relaxed) || ran_in_twin_code(u, c) || !u.fns[c as usize].history().inlined_into.is_empty() || absent.contains(&c))
+                if c as usize >= u.fns.len() { return false; }
+                let f = &u.fns[c as usize];
+                if f.compiled || f.build_err.is_some() || !matches!(f.key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Glue(..)) {
+                    return false;
+                }
+                if f.twin_ran.load(Ordering::Relaxed) {
+                    if u.twin_linked_from_cache(c) { return true; }
+                    if u.borrow_twin(c).is_some() { return false; }
+                }
+                // Ran inside other code, or was left out of the replacement's inline tree.
+                let f = &u.fns[c as usize];
+                f.ran_before.load(Ordering::Relaxed) || ran_in_twin_code(u, c) || !f.history().inlined_into.is_empty() || absent.contains(&c)
             }).collect()
         });
         // the stored entry's link, one take per slot (rule I-PUB): a link may need what a publish
@@ -1183,19 +1393,24 @@ pub(super) unsafe fn prioritize_verdicts(up: *mut Unit, ids: &[u32]) {
 
 /// Tier record word 5: final by a parked verdict an earlier run stored for the slot's code
 /// (stored_tier_verdict): its loops do not count it again (rt_loop_hot), the settled state's
-/// re-arm for a patch or new code does (settle_rearm_all)
+/// re-arm for a patch does (settle_rearm_all)
 pub(super) const STORED_PARKED: u64 = 1 << 60;
 
 /// Tier record word 5: final by the verdict an earlier run stored for the slot's code, parked or
 /// never hot (stored_tier_verdict): the settled state's periodic look recounts it at a raised bar
-/// (STORED_RECOUNT), or leaves it final when parked (settle_rearm_all); a patch, new code reached
-/// and, unless parked, its own loop turning hot count it again
+/// (STORED_RECOUNT), or leaves it final when parked (settle_rearm_all); a patch or, unless
+/// parked, its own loop turning hot counts it again
 pub(super) const STORED_FINAL: u64 = 1 << 56;
 
 /// Tier record word 5: a slot final by a stored verdict counts again for the settled state's
 /// periodic look (settle_recount): it is queued at STORED_RISE x the threshold (tier_bar), and the
 /// look's sweep makes it final again, its marks kept (settle_recount_end)
 pub(super) const STORED_RECOUNT: u64 = 1 << 55;
+
+/// Tier record word 5 bits 53..54: remaining call-heat windows for unhinted image code.
+pub(super) const WARM_CONFIRM_SHIFT: u32 = 53;
+pub(super) const WARM_CONFIRM_MASK: u64 = 0b11 << WARM_CONFIRM_SHIFT;
+pub(super) const WARM_CONFIRM_INIT: u64 = 1 << WARM_CONFIRM_SHIFT;
 
 /// How far over the threshold a stored decision's recount must come to reopen it: the run that
 /// stored it counted other code (baseline or O1, whose size weighs its calls) at other rates, and
@@ -1418,7 +1633,12 @@ pub(super) unsafe fn retier_decision(rec: *const AtomicU64, threshold: u64, now:
     if (*rec.add(5)).fetch_and(!RETIER_FIX, Ordering::Relaxed) & RETIER_FIX != 0 {
         return Pick::Build;
     }
-    pick_decision(rec, Q_CALLS, threshold, now, 0)
+    // Forgive decay up to CALLS_WAIT_GRACE_NS since the record's last check (matching Q_CALLS):
+    // a verdict-driven retier shortly after O3 installed builds without a spurious recount
+    // (which loop-hot low-call-rate O3 slots cannot pass without loop counters), while cold
+    // startup code retiered many seconds later still recounts before rebuilding.
+    let since_check = now.saturating_sub((*rec.add(4)).load(Ordering::Relaxed));
+    pick_decision(rec, Q_CALLS, threshold, now, since_check)
 }
 
 /// The O3 entry a worker picked (run_o3): an entry queued by its calls, its loops or its counted
@@ -1476,7 +1696,16 @@ pub(super) fn o3_pick_cold(entry: (u32, u8, u64, u64)) -> bool {
             TIER_LEFT.fetch_add(1, Ordering::Relaxed);
             TIER_LEFT_BY[2].fetch_add(1, Ordering::Relaxed);
             profiled_left(id);
-            owner::publish(|| o2_for_cache(up, id));
+            owner::publish(|| {
+                let u = &mut *up;
+                if let Some(mut c) = u.cache.take() {
+                    if (id as usize) < u.fns.len() {
+                        c.record_tier_parked(u, id);
+                    }
+                    u.cache = Some(c);
+                }
+                o2_for_cache(up, id);
+            });
             if tier1_trace() {
                 eprintln!("O3q @{:.3} #{} left at its pick after {:.1} s: {} insts/s since it was queued, under {}", wall_ns() as f64 / 1e9, id, waited as f64 / 1e9, per_s, PGO_MIN_WORK);
             }
@@ -1501,7 +1730,7 @@ pub(super) fn o3_pick_cold(entry: (u32, u8, u64, u64)) -> bool {
             let s = SlotWord::of(&u.slots, id);
             // other code went into the slot (a patch): its record says nothing about it, and it
             // is built
-            if s.load(Ordering::SeqCst) != stub && s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            if stub == 0 || (s.load(Ordering::SeqCst) != stub && s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_err()) {
                 crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
                 return false;
             }

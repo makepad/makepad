@@ -1,10 +1,11 @@
 //! `makepad run`'s background type check. Type checking on the startup path is demand-driven (a
 //! build checks the bodies it needs, the ahead helpers the ones its callers are about to need);
 //! every body is still checked (the user's rule, 2026-11-02). After the first present (a headless
-//! program: once main runs) one thread at the compile workers' low priority type-checks every body
-//! owner of the dependency crates -- first what main reaches (the fns its checked bodies name,
-//! depth first), then every other owner, crate by crate -- yielding while the program's threads
-//! compile. An error is reported at once, as a compile error of code that has not run (stderr, the
+//! program: once main runs) one thread and its workers (`BgPool`, at the background CPU class)
+//! type-check every body owner of the dependency crates -- first what main reaches (the fns its
+//! checked bodies name, wave by wave), then every other owner, crate by crate -- yielding while
+//! the program's threads compile, its UI waits or a front writer waits. Results are taken in
+//! input order on the one thread, so what it reports and stores does not depend on the workers. An error is reported at once, as a compile error of code that has not run (stderr, the
 //! launcher's report, the run's diagnostics), whether that code ever runs or not; the program
 //! itself never runs unchecked code (a build checks its body first, jit.rs). A crate whose every
 //! body is clean stores its verdict (cache.rs crate_check_key and app_check_key).
@@ -25,13 +26,16 @@
 //! (`Files`): a run that ends before a crate's verdict leaves the next run only the files not in.
 
 use crate::borrowck::lazy::StoredVerdict;
-use crate::check::{audit_dir, CheckAudit, ItemKeys, ReadBarrier};
+use crate::check::{audit_dir, AuditReads, CheckAudit, ItemKeys, ReadBarrier};
 use crate::jit::{self, FrontShared, Unit};
 use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
 use crate::typeck::{Body, Res};
+use relax_session::sync::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// body owners checked, owners with errors, crates whose verdict was stored, cpu ns, wall ns
 /// from its start to its end (0 while it runs), files whose progress was stored, owners not checked
@@ -77,10 +81,15 @@ pub fn start(up: *mut Unit, scope: Scope) {
     // (typeck recurses deeply on big bodies: the check workers' stack)
     let spawned = crate::run_threads::spawn_sized("run-typeck-bg", 256 << 20, move || {
         let _z = crate::zone_alloc::compiler_thread();
-        // ended however it ends (done, the run stopping, a panic)
+        // ended however it ends (done, the run stopping, a panic); its workers are joined by
+        // then (`run`'s BgPool). Its verdicts are written at once (the run monitor, woken)
         struct Ended;
         impl Drop for Ended {
-            fn drop(&mut self) { RUNNING.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                crate::run::arm_typeck_bg_flush();
+                RUNNING.store(false, Ordering::Release);
+                crate::run::wake_monitor();
+            }
         }
         let _ended = Ended;
         run(upn as *mut Unit, &scope);
@@ -91,7 +100,10 @@ pub fn start(up: *mut Unit, scope: Scope) {
 /// The run stops, or quits: a crate's verdict is stored only once all of it is checked, and the
 /// next launch checks what this one left
 fn stopping() -> bool {
-    crate::preempt::is_stopped() || crate::owner::exit_tid() != 0 || crate::jit::QUIT_SEEN.load(Ordering::Relaxed)
+    crate::preempt::is_stopped()
+        || crate::owner::exit_tid() != 0
+        || crate::jit::QUIT_SEEN.load(Ordering::Relaxed)
+        || crate::run_threads::ending()
 }
 
 /// On the owner, look up dependency fingerprints. Return the body selection and keys, stored
@@ -138,17 +150,6 @@ fn todo_crates(u: &Unit, scope: &Scope, skipped: &[u128], items: &mut ItemPass) 
         body
     }).unzip();
     (todo, keys, findings, misses)
-}
-
-enum Checked {
-    /// clean (or no body owner, or one of a file whose progress is stored): the fns its body names
-    Done(Vec<DefId>),
-    /// it has errors, or the checker failed on it
-    Failed,
-    /// it waits on a file the lazy selection skipped: checked again once that is loaded
-    Later,
-    /// the run is ending
-    Stop,
 }
 
 /// Where a body owner of a crate checked here stands in this run.
@@ -198,6 +199,12 @@ impl Files {
         }
         let complete: Vec<u32> = self.left.iter().filter(|(_, n)| **n == 0).map(|(f, _)| *f).collect();
         complete.into_iter().filter_map(|f| self.complete(f)).collect()
+    }
+
+    /// The files whose entry is stored: their owners are not checked again (`todo`), as the
+    /// workers of a batch see it.
+    fn stored(&self) -> HashSet<u32> {
+        self.keys.iter().filter(|(_, k)| k.1).map(|(f, _)| *f).collect()
     }
 
     /// An owner of `file` checked: the file's key when that completes it clean (its entry to store).
@@ -254,13 +261,525 @@ fn no_present_coming() -> bool {
     jit::past_startup_headless() && !jit::FIRST_PRESENT.load(Ordering::Acquire) && jit::background_loads()
 }
 
-/// The program's compiles go first, including between individual definitions.
-fn checker_turn() -> bool {
-    while !jit::tier1_workers_ready() {
-        if stopping() { return false; }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+/// The cores the background check leaves the foreground JIT and the UI thread when it checks
+/// beside the program's compiles (`admit_with`).
+const COSCHED_RESERVE: usize = 2;
+
+/// What `admit_with` reads (atomics only: every worker asks before every definition).
+#[derive(Clone, Copy, Debug)]
+struct Gates {
+    /// no demand compile runs or ran within TIER1_POLL (jit::tier1_workers_ready)
+    tier1_ready: bool,
+    ui_episode: bool,
+    writer_waiting: bool,
+    urgent: bool,
+    app_check: bool,
+    /// `RELAX_BG_COSCHED` (default on)
+    cosched: bool,
+    first_present: bool,
+    /// the background check's workers (`bg_workers`)
+    workers: usize,
+    /// the JIT's running jobs and demand compiles (jit::active_compile_jobs_approx)
+    active: usize,
+}
+
+/// How many of the background check's workers may check a definition now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// none: it waits
+    Wait,
+    /// every one (the program's compiles and the app check are quiet)
+    All,
+    /// this many at once, each holding a token (BG_RUNNING_TOKENS) for one definition
+    Spare(usize),
+}
+
+/// The background check's turn (CO-SCHED). None while the UI thread is in a JIT block episode, a
+/// front writer waits or urgent work is queued (hard gates, always). All its workers when the
+/// program's compiles and the app check are quiet (as without co-scheduling). Beside them, after
+/// the first present only (the first frame's compiles have the machine), the cores the JIT's
+/// running jobs and COSCHED_RESERVE leave: `spare` workers, one definition per token. The program's
+/// compiles never wait on a token.
+fn admit_with(g: Gates) -> Admit {
+    if g.ui_episode || g.writer_waiting || g.urgent {
+        return Admit::Wait;
     }
-    !stopping()
+    if g.tier1_ready && !g.app_check {
+        return Admit::All;
+    }
+    if !g.cosched || !g.first_present {
+        return Admit::Wait;
+    }
+    match g.workers.saturating_sub(g.active.saturating_add(COSCHED_RESERVE)) {
+        0 => Admit::Wait,
+        n => Admit::Spare(n),
+    }
+}
+
+/// `RELAX_BG_COSCHED`, read once a run: 0 unread, 1 off (`0`, `false`, `off`), 2 on (the default).
+static COSCHED: AtomicU8 = AtomicU8::new(0);
+
+fn cosched_on() -> bool {
+    match COSCHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var("RELAX_BG_COSCHED").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"));
+            COSCHED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// The background check's workers this run (`bg_workers`, set when its pool is made; 0: not yet).
+static BG_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Workers checking a definition beside the program's compiles (`Admit::Spare`), each holding one
+/// token for that definition.
+static BG_RUNNING_TOKENS: AtomicI32 = AtomicI32::new(0);
+
+/// One token if fewer than `spare` are taken.
+fn take_token(tokens: &AtomicI32, spare: usize) -> bool {
+    let cap = spare.min(i32::MAX as usize) as i32;
+    tokens.try_update(Ordering::AcqRel, Ordering::Acquire, |t| (t < cap).then_some(t + 1)).is_ok()
+}
+
+fn give_token(tokens: &AtomicI32) {
+    let _ = tokens.try_update(Ordering::AcqRel, Ordering::Acquire, |t| Some((t - 1).max(0)));
+}
+
+/// `admit_with` now.
+fn checker_admits() -> Admit {
+    let workers = match BG_WORKERS.load(Ordering::Relaxed) {
+        0 => bg_workers(),
+        n => n,
+    };
+    admit_with(Gates {
+        tier1_ready: jit::tier1_workers_ready(),
+        ui_episode: crate::postframe::ui_in_episode(),
+        writer_waiting: crate::preempt::writer_waiting(),
+        urgent: crate::preempt::urgent(),
+        app_check: crate::check::app_check_running(),
+        cosched: cosched_on(),
+        first_present: jit::FIRST_PRESENT.load(Ordering::Acquire),
+        workers,
+        active: jit::active_compile_jobs_approx(),
+    })
+}
+
+/// A turn at a run of definitions (`checker_turn`, held over a chunk's definitions while `holds`):
+/// its token, if it took one, goes back when it ends.
+#[must_use]
+struct Turn {
+    token: bool,
+}
+
+impl Turn {
+    /// Whether the turn goes on to the next definition: what `checker_turn` admits now still
+    /// covers it (no UI episode, waiting front writer or urgent work; beside the program's
+    /// compiles, a token among the spare cores' count).
+    fn holds(&self) -> bool {
+        match checker_admits() {
+            Admit::All => true,
+            Admit::Spare(n) => self.token && BG_RUNNING_TOKENS.load(Ordering::Acquire).max(0) as usize <= n,
+            Admit::Wait => false,
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.token {
+            give_token(&BG_RUNNING_TOKENS);
+        }
+    }
+}
+
+/// `checker_turn`'s waits while it is not admitted: short first (the program's work often ends
+/// within milliseconds), then at most 20 ms apart.
+const TURN_BACKOFF_MS: [u64; 4] = [2, 4, 8, 20];
+
+/// The program's compiles, UI episodes, front writers and the app check go first, including
+/// between individual definitions (beside the program's compiles: a spare core's token, held while
+/// `Turn::holds`). None: the run stops.
+fn checker_turn() -> Option<Turn> {
+    let mut waits = 0usize;
+    loop {
+        if stopping() { return None; }
+        match checker_admits() {
+            Admit::All => return Some(Turn { token: false }),
+            Admit::Spare(n) if take_token(&BG_RUNNING_TOKENS, n) => return Some(Turn { token: true }),
+            _ => {}
+        }
+        let ms = TURN_BACKOFF_MS[waits.min(TURN_BACKOFF_MS.len() - 1)];
+        waits += 1;
+        if !crate::run_threads::sleep(std::time::Duration::from_millis(ms)) {
+            return None;
+        }
+    }
+}
+
+/// Workers of the background check on a performance core now (`FastCoreGuard`), one per chunk.
+static BG_FAST_TOKENS: AtomicI32 = AtomicI32::new(0);
+
+/// How many of the background check's workers may run on a performance core now: none while a
+/// real-time thread is live, the UI thread is in a JIT episode or urgent work is queued; else the
+/// performance cores the person's work leaves (`fast_room`, 0 on a machine with one kind of core)
+/// less one core of headroom and one per running JIT job, so the program's tier-ups take them first.
+fn bg_fast_cap(active_jit: usize) -> usize {
+    bg_fast_cap_with(makepad_cpu_budget::fast_room() as usize, active_jit, jit::rt_live(), crate::postframe::ui_in_episode(), crate::preempt::urgent())
+}
+
+/// `bg_fast_cap` from what it reads.
+fn bg_fast_cap_with(fast_room: usize, active_jit: usize, rt_live: bool, ui_episode: bool, urgent: bool) -> usize {
+    if rt_live || ui_episode || urgent {
+        return 0;
+    }
+    fast_room.saturating_sub(active_jit.saturating_add(1))
+}
+
+/// A chunk's performance core (`BG_FAST_TOKENS`): taken at the chunk's start when `bg_fast_cap`
+/// leaves one, the thread's Background work a tier-up's meanwhile (QoS DEFAULT on macOS: a
+/// performance core; Linux and Windows keep Background's priority), given back when it drops (the
+/// chunk's end, a preemption's pause, a turn that no longer holds) or when the cap falls below the
+/// tokens taken (`recheck`, between definitions).
+#[must_use]
+struct FastCoreGuard(bool);
+
+impl FastCoreGuard {
+    fn enter() -> Self {
+        Self::enter_with(bg_fast_cap(jit::active_compile_jobs_approx()))
+    }
+
+    fn enter_with(cap: usize) -> Self {
+        let fast = take_token(&BG_FAST_TOKENS, cap);
+        if fast {
+            makepad_cpu_budget::set_thread_work(makepad_cpu_budget::WORK_TIER_UP);
+        }
+        FastCoreGuard(fast)
+    }
+
+    /// Between definitions: the core goes back once the cap is below the tokens taken (a JIT job
+    /// started, a UI episode, a real-time thread); the chunk goes on at the plain class.
+    fn recheck(&mut self) {
+        if self.0 && BG_FAST_TOKENS.load(Ordering::Acquire).max(0) as usize > bg_fast_cap(jit::active_compile_jobs_approx()) {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.0) {
+            makepad_cpu_budget::set_thread_work(makepad_cpu_budget::WORK_PLAIN);
+            give_token(&BG_FAST_TOKENS);
+        }
+    }
+}
+
+impl Drop for FastCoreGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// At most this many workers check beside the background check's own thread.
+const MAX_BG_WORKERS: usize = 16;
+
+/// How many workers check: `RELAX_JOBS` when set (above 0), else the machine's background CPU
+/// budget, its threads and its RAM (2 GiB a worker: a big body's check peaks near that) allow.
+/// 1: the background check's own thread checks, no worker starts.
+fn worker_count(env_jobs: Option<usize>, bg_limit: usize, avail: usize, phys_mem: usize) -> usize {
+    if let Some(n) = env_jobs.filter(|&n| n > 0) {
+        return n.clamp(1, MAX_BG_WORKERS);
+    }
+    let ram_cap = if phys_mem == 0 { 4 } else { (phys_mem / (2 << 30)).clamp(1, MAX_BG_WORKERS) };
+    avail.min(bg_limit.max(1)).min(ram_cap).clamp(1, MAX_BG_WORKERS)
+}
+
+fn bg_workers() -> usize {
+    let env_jobs = std::env::var("RELAX_JOBS").ok().and_then(|v| v.parse::<usize>().ok());
+    let bg_limit = makepad_cpu_budget::background_limit() as usize;
+    let avail = std::thread::available_parallelism().map_or(4, |n| n.get());
+    worker_count(env_jobs, bg_limit, avail, crate::stack::physical_memory())
+}
+
+/// Item definitions a worker claims at once (`run_ordered_chunked`): one turn, one front read.
+const ITEM_CHUNK: usize = 64;
+/// Body owners a worker claims at once: a body's check is longer than an item's.
+const BODY_CHUNK: usize = 16;
+
+/// The reachability walk's tail: past its first 2 waves, a wave of at most this many owners ends
+/// it (the flat batch checks the rest).
+const WALK_TAIL_WAVE: usize = 4;
+/// Past this many waves, once the walk has held `WALK_MAX_OWNERS` owners, it ends too.
+const WALK_MAX_WAVES: usize = 8;
+const WALK_MAX_OWNERS: usize = 2048;
+
+/// A chunk's work: items `lo..hi`, their results pushed in order. It may stop early (the run
+/// stops, or the batch is `aborted`): fewer results than items end the batch there.
+type ChunkWork<R> = Arc<dyn Fn(usize, usize, &AtomicBool, &mut Vec<R>) + Send + Sync>;
+
+/// One batch of a `BgPool`: items `0..len`, taken a chunk at a time by its workers.
+struct Batch {
+    len: usize,
+    /// items a worker claims at once (one atomic each)
+    chunk: usize,
+    next: AtomicUsize,
+    /// a worker's chunk panicked, or the coordinator stopped committing: no item is taken more
+    aborted: AtomicBool,
+    /// the workers' CPU time on it
+    cpu_ns: AtomicU64,
+    /// checks the chunk that starts at item `lo` and hands its results over; false: it panicked
+    run: Arc<dyn Fn(usize, &AtomicBool) -> bool + Send + Sync>,
+}
+
+struct PoolState {
+    batch: Option<Arc<Batch>>,
+    /// the batch's number: every worker takes part in every batch, in order
+    gen: u64,
+    /// workers not done with batch `gen` yet
+    remaining: usize,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    /// a batch is published, or the pool shuts down
+    work_cv: Condvar,
+    /// a batch's last worker is done with it
+    idle_cv: Condvar,
+}
+
+/// The background check's workers: started at its first batch of more than one item (a warm run
+/// with nothing to check starts none), at the background CPU class, on threads of their own --
+/// never the shared pool's (crate::pool: a Linux thread without CAP_SYS_NICE lowered to the
+/// background class cannot be raised again, and the pool's threads run interactive work). Each
+/// batch's results are committed on the calling thread in input order, so what the check reports
+/// and stores is the same with any number of workers. Joined when dropped: before the check's
+/// end clears `RUNNING`, so the settle rebuild never sees one alive.
+struct BgPool {
+    max_workers: usize,
+    shared: Arc<PoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+    spawn_tried: bool,
+}
+
+/// A batch's results as its workers finish their chunks, taken in input order.
+struct OrderedState<R> {
+    /// the next chunk the coordinator commits
+    want: usize,
+    /// per chunk: its results, once its worker is done with it
+    ready: Vec<Option<Vec<R>>>,
+    /// a chunk's panic: the batch ends
+    panicked: Option<String>,
+}
+
+struct OrderedOut<R> {
+    state: Mutex<OrderedState<R>>,
+    cv: Condvar,
+}
+
+/// Ends the coordinator's part of a batch: no item is taken more, and every worker is done with
+/// it (holding none of its state) before `run_ordered_chunked` returns.
+struct BatchGuard<'a> {
+    shared: &'a PoolShared,
+    batch: &'a Batch,
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        self.batch.aborted.store(true, Ordering::Release);
+        let st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.shared.idle_cv.wait_while(st, |s| s.remaining != 0).unwrap_or_else(|p| p.into_inner());
+        st.batch = None;
+    }
+}
+
+impl BgPool {
+    fn new(max_workers: usize) -> Self {
+        BgPool {
+            max_workers,
+            shared: Arc::new(PoolShared {
+                state: Mutex::new(PoolState { batch: None, gen: 0, remaining: 0, shutdown: false }),
+                work_cv: Condvar::new(),
+                idle_cv: Condvar::new(),
+            }),
+            handles: Vec::new(),
+            spawn_tried: false,
+        }
+    }
+
+    /// Starts the workers, once; the ones the system refuses are done without.
+    fn ensure_started(&mut self) {
+        if self.spawn_tried { return; }
+        self.spawn_tried = true;
+        // (no batch is out: each worker begins with the next one)
+        let gen = self.shared.state.lock().unwrap_or_else(|p| p.into_inner()).gen;
+        for i in 0..self.max_workers {
+            let shared = self.shared.clone();
+            match crate::run_threads::spawn_sized(&format!("run-typeck-bg-{i}"), crate::run_threads::COMPILER_STACK, move || bg_worker(shared, gen)) {
+                Ok(h) => self.handles.push(h),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Runs `work` over every item of `0..len`, a chunk of at most `chunk` items per claim, on the
+    /// workers (or on this thread, with one worker, one item, or none started) and
+    /// `commit(i, result)` on this thread in `0..len` order. A small batch takes smaller chunks, so
+    /// every worker has a share. True: every item committed (no `Break`, no chunk that ended early,
+    /// no panic). And the workers' CPU ns (0 when it ran here: this thread's own clock has it).
+    fn run_ordered_chunked<R: Send + 'static>(
+        &mut self,
+        len: usize,
+        chunk: usize,
+        work: ChunkWork<R>,
+        mut commit: impl FnMut(usize, R) -> ControlFlow<()>,
+    ) -> (bool, u64) {
+        if len == 0 { return (true, 0); }
+        if self.max_workers > 1 && len > 1 { self.ensure_started(); }
+        if self.max_workers <= 1 || len <= 1 || self.handles.is_empty() {
+            let chunk = chunk.max(1);
+            let aborted = AtomicBool::new(false);
+            let mut lo = 0;
+            while lo < len {
+                let hi = (lo + chunk).min(len);
+                let mut out = Vec::with_capacity(hi - lo);
+                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lo, hi, &aborted, &mut out))) {
+                    eprintln!("relax: the background type check failed: {}", jit::payload_text(&*p));
+                    return (false, 0);
+                }
+                let short = out.len() < hi - lo;
+                for (j, r) in out.into_iter().enumerate() {
+                    if commit(lo + j, r).is_break() { return (false, 0); }
+                }
+                if short { return (false, 0); }
+                lo = hi;
+            }
+            return (true, 0);
+        }
+        // (at least two chunks per worker while the batch has items for them)
+        let chunk = chunk.min(len.div_ceil(self.handles.len() * 2)).max(1);
+        let n_chunks = len.div_ceil(chunk);
+        let out = Arc::new(OrderedOut {
+            state: Mutex::new(OrderedState { want: 0, ready: (0..n_chunks).map(|_| None).collect(), panicked: None }),
+            cv: Condvar::new(),
+        });
+        let run: Arc<dyn Fn(usize, &AtomicBool) -> bool + Send + Sync> = {
+            let out = out.clone();
+            Arc::new(move |lo, aborted| {
+                let hi = (lo + chunk).min(len);
+                let mut res = Vec::with_capacity(hi - lo);
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lo, hi, aborted, &mut res)));
+                let c = lo / chunk;
+                let mut st = out.state.lock().unwrap_or_else(|p| p.into_inner());
+                match r {
+                    Ok(()) => {
+                        st.ready[c] = Some(res);
+                        if c == st.want { out.cv.notify_one(); }
+                        true
+                    }
+                    Err(p) => {
+                        st.panicked = Some(jit::payload_text(&*p));
+                        out.cv.notify_one();
+                        false
+                    }
+                }
+            })
+        };
+        let batch = Arc::new(Batch { len, chunk, next: AtomicUsize::new(0), aborted: AtomicBool::new(false), cpu_ns: AtomicU64::new(0), run });
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.gen += 1;
+            st.batch = Some(batch.clone());
+            st.remaining = self.handles.len();
+            self.shared.work_cv.notify_all();
+        }
+        let guard = BatchGuard { shared: &self.shared, batch: &batch };
+        let mut completed = true;
+        'chunks: for c in 0..n_chunks {
+            let next = {
+                let mut st = out.state.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if let Some(r) = st.ready[c].take() {
+                        // (set before the lock goes: the worker that finishes chunk `c + 1` next wakes this)
+                        st.want = c + 1;
+                        break Ok(r);
+                    }
+                    if let Some(p) = st.panicked.take() { break Err(p); }
+                    st = out.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            match next {
+                Ok(results) => {
+                    let (lo, hi) = (c * chunk, ((c + 1) * chunk).min(len));
+                    let short = results.len() < hi - lo;
+                    for (j, r) in results.into_iter().enumerate() {
+                        if commit(lo + j, r).is_break() {
+                            completed = false;
+                            break 'chunks;
+                        }
+                    }
+                    if short {
+                        completed = false;
+                        break;
+                    }
+                }
+                Err(p) => {
+                    eprintln!("relax: the background type check failed: {p}");
+                    completed = false;
+                    break;
+                }
+            }
+        }
+        drop(guard);
+        (completed, batch.cpu_ns.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for BgPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// A `BgPool` worker: every batch after `gen`, in order, until the pool shuts down.
+fn bg_worker(shared: Arc<PoolShared>, mut gen: u64) {
+    let _z = crate::zone_alloc::compiler_thread();
+    crate::waits::mark_jit_thread();
+    crate::jit::ensure_altstack();
+    makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
+    loop {
+        let batch = {
+            let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            while st.gen == gen && !st.shutdown {
+                st = shared.work_cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            if st.gen == gen { return; }
+            gen = st.gen;
+            st.batch.clone()
+        };
+        if let Some(batch) = batch {
+            let c0 = relax_session::clock::cpu_ns();
+            while !batch.aborted.load(Ordering::Acquire) {
+                let lo = batch.next.fetch_add(batch.chunk, Ordering::Relaxed);
+                if lo >= batch.len { break; }
+                if !(batch.run)(lo, &batch.aborted) { batch.aborted.store(true, Ordering::Release); }
+            }
+            batch.cpu_ns.fetch_add(relax_session::clock::cpu_ns().saturating_sub(c0), Ordering::Release);
+        }
+        // (the chunks this batch filled go back, emptied ones released, while it waits)
+        crate::zone_alloc::compiler_hand_back();
+        let mut st = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.remaining -= 1;
+        if st.remaining == 0 { shared.idle_cv.notify_all(); }
+    }
 }
 
 #[derive(Default)]
@@ -283,13 +802,18 @@ impl ItemPass {
         }
     }
 
-    /// Collect definitions of whole, uncached crates in one front read. Each check below takes
-    /// its own read so a writer can load a file or apply an edit between definitions.
-    fn check_ready(&mut self, f: &FrontShared, scope: &Scope, start: u64) -> bool {
-        if self.pending.is_empty() { return true; }
-        if !checker_turn() { return false; }
+    /// Collect definitions of whole, uncached crates in one front read, and check them in one
+    /// batch on the pool's workers, smallest crate first (a small crate's verdict comes early):
+    /// each definition's item check, then its well-formedness check (`check_item_def_both`). A
+    /// chunk of definitions shares a front read, given back between definitions whenever a writer
+    /// waits, so a writer can load a file or apply an edit. The results are taken in definition
+    /// order, and a crate's verdict once its last definition's result is. False: the run stops.
+    /// And the workers' CPU ns.
+    fn check_ready(&mut self, f: &Arc<FrontShared>, scope: &Scope, start: u64, pool: &mut BgPool) -> (bool, u64) {
+        if self.pending.is_empty() { return (true, 0); }
+        if checker_turn().is_none() { return (false, 0); }
         let _mem = crate::memstat::tag(crate::memstat::Tag::ItemPass);
-        let cpu = relax_session::clock::cpu_ns();
+        let cpu0 = relax_session::clock::cpu_ns();
         let mut ready: Vec<_> = {
             let r = jit::front_read("item check crates");
             let (prog, _) = r.of(f);
@@ -307,41 +831,212 @@ impl ItemPass {
             }
             defs.into_iter().collect()
         };
-        ready.sort_unstable_by_key(|(k, defs)| (defs.len(), *k));
-        for (k, defs) in ready {
-            if trace::on() { trace::crate_items(f, k, defs.len()); }
-            let mut errors = Vec::new();
-            let mut ice = false;
-            let checks: [fn(&Program, &Tcx, DefId) -> crate::check::ItemErrors; 2] = [crate::check::def_item_errors, crate::check::def_wf_errors];
-            for check in checks {
-                if ice || !errors.is_empty() { break; }
-                for &d in &defs {
-                    match check_item_def(f, d, check) {
-                        ItemResult::Done(found) => errors.extend(found),
-                        ItemResult::Panic => { ice = true; self.errors += 1; }
-                        ItemResult::Stop => return false,
-                    }
-                }
-            }
-            errors.sort_by_cached_key(|e| crate::check::error_position(e));
-            errors.dedup();
-            report(&errors, scope.registry_warning(k, "an item"));
-            self.errors += errors.len();
-            self.defs += defs.len();
-            self.checked += 1;
-            let keys = self.pending.remove(&k).unwrap();
-            if errors.is_empty() && !ice && !stopping() && crate::reload::program_edits() == 0 {
-                let r = jit::front_read("dependency item verdict");
-                for key in keys.keys(r.of(f).0, k) { crate::borrowck::lazy::push_verdict_key(key, StoredVerdict::Clean); }
-            }
-            self.mark_done(start);
+        ready.sort_unstable_by_key(|(k, defs): &(u32, Vec<DefId>)| (defs.len(), *k));
+        if trace::on() {
+            for (k, defs) in &ready { trace::crate_items(f, *k, defs.len()); }
         }
-        self.cpu_ns += relax_session::clock::cpu_ns() - cpu;
-        true
+        // per crate (its slot in `ready`): what its committed definitions found, and how many are left
+        let mut crates: Vec<CrateItems> = ready.iter().map(|(k, defs)| CrateItems::new(*k, defs.len())).collect();
+        let defs: Arc<[(u32, DefId)]> = ready.iter().enumerate()
+            .flat_map(|(slot, (_, defs))| defs.iter().map(move |&d| (slot as u32, d))).collect();
+        drop(ready);
+        // a crate with no definition is done already
+        for c in crates.iter_mut().filter(|c| c.left == 0) {
+            self.commit_crate(f, scope, start, c);
+        }
+        // per crate: an item error or checker panic was found (the workers skip its other
+        // definitions' well-formedness checks)
+        let has_err: Arc<[AtomicBool]> = (0..crates.len()).map(|_| AtomicBool::new(false)).collect();
+        let work: ChunkWork<ItemResult> = {
+            let (f, defs) = (f.clone(), defs.clone());
+            Arc::new(move |lo, hi, aborted, out| {
+                let _mem = crate::memstat::tag(crate::memstat::Tag::ItemPass);
+                let mut held = None;
+                check_chunk(&f, "item check def", "item", lo, hi, aborted, out, |j| defs[j].1, |prog, tcx, j| {
+                    let (slot, d) = defs[j];
+                    check_item_def_both(prog, tcx, d, &has_err[slot as usize], &mut held)
+                })
+            })
+        };
+        let (done, worker_cpu) = pool.run_ordered_chunked(defs.len(), ITEM_CHUNK, work, |i, r| {
+            let c = &mut crates[defs[i].0 as usize];
+            if let Some((path, message, ice_loc)) = c.add(r) {
+                report_checker_panic_with(&path, &message, &ice_loc);
+                self.errors += 1;
+            }
+            if c.left == 0 { self.commit_crate(f, scope, start, c); }
+            ControlFlow::Continue(())
+        });
+        self.cpu_ns += relax_session::clock::cpu_ns() - cpu0 + worker_cpu;
+        (done, worker_cpu)
+    }
+
+    /// Crate `c`'s every definition is committed: its errors reported, its clean verdict stored.
+    fn commit_crate(&mut self, f: &FrontShared, scope: &Scope, start: u64, c: &mut CrateItems) {
+        let (mut errors, ice, wf_panics) = c.verdict();
+        for (path, message, ice_loc) in wf_panics {
+            report_checker_panic_with(&path, &message, &ice_loc);
+            self.errors += 1;
+        }
+        errors.sort_by_cached_key(|e| crate::check::error_position(e));
+        errors.dedup();
+        let k = c.krate;
+        report(&errors, scope.registry_warning(k, "an item"));
+        self.errors += errors.len();
+        self.defs += c.defs;
+        self.checked += 1;
+        let keys = self.pending.remove(&k).unwrap();
+        if errors.is_empty() && !ice && !stopping() && crate::reload::program_edits() == 0 {
+            let r = jit::front_read("dependency item verdict");
+            for key in keys.keys(r.of(f).0, k) { crate::borrowck::lazy::push_verdict_key(key, StoredVerdict::Clean); }
+        }
+        self.mark_done(start);
     }
 }
 
-enum ItemResult { Done(Vec<String>), Panic, Stop }
+/// One item check's outcome on a definition.
+#[derive(Debug, PartialEq)]
+enum ItemOutcome {
+    Errors(Vec<String>),
+    /// the checker failed on it (reported by the coordinator, in definition order); the panic's
+    /// position is taken on the worker that caught it
+    Panic { path: String, message: String, ice_loc: String },
+}
+
+impl ItemOutcome {
+    fn clean(&self) -> bool {
+        matches!(self, ItemOutcome::Errors(e) if e.is_empty())
+    }
+}
+
+/// A definition's item checks, as its worker hands them over: its item check's outcome, and its
+/// well-formedness check's (None: not run, its crate has an item error or checker panic).
+#[derive(Debug)]
+struct ItemResult {
+    item: ItemOutcome,
+    wf: Option<ItemOutcome>,
+}
+
+/// A crate's item checks as its definitions' results are committed (in definition order): what
+/// the two passes over it found -- its item checks', then (when those found no error and no
+/// checker panic) its well-formedness checks'.
+struct CrateItems {
+    krate: u32,
+    defs: usize,
+    /// its definitions not committed yet
+    left: usize,
+    item_errors: Vec<String>,
+    item_ice: bool,
+    wf_errors: Vec<String>,
+    /// the well-formedness checks' panics (path, message, position): reported only when the item
+    /// checks found nothing, as that pass ran only then
+    wf_panics: Vec<(String, String, String)>,
+}
+
+impl CrateItems {
+    fn new(krate: u32, defs: usize) -> Self {
+        CrateItems { krate, defs, left: defs, item_errors: Vec::new(), item_ice: false, wf_errors: Vec::new(), wf_panics: Vec::new() }
+    }
+
+    /// A definition's result. Its item check's panic: reported now (definition order, as the item
+    /// pass reported it).
+    fn add(&mut self, r: ItemResult) -> Option<(String, String, String)> {
+        self.left = self.left.saturating_sub(1);
+        let now = match r.item {
+            ItemOutcome::Errors(e) => {
+                self.item_errors.extend(e);
+                None
+            }
+            ItemOutcome::Panic { path, message, ice_loc } => {
+                self.item_ice = true;
+                Some((path, message, ice_loc))
+            }
+        };
+        match r.wf {
+            None => {}
+            Some(ItemOutcome::Errors(e)) => self.wf_errors.extend(e),
+            Some(ItemOutcome::Panic { path, message, ice_loc }) => self.wf_panics.push((path, message, ice_loc)),
+        }
+        now
+    }
+
+    /// Once every definition is committed: the crate's errors (unsorted), whether a checker panic
+    /// leaves it without a verdict, and the well-formedness panics to report before its errors.
+    /// The item checks' findings alone when they found any (the well-formedness pass never ran
+    /// then, whichever definitions' workers ran it before the crate's first error was known).
+    fn verdict(&mut self) -> (Vec<String>, bool, Vec<(String, String, String)>) {
+        if !self.item_errors.is_empty() || self.item_ice {
+            self.wf_errors.clear();
+            self.wf_panics.clear();
+            return (std::mem::take(&mut self.item_errors), self.item_ice, Vec::new());
+        }
+        let panics = std::mem::take(&mut self.wf_panics);
+        (std::mem::take(&mut self.wf_errors), !panics.is_empty(), panics)
+    }
+}
+
+/// What a definition's check gives `check_chunk`.
+enum Step<R> {
+    Done(R),
+    /// preempted (a front writer waits, urgent work is queued, the owner was busy): checked again
+    /// after a pause, the chunk's turn, core and front read given back meanwhile
+    Again,
+}
+
+/// Checks items `lo..hi` of a batch on a pool worker: `check(prog, tcx, j)` for each in order,
+/// its result pushed to `out`. One turn, one performance core (`FastCoreGuard`) and one front read
+/// cover a run of them; between two, a stop, an aborted batch or a turn that no longer holds (a
+/// UI episode, a waiting front writer, urgent work, the program's compiles) gives all three back,
+/// and the chunk goes on at the same item at its next turn. It ends early (fewer results) when
+/// the run stops or the batch is aborted. `def_of(j)` and `what`: item `j` for the trace.
+#[allow(clippy::too_many_arguments)]
+fn check_chunk<R>(
+    f: &FrontShared,
+    site: &'static str,
+    what: &'static str,
+    lo: usize,
+    hi: usize,
+    aborted: &AtomicBool,
+    out: &mut Vec<R>,
+    def_of: impl Fn(usize) -> DefId,
+    mut check: impl FnMut(&Program, &Tcx, usize) -> Step<R>,
+) {
+    let mut j = lo;
+    // the current item's trace entry, from its first try to its result (its retries count)
+    let mut traced: Option<trace::Checking> = None;
+    let mut long: Vec<trace::Long> = Vec::new();
+    while j < hi && !aborted.load(Ordering::Acquire) {
+        let Some(turn) = checker_turn() else { break };
+        let mut fast = FastCoreGuard::enter();
+        let r = jit::front_read(site);
+        let (prog, tcx) = r.of(f);
+        let (first, mut again) = (j, false);
+        while j < hi {
+            if j > first {
+                if stopping() || aborted.load(Ordering::Acquire) || !turn.holds() { break; }
+                fast.recheck();
+            }
+            if traced.is_none() { traced = Some(trace::Checking::begin(f, def_of(j), what)); }
+            match check(prog, tcx, j) {
+                Step::Done(res) => {
+                    out.push(res);
+                    j += 1;
+                    long.extend(traced.take().and_then(trace::Checking::finish));
+                }
+                Step::Again => {
+                    again = true;
+                    break;
+                }
+            }
+        }
+        // (the read first: a waiting writer goes before this thread's next turn)
+        drop(r);
+        drop(fast);
+        drop(turn);
+        for l in long.drain(..) { l.say(f); }
+        if again && !crate::run_threads::sleep(std::time::Duration::from_millis(5)) { break; }
+    }
+}
 
 /// RELAX_BG_TRACE=1: where the background check spends its time and memory, on stderr. Each
 /// crate whose items it starts (its definition count and the process's resident memory), and by
@@ -352,6 +1047,8 @@ enum ItemResult { Done(Vec<String>), Panic, Stop }
 /// skipped.
 mod trace {
     use super::{jit, DefId, FrontShared};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     const LONG: Duration = Duration::from_secs(2);
@@ -361,13 +1058,16 @@ mod trace {
         *ON.get_or_init(|| std::env::var_os("RELAX_BG_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
     }
 
-    /// the definition being checked, by which check, since when
-    static NOW: relax_session::sync::Mutex<Option<(DefId, &'static str, Instant)>> = relax_session::sync::Mutex::new(None);
+    /// each definition being checked (one per worker): its trace id, which check, since when
+    static NOW: relax_session::sync::Mutex<Vec<(u64, DefId, &'static str, Instant)>> = relax_session::sync::Mutex::new(Vec::new());
+    /// the next `Checking`'s id
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
     /// A run that ends in place leaves no definition being checked (`NOW`; `on`'s flag is the
     /// environment's, read once: process_statics.tsv).
     pub(super) unsafe fn reset_statics() {
-        relax_session::reset_static(&NOW, relax_session::sync::Mutex::new(None));
+        relax_session::reset_static(&NOW, relax_session::sync::Mutex::new(Vec::new()));
+        relax_session::reset_static(&NEXT_ID, AtomicU64::new(1));
     }
 
     fn resident_mb() -> u64 {
@@ -389,75 +1089,127 @@ mod trace {
         eprintln!("relax bg trace: the items of `{name}`: {defs} definitions, resident {} MB", resident_mb());
     }
 
-    /// The trace's current definition while it lives.
-    pub(super) struct Checking<'f>(Option<(&'f FrontShared, DefId, &'static str, Instant)>);
+    /// One of the trace's current definitions while it lives.
+    pub(super) struct Checking<'f>(Option<(&'f FrontShared, u64, DefId, &'static str, Instant)>);
 
     impl<'f> Checking<'f> {
         pub(super) fn begin(f: &'f FrontShared, d: DefId, what: &'static str) -> Self {
             if !on() { return Checking(None); }
             let t = Instant::now();
-            *NOW.lock().unwrap_or_else(|p| p.into_inner()) = Some((d, what, t));
-            Checking(Some((f, d, what, t)))
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            {
+                let _k = crate::zone_alloc::kept();
+                NOW.lock().unwrap_or_else(|p| p.into_inner()).push((id, d, what, t));
+            }
+            Checking(Some((f, id, d, what, t)))
+        }
+    }
+
+    /// A definition whose check ran `LONG` or more: its line, said once no front read is held
+    /// (`say`: its path takes one).
+    pub(super) struct Long(DefId, &'static str, Duration);
+
+    impl Long {
+        pub(super) fn say(self, f: &FrontShared) {
+            let Long(d, what, ran) = self;
+            eprintln!("relax bg trace: the {what} check of `{}` ended {:.1} s after it began, resident {} MB", path(f, d), ran.as_secs_f64(), resident_mb());
+        }
+    }
+
+    impl Checking<'_> {
+        /// Its check ended: no more one of the current definitions. Its `Long`, to say once the
+        /// chunk's front read is given back.
+        pub(super) fn finish(mut self) -> Option<Long> {
+            let (_, id, d, what, t) = self.0.take()?;
+            NOW.lock().unwrap_or_else(|p| p.into_inner()).retain(|e| e.0 != id);
+            let ran = t.elapsed();
+            (ran >= LONG).then_some(Long(d, what, ran))
         }
     }
 
     impl Drop for Checking<'_> {
         fn drop(&mut self) {
-            let Some((f, d, what, t)) = self.0 else { return };
-            *NOW.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let Some((f, id, d, what, t)) = self.0 else { return };
+            NOW.lock().unwrap_or_else(|p| p.into_inner()).retain(|e| e.0 != id);
             let ran = t.elapsed();
             if ran >= LONG {
-                eprintln!("relax bg trace: the {what} check of `{}` ended {:.1} s after it began, resident {} MB", path(f, d), ran.as_secs_f64(), resident_mb());
+                Long(d, what, ran).say(f);
             }
         }
     }
 
-    /// Names the definition still being checked at 2 s, 4 s, 8 s ..: one thread, until the
+    /// Names each definition still being checked at 2 s, 4 s, 8 s ..: one thread, until the
     /// background check ends.
     pub(super) fn watch(f: std::sync::Arc<FrontShared>) {
         let _ = crate::run_threads::spawn("run-typeck-bg-trace", move || {
-            // the definition last seen, its start, and when it is named next
-            let mut seen: Option<(DefId, Instant, Duration)> = None;
+            // per definition being checked (its trace id): when it is named next
+            let mut seen: HashMap<u64, Duration> = HashMap::new();
             while crate::run_threads::sleep(Duration::from_millis(500)) && super::running() {
-                let Some((d, what, t)) = *NOW.lock().unwrap_or_else(|p| p.into_inner()) else { continue };
-                let next = match seen { Some((sd, st, n)) if sd == d && st == t => n, _ => LONG };
-                let ran = t.elapsed();
-                if ran >= next {
-                    eprintln!("relax bg trace: still in the {what} check of `{}`, {:.0} s since it began, resident {} MB", path(&f, d), ran.as_secs_f64(), resident_mb());
+                let now: Vec<(u64, DefId, &'static str, Instant)> = NOW.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                seen.retain(|id, _| now.iter().any(|e| e.0 == *id));
+                for (id, d, what, t) in now {
+                    let next = seen.entry(id).or_insert(LONG);
+                    let ran = t.elapsed();
+                    if ran >= *next {
+                        eprintln!("relax bg trace: still in the {what} check of `{}`, {:.0} s since it began, resident {} MB", path(&f, d), ran.as_secs_f64(), resident_mb());
+                        *next *= 2;
+                    }
                 }
-                seen = Some((d, t, if ran >= next { next * 2 } else { next }));
             }
         });
     }
 }
 
-fn check_item_def(f: &FrontShared, d: DefId, check: fn(&Program, &Tcx, DefId) -> crate::check::ItemErrors) -> ItemResult {
-    let _trace = trace::Checking::begin(f, d, "item");
-    loop {
-        if !checker_turn() { return ItemResult::Stop; }
-        let r = jit::front_read("item check def");
-        let (prog, tcx) = r.of(f);
-        // A live edit can retire a definition between front reads.
-        if d.0 as usize >= prog.defs.len() { return ItemResult::Done(Vec::new()); }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _p = crate::preempt::Preemptible::on();
-            crate::preempt::point();
-            check(prog, tcx, d)
-        })) {
-            Ok(errors) => return ItemResult::Done(errors.messages()),
-            Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => {
-                drop(r);
-                std::thread::sleep(std::time::Duration::from_millis(5));
+/// One run of item check `check` on `d` (under its chunk's front read). None: it was preempted (a
+/// front writer, urgent work, a busy owner) and runs again after a pause.
+fn run_item_check(prog: &Program, tcx: &Tcx, d: DefId, check: fn(&Program, &Tcx, DefId) -> crate::check::ItemErrors) -> Option<ItemOutcome> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _p = crate::preempt::Preemptible::on();
+        let _y = crate::preempt::Yields::on();
+        crate::preempt::point();
+        check(prog, tcx, d)
+    })) {
+        Ok(errors) => Some(ItemOutcome::Errors(errors.messages())),
+        Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => None,
+        Err(p) => {
+            if let Some(fatal) = p.downcast_ref::<relax_types::infer::diagnostics::FatalError>() {
+                return Some(ItemOutcome::Errors(vec![fatal.0.clone()]));
             }
-            Err(p) => {
-                if let Some(fatal) = p.downcast_ref::<relax_types::infer::diagnostics::FatalError>() {
-                    return ItemResult::Done(vec![fatal.0.clone()]);
-                }
-                let path = prog.def_path(d);
-                drop(r);
-                report_checker_panic(&path, &jit::payload_text(&*p));
-                return ItemResult::Panic;
-            }
+            Some(ItemOutcome::Panic { path: prog.def_path(d), message: jit::payload_text(&*p), ice_loc: jit::take_ice_location() })
+        }
+    }
+}
+
+/// A definition's item checks (on a pool worker, under its chunk's front read): its item check,
+/// then its well-formedness check -- not once its crate is known to have an item error or a
+/// checker panic (`crate_has_err`, set here). That is a hint only: `CrateItems::verdict` drops
+/// the well-formedness results of such a crate whatever ran, as the two passes never ran that
+/// check, so what is reported does not depend on the workers' order. `held`: the item check's
+/// outcome kept while the well-formedness check waits out a preemption.
+fn check_item_def_both(prog: &Program, tcx: &Tcx, d: DefId, crate_has_err: &AtomicBool, held: &mut Option<ItemOutcome>) -> Step<ItemResult> {
+    // A live edit can retire a definition between front reads.
+    if d.0 as usize >= prog.defs.len() {
+        return Step::Done(ItemResult { item: held.take().unwrap_or(ItemOutcome::Errors(Vec::new())), wf: None });
+    }
+    let item = match held.take() {
+        Some(item) => item,
+        None => match run_item_check(prog, tcx, d, crate::check::def_item_errors) {
+            Some(item) => item,
+            None => return Step::Again,
+        },
+    };
+    if !item.clean() {
+        crate_has_err.store(true, Ordering::Relaxed);
+        return Step::Done(ItemResult { item, wf: None });
+    }
+    if crate_has_err.load(Ordering::Relaxed) {
+        return Step::Done(ItemResult { item, wf: None });
+    }
+    match run_item_check(prog, tcx, d, crate::check::def_wf_errors) {
+        Some(wf) => Step::Done(ItemResult { item, wf: Some(wf) }),
+        None => {
+            *held = Some(item);
+            Step::Again
         }
     }
 }
@@ -466,12 +1218,19 @@ fn run(up: *mut Unit, scope: &Scope) {
     use crate::borrowck::lazy::{push_verdict_key, StoredVerdict};
     while !jit::past_startup() {
         if stopping() { return; }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !crate::run_threads::sleep(std::time::Duration::from_millis(50)) { return; }
     }
     makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
     let (t0, w0) = (relax_session::clock::cpu_ns(), jit::wall_ns());
     let f = unsafe { (*up).front.clone() };
     if trace::on() { trace::watch(f.clone()); }
+    // the checks' workers (none yet: started by the first batch of more than one item), joined
+    // before this check ends however it ends
+    let workers = bg_workers();
+    BG_WORKERS.store(workers, Ordering::Relaxed);
+    let mut pool = BgPool::new(workers);
+    // the workers' CPU time (this thread's own is its clock's)
+    let mut worker_cpu = 0u64;
     // the crates' skipped files read here, the keys made on the owner (the cache is the owner's)
     let n = { let r = jit::front_read("typeck bg crates"); r.of(&f).0.crates.len() as u32 };
     let skipped_text: Vec<u128> = (0..n).map(crate::check::skipped_text_hash).collect();
@@ -523,7 +1282,9 @@ fn run(up: *mut Unit, scope: &Scope) {
     }
     *STORED_FINDINGS.lock().unwrap_or_else(|p| p.into_inner()) = stored_findings;
     items.mark_done(w0);
-    if !items.check_ready(&f, scope, w0) { return; }
+    let (ok, cpu) = items.check_ready(&f, scope, w0, &mut pool);
+    worker_cpu += cpu;
+    if !ok { return; }
     // the files' progress: the keys of the files loaded so far (more as skipped files load)
     let crate_keys: Vec<(u32, u128)> = keys.iter().enumerate().filter_map(|(k, key)| key.filter(|_| todo[k]).map(|key| (k as u32, key))).collect();
     let mut files = Files::default();
@@ -535,6 +1296,16 @@ fn run(up: *mut Unit, scope: &Scope) {
         files.keys.extend(new.into_iter().map(|(file, key, stored)| (file, (key, stored))));
     };
     refresh(&mut files);
+    // what every body check of this run sees (the crates checked here are fixed by now)
+    let todo_shared: Arc<[bool]> = todo.clone().into();
+    let audit_reads = audit.as_ref().map(|a| a.reads.clone());
+    let body_ctx = |files: &Files, collect_named: bool| Arc::new(BodyCtx {
+        f: f.clone(),
+        todo: todo_shared.clone(),
+        stored_files: files.stored(),
+        audit_reads: audit_reads.clone(),
+        collect_named,
+    });
     // owners checked clean, and with errors (a file of one gets no entry)
     let mut clean: HashSet<DefId> = HashSet::new();
     let mut failed_owners: HashSet<DefId> = HashSet::new();
@@ -544,8 +1315,9 @@ fn run(up: *mut Unit, scope: &Scope) {
     let mut failed: HashMap<u32, Vec<String>> = HashMap::new();
     let mut ice: HashSet<u32> = HashSet::new();
     let mut stored: HashSet<u32> = HashSet::new();
-    // what main (a test run: its test fns) reaches, depth first (named_fns' order)
-    let mut stack: Vec<DefId> = if !todo.contains(&true) {
+    // what main (a test run: its test fns) reaches, wave by wave: the fns each wave's checked
+    // bodies name (named_fns' order) are the next wave
+    let mut frontier: Vec<DefId> = if !todo.contains(&true) {
         Vec::new()
     } else if scope.test_subjects.is_empty() {
         scope.main.into_iter().collect()
@@ -553,17 +1325,54 @@ fn run(up: *mut Unit, scope: &Scope) {
         let r = jit::front_read("typeck bg tests");
         crate::harness::test_fns(r.of(&f).0, &scope.test_subjects)
     };
-    while let Some(d) = stack.pop() {
-        if !seen.insert(d) { continue; }
-        match check(&f, d, &todo, &files, scope, &mut failed, &mut ice, audit.as_mut()) {
-            Checked::Done(named) => {
-                clean.insert(d);
-                stack.extend(named.into_iter().rev().filter(|d| !seen.contains(d)));
-            }
-            Checked::Failed => { failed_owners.insert(d); }
-            Checked::Later => { seen.remove(&d); }
-            Checked::Stop => return,
+    frontier.retain(|d| seen.insert(*d));
+    // (no file's progress changes during the walk: one context for its every wave)
+    let walk_ctx = (!frontier.is_empty()).then(|| body_ctx(&files, true));
+    // waves walked, and the owners they held
+    let (mut depth, mut walked) = (0usize, 0usize);
+    while let (Some(cx), false) = (&walk_ctx, frontier.is_empty()) {
+        // the walk's thin tail (a few owners a wave, past its first waves; or past wave 8 once it
+        // has checked 2048) goes to the flat batch below, whose every worker has work: a wave of 3
+        // holds the other workers up behind its slowest body. Its owners are not seen yet there.
+        if (depth > 2 && frontier.len() <= WALK_TAIL_WAVE) || (depth >= WALK_MAX_WAVES && walked >= WALK_MAX_OWNERS) {
+            for d in frontier.drain(..) { seen.remove(&d); }
+            break;
         }
+        let wave: Arc<[DefId]> = std::mem::take(&mut frontier).into();
+        depth += 1;
+        walked += wave.len();
+        let work = {
+            let wave = wave.clone();
+            body_work(cx.clone(), move |j| wave[j])
+        };
+        let mut next: Vec<DefId> = Vec::new();
+        let (done, cpu) = pool.run_ordered_chunked(wave.len(), BODY_CHUNK, work, |i, out| {
+            let d = wave[i];
+            match out {
+                BodyOutcome::Done { named, audit: digest } => {
+                    clean.insert(d);
+                    record_digest(audit.as_mut(), d, digest);
+                    next.extend(named.into_iter().filter(|callee| seen.insert(*callee)));
+                }
+                BodyOutcome::Errors { krate, errors, audit: digest } => {
+                    failed_owners.insert(d);
+                    record_digest(audit.as_mut(), d, digest);
+                    report(&errors, scope.registry_warning(krate, "a body"));
+                    failed.entry(krate).or_default().extend(errors);
+                }
+                BodyOutcome::Ice { krate, path, message, ice_loc } => {
+                    failed_owners.insert(d);
+                    ice.insert(krate);
+                    let e = report_checker_panic_with(&path, &message, &ice_loc);
+                    if let Some(audit) = audit.as_mut() { audit.incomplete(krate, e); }
+                }
+                BodyOutcome::Later { .. } => { seen.remove(&d); }
+            }
+            ControlFlow::Continue(())
+        });
+        worker_cpu += cpu;
+        if !done { return; }
+        frontier = next;
     }
     // every other owner, smallest crate first (a short run completes whole crates); the files the
     // lazy selection skipped are loaded meanwhile (by the completion thread, or here when no
@@ -579,72 +1388,95 @@ fn run(up: *mut Unit, scope: &Scope) {
             STATS[5].fetch_add(1, Ordering::Relaxed);
         }
     };
+    let verdict_keys = CrateKeys { fp_keys: &fp_keys, keys: &keys };
     while !todo_list.is_empty() {
-        if !items.check_ready(&f, scope, w0) { return; }
+        let (ok, cpu) = items.check_ready(&f, scope, w0, &mut pool);
+        worker_cpu += cpu;
+        if !ok { return; }
         refresh(&mut files);
         let (owners, skipped) = {
             let r = jit::front_read("typeck bg owners");
             let (prog, _) = r.of(&f);
-            let all: Vec<Vec<DefId>> = todo_list.iter().map(|&k| crate::check::body_owners(prog, &[k])).collect();
+            let all: Vec<Vec<DefId>> = body_owners_grouped(prog, &todo, &todo_list);
             let at = |d: &DefId| if clean.contains(d) { Owner::Clean } else if failed_owners.contains(d) { Owner::Failed } else { Owner::Left };
             for key in files.pass(all.iter().flatten().map(|d| (prog.def(*d).file, at(d)))) {
                 store_file(key);
             }
-            let mut per_crate: Vec<Vec<(DefId, u32)>> = all.into_iter().map(|o| o.into_iter().filter(|d| !seen.contains(d)).map(|d| (d, prog.def(d).file)).collect()).collect();
+            let mut per_crate: Vec<Vec<(DefId, u32, u32)>> = all.into_iter()
+                .map(|o| o.into_iter().filter(|d| !seen.contains(d)).map(|d| (d, prog.def(d).file, prog.def(d).krate)).collect()).collect();
             per_crate.sort_by_key(|o| o.len());
-            let owners: Vec<(DefId, u32)> = per_crate.into_iter().flatten().collect();
+            let owners: Vec<(DefId, u32, u32)> = per_crate.into_iter().flatten().collect();
             // the skipped files of the crates checked here (another crate's do not hold this check up)
             let skipped: HashSet<u32> = prog.skipped_files.keys().map(|&m| prog.mods[m as usize].krate).filter(|&k| todo.get(k as usize).copied().unwrap_or(false)).collect();
             (owners, skipped)
         };
+        // an earlier run checked every owner of its file clean (the file's progress entry): not
+        // checked again, and no worker's turn
+        let mut batch: Vec<(DefId, u32, u32)> = Vec::with_capacity(owners.len());
+        for (d, file, k) in owners {
+            if audit.is_none() && !files.todo(file) {
+                seen.insert(d);
+                clean.insert(d);
+                STATS[6].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            batch.push((d, file, k));
+        }
+        // per crate: its owners in this batch not committed yet (at 0 its verdict is stored at
+        // once, before the batch's bigger crates are done)
+        let mut crate_left: HashMap<u32, usize> = HashMap::new();
+        for &(_, _, k) in &batch { *crate_left.entry(k).or_default() += 1; }
         let mut pending: HashSet<u32> = HashSet::new();
-        for (d, file) in owners {
+        let batch: Arc<[(DefId, u32, u32)]> = batch.into();
+        let work = {
+            let batch = batch.clone();
+            body_work(body_ctx(&files, false), move |j| batch[j].0)
+        };
+        let (done, cpu) = pool.run_ordered_chunked(batch.len(), BODY_CHUNK, work, |i, out| {
+            let (d, file, k) = batch[i];
             seen.insert(d);
-            match check(&f, d, &todo, &files, scope, &mut failed, &mut ice, audit.as_mut()) {
-                Checked::Done(_) => {
+            match out {
+                BodyOutcome::Done { audit: digest, .. } => {
                     clean.insert(d);
+                    record_digest(audit.as_mut(), d, digest);
                     if let Some(key) = files.checked(file, true) { store_file(key); }
                 }
-                Checked::Failed => {
+                BodyOutcome::Errors { krate, errors, audit: digest } => {
                     failed_owners.insert(d);
+                    record_digest(audit.as_mut(), d, digest);
+                    report(&errors, scope.registry_warning(krate, "a body"));
+                    failed.entry(krate).or_default().extend(errors);
                     files.checked(file, false);
                 }
-                Checked::Later => {
+                BodyOutcome::Ice { krate, path, message, ice_loc } => {
+                    failed_owners.insert(d);
+                    ice.insert(krate);
+                    let e = report_checker_panic_with(&path, &message, &ice_loc);
+                    if let Some(audit) = audit.as_mut() { audit.incomplete(krate, e); }
+                    files.checked(file, false);
+                }
+                BodyOutcome::Later { krate } => {
                     seen.remove(&d);
-                    let r = jit::front_read("typeck bg later");
-                    pending.insert(r.of(&f).0.def(d).krate);
+                    pending.insert(krate);
                 }
-                Checked::Stop => return,
             }
-        }
+            if let Some(left) = crate_left.get_mut(&k) {
+                *left -= 1;
+                if *left == 0 {
+                    let blocked = ice.contains(&k) || given_up.contains(&k) || skipped.contains(&k) || pending.contains(&k);
+                    try_store_crate_verdict(k, blocked, &f, &failed, &mut stored, audit.as_mut(), &verdict_keys);
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        worker_cpu += cpu;
+        if !done { return; }
         // a crate whose every body is loaded and checked clean: its verdict goes to the cache with
-        // the borrow checker's (the run's next cache write). Not once a live edit's versions are in
-        // the tables (a refused or undone one's too): the bodies checked were not all the boot's,
-        // which the keys name.
-        // A crate with errors stores them (a Failed verdict: a warm run checks it no more and says
-        // nothing early; a call of the body reports it, jit.rs install_error).
-        let boot = crate::reload::program_edits() == 0;
+        // the borrow checker's (the run's next cache write); a crate with no owner in this batch
+        // here (the others stored theirs as their last owner was committed)
         for &k in &todo_list {
-            if boot && !ice.contains(&k) && !given_up.contains(&k) && !skipped.contains(&k) && !pending.contains(&k) && stored.insert(k) {
-                let verdict = match failed.get(&k) {
-                    Some(errors) => StoredVerdict::Failed(errors.clone()),
-                    None => StoredVerdict::Clean,
-                };
-                if let Some(audit) = &mut audit {
-                    let name = {
-                        let r = jit::front_read("typeck bg audit");
-                        let (prog, _) = r.of(&f);
-                        audit.collect_reads(prog);
-                        prog.syms.str(prog.crates[k as usize].name).to_owned()
-                    };
-                    let crate_keys = fp_keys.get(k as usize).copied().flatten().into_iter().chain(keys[k as usize]);
-                    let errors = failed.get(&k).into_iter().flatten().map(String::as_str);
-                    if !audit.verdict(k, &name, crate_keys, errors) && matches!(verdict, StoredVerdict::Clean) { continue; }
-                }
-                if let Some(&Some(fp_key)) = fp_keys.get(k as usize) { push_verdict_key(fp_key, verdict.clone()); }
-                if let Some(key) = keys[k as usize] { push_verdict_key(key, verdict); }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
-            }
+            let blocked = ice.contains(&k) || given_up.contains(&k) || skipped.contains(&k) || pending.contains(&k);
+            try_store_crate_verdict(k, blocked, &f, &failed, &mut stored, audit.as_mut(), &verdict_keys);
         }
         if skipped.is_empty() && pending.is_empty() { break; }
         if no_present_coming() {
@@ -663,7 +1495,7 @@ fn run(up: *mut Unit, scope: &Scope) {
             };
             match next {
                 Some(k) => {
-                    if !checker_turn() { return; }
+                    let Some(_turn) = checker_turn() else { return };
                     unsafe { jit::load_skipped_of(up, &[k]) };
                 }
                 // no file left to load for them: they wait on nothing that will come
@@ -677,7 +1509,7 @@ fn run(up: *mut Unit, scope: &Scope) {
         // files remain skipped: wait for the completion thread to load more
         loop {
             if stopping() { return; }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !crate::run_threads::sleep(std::time::Duration::from_millis(200)) { return; }
             let r = jit::front_read("typeck bg skipped");
             let (prog, _) = r.of(&f);
             let mut now: HashSet<u32> = prog.skipped_files.keys().map(|&m| prog.mods[m as usize].krate).collect();
@@ -705,26 +1537,95 @@ fn run(up: *mut Unit, scope: &Scope) {
         }
     }
     while !items.pending.is_empty() {
-        if !items.check_ready(&f, scope, w0) { return; }
+        let (ok, cpu) = items.check_ready(&f, scope, w0, &mut pool);
+        worker_cpu += cpu;
+        if !ok { return; }
         if let Some(k) = items.next_load {
             if no_present_coming() {
-                if !checker_turn() { return; }
+                let Some(_turn) = checker_turn() else { return };
                 unsafe { jit::load_skipped_of(up, &[k]) };
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            } else if !crate::run_threads::sleep(std::time::Duration::from_millis(200)) {
+                return;
             }
         }
     }
-    finish(t0, w0, audit.as_ref(), &items)
+    // the workers end (their arena chunks handed back) before the line and RUNNING's end
+    drop(pool);
+    finish(t0, w0, worker_cpu, audit.as_ref(), &items)
+}
+
+/// The body owners of crates `todo_list` (`todo[k]` set), one list per crate in `todo_list`'s
+/// order, each in definition order: `todo_list.iter().map(|&k| check::body_owners(prog, &[k]))`
+/// in one walk of the definitions (O(D + owners); a walk per crate was O(K x D)).
+fn body_owners_grouped(prog: &Program, todo: &[bool], todo_list: &[u32]) -> Vec<Vec<DefId>> {
+    let mut pos_of_crate = vec![usize::MAX; prog.crates.len().max(todo.len())];
+    for (i, &k) in todo_list.iter().enumerate() {
+        if todo.get(k as usize).copied().unwrap_or(false) {
+            pos_of_crate[k as usize] = i;
+        }
+    }
+    let mut out: Vec<Vec<DefId>> = vec![Vec::new(); todo_list.len()];
+    for i in 0..prog.defs.len() {
+        let Some(&p) = pos_of_crate.get(prog.defs[i].krate as usize) else { continue };
+        if p == usize::MAX {
+            continue;
+        }
+        if let Some(b) = crate::borrowck::body::CheckedBody::item(prog, DefId(i as u32)) {
+            out[p].push(b.owner);
+        }
+    }
+    out
+}
+
+/// A crate's verdict keys (the fingerprint key, and the key the check was made under).
+struct CrateKeys<'a> {
+    fp_keys: &'a [Option<u128>],
+    keys: &'a [Option<u128>],
+}
+
+/// Crate `k`'s verdict, once its every body is loaded and checked (`blocked`: a checker panic, a
+/// body that waits on a skipped file, or skipped files of its own): it goes to the cache with
+/// the borrow checker's (the run's next cache write). Not once a live edit's versions are in the
+/// tables (a refused or undone one's too): the bodies checked were not all the boot's, which the
+/// keys name. A crate with errors stores them (a Failed verdict: a warm run checks it no more
+/// and says nothing early; a call of the body reports it, jit.rs install_error).
+fn try_store_crate_verdict(k: u32, blocked: bool, f: &FrontShared, failed: &HashMap<u32, Vec<String>>, stored: &mut HashSet<u32>, audit: Option<&mut CheckAudit>, keys: &CrateKeys) {
+    use crate::borrowck::lazy::push_verdict_key;
+    if blocked || crate::reload::program_edits() != 0 || !stored.insert(k) { return; }
+    let verdict = match failed.get(&k) {
+        Some(errors) => StoredVerdict::Failed(errors.clone()),
+        None => StoredVerdict::Clean,
+    };
+    if let Some(audit) = audit {
+        let name = {
+            let r = jit::front_read("typeck bg audit");
+            let (prog, _) = r.of(f);
+            audit.collect_reads(prog);
+            prog.syms.str(prog.crates[k as usize].name).to_owned()
+        };
+        let crate_keys = keys.fp_keys.get(k as usize).copied().flatten().into_iter().chain(keys.keys[k as usize]);
+        let errors = failed.get(&k).into_iter().flatten().map(String::as_str);
+        if !audit.verdict(k, &name, crate_keys, errors) && matches!(verdict, StoredVerdict::Clean) { return; }
+    }
+    if let Some(&Some(fp_key)) = keys.fp_keys.get(k as usize) { push_verdict_key(fp_key, verdict.clone()); }
+    if let Some(key) = keys.keys[k as usize] { push_verdict_key(key, verdict); }
+    STATS[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A body's audit digest made on its worker, recorded in definition order (RELAX_CHECK_AUDIT).
+fn record_digest(audit: Option<&mut CheckAudit>, d: DefId, digest: Option<(u32, Result<(String, u128), String>)>) {
+    if let (Some(audit), Some((krate, result))) = (audit, digest) {
+        audit.record_digest(krate, d, result);
+    }
 }
 
 /// The crates a warm run skipped for their stored Failed verdicts, with their error counts
 /// (`--verbose`'s done line).
 static STORED_FINDINGS: relax_session::sync::Mutex<Vec<(u32, usize)>> = relax_session::sync::Mutex::new(Vec::new());
 
-fn finish(t0: u64, w0: u64, audit: Option<&CheckAudit>, items: &ItemPass) {
+fn finish(t0: u64, w0: u64, worker_cpu: u64, audit: Option<&CheckAudit>, items: &ItemPass) {
     if let Some(audit) = audit { audit.summary(" (background)"); }
-    STATS[3].store(relax_session::clock::cpu_ns() - t0, Ordering::Relaxed);
+    STATS[3].store(relax_session::clock::cpu_ns() - t0 + worker_cpu, Ordering::Relaxed);
     STATS[4].store((jit::wall_ns() - w0).max(1), Ordering::Relaxed);
     if crate::run::VERBOSE.load(Ordering::Relaxed) {
         let findings = STORED_FINDINGS.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -746,67 +1647,100 @@ fn finish(t0: u64, w0: u64, audit: Option<&CheckAudit>, items: &ItemPass) {
     }
 }
 
-/// Type-checks body owner `d` of a crate this check covers and reports its errors; a body of any
-/// other crate is only read when a build checked it already (the walk goes on through it).
-fn check(f: &FrontShared, d: DefId, todo: &[bool], files: &Files, scope: &Scope, failed: &mut HashMap<u32, Vec<String>>, ice: &mut HashSet<u32>, audit: Option<&mut CheckAudit>) -> Checked {
-    let _trace = trace::Checking::begin(f, d, "body");
-    loop {
-        if !checker_turn() { return Checked::Stop; }
-        let r = jit::front_read("typeck bg");
-        let (prog, tcx) = r.of(f);
-        if d.0 as usize >= prog.defs.len() || crate::borrowck::body::CheckedBody::item(prog, d).is_none() { return Checked::Done(Vec::new()); }
-        let krate = prog.def(d).krate;
-        if !todo.get(krate as usize).copied().unwrap_or(false) {
-            return Checked::Done(tcx.typeck_peek(prog, d).filter(|b| b.errors.is_empty()).map(|b| named_fns(prog, &b)).unwrap_or_default());
-        }
-        // an earlier run checked every owner of its file clean (the file's progress entry)
-        if audit.is_none() && !files.todo(prog.def(d).file) {
-            STATS[6].fetch_add(1, Ordering::Relaxed);
-            return Checked::Done(Vec::new());
-        }
-        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _reads = audit.as_ref().map(|a| ReadBarrier::begin(prog, d, &a.reads));
-            let _p = crate::preempt::Preemptible::on();
-            crate::preempt::point();
-            tcx.typeck_unstored(prog, d)
-        }));
-        let body = match body {
-            Ok(b) => b,
-            // a front writer waits (a load, a patch), or the owner was busy with an earlier request:
-            // checked again after it
-            Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => {
-                drop(r);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
-            Err(p) if p.is::<crate::preempt::NeedsLoad>() && !prog.skipped_files.is_empty() => return Checked::Later,
-            Err(p) => {
-                // the checker failed on a body: a makepad run bug, reported like a build's
-                // internal error, and the crate's verdict is not stored
-                let path = prog.def_path(d);
-                drop(r);
-                STATS[1].fetch_add(1, Ordering::Relaxed);
-                ice.insert(krate);
-                let e = report_checker_panic(&path, &jit::payload_text(&*p));
-                if let Some(audit) = audit { audit.incomplete(krate, e); }
-                return Checked::Failed;
-            }
-        };
-        STATS[0].fetch_add(1, Ordering::Relaxed);
-        // a name in a file the lazy selection skipped: checked again once it is loaded
-        if !body.errors.is_empty() && !body.deferred_misses.is_empty() && !prog.skipped_files.is_empty() { return Checked::Later; }
-        if let Some(audit) = audit { audit.body(prog, tcx, d, &body); }
-        if body.errors.is_empty() { return Checked::Done(named_fns(prog, &body)); }
-        STATS[1].fetch_add(1, Ordering::Relaxed);
-        failed.entry(krate).or_default().extend(body.errors.iter().cloned());
-        report(&body.errors, scope.registry_warning(krate, "a body"));
-        return Checked::Failed;
+/// What every body check of one batch reads besides its owner (moved to its workers).
+struct BodyCtx {
+    f: Arc<FrontShared>,
+    /// per crate: checked here
+    todo: Arc<[bool]>,
+    /// files whose progress entry is stored (Files::stored): their owners are not checked again
+    stored_files: HashSet<u32>,
+    /// RELAX_CHECK_AUDIT: the reads each body's check makes, and its digest
+    audit_reads: Option<Arc<AuditReads>>,
+    /// the reachability walk: the fns each clean body names
+    collect_named: bool,
+}
+
+/// A body owner's check, as its worker hands it over. Each carries what its crate's verdict and
+/// the audit need; the body itself stays on the worker.
+enum BodyOutcome {
+    /// clean (or no body owner, or one of a file whose progress is stored, or of a crate not
+    /// checked here): the fns its body names (the walk only), its audit digest
+    Done { named: Vec<DefId>, audit: Option<(u32, Result<(String, u128), String>)> },
+    /// it has errors
+    Errors { krate: u32, errors: Vec<String>, audit: Option<(u32, Result<(String, u128), String>)> },
+    /// the checker failed on it: a makepad run bug, reported like a build's internal error, and
+    /// the crate's verdict is not stored
+    Ice { krate: u32, path: String, message: String, ice_loc: String },
+    /// it waits on a file the lazy selection skipped: checked again once that is loaded
+    Later { krate: u32 },
+}
+
+/// The body checks of a batch whose item `j` is owner `def_of(j)`, a chunk at a time
+/// (`check_chunk`).
+fn body_work(cx: Arc<BodyCtx>, def_of: impl Fn(usize) -> DefId + Send + Sync + 'static) -> ChunkWork<BodyOutcome> {
+    Arc::new(move |lo, hi, aborted, out| {
+        check_chunk(&cx.f, "typeck bg", "body", lo, hi, aborted, out, &def_of, |prog, tcx, j| check_body_in(&cx, prog, tcx, def_of(j)))
+    })
+}
+
+/// Type-checks body owner `d` of a crate this check covers (on a pool worker, under its chunk's
+/// front read); a body of any other crate is only read when a build checked it already (the walk
+/// goes on through it). Its errors are reported by the coordinator, in order.
+fn check_body_in(cx: &BodyCtx, prog: &Program, tcx: &Tcx, d: DefId) -> Step<BodyOutcome> {
+    if d.0 as usize >= prog.defs.len() || crate::borrowck::body::CheckedBody::item(prog, d).is_none() {
+        return Step::Done(BodyOutcome::Done { named: Vec::new(), audit: None });
     }
+    let krate = prog.def(d).krate;
+    if !cx.todo.get(krate as usize).copied().unwrap_or(false) {
+        let named = if cx.collect_named {
+            tcx.typeck_peek(prog, d).filter(|b| b.errors.is_empty()).map(|b| named_fns(prog, &b)).unwrap_or_default()
+        } else { Vec::new() };
+        return Step::Done(BodyOutcome::Done { named, audit: None });
+    }
+    // an earlier run checked every owner of its file clean (the file's progress entry)
+    if cx.audit_reads.is_none() && cx.stored_files.contains(&prog.def(d).file) {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return Step::Done(BodyOutcome::Done { named: Vec::new(), audit: None });
+    }
+    let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _reads = cx.audit_reads.as_deref().map(|reads| ReadBarrier::begin(prog, d, reads));
+        let _p = crate::preempt::Preemptible::on();
+        let _y = crate::preempt::Yields::on();
+        crate::preempt::point();
+        tcx.typeck_unstored(prog, d)
+    }));
+    let body = match body {
+        Ok(b) => b,
+        // a front writer waits (a load, a patch), urgent work is queued, or the owner was busy
+        // with an earlier request: checked again after it
+        Err(p) if crate::preempt::is_preempted(&*p) || p.is::<crate::preempt::OwnerBusy>() => return Step::Again,
+        Err(p) if p.is::<crate::preempt::NeedsLoad>() && !prog.skipped_files.is_empty() => return Step::Done(BodyOutcome::Later { krate }),
+        Err(p) => {
+            let path = prog.def_path(d);
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+            return Step::Done(BodyOutcome::Ice { krate, path, message: jit::payload_text(&*p), ice_loc: jit::take_ice_location() });
+        }
+    };
+    STATS[0].fetch_add(1, Ordering::Relaxed);
+    // a name in a file the lazy selection skipped: checked again once it is loaded
+    if !body.errors.is_empty() && !body.deferred_misses.is_empty() && !prog.skipped_files.is_empty() { return Step::Done(BodyOutcome::Later { krate }); }
+    let audit = cx.audit_reads.is_some().then(|| (krate, crate::check::digest_body(prog, tcx, d, &body)));
+    if body.errors.is_empty() {
+        let named = if cx.collect_named { named_fns(prog, &body) } else { Vec::new() };
+        return Step::Done(BodyOutcome::Done { named, audit });
+    }
+    STATS[1].fetch_add(1, Ordering::Relaxed);
+    Step::Done(BodyOutcome::Errors { krate, errors: body.errors.to_vec(), audit })
 }
 
 pub(crate) fn report_checker_panic(path: &str, message: &str) -> String {
+    report_checker_panic_with(path, message, &jit::take_ice_location())
+}
+
+/// `report_checker_panic` with the panic's position taken on the thread that caught it.
+fn report_checker_panic_with(path: &str, message: &str, ice_loc: &str) -> String {
     crate::hot_failure::checker_panic(path, message);
-    let e = format!("internal compiler error while checking {path}: {message} -- Relax bug, report it{}", jit::take_ice_location());
+    let e = format!("internal compiler error while checking {path}: {message} -- Relax bug, report it{ice_loc}");
     report(std::slice::from_ref(&e), None);
     e
 }
@@ -847,13 +1781,348 @@ pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&STATS, [const { AtomicU64::new(0) }; 7]);
     reset(&RUNNING, AtomicBool::new(false));
+    reset(&COSCHED, AtomicU8::new(0));
+    reset(&BG_WORKERS, AtomicUsize::new(0));
+    reset(&BG_RUNNING_TOKENS, AtomicI32::new(0));
+    reset(&BG_FAST_TOKENS, AtomicI32::new(0));
     reset(&STORED_FINDINGS, relax_session::sync::Mutex::new(Vec::new()));
     trace::reset_statics();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Files, Owner};
+    use super::{admit_with, bg_fast_cap_with, body_owners_grouped, check_item_def_both, give_token, take_token, worker_count, Admit, BgPool, ChunkWork, CrateItems, FastCoreGuard, Files, Gates, ItemOutcome, ItemResult, Owner, Step, BG_FAST_TOKENS};
+    use crate::program::DefId;
+    use std::ops::ControlFlow;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// The workers: `RELAX_JOBS` when set above 0 (at most 16), else the background CPU budget,
+    /// the machine's threads and its RAM (a worker per 2 GiB), at least one.
+    #[test]
+    fn worker_count_respects_env_budget_and_ram() {
+        assert_eq!(worker_count(Some(1), 15, 32, 64 << 30), 1, "RELAX_JOBS=1: the check's own thread");
+        assert_eq!(worker_count(Some(4), 15, 32, 64 << 30), 4, "RELAX_JOBS=4");
+        assert_eq!(worker_count(Some(99), 15, 32, 64 << 30), 16, "RELAX_JOBS above the cap");
+        assert_eq!(worker_count(Some(0), 15, 32, 64 << 30), 15, "RELAX_JOBS=0 is no setting");
+        assert_eq!(worker_count(None, 15, 32, 64 << 30), 15, "the background budget");
+        assert_eq!(worker_count(None, 11, 14, 16 << 30), 8, "16 GiB of RAM");
+        assert_eq!(worker_count(None, 7, 16, 8 << 30), 4, "8 GiB of RAM");
+        assert_eq!(worker_count(None, 0, 4, 32 << 30), 1, "no background budget: one");
+    }
+
+    /// The check takes its turn only while none of the program's work waits (`RELAX_BG_COSCHED=0`:
+    /// as it always did). Co-scheduled, after the first present only, it checks beside the
+    /// program's compiles on the cores they and COSCHED_RESERVE leave, a token per definition; a UI
+    /// episode, a waiting front writer or urgent work stops every worker, whatever cores are free.
+    #[test]
+    fn typeck_bg_cosched_yields_on_ui_writer_and_urgent() {
+        let quiet = Gates { tier1_ready: true, ui_episode: false, writer_waiting: false, urgent: false, app_check: false, cosched: false, first_present: true, workers: 8, active: 0 };
+        // without co-scheduling: the whole rule
+        assert_eq!(admit_with(quiet), Admit::All, "nothing in the way");
+        assert_eq!(admit_with(Gates { tier1_ready: false, ..quiet }), Admit::Wait, "demand compiles run");
+        assert_eq!(admit_with(Gates { ui_episode: true, ..quiet }), Admit::Wait, "a UI JIT episode");
+        assert_eq!(admit_with(Gates { writer_waiting: true, ..quiet }), Admit::Wait, "a front writer waits");
+        assert_eq!(admit_with(Gates { urgent: true, ..quiet }), Admit::Wait, "urgent work is queued");
+        assert_eq!(admit_with(Gates { app_check: true, ..quiet }), Admit::Wait, "the app check runs");
+        // co-scheduled
+        let busy = Gates { tier1_ready: false, cosched: true, active: 3, ..quiet };
+        assert_eq!(admit_with(Gates { cosched: true, ..quiet }), Admit::All, "quiet: every worker, as before");
+        assert_eq!(admit_with(busy), Admit::Spare(3), "beside 3 compile jobs and the 2 reserved cores: 3 of 8 workers");
+        assert_eq!(admit_with(Gates { tier1_ready: true, app_check: true, ..busy }), Admit::Spare(3), "beside the app check too");
+        assert_eq!(admit_with(Gates { first_present: false, ..busy }), Admit::Wait, "before the first present: none (the first frame's compiles)");
+        assert_eq!(admit_with(Gates { active: 6, ..busy }), Admit::Wait, "no core spare: none");
+        assert_eq!(admit_with(Gates { workers: 2, active: 0, ..busy }), Admit::Wait, "a small machine's reserve: none");
+        for hard in [Gates { ui_episode: true, ..busy }, Gates { writer_waiting: true, ..busy }, Gates { urgent: true, ..busy }] {
+            assert_eq!(admit_with(Gates { active: 0, workers: 16, ..hard }), Admit::Wait, "a hard gate stops every worker: {hard:?}");
+        }
+        // the tokens: at most `spare` at once, one back at each definition's end
+        let tokens = AtomicI32::new(0);
+        assert!(take_token(&tokens, 2) && take_token(&tokens, 2), "two spare cores: two workers");
+        assert!(!take_token(&tokens, 2), "a third waits");
+        assert!(!take_token(&tokens, 1), "and fewer spare cores take none");
+        give_token(&tokens);
+        assert!(take_token(&tokens, 2), "a definition's end lets the next one in");
+        give_token(&tokens);
+        give_token(&tokens);
+        give_token(&tokens);
+        assert_eq!(tokens.load(Ordering::Relaxed), 0, "never below none");
+    }
+
+    /// One walk of the definitions gives what a walk per crate gave (crate_list's order, each in
+    /// definition order), crates not in the list left out.
+    #[test]
+    fn typeck_bg_body_owners_grouped_matches_per_crate_body_owners() {
+        let session = Arc::new(crate::Session::default());
+        let mut prog = crate::program::Program::new(&session);
+        let sources = [
+            ("grouped_a", "#![no_std] pub fn a() {} pub struct S; impl S { pub fn m(&self) -> u32 { 1 } } pub const C: u32 = 1 + 2;"),
+            ("grouped_b", "#![no_std] pub fn b() -> u32 { let f = || 1u32; f() } pub static T: u8 = 3;"),
+            ("grouped_c", "#![no_std] pub fn c() {} pub fn d() { c() }"),
+        ];
+        let mut crates = Vec::new();
+        for (tag, src) in sources {
+            let path = std::env::temp_dir().join(format!("relax-{tag}-{}.rs", std::process::id()));
+            std::fs::write(&path, src).unwrap();
+            crates.push(prog.load_crate(tag, path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap());
+            std::fs::remove_file(&path).unwrap();
+        }
+        let n = prog.crates.len();
+        for wanted in [vec![crates[0], crates[2]], crates.clone(), vec![crates[1]]] {
+            let mut todo = vec![false; n];
+            for &k in &wanted { todo[k as usize] = true; }
+            let todo_list: Vec<u32> = (0..todo.len() as u32).filter(|&k| todo[k as usize]).collect();
+            let legacy: Vec<Vec<DefId>> = todo_list.iter().map(|&k| crate::check::body_owners(&prog, &[k])).collect();
+            assert!(legacy.iter().all(|o| !o.is_empty()), "each crate has body owners: {legacy:?}");
+            assert_eq!(body_owners_grouped(&prog, &todo, &todo_list), legacy, "crates {todo_list:?}");
+        }
+    }
+
+    /// Each item of `0..len` on its own, a chunk's results pushed in order.
+    fn per_item<R: Send + 'static>(f: impl Fn(usize) -> R + Send + Sync + 'static) -> ChunkWork<R> {
+        Arc::new(move |lo, hi, _aborted, out| out.extend((lo..hi).map(&f)))
+    }
+
+    /// A worker on a performance core leaves one of them free and one per running JIT job, and
+    /// takes none while a real-time thread is live, the UI is in a JIT episode or urgent work waits;
+    /// the guard holds one token until it drops (its thread's class is the budget crate's
+    /// `set_thread_work`, an op the JIT routes to the host's copy).
+    #[test]
+    fn bg_fast_cap_reserves_for_active_jit_and_yields_on_ui_and_rt() {
+        assert_eq!(bg_fast_cap_with(8, 0, false, false, false), 7, "one performance core of headroom");
+        assert_eq!(bg_fast_cap_with(8, 3, false, false, false), 4, "and one per running JIT job");
+        assert_eq!(bg_fast_cap_with(8, 7, false, false, false), 0, "the JIT's jobs fill the room");
+        assert_eq!(bg_fast_cap_with(8, usize::MAX, false, false, false), 0, "never below none");
+        assert_eq!(bg_fast_cap_with(0, 0, false, false, false), 0, "one kind of core: none");
+        for (rt, ui, urgent) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert_eq!(bg_fast_cap_with(16, 0, rt, ui, urgent), 0, "real-time {rt}, UI episode {ui}, urgent {urgent}: none");
+        }
+        let first = FastCoreGuard::enter_with(1);
+        assert!(first.0, "a free performance core is taken");
+        let second = FastCoreGuard::enter_with(1);
+        assert!(!second.0, "the cap is taken: the next chunk runs at the plain class");
+        drop(second);
+        assert_eq!(BG_FAST_TOKENS.load(Ordering::Relaxed), 1, "a guard without a core gives none back");
+        drop(first);
+        assert_eq!(BG_FAST_TOKENS.load(Ordering::Relaxed), 0, "the chunk's end gives its core back");
+        assert!(!FastCoreGuard::enter_with(0).0, "no room: no core");
+    }
+
+    /// Chunks run on several workers at once, one claim each, and their items are committed in
+    /// input order whatever order the chunks finish in (the first finishes last); a small batch
+    /// takes smaller chunks so every worker has a share; a chunk that ends early (the run stops in
+    /// it) ends the batch after its last result; the same workers run the next batch whole.
+    #[test]
+    fn bg_pool_chunked_commits_in_exact_input_order_and_handles_abort() {
+        let mut pool = BgPool::new(4);
+        let (active, most, claims) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let work: ChunkWork<usize> = {
+            let (active, most, claims) = (active.clone(), most.clone(), claims.clone());
+            Arc::new(move |lo, hi, _aborted, out| {
+                claims.fetch_add(1, Ordering::SeqCst);
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(if lo == 0 { 30 } else { 2 }));
+                active.fetch_sub(1, Ordering::SeqCst);
+                out.extend((lo..hi).map(|i| i * 10));
+            })
+        };
+        let mut order = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(200, 8, work, |i, r| {
+            assert_eq!(r, i * 10, "item {i}'s own result");
+            order.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(done, "every item committed");
+        assert_eq!(order, (0..200).collect::<Vec<_>>(), "committed in input order");
+        assert_eq!(claims.load(Ordering::SeqCst), 25, "one claim per chunk of 8");
+        assert!(most.load(Ordering::SeqCst) >= 2, "chunks ran on several workers at once");
+        // a small batch: chunks of one, on several workers
+        let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let small = {
+            let (active, most) = (active.clone(), most.clone());
+            per_item(move |i| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                active.fetch_sub(1, Ordering::SeqCst);
+                i
+            })
+        };
+        let mut order = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(6, 64, small, |i, _| {
+            order.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(done && order == (0..6).collect::<Vec<_>>(), "a small batch, whole and in order");
+        assert!(most.load(Ordering::SeqCst) >= 2, "a batch smaller than a chunk still runs on several workers");
+        // the run stops at item 77, inside a chunk: its earlier items are committed, no later one
+        let stops: ChunkWork<usize> = Arc::new(|lo, hi, _aborted, out| out.extend((lo..hi).take_while(|&i| i < 77)));
+        let mut committed = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(200, 8, stops, |i, r| {
+            assert_eq!(r, i);
+            committed.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(!done, "a batch whose chunk ended early is not complete");
+        assert_eq!(committed, (0..77).collect::<Vec<_>>(), "committed up to the stop, in order");
+        // and the same workers take the next batch whole
+        let workers = pool.handles.len();
+        let mut again = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(100, 16, per_item(|i| i + 1), |i, r| {
+            assert_eq!(r, i + 1);
+            again.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(done && again == (0..100).collect::<Vec<_>>(), "the next batch runs whole, in order");
+        assert_eq!(pool.handles.len(), workers, "on the same workers");
+    }
+
+    /// A commit that stops the batch ends it at once (no chunk is taken more, the workers finish
+    /// the ones they hold, seeing the batch aborted between items), and the same workers run the
+    /// next batch.
+    #[test]
+    fn bg_pool_aborts_cleanly_on_break_and_reuses_workers() {
+        let mut pool = BgPool::new(4);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let slow: ChunkWork<usize> = {
+            let ran = ran.clone();
+            Arc::new(move |lo, hi, aborted, out| {
+                for i in lo..hi {
+                    if aborted.load(Ordering::Acquire) { return; }
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    out.push(i);
+                }
+            })
+        };
+        let mut committed = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(200, 4, slow, |i, _| {
+            committed.push(i);
+            if i == 5 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        assert!(!done, "a stopped batch is not complete");
+        assert_eq!(committed, (0..6).collect::<Vec<_>>(), "nothing is committed after the stop");
+        let after_stop = ran.load(Ordering::SeqCst);
+        assert!(after_stop < 200, "the stop ended the batch early: {after_stop} of 200 items ran");
+        let workers = pool.handles.len();
+        let mut again = Vec::new();
+        let (done, _) = pool.run_ordered_chunked(50, 4, per_item(|i| i + 1), |i, r| {
+            again.push(r - 1);
+            assert_eq!(r, i + 1);
+            ControlFlow::Continue(())
+        });
+        assert!(done && again == (0..50).collect::<Vec<_>>(), "the next batch runs whole, in order");
+        assert_eq!(pool.handles.len(), workers, "on the same workers");
+        assert_eq!(ran.load(Ordering::SeqCst), after_stop, "no item of the stopped batch ran after it");
+        drop(pool);
+    }
+
+    /// One worker: every chunk runs on the calling thread, in order, and no worker starts; a chunk
+    /// that ends early ends the batch there too.
+    #[test]
+    fn bg_pool_inline_mode_spawns_zero_workers() {
+        let mut pool = BgPool::new(1);
+        let caller = std::thread::current().id();
+        let mut order = Vec::new();
+        let (done, cpu) = pool.run_ordered_chunked(16, 4, per_item(|_| std::thread::current().id()), |i, on| {
+            assert_eq!(on, caller, "item {i} ran on the calling thread");
+            order.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(done && order == (0..16).collect::<Vec<_>>(), "every item, in order");
+        assert_eq!(cpu, 0, "no worker CPU time (the caller's clock has it)");
+        assert!(pool.handles.is_empty() && !pool.spawn_tried, "no worker started");
+        let mut committed = Vec::new();
+        let stops: ChunkWork<usize> = Arc::new(|lo, hi, _aborted, out| out.extend((lo..hi).take_while(|&i| i < 9)));
+        let (done, _) = pool.run_ordered_chunked(16, 4, stops, |i, _| {
+            committed.push(i);
+            ControlFlow::Continue(())
+        });
+        assert!(!done && committed == (0..9).collect::<Vec<_>>(), "a chunk that ends early ends the batch");
+    }
+
+    /// The fused item pass (each definition's item check, then its well-formedness check unless
+    /// its crate is known to have item errors) finds what the two passes found -- the item checks'
+    /// errors when there are any, else the well-formedness checks' -- and the same verdict, in
+    /// whatever order the workers run the definitions: a later definition's item error, found
+    /// first, skips an earlier one's well-formedness check, and one found last drops the
+    /// well-formedness errors already found. Checker panics count as the two passes counted them.
+    #[test]
+    fn item_pass_fused_matches_two_pass_errors_and_verdicts() {
+        use crate::check::{def_item_errors, def_wf_errors};
+        let sources = [
+            ("fused_clean", "#![no_std] pub trait Mark {} pub struct Yes; impl Mark for Yes {} pub struct Needs<T: Mark>(pub T); pub fn f(_: Needs<Yes>) {}"),
+            ("fused_wf", "#![no_std] pub trait Mark {} pub struct Needs<T: Mark>(pub T); pub struct No; pub fn g(_: Needs<No>) {}"),
+            ("fused_item", "#![no_std] pub trait Mark {} pub struct Needs<T: Mark>(pub T); pub struct No; pub fn g(_: Needs<No>) {} pub trait Plain {} pub struct S; unsafe impl Plain for S {}"),
+        ];
+        let load = |tag: &str, src: &str| {
+            let session = Arc::new(crate::Session::default());
+            let mut prog = crate::program::Program::new(&session);
+            let path = std::env::temp_dir().join(format!("relax-{tag}-{}.rs", std::process::id()));
+            std::fs::write(&path, src).unwrap();
+            let k = prog.load_crate(tag, path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            prog.crates[k as usize].validate = true;
+            let mut tcx = crate::tcx::Tcx::new();
+            tcx.collect(&prog);
+            let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|d| prog.def(*d).krate == k).collect();
+            (prog, tcx, k, defs)
+        };
+        let sorted = |mut e: Vec<String>| {
+            e.sort_by_cached_key(|e| crate::check::error_position(e));
+            e.dedup();
+            e
+        };
+        let mut kinds = Vec::new();
+        for (tag, src) in sources {
+            // the two passes
+            let (prog, tcx, _, defs) = load(tag, src);
+            let items: Vec<String> = defs.iter().flat_map(|&d| def_item_errors(&prog, &tcx, d).messages()).collect();
+            let wf: Vec<String> = defs.iter().flat_map(|&d| def_wf_errors(&prog, &tcx, d).messages()).collect();
+            let expected = sorted(if items.is_empty() { wf.clone() } else { items.clone() });
+            kinds.push((tag, !items.is_empty(), !wf.is_empty()));
+            // fused, its definitions run first to last and last to first
+            for reverse in [false, true] {
+                let (prog, tcx, k, defs) = load(tag, src);
+                let has_err = AtomicBool::new(false);
+                let mut results: Vec<Option<ItemResult>> = defs.iter().map(|_| None).collect();
+                let mut run: Vec<usize> = (0..defs.len()).collect();
+                if reverse { run.reverse(); }
+                for i in run {
+                    let mut held = None;
+                    match check_item_def_both(&prog, &tcx, defs[i], &has_err, &mut held) {
+                        Step::Done(r) => results[i] = Some(r),
+                        Step::Again => panic!("{tag}: no preemption in a test"),
+                    }
+                }
+                let mut c = CrateItems::new(k, defs.len());
+                for r in results {
+                    assert_eq!(c.add(r.unwrap()), None, "{tag}: no checker panic");
+                }
+                assert_eq!(c.left, 0, "{tag}: every definition committed");
+                let (errors, ice, panics) = c.verdict();
+                assert!(!ice && panics.is_empty(), "{tag}: no checker panic");
+                assert_eq!(sorted(errors), expected, "{tag} (reverse {reverse}): the two passes' errors");
+            }
+        }
+        assert_eq!(kinds, [("fused_clean", false, false), ("fused_wf", false, true), ("fused_item", true, true)],
+            "each case has what it tests: clean, only well-formedness errors, item errors beside them");
+        // an item panic leaves its crate without a verdict and drops its well-formedness findings;
+        // a well-formedness panic counts only in a crate without item errors
+        let panic = || ItemOutcome::Panic { path: "p".into(), message: "m".into(), ice_loc: String::new() };
+        let mut c = CrateItems::new(0, 2);
+        c.add(ItemResult { item: ItemOutcome::Errors(Vec::new()), wf: Some(ItemOutcome::Errors(vec!["wf".into()])) });
+        assert!(c.add(ItemResult { item: panic(), wf: None }).is_some(), "an item panic is reported at its commit");
+        assert_eq!(c.verdict(), (Vec::new(), true, Vec::new()), "an item panic: no verdict, no well-formedness findings");
+        let mut c = CrateItems::new(0, 2);
+        c.add(ItemResult { item: ItemOutcome::Errors(Vec::new()), wf: Some(panic()) });
+        c.add(ItemResult { item: ItemOutcome::Errors(vec!["item".into()]), wf: None });
+        assert_eq!(c.verdict(), (vec!["item".to_string()], false, Vec::new()), "beside an item error a well-formedness panic never ran");
+        let mut c = CrateItems::new(0, 1);
+        c.add(ItemResult { item: ItemOutcome::Errors(Vec::new()), wf: Some(panic()) });
+        assert_eq!(c.verdict(), (Vec::new(), true, vec![("p".into(), "m".into(), String::new())]), "a clean crate's well-formedness panic: reported, no verdict");
+    }
 
     /// A file's progress (relax issue 231, item 7): stored once its every owner is checked clean,
     /// never for a file with errors, never twice; a stored file's owners are not checked again; a

@@ -51,7 +51,7 @@ fn region_known_to_outlive(prog: &Program, tcx: &Tcx, item: DefId, env: &ParamEn
 }
 
 fn clause(kind: ClauseKind) -> Predicate {
-    Predicate { kind: PredicateKind::Clause(kind), bound_vars: Vec::new().into() }
+    Predicate { kind: PredicateKind::Clause(kind), bound_vars: crate::types::List::EMPTY }
 }
 
 /// gather_gat_bounds: the outlives clauses (over the GAT's own parameters) that `to_check`'s uses
@@ -105,7 +105,7 @@ pub fn check(prog: &Program, tcx: &Tcx, trait_def: DefId) -> Vec<String> {
                     DefKind::AssocFn => {
                         let Some(sig) = tcx.fn_sig(prog, item) else { continue };
                         let lib = |t: TyId| crate::next_solver::dyn_compatibility::liberate_late_bound_regions(tcx, item, t);
-                        let inputs: Vec<TyId> = sig.params.iter().map(|&t| lib(t)).collect();
+                        let inputs: Vec<TyId> = sig.params(&tcx.tys).iter().map(|&t| lib(t)).collect();
                         let mut all = inputs.clone();
                         all.push(lib(sig.ret));
                         gather(prog, tcx, item, &env, &all, &inputs, gat)
@@ -121,7 +121,7 @@ pub fn check(prog: &Program, tcx: &Tcx, trait_def: DefId) -> Vec<String> {
                             _ => env,
                         };
                         let mut tys = Vec::new();
-                        for b in tcx.explicit_item_bounds(prog, item) { collect_tys(&b.kind, &mut tys); }
+                        for b in tcx.explicit_item_bounds(prog, item) { collect_tys(&tcx.tys, &b.kind, &mut tys); }
                         gather(prog, tcx, item, &env, &tys, &[], gat)
                     }
                 };
@@ -163,10 +163,10 @@ pub fn check(prog: &Program, tcx: &Tcx, trait_def: DefId) -> Vec<String> {
 }
 
 /// The types of a clause (explicit_item_bounds are visited as a whole by rustc's collector).
-fn collect_tys(k: &PredicateKind, out: &mut Vec<TyId>) {
+fn collect_tys(tys: &crate::types::Types, k: &PredicateKind, out: &mut Vec<TyId>) {
     use crate::consts::GenericArg;
     match k {
-        PredicateKind::Clause(ClauseKind::Trait(t)) => { for a in t.trait_ref.args.iter() { if let GenericArg::Type(t) = a { out.push(*t); } } }
+        PredicateKind::Clause(ClauseKind::Trait(t)) => { for a in tys.list(t.trait_ref.args) { if let GenericArg::Type(t) = a { out.push(*t); } } }
         PredicateKind::Clause(ClauseKind::Projection(p)) => {
             if let crate::next_solver::AliasTerm::Ty(a) = &p.projection_term { out.push(*a); }
             if let crate::next_solver::Term::Ty(t) = &p.term { out.push(*t); }

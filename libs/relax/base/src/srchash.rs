@@ -1,9 +1,10 @@
 //! Compiled path-package inputs and provided library identities, shared with build scripts.
 //! Compiled inputs are Cargo.toml, Rust files throughout the package, and literal
-//! include!/include_str!/include_bytes! targets, following include! .rs targets transitively.
+//! include!/include_str!/include_bytes! and #[path = "..."] targets, following include! and
+//! #[path] .rs targets transitively.
 //! Walks skip hidden entries, target, nested packages and top-level tests/benches/examples.
 //! Library identity retains its narrower src/ Rust files, Cargo.toml and optional build.rs
-//! (only src/ Rust files and included .rs targets are scanned for includes). Unreferenced
+//! (only src/ Rust files, build.rs and included or #[path] .rs targets are scanned for them). Unreferenced
 //! scripts, assets and documentation do not count. Registry/git identities use name@version.
 //! Features retain Cargo host-side and host-shims normalization. The loader embeds the hash
 //! and a per-file manifest; a registered crate mismatch identifies the inputs of a loader update.
@@ -165,17 +166,64 @@ fn tokens(source: &str) -> Vec<Token> {
     out
 }
 
-/// Literal include targets and whether they come from include! (rather than a data include).
+fn preceded_by(source: &str, mut j: usize, byte: u8) -> Option<usize> {
+    let b = source.as_bytes();
+    let mut saw_nl = false;
+    while j > 0 && b[j - 1].is_ascii_whitespace() {
+        saw_nl |= b[j - 1] == b'\n';
+        j -= 1;
+    }
+    if j > 0 && b[j - 1] == byte { return Some(j - 1); }
+    if (j >= 2 && &b[j - 2..j] == b"*/")
+        || (saw_nl && source[..j].rsplit('\n').next().is_some_and(|l| l.contains("//"))) {
+        return Some(usize::MAX);
+    }
+    None
+}
+
+// Fast pre-filter before lexing: skip files containing neither `include` nor a candidate `#[path = ...]`.
+fn may_include(source: &str) -> bool {
+    if source.contains("include") { return true; }
+    let b = source.as_bytes();
+    let mut at = 0;
+    while let Some(i) = source[at..].find("path") {
+        let pos = at + i;
+        at = pos + 4;
+        if pos > 0 && (b[pos - 1].is_ascii_alphanumeric() || b[pos - 1] == b'_') { continue; }
+        if b.get(at).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { continue; }
+        let mut k = at;
+        while k < b.len() && b[k].is_ascii_whitespace() { k += 1; }
+        if !(b.get(k) == Some(&b'=') || b[k..].starts_with(b"/*") || b[k..].starts_with(b"//")) { continue; }
+        match preceded_by(source, pos, b'[') {
+            Some(usize::MAX) => return true,
+            Some(bracket) if preceded_by(source, bracket, b'#').is_some() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Literal include (`include!`, `include_str!`, `include_bytes!`) and `#[path = "..."]` targets,
+/// and whether they name Rust source to scan transitively (`include!` or `#[path]`).
 pub fn includes(source: &str) -> Vec<(String, bool)> {
+    if !may_include(source) { return Vec::new(); }
     let ts = tokens(source);
     let mut out = Vec::new();
     for (i, t) in ts.iter().enumerate() {
-        let Token::Ident(name) = t else { continue };
-        if !matches!(name.as_str(), "include" | "include_str" | "include_bytes") { continue; }
-        let Some([Token::Punct(b'!'), Token::Punct(open), Token::String(path), rest @ ..]) = ts.get(i + 1..) else { continue };
-        let close = match open { b'(' => b')', b'[' => b']', b'{' => b'}', _ => continue };
-        let rest = if matches!(rest.first(), Some(Token::Punct(b','))) { &rest[1..] } else { rest };
-        if matches!(rest.first(), Some(Token::Punct(c)) if *c == close) { out.push((path.clone(), name == "include")); }
+        match t {
+            Token::Ident(name) if matches!(name.as_str(), "include" | "include_str" | "include_bytes") => {
+                let Some([Token::Punct(b'!'), Token::Punct(open), Token::String(path), rest @ ..]) = ts.get(i + 1..) else { continue };
+                let close = match open { b'(' => b')', b'[' => b']', b'{' => b'}', _ => continue };
+                let rest = if matches!(rest.first(), Some(Token::Punct(b','))) { &rest[1..] } else { rest };
+                if matches!(rest.first(), Some(Token::Punct(c)) if *c == close) { out.push((path.clone(), name == "include")); }
+            }
+            Token::Punct(b'#') => {
+                if let Some([Token::Punct(b'['), Token::Ident(attr), Token::Punct(b'='), Token::String(path), Token::Punct(b']'), ..]) = ts.get(i + 1..) {
+                    if attr == "path" { out.push((path.clone(), true)); }
+                }
+            }
+            _ => {}
+        }
     }
     out
 }
@@ -232,9 +280,6 @@ fn follow_includes<T>(mut pending: Vec<(std::path::PathBuf, bool)>, mut value: i
         let bytes = rust.then(|| super::vfs::read(&path).unwrap_or_else(|e| panic!("source identity {}: {e}", path.display())));
         contents.entry(path.clone()).or_insert_with(|| value(&path, bytes.as_deref()));
         if let Some(bytes) = bytes.filter(|_| scanned.insert(path.clone())) {
-            // `include!`, `include_str!` and `include_bytes!` are identifier tokens: a file that
-            // does not contain the bytes has none (invalid UTF-8 takes the lexer as before)
-            if std::str::from_utf8(&bytes).is_ok_and(|s| !s.contains("include")) { continue; }
             for (name, recurse) in includes(&String::from_utf8_lossy(&bytes)) {
                 let target = normalize(&path.parent().unwrap().join(name));
                 let rust = recurse && target.extension().is_some_and(|x| x == "rs");
@@ -265,12 +310,14 @@ pub fn identity_files(dir: &std::path::Path) -> Vec<(String, u64)> {
     rust_files(&root.join("src"), false, &mut paths);
     let mut pending: Vec<_> = paths.into_iter().map(|p| (p, true)).collect();
     pending.push((root.join("Cargo.toml"), false));
-    if super::vfs::is_file(root.join("build.rs")) { pending.push((root.join("build.rs"), false)); }
-    follow_includes(pending, |path, bytes| {
+    if super::vfs::is_file(root.join("build.rs")) { pending.push((root.join("build.rs"), true)); }
+    let mut out: Vec<_> = follow_includes(pending, |path, bytes| {
         let bytes = bytes.map(std::borrow::Cow::Borrowed).unwrap_or_else(|| std::borrow::Cow::Owned(
             super::vfs::read(path).unwrap_or_else(|e| panic!("source identity {}: {e}", path.display()))));
         let mut h = H(0x5eed); h.bytes(&bytes); h.0
-    }).into_iter().map(|(p, hash)| (relative(&root, &p), hash)).collect()
+    }).into_iter().map(|(p, hash)| (relative(&root, &p), hash)).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// Sorted data records: (package including host role and version, relative file or metadata,
@@ -427,10 +474,10 @@ pub fn args_lossy() -> Vec<String> {
     std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
 }
 
-/// `cargo run --release -p makepad-run --bin makepad -- <args>` (arguments with spaces or quotes
+/// `cargo run --profile host -p makepad-run --bin makepad -- <args>` (arguments with spaces or quotes
 /// single-quoted); `run <package>` when there are none.
 pub fn rebuild_command(args: &[String]) -> String {
-    let mut command = "cargo run --release -p makepad-run --bin makepad --".to_string();
+    let mut command = "cargo run --profile host -p makepad-run --bin makepad --".to_string();
     if args.is_empty() { command.push_str(" run <package>"); }
     for arg in args {
         command.push(' ');
@@ -508,6 +555,40 @@ mod tests {
     }
 
     #[test]
+    fn identity_follows_build_script_includes() {
+        let dir = Temp::new();
+        let pkg = dir.0.join("pkg");
+        dir.write("pkg/Cargo.toml", "[package]\nname = 'fixture'\nversion = '1.0.0'\n");
+        dir.write("pkg/src/lib.rs", "");
+        dir.write("pkg/build.rs", "include!(\"../shared_build.rs\");\n// include!(\"../ignored.rs\");\n");
+        let script = r#"include!("shared_helper.rs"); const D: &str = include_str!("shared_data.txt"); fn main() {}"#;
+        dir.write("shared_build.rs", script);
+        dir.write("shared_helper.rs", "const N: u8 = 1;");
+        dir.write("shared_data.txt", "initial");
+        dir.write("ignored.rs", "// ignored");
+
+        let names: Vec<_> = identity_files(&pkg).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["../shared_build.rs", "../shared_data.txt", "../shared_helper.rs", "Cargo.toml", "build.rs", "src/lib.rs"]);
+        assert_eq!(names, compiled_files(&pkg).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+
+        let pkgs = [SrcPkg { dir: pkg.to_string_lossy().into_owned(), ..dir.package() }];
+        let built = closure_manifest(&pkgs, 0);
+        let before = manifest_hash(&built);
+        dir.write("ignored.rs", "// changed");
+        assert_eq!(before, closure_hash(&pkgs, 0), "commented include affected the identity");
+        dir.write("shared_build.rs", &format!("{script}\n"));
+        let after_script = closure_hash(&pkgs, 0);
+        assert_ne!(before, after_script, "shared build script edit was missed");
+        let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
+        assert!(message.contains("changed fixture@1.0: ../shared_build.rs"), "{message}");
+        dir.write("shared_helper.rs", "const N: u8 = 2;");
+        let after_helper = closure_hash(&pkgs, 0);
+        assert_ne!(after_script, after_helper, "nested Rust include edit was missed");
+        dir.write("shared_data.txt", "changed");
+        assert_ne!(after_helper, closure_hash(&pkgs, 0), "nested data include edit was missed");
+    }
+
+    #[test]
     fn literal_tokens() {
         assert_eq!(includes(r####"
             let quote = '"'; let lifetime: &'static str = "ignored";
@@ -517,6 +598,56 @@ mod tests {
             include_bytes!("../binary");
             include!("not-literal.rs" + suffix);
         "####), vec![("a.rs".into(), true), ("../data.txt".into(), false), ("../binary".into(), false)]);
+    }
+
+    #[test]
+    fn path_attribute_tokens() {
+        let found = r####"
+            #[macro_use]
+            #[path = "../../print_vfs.rs"] mod _print;
+            #[ /* c */ path = r#"../a.rs"# ] mod a;
+            #[path = "b\u{2e}rs"] mod b;
+            # // c
+             [path = "c.rs"] mod c;
+        "####;
+        assert!(!found.contains("include"));
+        assert_eq!(includes(found), vec![("../../print_vfs.rs".into(), true), ("../a.rs".into(), true), ("b.rs".into(), true), ("c.rs".into(), true)]);
+        for one in ["#[path = \"../../print_vfs.rs\"] mod _print;", "#[ /* c */ path = r#\"../a.rs\"# ]", "# // c\n [path = \"c.rs\"]"] {
+            assert_eq!(includes(one).len(), 1, "{one}");
+        }
+        for ignored in [
+            "// #[path = \"../x.rs\"]", "/* #[path = \"../x.rs\"] */", "const S: &str = \"#[path = \\\"../x.rs\\\"]\";",
+            "const R: &str = r#\"#[path = \"../x.rs\"]\"#;", "#[serde(path = \"../x.rs\")]", "#![path = \"../x.rs\"]", "let path = \"../x.rs\";",
+        ] {
+            assert_eq!(includes(ignored), Vec::new(), "{ignored}");
+            assert_eq!(includes(&format!("include_str!(\"d.txt\");\n{ignored}")), vec![("d.txt".into(), false)], "{ignored}");
+        }
+    }
+
+    #[test]
+    fn identity_and_compiled_files_follow_path_attributes() {
+        let dir = Temp::new();
+        let pkg = dir.0.join("pkg");
+        dir.write("pkg/Cargo.toml", "[package]\nname = 'fixture'\nversion = '1.0.0'\n");
+        dir.write("pkg/src/lib.rs", "#[macro_use]\n#[path = \"../../print_vfs.rs\"]\nmod _print;\n#[path = \"../dir_only\"]\nmod inline {}\n");
+        dir.write("pkg/build.rs", "#[path = \"../shared_helper.rs\"] mod h;");
+        dir.write("shared_helper.rs", "#[path = \"nested.rs\"] mod n;");
+        dir.write("nested.rs", "pub const N: u8 = 1;");
+        dir.write("print_vfs.rs", "macro_rules! eprintln { () => {} }");
+        std::fs::create_dir(pkg.join("dir_only")).unwrap();
+
+        let names: Vec<_> = identity_files(&pkg).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["../nested.rs", "../print_vfs.rs", "../shared_helper.rs", "Cargo.toml", "build.rs", "src/lib.rs"]);
+        assert_eq!(names, compiled_files(&pkg).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+
+        let pkgs = [SrcPkg { dir: pkg.to_string_lossy().into_owned(), ..dir.package() }];
+        for (name, text) in [("print_vfs.rs", "macro_rules! eprintln { () => { () } }"), ("nested.rs", "pub const N: u8 = 2;")] {
+            let built = closure_manifest(&pkgs, 0);
+            dir.write(name, text);
+            assert_ne!(manifest_hash(&built), closure_hash(&pkgs, 0), "{name} edit was missed");
+            let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
+            assert!(message.contains(&format!("changed fixture@1.0: ../{name}")), "{message}");
+        }
     }
 
     #[test]
@@ -537,7 +668,7 @@ mod tests {
         let message = diff_message("fixture", &built, &current, crate::tool_name());
         assert!(message.contains("provided crate fixture"));
         for line in ["changed fixture@1.0: src/lib.rs", "added fixture@1.0: src/added.rs", "removed fixture@1.0: src/removed.rs", "fixture@1.0 features:  -> extra"] { assert!(message.contains(line), "{message}"); }
-        assert!(message.contains("rebuild relax by starting it through cargo: cargo run --release -p makepad-run --bin makepad --"), "{message}");
+        assert!(message.contains("rebuild relax by starting it through cargo: cargo run --profile host -p makepad-run --bin makepad --"), "{message}");
         pkgs[0].version = "2.0".into();
         let message = diff_message("fixture", &built, &closure_manifest(&pkgs, 0), crate::tool_name());
         assert!(message.contains("version: 1.0 -> <absent>"));
@@ -572,8 +703,8 @@ mod tests {
     #[test]
     fn the_refusal_says_the_cargo_run_that_rebuilds_makepad() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(rebuild_command(&args(&["run", "makepad-example-counter"])), "cargo run --release -p makepad-run --bin makepad -- run makepad-example-counter");
-        assert_eq!(rebuild_command(&args(&["run", "x", "--", "a b", "it's"])), "cargo run --release -p makepad-run --bin makepad -- run x -- 'a b' 'it'\\''s'");
-        assert_eq!(rebuild_command(&[]), "cargo run --release -p makepad-run --bin makepad -- run <package>");
+        assert_eq!(rebuild_command(&args(&["run", "makepad-example-counter"])), "cargo run --profile host -p makepad-run --bin makepad -- run makepad-example-counter");
+        assert_eq!(rebuild_command(&args(&["run", "x", "--", "a b", "it's"])), "cargo run --profile host -p makepad-run --bin makepad -- run x -- 'a b' 'it'\\''s'");
+        assert_eq!(rebuild_command(&[]), "cargo run --profile host -p makepad-run --bin makepad -- run <package>");
     }
 }

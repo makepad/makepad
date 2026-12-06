@@ -324,6 +324,14 @@ pub fn late_moved() -> Vec<(String, u8, String)> {
 }
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+/// Forgets the late inputs noted so far, first hashes included; their count and the wake stay.
+/// A check that loads its crates again in the same process (the compiler's cmd_run_inner retry)
+/// notes that load's alone, so nothing an abandoned load read counts as moved (late_moved).
+pub fn reset_late() {
+    *LATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LATE_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub(crate) unsafe fn reset_statics() {
     use crate::reset_static as reset;
     reset(&LATE, crate::sync::Mutex::new(None));

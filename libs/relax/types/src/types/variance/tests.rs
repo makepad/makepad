@@ -67,7 +67,7 @@ fn fields_pointers_and_binders() {
         ("Forward", vec![V::Co, V::Co, V::Inv, V::Co]),
         ("Storage", vec![V::Co]), ("Choice", vec![V::Co, V::Contra]),
     ] { check(&p, &t, name, &vs); }
-    let indices = &t.adts[&named(&p, "Mixed")].generic_indices;
+    let indices = &t.adts[&named(&p, "Mixed")].generic_indices();
     assert_eq!(indices.lifetimes, [0]);
     assert_eq!(indices.types_consts, [1, 2, 3]);
     assert_eq!(indices.consts, [2]);
@@ -138,11 +138,11 @@ fn signatures_and_parent_indices() {
     check(&p, &t, "bound", &[V::Contra]);
     check(&p, &t, "early", &[V::Contra, V::Contra, V::Inv, V::Co]);
     check(&p, &t, "method", &[V::Inv, V::Inv, V::Contra, V::Contra]);
-    let indices = &t.fn_sig(&p, named(&p, "method")).unwrap().generic_indices;
+    let indices = &t.fn_sig(&p, named(&p, "method")).unwrap().generic_indices();
     assert_eq!(indices.lifetimes, [0, 2]);
     assert_eq!(indices.types_consts, [1, 3]);
     check(&p, &t, "anonymous", &[V::Contra, V::Contra, V::Contra, V::Contra]);
-    let indices = &t.fn_sig(&p, named(&p, "anonymous")).unwrap().generic_indices;
+    let indices = &t.fn_sig(&p, named(&p, "anonymous")).unwrap().generic_indices();
     assert_eq!(indices.lifetimes, [1, 2]);
     assert_eq!(indices.types_consts, [0, 3]);
 }
@@ -158,11 +158,11 @@ fn relax_core_declarations() {
     let mut t = Tcx::new();
     t.collect(&p);
     for (&d, adt) in &t.adts {
-        assert_eq!(t.variances_of(&p, d).len(), adt.generic_indices.len());
+        assert_eq!(t.variances_of(&p, d).len(), adt.generic_indices().len());
     }
     for d in (0..p.defs.len() as u32).map(DefId) {
         let Some(sig) = t.fn_sig(&p, d) else { continue; };
-        assert_eq!(t.variances_of(&p, d).len(), sig.generic_indices.len());
+        assert_eq!(t.variances_of(&p, d).len(), sig.generic_indices().len());
     }
     assert_eq!(t.variances_of(&p, t.lang_items.get(LangItem::PhantomData).unwrap()), &[V::Co]);
     assert_eq!(t.variances_of(&p, t.lang_items.get(LangItem::UnsafeCell).unwrap()), &[V::Inv]);
@@ -248,10 +248,10 @@ fn lazy_signature_lengths_use_native_const_queries() {
     let (p, t) = collect("const LEN: usize = 4; fn uses(x: [u8; LEN]) -> [u8; LEN] { x } fn untouched() {}");
     assert_eq!(t.signature_count(), 0);
     let sig = t.fn_sig(&p, named(&p, "uses")).unwrap();
-    for ty in [sig.params[0], sig.ret] {
+    for ty in [sig.params(&t.tys)[0], sig.ret] {
         let TyKind::Array(_, n) = t.tys.kind(ty) else { panic!("array") };
         let crate::consts::ConstKind::Alias(_, alias) = t.tys.const_kind(*n) else { panic!("unevaluated length") };
-        let value = t.const_eval_resolve(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), alias.kind.def_id(), &alias.args).unwrap();
+        let value = t.const_eval_resolve(&p, crate::tcx::TypingEnv::fully_monomorphized(&p), alias.kind.def_id(), t.tys.list(alias.args)).unwrap();
         assert_eq!(value.try_to_leaf().unwrap().to_bits(8), 4);
     }
     assert_eq!(t.signature_count(), 1);

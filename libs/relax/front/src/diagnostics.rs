@@ -207,13 +207,13 @@ impl Program {
         while let Some(m) = modules.pop() {
             if !seen.insert(m) { continue; }
             let Some(m) = self.mods.get(m as usize) else { continue };
-            let keys: Vec<_> = if d.code == "RM0001" { m.macros.keys().collect() }
+            let keys: Vec<_> = if d.code == "RM0001" { m.macros().keys().collect() }
                 else if value_ns { m.values.keys().collect() }
                 else if type_ns { m.types.keys().collect() }
                 else { m.types.keys().chain(m.values.keys()).collect() };
             names.extend(keys.into_iter().map(|s|self.syms.str(*s)));
             if let Some(p) = m.lexical_parent { modules.push(p); }
-            for (g,_) in &m.globs { let g = self.def(*g); if g.kind == crate::program::DefKind::Mod { modules.push(g.sub); } }
+            for (g,_) in m.globs() { let g = self.def(*g); if g.kind == crate::program::DefKind::Mod { modules.push(g.sub); } }
         }
         if d.code != "RM0001" {
             for (n,_) in &self.crates[self.mods[module as usize].krate as usize].deps { names.push(self.syms.str(*n)); }

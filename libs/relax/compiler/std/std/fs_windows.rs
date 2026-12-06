@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use super::{FileTimes, TryLockError, needs_write};
 use core::fmt;
 
 use crate::ffi::OsString;
@@ -401,21 +402,17 @@ use super::vfs;
 
 #[derive(Clone, Debug)]
 pub struct OpenOptions {
-    read: bool,
-    write: bool,
-    append: bool,
-    truncate: bool,
-    create: bool,
-    create_new: bool,
+    pub(super) read: bool,
+    pub(super) write: bool,
+    pub(super) append: bool,
+    pub(super) truncate: bool,
+    pub(super) create: bool,
+    pub(super) create_new: bool,
     custom_flags: u32,
     access_mode: Option<u32>,
     attributes: u32,
     share_mode: u32,
     security_qos_flags: u32,
-}
-
-fn needs_write() -> io::Error {
-    io::Error::from_string(io::ErrorKind::InvalidInput, String::from("creating or truncating a file requires write or append access"))
 }
 
 impl OpenOptions {
@@ -433,30 +430,6 @@ impl OpenOptions {
             share_mode: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             security_qos_flags: 0,
         }
-    }
-    pub fn read(&mut self, read: bool) -> &mut OpenOptions {
-        self.read = read;
-        self
-    }
-    pub fn write(&mut self, write: bool) -> &mut OpenOptions {
-        self.write = write;
-        self
-    }
-    pub fn append(&mut self, append: bool) -> &mut OpenOptions {
-        self.append = append;
-        self
-    }
-    pub fn truncate(&mut self, truncate: bool) -> &mut OpenOptions {
-        self.truncate = truncate;
-        self
-    }
-    pub fn create(&mut self, create: bool) -> &mut OpenOptions {
-        self.create = create;
-        self
-    }
-    pub fn create_new(&mut self, create_new: bool) -> &mut OpenOptions {
-        self.create_new = create_new;
-        self
     }
     // std::os::windows::fs::OpenOptionsExt
     pub(crate) fn set_custom_flags(&mut self, flags: u32) {
@@ -569,64 +542,17 @@ impl OpenOptions {
     }
 }
 
-impl Default for OpenOptions {
-    fn default() -> OpenOptions {
-        OpenOptions::new()
-    }
-}
-
-#[derive(Debug)]
-pub enum TryLockError {
-    Error(io::Error),
-    WouldBlock,
-}
-
-impl fmt::Display for TryLockError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TryLockError::Error(_) => f.pad("lock acquisition failed due to I/O error"),
-            TryLockError::WouldBlock => f.pad("lock acquisition failed because the operation would block"),
-        }
-    }
-}
-
-impl core::error::Error for TryLockError {}
-
-impl From<TryLockError> for io::Error {
-    fn from(err: TryLockError) -> io::Error {
-        match err {
-            TryLockError::Error(e) => e,
-            TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-        }
-    }
-}
-
 fn zeroed_overlapped() -> OVERLAPPED {
     OVERLAPPED { Internal: 0, InternalHigh: 0, Offset: 0, OffsetHigh: 0, hEvent: core::ptr::null_mut() }
 }
 
 impl File {
-    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).open(path.as_ref())
-    }
-    pub fn create<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().write(true).create(true).truncate(true).open(path.as_ref())
-    }
-    pub fn create_new<P: AsRef<Path>>(path: P) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).create_new(true).open(path.as_ref())
-    }
-    pub fn options() -> OpenOptions {
-        OpenOptions::new()
-    }
     fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle() as HANDLE
     }
     pub fn sync_all(&self) -> io::Result<()> {
         cvt(unsafe { FlushFileBuffers(self.raw()) })?;
         Ok(())
-    }
-    pub fn sync_data(&self) -> io::Result<()> {
-        self.sync_all()
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
         if self.virtual_stat.is_some() {
@@ -716,9 +642,6 @@ impl File {
         };
         cvt(unsafe { SetFileTime(self.raw(), p(&created), p(&accessed), p(&modified)) })?;
         Ok(())
-    }
-    pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
-        self.set_times(FileTimes::new().set_modified(time))
     }
     fn acquire_lock(&self, flags: u32) -> io::Result<()> {
         unsafe {
@@ -859,45 +782,12 @@ impl File {
     }
 }
 
-impl Read for File {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_raw(buf, None)
-    }
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        (&*self).read_to_end(buf)
-    }
-}
-
 impl Read for &File {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_raw(buf, None)
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        if let Some(n) = File::size_hint(*self) {
-            buf.reserve(n);
-        }
-        let start = buf.len();
-        let mut chunk = [0u8; 8 * 1024];
-        loop {
-            match self.read_raw(&mut chunk, None) {
-                Ok(0) => return Ok(buf.len() - start),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) => {
-                    if !e.is_interrupted() {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Write for File {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_raw(buf, None)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        super::read_to_end(*self, buf, File::size_hint(*self))
     }
 }
 
@@ -907,12 +797,6 @@ impl Write for &File {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-impl Seek for File {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.seek_raw(pos)
     }
 }
 
@@ -1040,15 +924,6 @@ impl Metadata {
     pub fn file_type(&self) -> FileType {
         FileType::new(self.attributes, self.reparse_tag)
     }
-    pub fn is_dir(&self) -> bool {
-        self.file_type().is_dir()
-    }
-    pub fn is_file(&self) -> bool {
-        self.file_type().is_file()
-    }
-    pub fn is_symlink(&self) -> bool {
-        self.file_type().is_symlink()
-    }
     pub fn len(&self) -> u64 {
         self.file_size
     }
@@ -1126,43 +1001,6 @@ impl Metadata {
     }
 }
 
-impl fmt::Debug for Metadata {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Metadata")
-            .field("file_type", &self.file_type())
-            .field("permissions", &self.permissions())
-            .field("len", &self.len())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Times to set on a file (File::set_times).
-#[derive(Copy, Clone, Debug, Default)]
-pub struct FileTimes {
-    accessed: Option<SystemTime>,
-    modified: Option<SystemTime>,
-    created: Option<SystemTime>,
-}
-
-impl FileTimes {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn set_accessed(mut self, t: SystemTime) -> Self {
-        self.accessed = Some(t);
-        self
-    }
-    pub fn set_modified(mut self, t: SystemTime) -> Self {
-        self.modified = Some(t);
-        self
-    }
-    // std::os::windows::fs::FileTimesExt
-    pub(crate) fn with_created(mut self, t: SystemTime) -> Self {
-        self.created = Some(t);
-        self
-    }
-}
-
 impl FileType {
     fn new(attributes: u32, reparse_tag: u32) -> FileType {
         let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
@@ -1185,16 +1023,6 @@ impl FileType {
     }
     pub(crate) fn is_symlink_file(&self) -> bool {
         self.is_symlink && !self.is_directory
-    }
-}
-
-impl fmt::Debug for FileType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("FileType")
-            .field("is_file", &self.is_file())
-            .field("is_dir", &self.is_dir())
-            .field("is_symlink", &self.is_symlink())
-            .finish_non_exhaustive()
     }
 }
 
@@ -1290,7 +1118,7 @@ impl Drop for FindHandle {
 
 pub struct ReadDir {
     handle: Option<FindHandle>,
-    root: Arc<PathBuf>,
+    pub(super) root: Arc<PathBuf>,
     first: Option<FindData>,
     /// a virtual folder's entries (Relax's VFS), last first
     virt: Vec<FindData>,
@@ -1332,12 +1160,6 @@ impl Iterator for ReadDir {
     }
 }
 
-impl fmt::Debug for ReadDir {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("ReadDir").field(&*self.root).finish()
-    }
-}
-
 impl DirEntry {
     pub fn path(&self) -> PathBuf {
         self.root.join(self.file_name())
@@ -1354,24 +1176,14 @@ impl DirEntry {
     }
 }
 
-impl fmt::Debug for DirEntry {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_tuple("DirEntry").field(&self.path()).finish()
-    }
-}
-
 #[derive(Debug)]
 pub struct DirBuilder {
-    recursive: bool,
+    pub(super) recursive: bool,
 }
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
         DirBuilder { recursive: false }
-    }
-    pub fn recursive(&mut self, recursive: bool) -> &mut DirBuilder {
-        self.recursive = recursive;
-        self
     }
     /// In a virtual folder: in the edits folder, as fs_unix.rs's.
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
@@ -1383,7 +1195,7 @@ impl DirBuilder {
     }
     fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
-            self.create_dir_all(path)
+            super::create_dir_all_with(path, &|p| self.mkdir(p))
         } else {
             self.mkdir(path)
         }
@@ -1393,71 +1205,9 @@ impl DirBuilder {
         cvt(unsafe { CreateDirectoryW(p.as_ptr(), core::ptr::null()) })?;
         Ok(())
     }
-    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-        if path == Path::new("") {
-            return Ok(());
-        }
-        match self.mkdir(path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    if path.is_dir() {
-                        return Ok(());
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        match path.parent() {
-            Some(p) => self.create_dir_all(p)?,
-            None => return Err(io::const_error!(io::ErrorKind::Uncategorized, "failed to create whole tree")),
-        }
-        match self.mkdir(path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if path.is_dir() {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-}
-
-impl Default for DirBuilder {
-    fn default() -> DirBuilder {
-        DirBuilder::new()
-    }
 }
 
 // ---- free functions
-
-pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
-    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
-        vfs::note(&abs, b'f');
-        return vfs::read(&*abs);
-    }
-    let mut file = File::open(path.as_ref())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
-    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
-        vfs::note(&abs, b'f');
-        return String::from_utf8(vfs::read(&*abs)?).map_err(|_| io::Error::INVALID_UTF8);
-    }
-    let mut file = File::open(path.as_ref())?;
-    let mut s = String::new();
-    file.read_to_string(&mut s)?;
-    Ok(s)
-}
-
-pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
-    File::create(path.as_ref())?.write_all(contents.as_ref())
-}
 
 /// Opens `path` (NUL-terminated) for metadata only: no access rights, directories allowed.
 fn open_for_meta(path: &[u16], extra_flags: u32) -> io::Result<File> {
@@ -1651,15 +1401,6 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     let mut size: i64 = 0;
     cvt(unsafe { CopyFileExW(a.as_ptr(), b.as_ptr(), Some(copy_progress), &mut size as *mut i64 as *const c_void, core::ptr::null_mut(), 0) })?;
     Ok(size as u64)
-}
-
-/// In a virtual folder: in the edits folder ([`DirBuilder::create`]).
-pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    DirBuilder::new().create(path.as_ref())
-}
-
-pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    DirBuilder::new().recursive(true).create(path.as_ref())
 }
 
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {

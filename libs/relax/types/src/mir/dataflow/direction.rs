@@ -142,8 +142,8 @@ pub(super) fn apply_effect(body: &Body, analysis: &dyn Analysis, state: &mut Bit
 
 /// Flat edge/predecessor storage; the DFS postorder is rustc's (its reverse gives the forward
 /// ranks).
-pub(super) struct Cfg<'a> {
-    pub edges: Vec<Edge<'a>>,
+pub struct Cfg<'a> {
+    pub(super) edges: Vec<Edge<'a>>,
     pub pred_offsets: Vec<usize>,
     pub predecessors: Vec<usize>,
     pub reachable: BitSet,
@@ -153,6 +153,7 @@ pub(super) struct Cfg<'a> {
 impl<'a> Cfg<'a> {
     pub fn new(body: &'a Body) -> Self {
         let count = body.basic_blocks.len();
+        assert!(count > 0);
         let mut cfg = Self {
             edges: Vec::new(), pred_offsets: vec![0; count + 1], predecessors: Vec::new(),
             reachable: BitSet::new_empty(count), postorder: Vec::new(),

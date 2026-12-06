@@ -1910,7 +1910,7 @@ fn realtime_split_back_end_runs_on_its_waiter() {
     crate::jit::hold_reach_builds(true);
     let upn = up as usize;
     assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_split_now(upn as *mut crate::jit::Unit, a) }), "first's fronts were not split from its back end");
-    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).fns[cand as usize].inflight }), "the inline candidate is not in first's flight");
+    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).fns[cand as usize].inflight.load(std::sync::atomic::Ordering::Acquire) }), "the inline candidate is not in first's flight");
     // the owner's next split needs that candidate: it must not wait for the held back end
     let split = std::thread::spawn(move || crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_split_now(upn as *mut crate::jit::Unit, b) }));
     let owner = crate::owner::owner_tid();
@@ -1926,7 +1926,7 @@ fn realtime_split_back_end_runs_on_its_waiter() {
     assert_eq!(crate::jit::realtime_split_counts(), [2, 0, 1], "split, back ends run by reach builds, run by a wait");
     // an O2 job polling for a slot of such a flight runs the back end too, not sleeping on its worker
     assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_split_now(upn as *mut crate::jit::Unit, c) }), "third's fronts were not split from its back end");
-    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).fns[cand2 as usize].inflight }), "the inline candidate is not in third's flight");
+    assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).fns[cand2 as usize].inflight.load(std::sync::atomic::Ordering::Acquire) }), "the inline candidate is not in third's flight");
     let o2 = std::thread::spawn(move || crate::jit::run_o2_now(upn, cand2));
     while !o2.is_finished() {
         if crate::jit::FLIGHT_SLEEPS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
@@ -3206,11 +3206,10 @@ fn a_live_edit_reaches_both_crates_of_a_lib_test_root() {
 /// the cell) and copies no code into the older versions; every older version reaches the newest in
 /// at most two jumps; a build of an older version's own body never lands in it (a tier-up would
 /// bring back old code); a rolled-back patch brings back the forwarders it replaced. From the
-/// third edit on, an edit also builds again the once shim of the version it replaces (the edit
-/// that made that version built it with the body inline; its copy would run the old body): an
-/// edit installs exactly make, the code holding a copy of make and that shim, however many came
-/// before. A boxed closure a fn makes and drops: an edit that keeps a version of it holds that
-/// version for a restart only once the fn ran it (a trait object of it was made).
+/// third edit on, the once shim holds a copy of the replaced closure and its vtable shim holds
+/// a copy of the once shim. Each edit installs exactly make, the code holding a copy of make,
+/// the once shim and its vtable shim. A boxed closure a fn makes and drops: an edit that keeps
+/// a version of it holds that version for a restart only once the fn ran it (a trait object of it was made).
 #[test]
 fn stored_closure_follows_edits_with_flat_work() {
     const CHILD: &str = "RELAX_STORED_CLOSURE_TEST";
@@ -3285,13 +3284,17 @@ pub fn value(out: &mut u32) {{
         let replaced = *versions(&u).last().unwrap();
         let shims: Vec<(u32, u64)> = u.fns[replaced as usize].history().inlined_into.iter()
             .filter(|&&h| u.fns[h as usize].name.contains(" - once shim(")).map(|&h| (h, u.fns[h as usize].code)).collect();
+        let vtable_shims: Vec<(u32, u64)> = shims.iter()
+            .flat_map(|&(h, _)| u.fns[h as usize].history().inlined_into.iter())
+            .filter(|&&v| u.fns[v as usize].name.contains(" - vtable shim"))
+            .map(|&v| (v, u.fns[v as usize].code)).collect();
         let shim_names = |u: &Unit| shims.iter().map(|&(h, _)| format!("{}#{h}", u.fns[h as usize].name)).collect::<Vec<_>>();
         // the code holding a copy of make (value's closure, while it inlines make)
         let make_holders: Vec<u32> = u.fns[make_slot as usize].history().inlined_into.clone();
         let o = unsafe { apply(up, vec![Edit { file: *files.last().unwrap(), path: app.clone(), src: src(i).into_bytes() }]) };
         assert_eq!(o.rung, Rung::Patch, "edit {i}: {:?}", o.lines);
         // exactly make and the code holding a copy of it (value's closure, while it inlines make),
-        // and from the third edit on the once shim holding a copy of the version this edit replaces
+        // and from the third edit on the once shim holding a copy of the replaced version and its vtable shim
         let mut want: Vec<String> = std::iter::once(make_slot).chain(make_holders.iter().copied()).map(|s| u.fns[s as usize].name.to_string()).collect();
         if i == 2 {
             assert!(!make_holders.is_empty(), "edit 2: value's closure inlines make");
@@ -3301,15 +3304,19 @@ pub fn value(out: &mut u32) {{
             // the previous edit built the replaced version's once shim with its body inline; this
             // edit builds it again, calling that version (its forwarder runs the new one)
             assert_eq!(shims.len(), 1, "edit {i}: the once shims holding a copy of the replaced version: {:?}", shim_names(&u));
+            assert_eq!(vtable_shims.len(), 1, "edit {i}: exactly one vtable shim holds a copy of the once shim");
             let (shim, code) = shims[0];
+            let (vtable, vtable_code) = vtable_shims[0];
             want.push(u.fns[shim as usize].name.to_string());
+            want.push(u.fns[vtable as usize].name.to_string());
             assert_ne!(u.fns[shim as usize].code, code, "edit {i}: the replaced version's once shim was not built again");
+            assert_ne!(u.fns[vtable as usize].code, vtable_code, "edit {i}: the once shim's vtable shim was not built again");
             assert!(!u.fns[replaced as usize].history().inlined_into.contains(&shim), "edit {i}: the shim built again still holds a copy of the replaced version");
         }
         let mut got = o.names.clone();
         want.sort();
         got.sort();
-        assert_eq!(got, want, "edit {i}: installs exactly make, the code holding a copy of it and the once shim of the version it replaces");
+        assert_eq!(got, want, "edit {i}: installs exactly make, its copy holders and, from edit 3, the once shim and its vtable shim");
         files.push(o.files[0]);
         assert_eq!(run(), 15 + i, "edit {i}: the box stored at the first run runs the edited closure");
         assert_eq!(u.forwards.len() - before, if i == 2 { 1 } else { 2 }, "edit {i}: forwarders installed (the cell, the previous version)");
@@ -3714,6 +3721,8 @@ struct KeptRig {
     names: Vec<&'static str>,
     entries: Vec<u64>,
     flags: Box<[std::sync::atomic::AtomicU64; 4]>,
+    /// the app's crate
+    app: u32,
 }
 
 impl KeptRig {
@@ -3725,10 +3734,15 @@ impl KeptRig {
 
     /// `new`, with the session's options as `set` leaves them.
     fn with(tag: &str, files: &[(&str, &str)], names: &[&'static str], set: impl FnOnce(&mut crate::options::Options)) -> KeptRig {
+        let dir = std::env::temp_dir().join(format!("relax-kept-{tag}-{}", std::process::id()));
+        KeptRig::with_in(dir, files, names, set)
+    }
+
+    /// `with`, its workspace in `dir`.
+    fn with_in(dir: std::path::PathBuf, files: &[(&str, &str)], names: &[&'static str], set: impl FnOnce(&mut crate::options::Options)) -> KeptRig {
         use std::sync::atomic::Ordering;
         crate::jit::CHECK_FIRST.store(false, Ordering::Relaxed);
         std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
-        let dir = std::env::temp_dir().join(format!("relax-kept-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("app/src")).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
         std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
@@ -3751,7 +3765,7 @@ impl KeptRig {
         let up = &mut *unit as *mut crate::jit::Unit;
         let entries: Vec<u64> = crate::owner::call(crate::owner::Class::Program, || defs.iter().map(|&d| { let f = unit.fn_id(crate::jit::FnKey::Inst(d, vec![])); unit.entry(f) }).collect());
         let texts = files.iter().map(|(f, t)| (dir.join("app/src").join(f).to_string_lossy().into_owned(), t.to_string())).collect();
-        KeptRig { dir, unit: std::mem::ManuallyDrop::new(unit), up, texts, names: names.to_vec(), entries, flags: Box::default() }
+        KeptRig { dir, unit: std::mem::ManuallyDrop::new(unit), up, texts, names: names.to_vec(), entries, flags: Box::default(), app: app_crate }
     }
 
     fn call(&self, name: &str) {
@@ -3855,6 +3869,73 @@ impl KeptRig {
 impl Drop for KeptRig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn drop_impl_edits_reach_swept_glue_and_once_shims() {
+    isolated_test!(drop_impl_edits_reach_swept_glue_and_once_shims);
+    use crate::jit::{FnKey, GLUE_DROP};
+    use crate::types::TyKind;
+    use relax_types::instance::ShimKind;
+
+    let model = r#"pub struct Leaf(*mut u64);
+impl Leaf { pub fn touch(&self) { unsafe { *self.0.add(2) += 1; } } }
+struct Anchor(*mut u64);
+impl Drop for Anchor { fn drop(&mut self) { unsafe { *self.0 += 1; } } }
+pub struct Outer(Leaf, Anchor);
+#[inline(never)]
+pub fn outer(p: *mut u64) -> Outer { Outer(Leaf(p), Anchor(p)) }
+pub fn leaf(p: *mut u64) -> Leaf { Leaf(p) }
+"#;
+    let with_drop = format!("{model}impl Drop for Leaf {{ fn drop(&mut self) {{ unsafe {{ *self.0.add(1) += 1; }} }} }}");
+    let lib = r#"mod model;
+pub fn host(p: *mut u64) { let _value = model::outer(p); }
+#[inline(never)]
+fn invoke(f: Box<dyn FnOnce()>) { f() }
+pub fn via_once(p: *mut u64) {
+    let v = model::leaf(p);
+    let f = move || v.touch();
+    invoke(Box::new(f));
+}
+"#;
+    let mut rig = KeptRig::with("drop-impl", &[("lib.rs", lib), ("model.rs", model)], &["host", "via_once"], |o| o.live = true);
+    let host = (0..rig.unit.fns.len() as u32).find(|&s| matches!(rig.unit.fns[s as usize].key,
+        FnKey::Inst(d, _) if rig.unit.prog.name(d) == "host")).unwrap();
+    unsafe { crate::jit::compile_slot(rig.up, host); }
+    assert_eq!(rig.tier_up("host"), [host]);
+    rig.call("host");
+    rig.call("via_once");
+    assert_eq!((rig.flag(0), rig.flag(1), rig.flag(2)), (1, 0, 1));
+
+    let u = &rig.unit;
+    let glue = u.code.read().unwrap().inlined_at(u.fns[host as usize].code).unwrap().iter().copied().find(|&s| {
+        matches!(u.fns[s as usize].key, FnKey::Glue(GLUE_DROP, t) if matches!(u.tcx.tys.kind(t), TyKind::Adt(d, ..) if u.prog.name(*d) == "Outer"))
+    }).expect("the host's O3 code inlines Outer drop glue");
+    let shim = |kind: fn(&ShimKind) -> bool| (0..u.fns.len()).find(|&s| matches!(&u.fns[s].key,
+        FnKey::Shim(sh) if kind(&sh.kind) && matches!(u.tcx.tys.kind(sh.args[0]), TyKind::Closure(file, ..) if *file == u.fns[host as usize].file)));
+    let vtable = shim(|k| matches!(k, ShimKind::VTable(_))).expect("vtable shim for the boxed closure");
+    let once = shim(|k| matches!(k, ShimKind::ClosureOnce { .. })).expect("once shim adapting Fn to FnOnce");
+    // Either shim may have run only as an inline copy. Give each its own code to check at install.
+    for s in [vtable, once] { unsafe { crate::jit::compile_slot(rig.up, s as u32); } }
+    let watched = [host as usize, once, vtable];
+    crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::settle_drop(rig.up) }).release();
+    let f = &rig.unit.fns[glue as usize];
+    assert!(!f.compiled && f.rir.is_none() && f.history().inlined_into.contains(&host),
+        "the swept glue exists only in its host");
+
+    for (text, host_drops, expected) in [(with_drop.as_str(), 1, (2, 2, 2)), (model, 2, (3, 2, 3))] {
+        let old = watched.map(|s| rig.unit.fns[s].code);
+        let patch = rig.set("model.rs", text);
+        assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+        assert!(rig.unit.fns[glue as usize].patched.load(std::sync::atomic::Ordering::Relaxed), "old inline glue copies must take the patched path");
+        for (s, before) in watched.into_iter().zip(old) {
+            assert_ne!(rig.unit.fns[s].code, before, "{} must rebuild", rig.unit.fns[s].name);
+        }
+        rig.call("host");
+        assert_eq!(rig.flag(1), host_drops, "Leaf drops after running the host");
+        rig.call("via_once");
+        assert_eq!((rig.flag(0), rig.flag(1), rig.flag(2)), expected, "wrapper drops, Leaf drops, closure calls");
     }
 }
 
@@ -4960,4 +5041,896 @@ fn a_new_item_in_another_crate_patches_unless_the_host_provides_that_crate() {
     assert_eq!(run(), 29, "the running code stays until the restart");
     std::mem::forget(u);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------- SPCS under live edits (W2.2c)
+
+/// The W2.2c app: two watched structs of one shape (`WatchedA`, `WatchedB`: a u64 and a 24-byte
+/// vector) whose `Vec::push`, drop glue and generic fns (`tag`, `outer` -> `inner`, `spin_raw`)
+/// share code by shape. `go` drops one value of each type through its drop glue's fn pointer, writes [1] the generic fns' answers (`tag + outer * 1000` per type,
+/// A's * 1_000_000 + B's) and [2] the Vecs' sums (A's * 1000 + B's), and stores
+/// `Vec::<WatchedB>::push` as a fn pointer, which `later` calls ([2]: the sum it pushed).
+const ALIAS_APP: &str = r#"use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+static AT: AtomicUsize = AtomicUsize::new(0);
+static FP: AtomicUsize = AtomicUsize::new(0);
+static FP2: AtomicUsize = AtomicUsize::new(0);
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static DROPS: AtomicU64 = AtomicU64::new(0);
+fn flags() -> &'static [AtomicU64; 4] { unsafe { &*(AT.load(Ordering::SeqCst) as *const [AtomicU64; 4]) } }
+pub struct WatchedA { pub x: u64, pub s: String }
+pub struct WatchedB { pub y: u64, pub v: Vec<u8> }
+fn mk_a(x: u64, s: &str) -> WatchedA { WatchedA { x, s: String::from(s) } }
+fn mk_b(y: u64) -> WatchedB { WatchedB { y, v: vec![1, 2, 3] } }
+fn sum_a(v: &[WatchedA]) -> u64 { v.iter().map(|a| a.x + a.s.len() as u64 * 10).sum() }
+fn sum_b(v: &[WatchedB]) -> u64 { v.iter().map(|b| b.y + b.v.len() as u64 * 10).sum() }
+#[inline(never)]
+pub fn tag<T>(x: &T) -> u64 { let _ = x; std::mem::size_of::<T>() as u64 }
+#[inline(never)]
+pub fn inner<T>() -> u64 { std::mem::align_of::<T>() as u64 }
+#[inline(never)]
+pub fn outer<T>(x: &T) -> u64 { let _ = x; inner::<T>() }
+#[inline(never)]
+pub fn spin_raw<T>(p: *const u8, a: &[AtomicU64; 4]) -> u64 {
+    a[1].store(1, Ordering::SeqCst);
+    while a[0].load(Ordering::SeqCst) == 0 { std::hint::spin_loop(); }
+    let _ = p as *const T;
+    std::mem::size_of::<T>() as u64
+}
+pub fn go(p: *mut u64) {
+    let mut a: Vec<WatchedA> = Vec::new();
+    a.push(mk_a(1, "ab"));
+    a.push(mk_a(2, "c"));
+    let mut b: Vec<WatchedB> = Vec::new();
+    b.push(mk_b(5));
+    b.push(mk_b(7));
+    let f: fn(&mut Vec<WatchedB>, WatchedB) = Vec::<WatchedB>::push;
+    FP.store(f as usize, Ordering::SeqCst);
+    // (each type's drop glue called as its own slot: a Vec's drop inlines its elements')
+    let mut da = std::mem::ManuallyDrop::new(mk_a(3, "x"));
+    let mut db = std::mem::ManuallyDrop::new(mk_b(4));
+    let ga: unsafe fn(*mut WatchedA) = std::ptr::drop_in_place::<WatchedA>;
+    let gb: unsafe fn(*mut WatchedB) = std::ptr::drop_in_place::<WatchedB>;
+    unsafe { ga(&mut *da); gb(&mut *db); }
+    let ta = tag(&a[0]) + outer(&a[0]) * 1000;
+    let tb = tag(&b[0]) + outer(&b[0]) * 1000;
+    unsafe {
+        *p.add(1) = ta * 1_000_000 + tb;
+        *p.add(2) = sum_a(&a) * 1000 + sum_b(&b);
+    }
+}
+pub fn later(p: *mut u64) {
+    let f: fn(&mut Vec<WatchedB>, WatchedB) = unsafe { std::mem::transmute(FP.load(Ordering::SeqCst)) };
+    let mut v = Vec::new();
+    f(&mut v, mk_b(3));
+    f(&mut v, mk_b(4));
+    unsafe { *p.add(2) = sum_b(&v); }
+}
+pub fn drops(p: *mut u64) { unsafe { *p.add(2) = DROPS.load(Ordering::SeqCst); } }
+pub fn worker() {
+    let a = flags();
+    let f: fn(*const u8, &[AtomicU64; 4]) -> u64 = unsafe { std::mem::transmute(FP2.load(Ordering::SeqCst)) };
+    a[2].store(f(HELD.load(Ordering::SeqCst) as *const u8, a), Ordering::SeqCst);
+    a[3].store(1, Ordering::SeqCst);
+}
+pub fn start(p: *mut u64) {
+    AT.store(p as usize, Ordering::SeqCst);
+    let a = flags();
+    let xa = mk_a(1, "a");
+    a[0].store(1, Ordering::SeqCst);
+    let fa: fn(*const u8, &[AtomicU64; 4]) -> u64 = spin_raw::<WatchedA>;
+    fa(&xa as *const WatchedA as *const u8, a);
+    a[0].store(0, Ordering::SeqCst);
+    a[1].store(0, Ordering::SeqCst);
+    let fb: fn(*const u8, &[AtomicU64; 4]) -> u64 = spin_raw::<WatchedB>;
+    FP2.store(fb as usize, Ordering::SeqCst);
+    HELD.store(Box::into_raw(Box::new(mk_b(9))) as usize, Ordering::SeqCst);
+    std::thread::spawn(worker);
+}
+"#;
+
+/// `go`'s [1] before any edit: `tag` (32) + `outer` (align 8) * 1000 for both types.
+const ALIAS_TAGS: u64 = 8032 * 1_000_000 + 8032;
+/// `go`'s [2] before any edit: A's (1 + 20) + (2 + 10), B's (5 + 30) + (7 + 30).
+const ALIAS_SUMS: u64 = 33 * 1000 + 72;
+
+impl KeptRig {
+    /// The ALIAS_APP rig: a live session (its file is watched), no inlining by size.
+    fn alias(tag: &str) -> KeptRig {
+        KeptRig::with(tag, &[("lib.rs", ALIAS_APP)], &["go", "later", "drops", "start"], |o| {
+            o.live = true;
+            o.inline_src = Some(0);
+        })
+    }
+
+    /// `alias` (the ALIAS_APP rig, its text `text`) in workspace `dir`, with the disk cache in
+    /// `dir/cache` open as a run has it. Each phase of a warm-start test is a process of its own
+    /// (`w22c_phases`) on the same `dir`: the crates' identities are their paths.
+    /// `RELAX_W22C_SHAPE_VERIFY=1`: the rig's unit verifies every alias it makes in the run
+    /// (RELAX_SHAPE_VERIFY, set here: the JIT running the tests keeps its own setting).
+    fn alias_cached(dir: &std::path::Path, text: &str) -> KeptRig {
+        if std::env::var_os("RELAX_W22C_SHAPE_VERIFY").is_some_and(|v| v == "1") {
+            std::env::set_var("RELAX_SHAPE_VERIFY", "1");
+        }
+        std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
+        let rig = KeptRig::with_in(dir.to_path_buf(), &[("lib.rs", text)], &["go", "later", "drops", "start"], |o| {
+            o.live = true;
+            o.inline_src = Some(0);
+        });
+        crate::layout::set_root_crate(rig.app);
+        let up = rig.up;
+        crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::test_open_cache(up) });
+        rig
+    }
+
+    /// The run's end: every record (and with `manifest`, the startup manifest of every slot
+    /// installed so far, with its startup image) written. The entries written.
+    fn write_cache(&self, manifest: bool) -> usize {
+        let (up, root) = (self.up, self.app);
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &mut *up;
+            u.flush_cache_records();
+            if manifest {
+                let order = u.start_order.clone();
+                let mut c = u.cache.take().unwrap();
+                assert!(c.record_manifest(u, root, &order, order.len(), &|| false), "the startup manifest is recorded");
+                u.cache = Some(c);
+            }
+            crate::jit::test_write_cache(up)
+        })
+    }
+
+    /// A warm start's prelink of the loaded manifest's startup image: the cache's counters then.
+    fn prelink(&self) -> crate::cache::CacheStats {
+        let (up, root) = (self.up, self.app);
+        crate::owner::call(crate::owner::Class::Program, || unsafe { (&mut *up).cache.as_mut().unwrap().load_manifest(root) });
+        let report = unsafe { crate::jit::prelink_startup_report(up) };
+        assert!(report.has_startup_image, "the cold run's manifest carries a startup image");
+        report.stats.unwrap()
+    }
+
+    /// The cache's counters now.
+    fn stats(&self) -> crate::cache::CacheStats {
+        let up = self.up;
+        crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).cache.as_ref().unwrap().stats.clone() })
+    }
+
+    /// Whether the app's generic fn `name` had its shape summary made in this run.
+    fn summarised(&self, name: &str) -> bool {
+        let u = &*self.unit;
+        let d = (0..u.prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| u.prog.name(d) == name && u.prog.def(d).krate == self.app).unwrap();
+        u.param_summaries.get(&d).is_some()
+    }
+
+    /// Runs fn `name`: what it wrote to [1] and [2].
+    fn run(&self, name: &str) -> (u64, u64) {
+        self.call(name);
+        (self.flag(1), self.flag(2))
+    }
+
+    /// The slot of instance `f::<T, ..>` whose first type argument is the app's struct `ty`.
+    fn inst(&self, f: &str, ty: &str) -> u32 {
+        self.try_inst(f, ty).unwrap_or_else(|| panic!("no {f}::<{ty}>"))
+    }
+
+    /// `inst`, when the instance exists.
+    fn try_inst(&self, f: &str, ty: &str) -> Option<u32> {
+        use crate::jit::FnKey;
+        let u = &self.unit;
+        (0..u.fns.len() as u32).find(|&s| matches!(&u.fns[s as usize].key, FnKey::Inst(d, args) if u.prog.name(*d) == f
+            && args.first().is_some_and(|a| self.is_adt(*a, ty))))
+    }
+
+    /// The slot of the app's struct `ty`'s own drop glue.
+    fn glue(&self, ty: &str) -> u32 {
+        use crate::jit::{FnKey, GLUE_DROP};
+        let u = &self.unit;
+        (0..u.fns.len() as u32).find(|&s| matches!(&u.fns[s as usize].key, FnKey::Glue(GLUE_DROP, t) if self.is_adt(*t, ty))).unwrap_or_else(|| panic!("no drop glue of {ty}"))
+    }
+
+    fn is_adt(&self, t: crate::types::TyId, name: &str) -> bool {
+        let u = &self.unit;
+        matches!(u.tcx.tys.kind(t), crate::types::TyKind::Adt(d, ..) if u.prog.name(*d) == name && u.prog.def(*d).krate != u.core_crate)
+    }
+
+    /// What a test failure shows of drop glue slot `g`.
+    fn glue_state(&self, g: u32) -> String {
+        let u = &*self.unit;
+        let f = &u.fns[g as usize];
+        let live = match &f.key {
+            crate::jit::FnKey::Glue(_, t) => crate::owner::call(crate::owner::Class::Program, || crate::lower::drop_plan::live_glue_key(u, *t)),
+            _ => None,
+        };
+        let plan = match &f.key {
+            crate::jit::FnKey::Glue(_, t) => crate::owner::call(crate::owner::Class::Program, || crate::lower::drop_plan::build_drop_plan_live(u, *t)),
+            _ => None,
+        };
+        format!("#{g} {}: compiled {} alias_of {:?} code_len {} live key {:?} plan {:?}", f.name, f.compiled, f.alias_of, f.code_len, live, plan)
+    }
+
+    fn alias_of(&self, s: u32) -> Option<u32> {
+        self.unit.fns[s as usize].alias_of
+    }
+
+    /// Slot `s` runs code of its own, built by a patch.
+    fn own_patched(&self, s: u32) -> bool {
+        let f = &self.unit.fns[s as usize];
+        f.alias_of.is_none() && f.compiled && f.code_len > 0 && f.patch_gen > 0
+    }
+
+    fn word(&self, s: u32) -> u64 {
+        crate::jit::slot_word(&self.unit, s)
+    }
+}
+
+/// W2.2c: in a live session two watched structs of one shape share `Vec::push`, their generic
+/// fns and their drop glue's code (a drop plan's slot), each keeping its own slot, key and fn
+/// pointer. A summary that read a callee outside Relax std is the run's only (no disk-cache
+/// alias): `outer` read `inner`'s, `tag` none.
+#[test]
+fn live_alias_watched_drop_plan_and_generic_sharing() {
+    isolated_test!(live_alias_watched_drop_plan_and_generic_sharing);
+    use crate::jit::{FnKey, GLUE_DROP};
+    let rig = KeptRig::alias("alias-share");
+    assert!(rig.unit.prog.session.options.live);
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS), "the program runs as written");
+    assert_eq!(rig.run("later").1, 33 + 34, "the stored push runs");
+    for f in ["push", "tag", "outer"] {
+        let (a, b) = (rig.inst(f, "WatchedA"), rig.inst(f, "WatchedB"));
+        assert!(rig.unit.fns[a as usize].compiled && rig.unit.fns[b as usize].compiled, "{f}: both instances ran");
+        assert_eq!(rig.alias_of(b), Some(a), "{f}::<WatchedB> runs {f}::<WatchedA>'s code (the first compiled is the exemplar)");
+        assert!(rig.alias_of(a).is_none() && rig.unit.aliased_by.get(&a).is_some_and(|v| v.contains(&b)), "{f}: one hop, and the reverse index names the alias");
+        assert_ne!(rig.unit.fns[a as usize].key, rig.unit.fns[b as usize].key, "{f}: each keeps its own key");
+        assert_ne!(rig.unit.slots.thunk(a), rig.unit.slots.thunk(b), "{f}: each keeps its own fn pointer");
+    }
+    let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
+    let plan = rig.alias_of(ga).unwrap_or_else(|| panic!("WatchedA's drop glue runs its plan's code: {}", rig.glue_state(ga)));
+    assert_eq!(rig.alias_of(gb), Some(plan), "both watched types' drop glues run one plan's code");
+    for (g, ty) in [(ga, "WatchedA"), (gb, "WatchedB")] {
+        assert!(matches!(rig.unit.fns[g as usize].key, FnKey::Glue(GLUE_DROP, t) if rig.is_adt(t, ty)), "{ty}'s glue keeps its own key (an edit of {ty} finds it)");
+    }
+    assert!(!matches!(rig.unit.fns[plan as usize].key, FnKey::Glue(GLUE_DROP, t) if rig.is_adt(t, "WatchedA") || rig.is_adt(t, "WatchedB")), "the shared code is no watched type's own glue");
+    let u = &*rig.unit;
+    let summary = |f: &str| {
+        let d = (0..u.prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| u.prog.name(d) == f && u.prog.def(d).krate != u.core_crate).unwrap();
+        crate::owner::call(crate::owner::Class::Program, || crate::lower::shape::param_summary(u, d))
+    };
+    assert!(summary("tag").cacheable_alias, "tag read no callee: its aliases may be stored");
+    assert!(!summary("outer").cacheable_alias, "outer read inner's summary, a callee outside std: its aliases are the run's");
+}
+
+/// W2.2c: a field added to `WatchedB` (an alias, 32 -> 48 bytes) builds `Vec::<WatchedB>::push`,
+/// `tag::<WatchedB>` and `WatchedB`'s drop glue their own code; `WatchedA`'s exemplars run on
+/// untouched, and the fn pointer stored before the edit pushes 48-byte values.
+#[test]
+fn live_alias_watched_layout_edit_detaches_alias_only() {
+    isolated_test!(live_alias_watched_layout_edit_detaches_alias_only);
+    let mut rig = KeptRig::alias("alias-layout");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    let (pa, pb, ta, tb) = (rig.inst("push", "WatchedA"), rig.inst("push", "WatchedB"), rig.inst("tag", "WatchedA"), rig.inst("tag", "WatchedB"));
+    let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
+    assert_eq!((rig.alias_of(pb), rig.alias_of(tb)), (Some(pa), Some(ta)), "WatchedB's instances run WatchedA's");
+    let plan = rig.alias_of(ga);
+    assert!(plan.is_some() && rig.alias_of(gb) == plan, "both glues run the plan's code");
+    let (pa_code, ta_code) = (rig.unit.fns[pa as usize].code, rig.unit.fns[ta as usize].code);
+    let o = rig.edit("lib.rs", &[
+        ("pub struct WatchedB { pub y: u64, pub v: Vec<u8> }", "pub struct WatchedB { pub y: u64, pub v: Vec<u8>, pub w: [u64; 2] }"),
+        ("WatchedB { y, v: vec![1, 2, 3] }", "WatchedB { y, v: vec![1, 2, 3], w: [y * 100, 1] }"),
+        ("b.y + b.v.len() as u64 * 10", "b.y + b.v.len() as u64 * 10 + b.w[0] + b.w[1]"),
+    ]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    for (s, what) in [(pb, "Vec::<WatchedB>::push"), (tb, "tag::<WatchedB>"), (gb, "WatchedB's drop glue")] {
+        assert!(rig.own_patched(s), "{what} builds its own code for the new layout");
+    }
+    assert!(!rig.unit.aliased_by.get(&pa).is_some_and(|v| v.contains(&pb)), "the exemplar forgets the alias");
+    assert_eq!((rig.unit.fns[pa as usize].code, rig.unit.fns[ta as usize].code), (pa_code, ta_code), "WatchedA's exemplars keep their code");
+    assert!(rig.alias_of(pa).is_none() && rig.alias_of(ga) == plan, "WatchedA's glue still runs the plan's code");
+    assert_eq!(rig.run("later").1, (3 + 30 + 300 + 1) + (4 + 30 + 400 + 1), "the fn pointer stored before the edit pushes the new layout");
+    assert_eq!(rig.run("go"), (8032 * 1_000_000 + 8048, 33 * 1000 + (5 + 30 + 501) + (7 + 30 + 701)), "both types run, WatchedB at 48 bytes");
+}
+
+/// W2.2c: a field added to `WatchedA`, the exemplar: its rebuilt instances replace the code
+/// `WatchedB`'s aliases ran, and the layout patch trap-fills that first code. The aliases build
+/// their own code first, so no live slot word points into the filled range, and WatchedB runs.
+#[test]
+fn live_alias_exemplar_layout_edit_migrates_surviving_aliases() {
+    isolated_test!(live_alias_exemplar_layout_edit_migrates_surviving_aliases);
+    let mut rig = KeptRig::alias("alias-exemplar");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    assert_eq!(rig.run("later").1, 67);
+    let pairs: Vec<(u32, u32)> = ["push", "tag", "outer"].iter().map(|f| (rig.inst(f, "WatchedA"), rig.inst(f, "WatchedB"))).collect();
+    for &(a, b) in &pairs {
+        assert_eq!(rig.alias_of(b), Some(a), "{} runs {}'s code", rig.name(b), rig.name(a));
+    }
+    let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
+    let plan = rig.alias_of(gb);
+    let old: Vec<u64> = pairs.iter().map(|&(a, _)| rig.unit.fns[a as usize].code).collect();
+    let o = rig.edit("lib.rs", &[
+        ("pub struct WatchedA { pub x: u64, pub s: String }", "pub struct WatchedA { pub x: u64, pub s: String, pub z: u64 }"),
+        ("WatchedA { x, s: String::from(s) }", "WatchedA { x, s: String::from(s), z: 0 }"),
+    ]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    assert!(!o.lines.iter().any(|l| l.contains("Skipped trap fill")), "no live slot word points into the replaced code: {:?}", o.lines);
+    for (k, &(a, b)) in pairs.iter().enumerate() {
+        assert!(rig.own_patched(a), "{} is rebuilt", rig.name(a));
+        assert!(crate::stale::lookup(old[k]).is_some(), "{}'s first code is retired", rig.name(a));
+        assert!(rig.own_patched(b), "{} builds its own code, outside the retired range", rig.name(b));
+        let w = rig.word(b);
+        assert!(crate::stale::lookup(w).is_none(), "{}'s word is no retired code", rig.name(b));
+    }
+    assert!(rig.own_patched(ga), "WatchedA's glue builds its own code");
+    assert_eq!(rig.alias_of(gb), plan, "WatchedB's glue still runs the plan's code: the plan is no watched type's");
+    assert_eq!(rig.run("later").1, 67, "WatchedB's stored push runs after the edit");
+    assert_eq!(rig.run("go"), (8040 * 1_000_000 + 8032, ALIAS_SUMS), "WatchedA at 40 bytes, WatchedB as before");
+}
+
+/// W2.2c: `inner` edited to name its parameter (`type_name`): the summaries are made again, and
+/// `outer::<WatchedB>`, whose body did not change but whose callee now reads WatchedB's identity,
+/// stops running `outer::<WatchedA>`'s code; `tag`, which the edit does not reach, stays shared.
+#[test]
+fn live_alias_body_edit_adds_nominal_op_breaks_sharing() {
+    isolated_test!(live_alias_body_edit_adds_nominal_op_breaks_sharing);
+    let mut rig = KeptRig::alias("alias-nominal");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    let (oa, ob, ia, ta, tb) = (rig.inst("outer", "WatchedA"), rig.inst("outer", "WatchedB"), rig.inst("inner", "WatchedA"), rig.inst("tag", "WatchedA"), rig.inst("tag", "WatchedB"));
+    assert_eq!((rig.alias_of(ob), rig.alias_of(tb)), (Some(oa), Some(ta)));
+    // (RELAX_SHAPE_VERIFY's lowering of outer::<WatchedB> names the slot; nothing compiles it)
+    assert!(rig.try_inst("inner", "WatchedB").is_none_or(|s| !rig.unit.fns[s as usize].compiled), "outer::<WatchedB> runs outer::<WatchedA>'s code, which calls inner::<WatchedA>");
+    let o = rig.edit("lib.rs", &[("std::mem::align_of::<T>() as u64", "std::any::type_name::<T>().as_bytes().last().copied().unwrap_or(0) as u64")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    assert!(rig.own_patched(ia), "the edited fn's instance builds its own code");
+    assert!(rig.own_patched(ob), "outer::<WatchedB> reads WatchedB's name through inner now: its own code");
+    assert_eq!(rig.alias_of(tb), Some(ta), "tag, which the edit does not reach, stays shared");
+    let u = &*rig.unit;
+    let outer = (0..u.prog.defs.len()).map(|i| crate::program::DefId(i as u32)).find(|&d| u.prog.name(d) == "outer" && u.prog.def(d).krate != u.core_crate).unwrap();
+    let s = crate::owner::call(crate::owner::Class::Program, || crate::lower::shape::param_summary(u, outer));
+    assert_eq!(s.params[..], [crate::lower::shape::ParamUsage::Nominal], "outer's summary, made again, reads T's identity");
+    assert_eq!(rig.run("go").0, (32 + b'A' as u64 * 1000) * 1_000_000 + 32 + b'B' as u64 * 1000, "each type's own name");
+    let ib = rig.inst("inner", "WatchedB");
+    assert!(rig.alias_of(ib).is_none(), "inner::<WatchedB>, made by outer::<WatchedB>'s own code, runs its own");
+}
+
+/// W2.2c: a frame in a rebuilt alias runs its exemplar's code: a layout edit of `WatchedB` while a
+/// thread spins in `spin_raw::<WatchedB>` (called through a fn pointer from a fn that names no
+/// WatchedB) is refused for a restart, and every alias stays as it was. A patch of `inner` rolled
+/// back gives `outer::<WatchedB>` its exemplar's code again.
+#[test]
+fn live_alias_refused_edit_and_rollback_restore() {
+    isolated_test!(live_alias_refused_edit_and_rollback_restore);
+    use std::sync::atomic::Ordering;
+    let mut rig = KeptRig::alias("alias-refuse");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    rig.call("start");
+    let t0 = std::time::Instant::now();
+    while rig.flag(1) != 1 {
+        assert!(t0.elapsed().as_secs() < 30, "the worker never spun");
+        std::thread::yield_now();
+    }
+    let (sa, sb) = (rig.inst("spin_raw", "WatchedA"), rig.inst("spin_raw", "WatchedB"));
+    assert_eq!(rig.alias_of(sb), Some(sa), "the worker runs spin_raw::<WatchedA>'s code for WatchedB");
+    let watched: Vec<u32> = [("push", "WatchedB"), ("tag", "WatchedB"), ("spin_raw", "WatchedB")].iter().map(|(f, t)| rig.inst(f, t)).chain([rig.glue("WatchedB")]).collect();
+    let before: Vec<(Option<u32>, u64)> = watched.iter().map(|&s| (rig.alias_of(s), rig.word(s))).collect();
+    let o = rig.edit("lib.rs", &[
+        ("pub struct WatchedB { pub y: u64, pub v: Vec<u8> }", "pub struct WatchedB { pub y: u64, pub v: Vec<u8>, pub w: [u64; 2] }"),
+        ("WatchedB { y, v: vec![1, 2, 3] }", "WatchedB { y, v: vec![1, 2, 3], w: [y, y] }"),
+    ]);
+    let refused = refused_with(&o, &["struct `WatchedB` changed its layout", "spin_raw"]);
+    let after: Vec<(Option<u32>, u64)> = watched.iter().map(|&s| (rig.alias_of(s), rig.word(s))).collect();
+    rig.flags[0].store(1, Ordering::SeqCst);
+    rig.wait(3);
+    assert!(refused.0, "the thread's frame in the exemplar's code refuses the layout patch: {}", refused.1);
+    assert_eq!(after, before, "the refused edit leaves every alias and slot word as it was");
+    assert!(before.iter().all(|x| x.0.is_some()), "all of them were aliases: {before:?}");
+    assert_eq!(rig.flag(2), 32, "the worker read WatchedB's running layout");
+    // (the running text again)
+    rig.set("lib.rs", ALIAS_APP);
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    let (oa, ob) = (rig.inst("outer", "WatchedA"), rig.inst("outer", "WatchedB"));
+    assert_eq!(rig.alias_of(ob), Some(oa));
+    let word = rig.word(ob);
+    let mut o = rig.edit("lib.rs", &[("std::mem::align_of::<T>() as u64", "std::any::type_name::<T>().as_bytes().last().copied().unwrap_or(0) as u64")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    assert!(rig.own_patched(ob), "the patch builds the alias its own code");
+    assert_eq!(rig.run("go").0, (32 + b'A' as u64 * 1000) * 1_000_000 + 32 + b'B' as u64 * 1000);
+    let undo = o.undo.take().expect("an undo record");
+    assert!(undo.detached_aliases.contains(&(ob, oa)), "the undo record names the detached alias: {:?}", undo.detached_aliases);
+    unsafe { crate::reload::rollback(rig.up, undo, "test") }.unwrap();
+    assert_eq!(rig.alias_of(ob), Some(oa), "the rollback makes it an alias again");
+    assert_eq!(rig.word(ob), word, "with the slot word it had");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS), "the running text again");
+}
+
+/// W2.2c: `impl Drop for WatchedB` added: WatchedB's drop glue stops running the plan's code (no
+/// destructor) and `Vec::<WatchedB>::push` stops running WatchedA's; the new destructor runs for
+/// every WatchedB dropped after the edit.
+#[test]
+fn live_alias_watched_drop_impl_added() {
+    isolated_test!(live_alias_watched_drop_impl_added);
+    let mut rig = KeptRig::alias("alias-drop");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    let (pa, pb, ga, gb) = (rig.inst("push", "WatchedA"), rig.inst("push", "WatchedB"), rig.glue("WatchedA"), rig.glue("WatchedB"));
+    let plan = rig.alias_of(ga);
+    assert!(plan.is_some() && rig.alias_of(gb) == plan && rig.alias_of(pb) == Some(pa));
+    assert_eq!(rig.run("drops").1, 0);
+    let o = rig.edit("lib.rs", &[("pub struct WatchedB { pub y: u64, pub v: Vec<u8> }",
+        "pub struct WatchedB { pub y: u64, pub v: Vec<u8> }\nimpl Drop for WatchedB { fn drop(&mut self) { DROPS.fetch_add(self.y, Ordering::SeqCst); } }")]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    assert!(rig.own_patched(gb), "WatchedB's drop glue builds its own code, which calls the destructor");
+    assert!(rig.own_patched(pb), "Vec::<WatchedB>::push builds its own code");
+    assert_eq!(rig.alias_of(ga), plan, "WatchedA's glue still runs the plan's code");
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    assert_eq!(rig.run("drops").1, 4 + 5 + 7, "go's three WatchedB values ran the new destructor (one through the glue's fn pointer)");
+    assert_eq!(rig.run("later").1, 67);
+    assert_eq!(rig.run("drops").1, 4 + 5 + 7 + 3 + 4, "and later's");
+}
+
+fn watched_rig(name: &str, source: &str, entries: &[&'static str]) -> KeptRig {
+    KeptRig::with(name, &[("lib.rs", source)], entries, |o| {
+        o.live = true;
+        o.inline_src = Some(0);
+    })
+}
+
+const PROBE_APP: &str = r#"
+pub struct WatchedA { pub x: u64, pub s: String }
+pub struct WatchedB { pub y: u64, pub v: Vec<u8> }
+pub trait Probe: Sized {
+    #[inline(never)]
+    fn probe(&self) -> u64 { std::mem::size_of::<Self>() as u64 }
+}
+impl Probe for WatchedA {}
+impl Probe for WatchedB {}
+pub fn go(p: *mut u64) {
+    let a = WatchedA { x: 1, s: String::new() };
+    let b = WatchedB { y: 2, v: Vec::new() };
+    unsafe { *p.add(1) = Probe::probe(&a); *p.add(2) = Probe::probe(&b); }
+}
+pub fn call_loaded(p: *mut u64) {
+    let f: fn(&WatchedB) -> u64 = unsafe { std::mem::transmute(*p as usize) };
+    let b = WatchedB { y: 42, v: vec![1, 2, 3] };
+    unsafe { *p.add(2) = f(&b); }
+}
+#[inline(never)]
+pub fn tag<T>() -> u64 { std::mem::size_of::<T>() as u64 }
+pub fn tags(p: *mut u64) {
+    unsafe { *p.add(1) = tag::<WatchedA>(); *p.add(2) = tag::<WatchedB>(); }
+}
+"#;
+const PROBE_OVERRIDE: (&str, &str) = ("impl Probe for WatchedA {}",
+    "impl Probe for WatchedA { fn probe(&self) -> u64 { 999 } }");
+
+#[test]
+fn live_alias_trait_default_override_and_undo() {
+    isolated_test!(live_alias_trait_default_override_and_undo);
+    let mut rig = watched_rig("alias-override", PROBE_APP, &["go"]);
+    assert_eq!(rig.run("go"), (32, 32));
+    let (a, b) = (rig.inst("probe", "WatchedA"), rig.inst("probe", "WatchedB"));
+    assert_eq!(rig.alias_of(b), Some(a));
+    let patch = rig.edit("lib.rs", &[PROBE_OVERRIDE]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    assert_eq!(rig.run("go"), (999, 32), "only A overrides the default");
+    assert_eq!(rig.alias_of(b), None);
+    let undo = patch.undo.unwrap();
+    assert!(undo.detached_aliases.contains(&(b, a)));
+    unsafe { crate::reload::rollback(rig.up, undo, "restore default") }.unwrap();
+    assert_eq!(rig.alias_of(b), Some(a));
+    assert_eq!(rig.run("go"), (32, 32));
+}
+
+#[test]
+fn live_alias_loaded_slot_word_survives_exemplar_non_layout_patch() {
+    isolated_test!(live_alias_loaded_slot_word_survives_exemplar_non_layout_patch);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    if crate::os::mem::no_codegen() || crate::options::Options::from_env().no_codegen { return; }
+    let mut rig = watched_rig("alias-loaded", PROBE_APP, &["go", "call_loaded", "tags"]);
+    assert_eq!(rig.run("go"), (32, 32));
+    assert_eq!(rig.run("tags"), (32, 32));
+    let (p, l) = (rig.inst("probe", "WatchedA"), rig.inst("probe", "WatchedB"));
+    let (tp, tl) = (rig.inst("tag", "WatchedA"), rig.inst("tag", "WatchedB"));
+    assert_eq!((rig.alias_of(l), rig.alias_of(tl)), (Some(p), Some(tp)));
+    let up = rig.up;
+    crate::owner::call(crate::owner::Class::Program, || unsafe {
+        let u = &mut *up;
+        u.tier1 = crate::jit::Tier1Cfg::from_options(&u.prog.session.options);
+        u.check_counting_alias(l, p, false);
+        u.check_counting_alias(tl, tp, true);
+    });
+    let target = rig.word(l);
+    assert_eq!(target, rig.unit.fns[p as usize].code);
+    assert_ne!(target, rig.word(p), "the caller never loads the counting stub");
+    assert_ne!(target, rig.unit.slots.thunk(p));
+    let count = unsafe { &*(rig.unit.slots.tier(tp) as *const AtomicU64) };
+    let budget = count.load(Ordering::Acquire);
+    assert_eq!(rig.run("tags"), (32, 32));
+    assert_eq!(count.load(Ordering::Acquire), budget);
+    let old = rig.word(tl);
+    let new = crate::owner::call(crate::owner::Class::Program, || unsafe {
+        let (code, map, relocs) = crate::jit::compile_fn(up, tp).unwrap();
+        (*up).install(tp, &code, &relocs, map, 0).unwrap()
+    });
+    assert_ne!(new, old);
+    assert_eq!(rig.word(tl), new, "a generation-zero install publishes the new body directly");
+
+    let patch = rig.edit("lib.rs", &[PROBE_OVERRIDE]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    assert_eq!(rig.run("go"), (999, 32));
+    assert_eq!(rig.alias_of(l), None);
+    rig.flags[0].store(target, Ordering::SeqCst);
+    assert_eq!(rig.run("call_loaded").1, 32, "resume using the address captured before the patch");
+}
+
+#[test]
+fn live_alias_lazy_post_patch_layout_rollback() {
+    isolated_test!(live_alias_lazy_post_patch_layout_rollback);
+    let src = r#"
+pub struct WatchedA { pub words: [u64; 4] }
+pub struct WatchedB { pub words: [u64; 4], pub extra: [u64; 2] }
+#[inline(never)]
+pub fn tag<T>() -> u64 { std::mem::size_of::<T>() as u64 }
+pub fn before(p: *mut u64) { unsafe { *p.add(2) = std::mem::size_of::<WatchedB>() as u64; } }
+pub fn a(p: *mut u64) { unsafe { *p.add(1) = tag::<WatchedA>(); } }
+pub fn b(p: *mut u64) { unsafe { *p.add(2) = tag::<WatchedB>(); } }
+"#;
+    let mut rig = watched_rig("alias-late-rollback", src, &["before", "a", "b"]);
+    assert_eq!(rig.run("before").1, 48);
+    let patch = rig.edit("lib.rs", &[(", pub extra: [u64; 2]", "")]);
+    assert_eq!(patch.rung, crate::reload::Rung::Patch, "{:?}", patch.lines);
+    assert_eq!(rig.run("a").0, 32);
+    let a = rig.inst("tag", "WatchedA");
+    assert_eq!(rig.run("b").1, 32);
+    let b = rig.inst("tag", "WatchedB");
+    assert_eq!(rig.alias_of(b), Some(a), "first call shares under the patched layout");
+    let undo = patch.undo.unwrap();
+    assert!(!undo.attached_aliases.contains(&b));
+    unsafe { crate::reload::rollback(rig.up, undo, "restore 48-byte layout") }.unwrap();
+    assert_eq!(rig.alias_of(b), None);
+    assert_eq!(rig.run("b").1, 48, "the lazy slot builds from the restored type");
+}
+
+#[test]
+fn live_alias_realtime_reaches_exemplar_and_its_callee() {
+    isolated_test!(live_alias_realtime_reaches_exemplar_and_its_callee);
+    let src = PROBE_APP.replace("std::mem::size_of::<Self>() as u64", "leaf() + std::mem::size_of::<Self>() as u64")
+        + "\n#[inline(never)] pub fn leaf() -> u64 { 10 }\n";
+    let mut rig = watched_rig("alias-realtime", &src, &["go"]);
+    assert_eq!(rig.run("go"), (42, 42));
+    let (p, l) = (rig.inst("probe", "WatchedA"), rig.inst("probe", "WatchedB"));
+    assert_eq!(rig.alias_of(l), Some(p));
+    let leaf = rig.unit.fns.iter().position(|f| matches!(&f.key, crate::jit::FnKey::Inst(d, _) if rig.unit.prog.name(*d) == "leaf")).unwrap() as u32;
+    let ticket = crate::owner::call(crate::owner::Class::Program, || unsafe { crate::jit::realtime_mark_slots(rig.up, vec![l]) });
+    while !crate::jit::__relax_realtime_compiled(ticket) { std::thread::yield_now(); }
+    assert!(crate::jit::realtime_reached(l) && crate::jit::realtime_reached(p));
+    assert!(crate::jit::realtime_reached(leaf), "walk the reference record of the physical body");
+    assert_eq!(crate::jit::__relax_realtime_holes(), 0);
+    crate::jit::__relax_realtime_arm(true);
+    let patch = rig.edit("lib.rs", &[PROBE_OVERRIDE]);
+    crate::jit::__relax_realtime_arm(false);
+    assert_eq!(patch.rung, crate::reload::Rung::Refuse, "{:?}", patch.lines);
+    assert!(patch.lines.iter().any(|l| l.contains("frozen")));
+    assert_eq!(rig.run("go"), (42, 42));
+}
+
+#[test]
+fn live_alias_shape_verify_large_array_wrappers() {
+    isolated_test!(live_alias_shape_verify_large_array_wrappers);
+    use crate::jit::{FnKey, GLUE_DROP};
+    use crate::lower::shape::{callee_equiv, CalleeEquiv};
+    std::env::set_var("RELAX_SHAPE_VERIFY", "1");
+    let src = r#"
+pub struct WatchedArrA(pub [String; 40]);
+pub struct WatchedArrB(pub [String; 40]);
+#[inline(never)]
+pub fn dispose<T>(value: T) { drop(value); }
+pub fn go(p: *mut u64) {
+    let a = WatchedArrA(std::array::from_fn(|_| String::from("a")));
+    let b = WatchedArrB(std::array::from_fn(|_| String::from("bb")));
+    unsafe { *p.add(1) = a.0[39].len() as u64; *p.add(2) = b.0[39].len() as u64; }
+    dispose(a);
+    dispose(b);
+}
+"#;
+    let rig = watched_rig("alias-array", src, &["go"]);
+    assert_eq!(rig.run("go"), (1, 2));
+    let (a, b) = (rig.inst("dispose", "WatchedArrA"), rig.inst("dispose", "WatchedArrB"));
+    assert_eq!(rig.alias_of(b), Some(a), "verification accepted the two wrapper instances");
+    let u = &*rig.unit;
+    crate::owner::call(crate::owner::Class::Program, || {
+        let FnKey::Inst(_, args) = &u.fns[a as usize].key else { unreachable!() };
+        let wrapper = u.fn_id(FnKey::Glue(GLUE_DROP, args[0]));
+        let key = crate::lower::drop_plan::live_glue_key(u, args[0]).unwrap();
+        assert!(matches!(key, FnKey::Glue(GLUE_DROP, t) if matches!(u.tcx.tys.kind(t), crate::types::TyKind::Array(..))));
+        let array = u.fn_id(key.clone());
+        assert_ne!(array, wrapper);
+        let exact = callee_equiv(u, u32::MAX, array);
+        assert_eq!(exact, CalleeEquiv::Key(key));
+        assert_eq!(callee_equiv(u, u32::MAX, wrapper), exact);
+    });
+}
+
+#[test]
+fn live_alias_weak_and_mutex_guard_drop_glues() {
+    isolated_test!(live_alias_weak_and_mutex_guard_drop_glues);
+    use crate::jit::{FnKey, GLUE_DROP};
+    use crate::lower::shape::PoolKey;
+    let src = r#"
+use std::rc::Rc;
+use std::sync::Mutex;
+pub struct WatchedA(pub u64);
+pub struct WatchedB(pub u64);
+#[inline(never)]
+pub fn release<T>(value: T) {
+    let mut v = std::mem::ManuallyDrop::new(value);
+    let f: unsafe fn(*mut T) = std::ptr::drop_in_place::<T>;
+    unsafe { f(&mut *v); }
+}
+pub fn go(p: *mut u64) {
+    let a = Rc::new(WatchedA(1));
+    let b = Rc::new(WatchedB(2));
+    release(Rc::downgrade(&a));
+    release(Rc::downgrade(&b));
+    unsafe { *p.add(1) = (Rc::weak_count(&a) + Rc::weak_count(&b)) as u64; }
+    let ma = Mutex::new(WatchedA(3));
+    let mb = Mutex::new(WatchedB(4));
+    release(ma.lock().unwrap());
+    release(mb.lock().unwrap());
+    unsafe { *p.add(2) = ma.try_lock().unwrap().0 + mb.try_lock().unwrap().0; }
+}
+"#;
+    let rig = watched_rig("alias-guards", src, &["go"]);
+    assert_eq!(rig.run("go"), (0, 7), "weak references released and both mutexes unlocked");
+    for name in ["Weak", "MutexGuard"] {
+        let u = &*rig.unit;
+        let glue = |ty: &str| {
+            let t = u.fns.iter().find_map(|f| match &f.key {
+                FnKey::Inst(d, args) if u.prog.name(*d) == "release" => {
+                    let &t = args.first()?;
+                    match u.tcx.tys.kind(t) {
+                        crate::types::TyKind::Adt(d, v, _) if u.prog.name(*d) == name
+                            && u.tcx.tys.list(*v).iter().any(|&a| rig.is_adt(a, ty)) => Some(t),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("no release<{name}<{ty}>>"));
+            let id = crate::owner::call(crate::owner::Class::Program, || u.fn_id(FnKey::Glue(GLUE_DROP, t)));
+            unsafe { crate::jit::compile_slot(rig.up, id); }
+            id
+        };
+        let (a, b) = (glue("WatchedA"), glue("WatchedB"));
+        assert_ne!(a, b);
+        let p = u.resolve_alias(a);
+        assert_eq!(u.resolve_alias(b), p, "{name} drop glues still have separate code");
+        let key = &u.shape_pool.key_of_phys[&p];
+        assert!(matches!((name, key), ("Weak", PoolKey::DtorGlue(..)) | ("MutexGuard", PoolKey::PlanShape(_))), "{name}: {key:?}");
+    }
+}
+
+// ---------------------------------------------------------------- SPCS on warm starts (WP1)
+
+/// Runs warm-start test `test` (of this module) as one process per phase, in order, on one
+/// workspace and disk cache; in a phase's process: that phase and the workspace.
+fn w22c_phases(test: &str, phases: &[&str]) -> Option<(String, std::path::PathBuf)> {
+    const PHASE: &str = "RELAX_W22C_PHASE";
+    const DIR: &str = "RELAX_W22C_DIR";
+    if let Ok(phase) = std::env::var(PHASE) {
+        return Some((phase, std::path::PathBuf::from(std::env::var_os(DIR).unwrap())));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for phase in phases {
+        let output = crate::test_child::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("lazy_reload_tests::{test}"), "--nocapture", "--test-threads=1"])
+                .env(PHASE, phase)
+                .env(DIR, &dir)
+                .env("RELAX_SPEC", "0"),
+        );
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{phase}: {out}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(out.contains("1 passed"), "{phase}: the phase's process ran the test: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    None
+}
+
+/// The ALIAS_APP pairs whose WatchedB instance runs the WatchedA one's code: (fn, A's, B's).
+fn w22c_pairs(rig: &KeptRig) -> Vec<(&'static str, Option<u32>, Option<u32>)> {
+    ["push", "tag", "outer"].into_iter().map(|f| (f, rig.try_inst(f, "WatchedA"), rig.try_inst(f, "WatchedB"))).collect()
+}
+
+/// W2.2c on a warm start: `outer::<WatchedB>` runs `outer::<WatchedA>`'s code, a shape read from
+/// `inner`, a callee outside Relax std. The alias is stored with the app crate's fingerprint
+/// (KIND_ALIAS), and a warm run's lookup of `outer::<WatchedB>` attaches it to the exemplar: a
+/// hit, with no shape computed and no miss. `inner` edited on disk to read `T`'s name: the
+/// stored alias no longer holds, and each instance runs its own code.
+#[test]
+fn w22c_warm_nonstd_inst_alias_disk_cached_and_invalidated_on_callee_edit() {
+    let Some((phase, dir)) = w22c_phases("w22c_warm_nonstd_inst_alias_disk_cached_and_invalidated_on_callee_edit", &["cold", "warm", "spec", "edited"]) else { return };
+    let edited = phase == "edited";
+    let text = if edited {
+        ALIAS_APP.replace("std::mem::align_of::<T>() as u64", "*std::any::type_name::<T>().as_bytes().last().unwrap() as u64")
+    } else {
+        ALIAS_APP.to_string()
+    };
+    let rig = KeptRig::alias_cached(&dir, &text);
+    let cached = !crate::lower::shape::verify_on();
+    if phase == "spec" && cached {
+        use crate::{jit, program::DefId, types::{TyKind, RegionArgsId}};
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &*rig.up;
+            let def = |name| (0..u.prog.defs.len() as u32).map(DefId)
+                .find(|&d| u.prog.def(d).krate == rig.app && u.prog.name(d) == name).unwrap();
+            let ty = u.tcx.tys.intern(TyKind::Adt(def("WatchedB"), u.tcx.tys.mk_list(&[]), RegionArgsId::EMPTY));
+            let [tag, outer] = ["tag", "outer"].map(|name| u.fn_id(jit::FnKey::Inst(def(name), vec![ty])));
+            assert!(matches!(jit::split_begin(rig.up, tag, true), jit::Begin::Done(jit::Split::Spec)), "the alias needs no speculative backend");
+            assert_eq!(jit::link_cached_ahead_on_owner(rig.up, outer), jit::LinkCached::AlreadyDone, "run-ahead attached the cached alias");
+            for (id, name) in [(tag, "tag"), (outer, "outer")] {
+                let f = &(&*rig.up).fns[id as usize];
+                assert_eq!(f.alias_of, Some(rig.inst(name, "WatchedA")), "{name} attached before its first call");
+                assert!(f.spec.is_none() && !(*rig.up).reload_specs.contains(&id), "{name} has no staged body");
+            }
+        });
+    }
+    // (edited: `outer` is `inner`, the last byte of the type's name: b'A' and b'B')
+    let tags = if edited { (32 + 65 * 1000) * 1_000_000 + 32 + 66 * 1000 } else { ALIAS_TAGS };
+    assert_eq!(rig.run("go"), (tags, ALIAS_SUMS), "{phase}: the program runs as written");
+    let (oa, ob) = (rig.inst("outer", "WatchedA"), rig.inst("outer", "WatchedB"));
+    match phase.as_str() {
+        "cold" => {
+            assert_eq!(rig.alias_of(ob), Some(oa), "outer::<WatchedB> runs outer::<WatchedA>'s code");
+            assert!(rig.write_cache(false) > 0, "the cold run writes its code and aliases");
+        }
+        "warm" | "spec" => {
+            // (RELAX_SHAPE_VERIFY: no alias is taken from the disk cache; the run's are verified)
+            if cached {
+                assert_eq!(rig.alias_of(ob), Some(oa), "the stored alias runs the exemplar's code");
+                assert!(!rig.summarised("outer") && !rig.summarised("inner"), "the alias came from the disk cache: no shape was computed");
+                let s = rig.stats();
+                assert!(s.hits > 0 && s.misses == 0, "every slot linked from the cache, the alias a hit: {} hits, {} misses", s.hits, s.misses);
+            }
+        }
+        _ => {
+            assert!(rig.alias_of(ob).is_none() && rig.unit.fns[ob as usize].code_len > 0, "outer::<WatchedB> reads its own type's name: its own code");
+            assert!(rig.alias_of(oa).is_none(), "and outer::<WatchedA> runs its own");
+        }
+    }
+    std::mem::forget(rig);
+}
+
+/// W2.2c on a warm start: the aliases of the cold run's startup (`Vec::push`, `tag`, `outer` of
+/// WatchedB; both watched types' drop glues on their plan's slot) are in its startup image, and
+/// the warm start's prelink attaches each to its exemplar's prelinked code before any call; the
+/// run then misses no lookup.
+#[test]
+fn w22c_warm_watched_glue_and_plan_shape_alias_prelinked() {
+    let Some((phase, dir)) = w22c_phases("w22c_warm_watched_glue_and_plan_shape_alias_prelinked", &["cold", "warm"]) else { return };
+    let rig = KeptRig::alias_cached(&dir, ALIAS_APP);
+    let cached = !crate::lower::shape::verify_on();
+    if phase == "cold" {
+        assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+        assert_eq!(rig.run("later").1, 33 + 34);
+        assert!(rig.write_cache(true) > 0, "the cold run writes its code, aliases and startup image");
+    } else {
+        let s = rig.prelink();
+        if cached {
+            assert!(s.prelink_aliases > 0, "the image attached aliases: {s:?}");
+            for (f, a, b) in w22c_pairs(&rig) {
+                let (a, b) = (a.unwrap_or_else(|| panic!("{f}::<WatchedA> prelinked")), b.unwrap_or_else(|| panic!("{f}::<WatchedB> prelinked")));
+                assert!(rig.unit.fns[a as usize].code_len > 0, "{f}::<WatchedA>, the exemplar, prelinked");
+                assert_eq!(rig.alias_of(b), Some(a), "{f}::<WatchedB> attached to its exemplar before any call");
+            }
+            let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
+            let plan = rig.alias_of(ga);
+            assert!(plan.is_some() && rig.alias_of(gb) == plan, "both watched glues run their plan's prelinked code: {} / {}", rig.glue_state(ga), rig.glue_state(gb));
+            let outer = rig.inst("outer", "WatchedB");
+            crate::owner::call(crate::owner::Class::Program, || unsafe {
+                let u = &mut *rig.up;
+                let mut old = u.cache.take().unwrap();
+                assert!(old.was_startup_slot(outer) && old.alias_crates[&outer].contains(&rig.app));
+                old.alias_stale.insert(0x5eed);
+                crate::jit::test_open_cache(rig.up);
+                let rebuilt = (&mut *rig.up).cache.as_mut().unwrap();
+                rebuilt.load_manifest(rig.app);
+                rebuilt.inherit_run_state(&old);
+                assert_eq!(rebuilt.alias_crates, old.alias_crates, "settle keeps the validation crates for every prelinked alias");
+                assert!(rebuilt.alias_stale.contains(&0x5eed), "settle keeps rejected alias entries replaceable");
+                assert!(rebuilt.was_startup_slot(outer), "the rebuilt cache can name the alias without recomputing its key");
+            });
+        }
+        assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS), "the prelinked program runs as written");
+        assert_eq!(rig.run("later").1, 33 + 34, "the stored push runs");
+        if cached {
+            let s = rig.stats();
+            assert_eq!(s.misses, 0, "no slot of the warm run missed the cache: {} prelinked, {} hits", s.prelinked, s.hits);
+            assert!(!rig.summarised("tag") && !rig.summarised("outer"), "no shape was computed");
+        }
+    }
+    std::mem::forget(rig);
+}
+
+/// W2.2c: a live edit of a warm start whose aliases the startup image attached (their summaries
+/// were never made in this run) takes the aliases it reaches apart as it does a cold run's: a
+/// field added to WatchedB builds WatchedB's instances and drop glue their own code, and
+/// WatchedA's exemplars and glue keep theirs.
+#[test]
+fn w22c_prelinked_alias_live_reload_detaches_on_edit() {
+    let Some((phase, dir)) = w22c_phases("w22c_prelinked_alias_live_reload_detaches_on_edit", &["cold", "warm"]) else { return };
+    let mut rig = KeptRig::alias_cached(&dir, ALIAS_APP);
+    if phase == "cold" {
+        assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+        assert!(rig.write_cache(true) > 0);
+        std::mem::forget(rig);
+        return;
+    }
+    rig.prelink();
+    assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+    let (pa, pb, ta, tb) = (rig.inst("push", "WatchedA"), rig.inst("push", "WatchedB"), rig.inst("tag", "WatchedA"), rig.inst("tag", "WatchedB"));
+    let (ga, gb) = (rig.glue("WatchedA"), rig.glue("WatchedB"));
+    // (RELAX_SHAPE_VERIFY: nothing is attached from the disk cache, and the warm run's pool
+    // starts without the linked exemplars: WatchedB's instances build their own code)
+    if !crate::lower::shape::verify_on() {
+        assert_eq!((rig.alias_of(pb), rig.alias_of(tb)), (Some(pa), Some(ta)), "WatchedB's instances run WatchedA's");
+    }
+    let plan = rig.alias_of(ga);
+    assert!(plan.is_some() && rig.alias_of(gb) == plan, "both glues run the plan's code");
+    let (pa_code, ta_code) = (rig.unit.fns[pa as usize].code, rig.unit.fns[ta as usize].code);
+    let o = rig.edit("lib.rs", &[
+        ("pub struct WatchedB { pub y: u64, pub v: Vec<u8> }", "pub struct WatchedB { pub y: u64, pub v: Vec<u8>, pub w: [u64; 2] }"),
+        ("WatchedB { y, v: vec![1, 2, 3] }", "WatchedB { y, v: vec![1, 2, 3], w: [y * 100, 1] }"),
+        ("b.y + b.v.len() as u64 * 10", "b.y + b.v.len() as u64 * 10 + b.w[0] + b.w[1]"),
+    ]);
+    assert_eq!(o.rung, crate::reload::Rung::Patch, "{:?}", o.lines);
+    for (s, what) in [(pb, "Vec::<WatchedB>::push"), (tb, "tag::<WatchedB>"), (gb, "WatchedB's drop glue")] {
+        assert!(rig.own_patched(s), "{what} builds its own code for the new layout");
+    }
+    assert!(!rig.unit.aliased_by.get(&pa).is_some_and(|v| v.contains(&pb)), "the exemplar forgets the alias");
+    assert_eq!((rig.unit.fns[pa as usize].code, rig.unit.fns[ta as usize].code), (pa_code, ta_code), "WatchedA's exemplars keep their code");
+    assert!(rig.alias_of(pa).is_none() && rig.alias_of(ga) == plan, "WatchedA's glue still runs the plan's code");
+    assert_eq!(rig.run("go"), (8032 * 1_000_000 + 8048, 33 * 1000 + (5 + 30 + 501) + (7 + 30 + 701)), "both types run, WatchedB at 48 bytes");
+    std::mem::forget(rig);
+}
+
+/// W2.2c: the exemplar's code in the startup image is older than its entry (an O3 build was
+/// recorded after the image was written): neither it nor its alias is prelinked. The first call
+/// of the alias links the exemplar's O3 entry and attaches to it through the alias's KIND_ALIAS
+/// entry: a hit, no shape computed, no miss.
+#[test]
+fn w22c_stale_exemplar_in_image_falls_back_to_kind_alias() {
+    let Some((phase, dir)) = w22c_phases("w22c_stale_exemplar_in_image_falls_back_to_kind_alias", &["cold", "o3", "warm"]) else { return };
+    let mut rig = KeptRig::alias_cached(&dir, ALIAS_APP);
+    let cached = !crate::lower::shape::verify_on();
+    match phase.as_str() {
+        "cold" => {
+            assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+            assert!(rig.write_cache(true) > 0);
+        }
+        "o3" => {
+            // (a warm run without the prelink: the image stays as the cold run wrote it)
+            assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+            let ta = rig.inst("tag", "WatchedA");
+            let session = unsafe { crate::jit::unit_session(rig.up) };
+            rig.unit.tier1 = crate::jit::Tier1Cfg::from_options(&session.options).map(|mut t| { t.threshold = u64::MAX; t });
+            assert!(unsafe { crate::jit::compile_tier1(rig.up, ta) }, "O3 code for tag::<WatchedA>");
+            assert!(rig.write_cache(false) > 0, "the O3 entry is written");
+        }
+        _ => {
+            rig.prelink();
+            if cached {
+                for (f, a, b) in w22c_pairs(&rig) {
+                    if f != "tag" { continue; }
+                    assert!(a.is_none_or(|a| !rig.unit.fns[a as usize].compiled), "tag::<WatchedA>'s image code is stale: not prelinked");
+                    assert!(b.is_none_or(|b| !rig.unit.fns[b as usize].compiled), "nor is its alias");
+                }
+            }
+            assert_eq!(rig.run("go"), (ALIAS_TAGS, ALIAS_SUMS));
+            let (ta, tb) = (rig.inst("tag", "WatchedA"), rig.inst("tag", "WatchedB"));
+            if cached {
+                assert_eq!(rig.alias_of(tb), Some(ta), "tag::<WatchedB> runs tag::<WatchedA>'s code");
+                assert!(rig.unit.fns[ta as usize].o3.load(std::sync::atomic::Ordering::Relaxed), "the exemplar linked its O3 entry");
+                assert!(!rig.summarised("tag"), "the alias came from its KIND_ALIAS entry: no shape was computed");
+                let s = rig.stats();
+                assert_eq!(s.misses, 0, "no lookup missed: {} prelinked, {} hits", s.prelinked, s.hits);
+            }
+        }
+    }
+    std::mem::forget(rig);
 }

@@ -411,6 +411,13 @@ pub struct Options {
     /// signaling NaN) stay ops. Compute kernels set it: their results are bit-specified (the
     /// interpreter's), and Rust leaves the payload unspecified, so Relax's tiers fold them.
     pub nan_exact: bool,
+    /// `RELAX_XCRATE_HOT_RATIO=<f32>` (ablation sweeps): the site frequency relative to its
+    /// caller's entry at which a profiled O3 build inlines a cross-crate callee past the crate
+    /// boundary's size wall (codegen `XCratePolicy::hot_freq_ratio`). None: the policy's default.
+    pub xcrate_hot_ratio: Option<f32>,
+    /// `RELAX_XCRATE_MAX_INSTS=<n>` (ablation sweeps): the largest cross-crate callee such a site
+    /// takes (codegen `XCratePolicy::max_hot_insts`). None: the policy's default.
+    pub xcrate_max_hot_insts: Option<usize>,
     /// `--cfg <name>` / `--cfg name="value"` of `makepad run|check` (what `RUSTFLAGS=--cfg` is to
     /// cargo), as `name` / `name=value` entries added to the cfg set the program is read with.
     pub cfgs: Vec<String>,
@@ -499,6 +506,8 @@ impl Default for Options {
             post_mono: false,
             ra_quick_coalesce: false,
             nan_exact: false,
+            xcrate_hot_ratio: None,
+            xcrate_max_hot_insts: None,
             cfgs: Vec::new(),
             target: CheckTarget::Host.triple().to_string(),
             cpu: CpuFeatures::default(),
@@ -622,6 +631,12 @@ impl Options {
             ctfe: { let os = get("RELAX_CTFE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Ctfe::Off, Some("check") => Ctfe::Check, _ => Ctfe::On } },
             ra_quick_coalesce: false,
             nan_exact: false,
+            xcrate_hot_ratio: get("RELAX_XCRATE_HOT_RATIO")
+                .and_then(|v| v.into_string().ok())
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .map(|r| if r == 0.0 { 0.0 } else { r }),
+            xcrate_max_hot_insts: { let os = get("RELAX_XCRATE_MAX_INSTS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.trim().parse().ok()) },
             cfgs: Vec::new(),
             target: String::new(),
             cpu: CpuFeatures::default(),
@@ -717,6 +732,8 @@ impl Options {
             post_mono: _,
             ra_quick_coalesce,
             nan_exact,
+            xcrate_hot_ratio,
+            xcrate_max_hot_insts,
             cfgs, target, cpu,
         } = self;
         let mut h = Sip128::new();
@@ -876,6 +893,14 @@ impl Options {
         if *nan_exact {
             h.str("nan_exact");
             h.u8(1);
+        }
+        if let Some(r) = xcrate_hot_ratio {
+            h.str("xcrate_hot_ratio");
+            h.u64(r.to_bits() as u64);
+        }
+        if let Some(m) = xcrate_max_hot_insts {
+            h.str("xcrate_max_hot_insts");
+            h.u64(*m as u64);
         }
         h.str(target);
         let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe } = cpu;
@@ -1111,6 +1136,33 @@ mod tests {
         assert_eq!(opts.borrowck_all, BorrowckAll::All);
         assert_eq!(opts.opt, [" -thread", "-ifconv"]);
         assert_ne!(empty.fingerprint(), opts.fingerprint());
+    }
+
+    #[test]
+    fn xcrate_options_parse_and_fingerprint() {
+        let read = |ratio: Option<&str>, max_insts: Option<&str>| Options::read_with(&|name| match name {
+            "RELAX_XCRATE_HOT_RATIO" => ratio.map(Into::into),
+            "RELAX_XCRATE_MAX_INSTS" => max_insts.map(Into::into),
+            _ => None,
+        }, false).unwrap();
+        let default = Options::default().fingerprint();
+        let unset = read(None, None);
+        assert_eq!((unset.xcrate_hot_ratio, unset.xcrate_max_hot_insts), (None, None));
+        assert_eq!(unset.fingerprint(), default);
+        for value in ["bad", "-1", "NaN", "inf"] {
+            let invalid = read(Some(value), Some(value));
+            assert_eq!((invalid.xcrate_hot_ratio, invalid.xcrate_max_hot_insts), (None, None), "{value}");
+            assert_eq!(invalid.fingerprint(), default, "{value}");
+        }
+        let ratio = read(Some(" 2.5 "), None);
+        assert_eq!(ratio.xcrate_hot_ratio, Some(2.5));
+        assert_ne!(ratio.fingerprint(), default);
+        let cap = read(None, Some(" 340 "));
+        assert_eq!(cap.xcrate_max_hot_insts, Some(340));
+        assert_ne!(cap.fingerprint(), default);
+        let zero = read(Some("-0.0"), None);
+        assert_eq!(zero.xcrate_hot_ratio.map(f32::to_bits), Some(0));
+        assert_eq!(zero.fingerprint(), read(Some("0.0"), None).fingerprint());
     }
 
     #[test]

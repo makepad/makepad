@@ -252,7 +252,7 @@ impl MatchPairTree {
                 // Create a new temporary for each deref pattern.
                 let temp_ty = cx.ref_ty(*mutability == crate::mir::Mutability::Mut, subpattern.ty);
                 let temp = cx.temp(temp_ty, pattern.span);
-                MatchPairTree::for_pattern(PlaceBuilder::from(temp.clone()).deref(), subpattern, cx, &mut subpairs, extra_data)?;
+                MatchPairTree::for_pattern(PlaceBuilder::from(temp.local).deref(), subpattern, cx, &mut subpairs, extra_data)?;
                 Some(TestableCase::Deref { temp, mutability: *mutability })
             }
 

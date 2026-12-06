@@ -832,6 +832,55 @@ impl MacroTable {
         self.defs.entry(d.name.clone()).or_default().push(d);
     }
 
+    /// Replace the definitions published by this version. Save each removed
+    /// definition's index because textual lookup depends on declaration order.
+    pub fn replace_file_defs(&mut self, krate: &str, path: &str, mod_path: &str, added: Vec<MacroRef>, shared_path: bool)
+        -> (Vec<(usize, MacroRef)>, Vec<MacroRef>) {
+        let prefix = format!("{mod_path}::");
+        let names: std::collections::HashSet<_> = added.iter().map(|d| d.name.as_str()).collect();
+        let mut removed = Vec::new();
+        self.defs.retain(|name, defs| {
+            if shared_path && !names.contains(name.as_str()) { return true; }
+            let mut index = 0;
+            defs.retain(|d| {
+                let replace = d.builtin == 0 && d.krate == krate && d.def_file == path
+                    && (d.def_mod.is_empty() || d.def_mod == mod_path || d.def_mod.starts_with(&prefix));
+                if replace { removed.push((index, d.clone())); }
+                index += 1;
+                !replace
+            });
+            !defs.is_empty()
+        });
+        let mut pushed = Vec::new();
+        for d in added {
+            let defs = self.defs.entry(d.name.clone()).or_default();
+            if !defs.iter().any(|old| std::sync::Arc::ptr_eq(old, &d)) {
+                defs.push(d.clone());
+                pushed.push(d);
+            }
+        }
+        if !removed.is_empty() || !pushed.is_empty() {
+            self.replay_snapshot.0.get_mut().unwrap().clear();
+            self.import_snapshot.0.get_mut().unwrap().clear();
+        }
+        (removed, pushed)
+    }
+
+    pub fn revert_file_defs(&mut self, removed: Vec<(usize, MacroRef)>, pushed: &[MacroRef]) {
+        for d in pushed {
+            if let Some(defs) = self.defs.get_mut(&d.name) {
+                defs.retain(|x| !std::sync::Arc::ptr_eq(d, x));
+                if defs.is_empty() { self.defs.remove(&d.name); }
+            }
+        }
+        for (i, d) in removed {
+            let defs = self.defs.entry(d.name.clone()).or_default();
+            defs.insert(i.min(defs.len()), d);
+        }
+        self.replay_snapshot.0.get_mut().unwrap().clear();
+        self.import_snapshot.0.get_mut().unwrap().clear();
+    }
+
     /// Adds crate `name`'s module tree and imports.
     pub fn add_crate(&mut self, name: String, cm: std::sync::Arc<CrateMods>) {
         // the expansion indexes and alias answers depend on exp_uses only, which a crate's
@@ -1809,6 +1858,9 @@ pub struct MacroScope {
     forwarders: std::cell::RefCell<HashMap<(String, String, String), MacroRef>>,
     /// `builtin_macro`'s answers, by (crate, module, path), for the table they were read from
     builtin_paths: std::cell::RefCell<Option<(std::sync::Arc<MacroTable>, HashMap<(String, String, Vec<String>), Option<String>>)>>,
+    /// `shadows_pure_builtins`' last answer: (crate, module, local definitions then, answer);
+    /// an import (`add_use`, `add_glob_use`) clears it
+    pure_shadow: std::cell::RefCell<Option<(String, String, usize, bool)>>,
 }
 
 /// Deferred contexts share these bindings; individual lookups only retain a
@@ -1948,16 +2000,30 @@ impl MacroScope {
     }
 
     pub fn from_context(ctx: &MacroContext) -> Self {
-        Self { table: ctx.table.clone(), local: ctx.local.clone(), local_uses: std::cell::RefCell::new(ctx.uses.clone()), looked: Default::default(), uses_base: ctx.uses.clone(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default() }
+        Self { table: ctx.table.clone(), local: ctx.local.clone(), local_uses: std::cell::RefCell::new(ctx.uses.clone()), looked: Default::default(), uses_base: ctx.uses.clone(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default(), pure_shadow: Default::default() }
     }
 
     pub fn new(table: std::sync::Arc<MacroTable>) -> MacroScope {
-        MacroScope { table, local: Vec::new(), looked: Default::default(), local_uses: Default::default(), uses_base: Default::default(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default() }
+        MacroScope { table, local: Vec::new(), looked: Default::default(), local_uses: Default::default(), uses_base: Default::default(), uses_log: Default::default(), memo: Default::default(), forwarders: Default::default(), builtin_paths: Default::default(), pure_shadow: Default::default() }
+    }
+
+    /// Whether a macro_rules definition in scope in module `module` of crate `krate` takes a
+    /// pure built-in's name (`skip_body::PURE_EXPR_BUILTINS`): then a body calling it is not
+    /// one a later parse can do alone (parser.rs `body_outline` asks the same `lookup`, which
+    /// records the answer for the file's replay). The answer is kept until the crate, the
+    /// module, the file's own definitions or its imports change, so a file asks once per module.
+    pub fn shadows_pure_builtins(&self, krate: &str, module: &str) -> bool {
+        if let Some((k, m, n, answer)) = &*self.pure_shadow.borrow() {
+            if k == krate && m == module && *n == self.local.len() { return *answer; }
+        }
+        let answer = crate::skip_body::PURE_EXPR_BUILTINS.iter().any(|name| self.lookup(name, krate, &[], module).is_some());
+        *self.pure_shadow.borrow_mut() = Some((krate.to_string(), module.to_string(), self.local.len(), answer));
+        answer
     }
 
     pub(crate) fn define_tokens(&mut self, name: &str, krate: &str, edition: u16, file: &str, module: &str, pos: u32, scope_pos: Option<u32>, exported: bool, local_inner: bool, tokens: &[MTok]) -> Result<(), String> {
         let same = self.table.defs.get(name).into_iter().flatten().rev().chain(self.local.iter().rev()).find(|d| {
-            d.name == name && d.krate == krate && d.edition == edition && d.def_file == file && d.def_pos == pos && d.scope_pos == scope_pos && d.exported == exported && d.builtin == 0
+            d.name == name && d.krate == krate && d.edition == expansion_edition(krate, edition) && d.def_file == file && d.def_pos == pos && d.scope_pos == scope_pos && d.exported == exported && d.builtin == 0
                 && d.input.as_ref().is_some_and(|input| input.local_inner == local_inner && input.tokens == tokens)
         }).cloned();
         if let Some(d) = same {
@@ -2011,6 +2077,7 @@ impl MacroScope {
         self.uses_log.borrow_mut().push((key, v.clone()));
         *self.memo.borrow_mut() = LookupMemo::default();
         *self.builtin_paths.borrow_mut() = None;
+        *self.pure_shadow.borrow_mut() = None;
     }
 
     /// A glob import parsed in this module. The same path may have several visibilities.
@@ -2025,6 +2092,7 @@ impl MacroScope {
         self.uses_log.borrow_mut().push((key, v.clone()));
         *self.memo.borrow_mut() = LookupMemo::default();
         *self.builtin_paths.borrow_mut() = None;
+        *self.pure_shadow.borrow_mut() = None;
     }
 
     /// Resolve expansion-made imports by canonical scope, never by prepending glob paths.
@@ -3401,6 +3469,10 @@ fn source_scc_roots(num_nodes: usize, adj: &[Vec<usize>], roots: &[usize]) -> Ve
 }
 
 impl MacroUse {
+    /// The lookups this parse recorded for its replay (tests: what a parse asked of its scope)
+    #[cfg(test)]
+    pub(crate) fn looked_count(&self) -> usize { self.looked.len() }
+
     pub fn from_image(local: Vec<MacroRef>, uses: crate::fxhash::HashMap<(String, String), Vec<ExpUse>>) -> Self {
         Self { local, uses, looked: Vec::new(), uses_base: Default::default(), uses_log: Vec::new(), names: None, trusted_image: true, replay_image: None }
     }
@@ -3690,6 +3762,7 @@ pub mod uses {
 
     /// A definition: where it is written, and for each rule the position of its matcher and
     /// whether its transcriber holds a `compile_error!` (such a rule is never reported).
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Defined {
         pub file: String,
         pub pos: u32,
@@ -3703,7 +3776,7 @@ pub mod uses {
 
     static ON: AtomicBool = AtomicBool::new(false);
     static DEFS: Mutex<Vec<Defined>> = Mutex::new(Vec::new());
-    static USED: Mutex<Option<HashSet<(String, u32, u32)>>> = Mutex::new(None);
+    static USED: Mutex<Option<HashSet<(String, String, u32, u32)>>> = Mutex::new(None);
 
     pub fn record(on: bool) { ON.store(on, Ordering::Relaxed); }
     pub fn recording() -> bool { ON.load(Ordering::Relaxed) && !PREVIEW.with(|p| p.get()) }
@@ -3752,9 +3825,9 @@ pub mod uses {
         }
     }
 
-    pub(super) fn used(d: &MacroDef, arm: u32) {
+    pub(super) fn used(caller: Option<&crate::builtins::FileCtx>, d: &MacroDef, arm: u32) {
         if !recording() || d.builtin != 0 { return; }
-        USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((d.def_file.clone(), d.def_pos, arm));
+        USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((caller.map_or(&d.def_file, |c| &c.path).clone(), d.def_file.clone(), d.def_pos, arm));
     }
 
     // The parentheses a transcription adds around a multi-token `$e:expr` fragment (the AST has
@@ -3835,6 +3908,7 @@ pub mod uses {
     /// A `;` that ends a macro_rules expansion parsed as an expression (rustc_expand
     /// ParserAnyMacro::make, semicolon_in_expressions_from_macros): the expansion's file, the
     /// `;` token's position, the call's position and the file of the macro's definition.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     pub struct TrailingSemi {
         pub file: String,
         pub semi: u32,
@@ -3854,7 +3928,105 @@ pub mod uses {
 
     /// The recorded definitions and uses (file, definition position, rule or `RESOLVED`).
     pub fn take() -> (Vec<Defined>, HashSet<(String, u32, u32)>) {
-        (std::mem::take(&mut *DEFS.lock().unwrap_or_else(|e| e.into_inner())), USED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default())
+        (std::mem::take(&mut *DEFS.lock().unwrap_or_else(|e| e.into_inner())), USED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().map(|(_, file, pos, arm)| (file, pos, arm)).collect())
+    }
+
+    /// Parser and expander lint inputs owned by a session. A dirty path replaces
+    /// its whole bucket, including calls of macros defined in a different file.
+    #[derive(Default)]
+    pub struct MacroUsesSnapshot {
+        defs: Vec<Defined>,
+        used: Vec<(String, String, u32, u32)>,
+        synth: Vec<(String, u32)>,
+        abs: Vec<(String, u32, String, u32)>,
+        plain: Vec<(String, u32, String)>,
+        named: Vec<(String, u32, String)>,
+        include: Vec<(String, u32)>,
+        varargs: Vec<(String, u32)>,
+        attrs: Vec<(String, u32, String)>,
+        cfg: Vec<(String, u32)>,
+        semis: Vec<TrailingSemi>,
+    }
+
+    pub fn take_snapshot() -> MacroUsesSnapshot {
+        MacroUsesSnapshot {
+            defs: std::mem::take(&mut *DEFS.lock().unwrap_or_else(|e| e.into_inner())),
+            used: USED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect(),
+            synth: SYNTH.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect(),
+            abs: std::mem::take(&mut *ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())),
+            plain: std::mem::take(&mut *PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner())),
+            named: std::mem::take(&mut *NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner())),
+            include: std::mem::take(&mut *INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner())),
+            varargs: std::mem::take(&mut *VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner())),
+            attrs: std::mem::take(&mut *MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner())),
+            cfg: std::mem::take(&mut *CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner())),
+            semis: std::mem::take(&mut *SEMIS.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    impl MacroUsesSnapshot {
+        pub fn distribute(self, files: &mut std::collections::HashMap<String, Self>) {
+            for x in self.defs { files.entry(x.file.clone()).or_default().defs.push(x); }
+            for x in self.used { files.entry(x.0.clone()).or_default().used.push(x); }
+            for x in self.synth { files.entry(x.0.clone()).or_default().synth.push(x); }
+            for x in self.abs { files.entry(x.0.clone()).or_default().abs.push(x); }
+            for x in self.plain { files.entry(x.0.clone()).or_default().plain.push(x); }
+            for x in self.named { files.entry(x.0.clone()).or_default().named.push(x); }
+            for x in self.include { files.entry(x.0.clone()).or_default().include.push(x); }
+            for x in self.varargs { files.entry(x.0.clone()).or_default().varargs.push(x); }
+            for x in self.attrs { files.entry(x.0.clone()).or_default().attrs.push(x); }
+            for x in self.cfg { files.entry(x.0.clone()).or_default().cfg.push(x); }
+            for x in self.semis { files.entry(x.file.clone()).or_default().semis.push(x); }
+        }
+
+        /// A lazy expansion may be requested again during an item or body check.
+        /// Its reported sites are inputs once per source location.
+        pub fn dedup(&mut self) {
+            fn sites<T: Ord>(rows: &mut Vec<T>) { rows.sort_unstable(); rows.dedup(); }
+            sites(&mut self.defs);
+            sites(&mut self.used);
+            sites(&mut self.synth);
+            sites(&mut self.abs);
+            sites(&mut self.plain);
+            sites(&mut self.named);
+            sites(&mut self.include);
+            sites(&mut self.varargs);
+            sites(&mut self.attrs);
+            sites(&mut self.cfg);
+            sites(&mut self.semis);
+        }
+    }
+
+    pub fn restore_snapshot(snap: &MacroUsesSnapshot) {
+        if !snap.defs.is_empty() { DEFS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.defs.iter().cloned()); }
+        if !snap.used.is_empty() { USED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).extend(snap.used.iter().cloned()); }
+        if !snap.synth.is_empty() { SYNTH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).extend(snap.synth.iter().cloned()); }
+        if !snap.abs.is_empty() { ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.abs.iter().cloned()); }
+        if !snap.plain.is_empty() { PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.plain.iter().cloned()); }
+        if !snap.named.is_empty() { NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.named.iter().cloned()); }
+        if !snap.include.is_empty() { INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.include.iter().cloned()); }
+        if !snap.varargs.is_empty() { VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.varargs.iter().cloned()); }
+        if !snap.attrs.is_empty() { MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.attrs.iter().cloned()); }
+        if !snap.cfg.is_empty() { CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.cfg.iter().cloned()); }
+        if !snap.semis.is_empty() { SEMIS.lock().unwrap_or_else(|e| e.into_inner()).extend(snap.semis.iter().cloned()); }
+    }
+
+    /// Forgets everything a load recorded, and whether recording is on stays as it is: a check
+    /// that loads its crates again in the same process (run.rs cmd_run_inner's retry) records
+    /// that load's definitions, uses and lint sites alone. No load runs while this does.
+    pub fn clear() {
+        DEFS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *USED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SYNTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ABS_PATH_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PLAIN_MACRO_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        NAMED_POSITIONAL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        INCOMPLETE_INCLUDE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        VARARGS_WITHOUT_PATTERN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MAC_CALL_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        CFG_ATTR_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        SEMIS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        synth_clear();
     }
 
     /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
@@ -4506,7 +4678,7 @@ impl<'a> Parser<'a> {
                     Frag::Expr => self.expr().map(|id| {
                         // rustc_ast classify::expr_requires_semi_to_be_stmt: such an expression
                         // is its own statement where the fragment starts one
-                        { use crate::ast::ExprKind as K; bare = matches!(self.ast.expr(id).kind, K::If(..) | K::Match(..) | K::Block(..) | K::Unsafe(..) | K::ConstBlock(..) | K::TryBlock(..) | K::While(..) | K::Loop(..) | K::For(..)); }
+                        { use crate::ast::ExprKind as K; bare = matches!(self.ast.expr(id).kind(), K::If(..) | K::Match(..) | K::Block(..) | K::Unsafe(..) | K::ConstBlock(..) | K::TryBlock(..) | K::While(..) | K::Loop(..) | K::For(..)); }
                     }),
                     // `...` is no type start (rustc Token::can_begin_type): only a C-variadic parameter
                     Frag::Ty if k == T::DotDotDot => Err(crate::parser::PErr { pos: self.toks.at(i).lo, msg: "expected a type".to_string() }),
@@ -5084,7 +5256,7 @@ impl<'a> Parser<'a> {
         // Eof failure is spanned at the end of the token before it; an empty input, at the call)
         let end = (lo < hi).then(|| self.toks.at(hi - 1).hi);
         let (lo, hi) = self.desugar_doc_comments(lo, hi);
-        uses::used(def, uses::RESOLVED);
+        uses::used(self.bctx.as_deref(), def, uses::RESOLVED);
         // the definition's edition decides which tokens can begin an `expr` (rustc: the
         // metavariable's span edition)
         let edition = if def.edition == 0 { self.edition } else { def.edition };
@@ -5114,7 +5286,7 @@ impl<'a> Parser<'a> {
                 }
             };
             if let Some(binds) = binds {
-                uses::used(def, arm as u32);
+                uses::used(self.bctx.as_deref(), def, arm as u32);
                 // `$crate` names the defining crate by identity (rustc: the `$crate` token keeps the
                 // definition's hygiene), wherever the transcribed tokens end up: a caller that reaches
                 // the macro only through a re-export, and also this crate's own expansions, whose
@@ -5357,6 +5529,29 @@ mod replay_tests {
         changed.push(definition("first", "changed"));
         changed.push(definition("second", "two"));
         assert!(!used.replays(&std::sync::Arc::new(changed), "app", "app.rs"));
+    }
+
+    /// `shadows_pure_builtins` answers again after an import (`add_use`, `add_glob_use`): its
+    /// cached answer is the scope's as it stands, never a stale one.
+    #[test]
+    fn shadows_pure_builtins_follows_imports() {
+        let pure = |name: &str, krate: &str| {
+            let mut d = std::sync::Arc::try_unwrap(forwarding_def(name, krate, "target").unwrap()).ok().unwrap();
+            d.exported = true;
+            std::sync::Arc::new(d)
+        };
+        let mut table = macro_table();
+        table.push(pure("vec", "dep"));
+        table.push(pure("println", "first"));
+        let table = std::sync::Arc::new(table);
+        let scope = MacroScope::new(table.clone());
+        assert!(!scope.shadows_pure_builtins("app", "app"), "no import: the built-ins stand");
+        scope.add_use("app", "vec".into(), vec!["dep".into(), "vec".into()], UseVis::Private);
+        assert!(scope.shadows_pure_builtins("app", "app"), "`use dep::vec;` shadows `vec!` (add_use clears the cached answer)");
+        let scope = MacroScope::new(table.clone());
+        assert!(!scope.shadows_pure_builtins("app", "app"));
+        scope.add_glob_use("app", vec!["first".into()], UseVis::Private);
+        assert!(scope.shadows_pure_builtins("app", "app"), "`use first::*;` shadows `println!` (add_glob_use clears the cached answer)");
     }
 
     #[test]

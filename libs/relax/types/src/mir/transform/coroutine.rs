@@ -18,14 +18,16 @@ pub fn locals_live_across_suspend_points(body: &Body, movable: bool) -> BitSet {
 pub(crate) fn visit_suspend_points(body: &Body, movable: bool, mut visit: impl FnMut(&BitSet, Span)) -> BitSet {
     let n = body.local_decls.len();
     // The MIR locals that have been previously borrowed (even if they are still active).
-    let borrowed_locals = iterate_to_fixpoint(body, &MaybeBorrowedLocals);
+    let borrowed_locals_analysis = MaybeBorrowedLocals::new(body);
+    let borrowed_locals = iterate_to_fixpoint(body, &borrowed_locals_analysis);
     let mut borrowed_locals_cursor2 = borrowed_locals.cursor();
     // The MIR locals that need their storage kept around.
     let requires_storage_analysis = MaybeRequiresStorage::new(borrowed_locals.cursor());
     let requires_storage = iterate_to_fixpoint(body, &requires_storage_analysis);
     let mut requires_storage_cursor = requires_storage.cursor();
     // The liveness of MIR locals ignoring borrows.
-    let liveness = iterate_to_fixpoint(body, &MaybeLiveLocals);
+    let liveness_analysis = MaybeLiveLocals::new(body);
+    let liveness = iterate_to_fixpoint(body, &liveness_analysis);
     let mut liveness_cursor = liveness.cursor();
 
     let mut live_locals_at_any_suspension_point = BitSet::new_empty(n);
@@ -58,5 +60,5 @@ pub(crate) fn visit_suspend_points(body: &Body, movable: bool, mut visit: impl F
 pub fn coroutine_witness_needs_drop(tcx: &Tcx, prog: &Program, env: TypingEnv, body: &Body) -> bool {
     let movable = body.coroutine.as_ref().is_some_and(|c| c.kind.movability() == Movability::Movable);
     let saved = locals_live_across_suspend_points(body, movable);
-    saved.iter().any(|local| tcx.needs_drop(prog, env, body.local_decls[local].ty))
+    saved.iter().any(|local| tcx.needs_drop(prog, env, body.local_decls.ty_at(local)))
 }

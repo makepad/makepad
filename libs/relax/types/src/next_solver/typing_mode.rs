@@ -102,7 +102,7 @@ mod tests {
         let owner = DefId(1);
         let mode = TypingMode::Typeck { defining_opaque_types_and_generators: tcx.intern_defining_opaques(vec![owner]) };
         let infcx = InferCtxt::new(&tcx, mode, Default::default());
-        let parent = vec![(OpaqueTypeKey { def_id: DefId(2), args: Vec::new().into() }, infcx.next_ty_var())];
+        let parent = vec![(OpaqueTypeKey { def_id: DefId(2), args: crate::types::List::EMPTY }, infcx.next_ty_var())];
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![owner]), mode, &[]), RerunDecision::Yes);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(2)]), mode, &parent), RerunDecision::Yes);
         assert_eq!(should_rerun_after_erased_canonicalization(&tcx, &RerunCondition::OpaqueInStorage(vec![DefId(3)]), mode, &parent), RerunDecision::No);

@@ -11,7 +11,6 @@ use crate::borrowck::region_infer::values::LivenessValues;
 use crate::borrowck::region_infer::{NllRegionVariableOrigin as Origin, RegionDefinition};
 use crate::borrowck::type_check::free_region_relations::UniversalRegionRelations;
 use crate::borrowck::universal_regions::{RegionClassification as Class, UniversalRegions};
-use crate::mir::move_paths::MoveData;
 use crate::types::{RegionId, RegionKind, UniverseIndex};
 
 const SRC: &str = "struct S { a: i32, b: i32, p: *mut i32 }\nfn bump(s: &mut S) {}\nfn clear(s: &mut S) {}\nfn bump_twice(s: &mut S) {}\nfn rec(s: &mut S) {}\nfn whole(s: &mut S) -> &mut S { s }\nfn raw(s: &mut S) {}\nfn f(s: &mut S) {}\nfn add(s: &mut S, x: i32) {}\nfn count(s: &mut S) -> i32 { 0 }\nfn main() {}\n";
@@ -53,8 +52,8 @@ impl FvBodies for Bodies {
 
 fn p(i: u32) -> Place { Place::local(Local(i)) }
 /// `(*_l).field`
-fn fld(l: u32, f: u32, t: TyId) -> Place { Place { local: Local(l), projection: vec![PlaceElem::Deref, PlaceElem::Field(FieldIdx(f), t)] } }
-fn deref(l: u32) -> Place { Place { local: Local(l), projection: vec![PlaceElem::Deref] } }
+fn fld(l: u32, f: u32, t: TyId) -> Place { crate::mir::place_table::fixture::place(Local(l), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(f), t)]) }
+fn deref(l: u32) -> Place { crate::mir::place_table::fixture::place(Local(l), &[PlaceElem::Deref]) }
 fn at(b: u32, s: usize) -> Location { Location { block: BasicBlock(b), statement_index: s } }
 fn st(kind: StatementKind, lo: u32) -> Statement { Statement { kind, source_info: SourceInfo { span: Span { file: 0, lo, hi: lo + 1 }, ..SourceInfo::default() } } }
 fn val(ty: TyId) -> Operand { Operand::Constant(Box::new(ConstOperand { span: Span::default(), user_ty: None, const_: Const::Val(ConstValue::ZeroSized, ty) })) }
@@ -69,7 +68,7 @@ fn body(f: &Fx, owner: &str, tys: &[(TyId, LocalKind)], arg_count: u32, blocks: 
     Body { phase: MirPhase::Analysis(AnalysisPhase::Initial), source: MirSource { owner: f.def(owner), kind: BodyKind::Fn }, basic_blocks: blocks,
         local_decls: tys.iter().map(|&(ty, kind)| LocalDecl { ty, mutability: Mutability::Mut, source_info: SourceInfo::default(), user_ty: vec![], local_info: LocalInfo::Boring, kind }).collect(),
         source_scopes: vec![SourceScopeData { span: Span::default(), parent_scope: None }], span: Span::default(), user_type_annotations: vec![], upvars: vec![], allocs: Default::default(), var_debug_info: vec![],
-        arg_count, spread_arg: None, promoted: vec![], coroutine: None }
+        arg_count, spread_arg: None, promoted: vec![], coroutine: None, projs: crate::mir::place_table::fixture::projs() }
 }
 fn blk(stmts: Vec<Statement>, term: Terminator) -> BasicBlockData { BasicBlockData { statements: stmts, terminator: Some(term), is_cleanup: false } }
 
@@ -106,7 +105,7 @@ fn direct_transitive_recursive_and_opaque_summaries() {
     // a raw-pointer field: any use is the whole value
     let pty = f.tcx.tys.intern(TyKind::Ptr(true, i));
     m.insert(f.def("clear"), body(&f, "clear", &[(f.tcx.tys.unit, LocalKind::Return), (sref, LocalKind::Arg), (pty, LocalKind::Temp)], 1, vec![
-        blk(vec![st(assign(p(2), Operand::Copy(Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Field(FieldIdx(2), pty)] })), 1)], ret())]));
+        blk(vec![st(assign(p(2), Operand::Copy(crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(2), pty)]))), 1)], ret())]));
     let bodies = Bodies(m);
     let (cache, state) = (SummaryCx::default(), crate::tcx::EvalState::new());
     let cx = eval(&f, &state);
@@ -133,8 +132,8 @@ fn closure_captures_summarize_what_the_closure_does_through_a_reference() {
     let closure = tys.intern(TyKind::Closure(0, 7, crate::types::ClosureArgs { parent_args: tys.unit, closure_kind_ty: tys.unit, closure_sig_as_fn_ptr_ty: tys.unit, tupled_upvars_ty: up }));
     let envref = f.rf(true, closure, None);
     // `(*(*_1).0).a = ..; _2 = (*_1).1`
-    let cap0 = Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), sref), PlaceElem::Deref, field(&f, 0)] };
-    let cap1 = Place { local: Local(1), projection: vec![PlaceElem::Deref, PlaceElem::Field(FieldIdx(1), i)] };
+    let cap0 = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(0), sref), PlaceElem::Deref, field(&f, 0)]);
+    let cap1 = crate::mir::place_table::fixture::place(Local(1), &[PlaceElem::Deref, PlaceElem::Field(FieldIdx(1), i)]);
     let b = body(&f, "f", &[(tys.unit, LocalKind::Return), (envref, LocalKind::Arg), (i, LocalKind::Temp)], 1, vec![
         blk(vec![st(assign(cap0, val(i)), 1), st(assign(p(2), Operand::Copy(cap1)), 2)], ret())]);
     let bodies = Bodies(Default::default());
@@ -151,7 +150,7 @@ fn regions(b: &Body, f: &Fx, scopes: &[Vec<Location>]) -> crate::borrowck::mir_n
     definitions.extend(scopes.iter().map(|_| RegionDefinition { origin: Origin::Existential, universe: UniverseIndex(0), external_name: None }));
     let mut liveness = LivenessValues::new(definitions.len(), map.num_points());
     liveness.add_all_points(0);
-    for (r, points) in scopes.iter().enumerate() { for &l in points { liveness.add_point(r + 1, map.point(l)); } }
+    for (r, points) in scopes.iter().enumerate() { for &l in points { liveness.add_point(r as crate::borrowck::constraints::RegionVid + 1, map.point(l)); } }
     let input = RegionInput { universe_causes: vec![], polonius: Default::default(), tainted_by_errors: false,
         relations: UniversalRegionRelations::create(UniversalRegions::new(0, None, vec![(0, Class::Global)]), definitions.len(), &[]),
         definitions, outlives: OutlivesConstraintSet::default(), liveness, type_tests: vec![], advisories: vec![] };
@@ -168,7 +167,10 @@ fn overlap_body(f: &Fx) -> Body {
         blk(vec![st(assign(p(5), Operand::Copy(deref(2))), 40)], ret())])
 }
 fn check(f: &Fx, b: &Body, bodies: &Bodies, relaxed: bool) -> crate::borrowck::check::MirBorrowckResult {
-    let moves = MoveData::gather_moves(b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
+    // gathering interns the body's move paths: check a copy
+    let mut b = b.clone();
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
+    let b = &b;
     let mut rg = regions(b, f, &[vec![at(0, 0), at(0, 1), at(0, 2), at(1, 0)], vec![at(0, 1), at(0, 2)]]);
     let (cache, state) = (SummaryCx::default(), crate::tcx::EvalState::new());
     let views = FieldViews::new(&f.prog, TypingEnv::fully_monomorphized(&f.prog), &state, &cache, bodies, relaxed, Default::default());
@@ -214,8 +216,8 @@ fn borrow_fed_to_a_call_borrows_only_the_fields_the_callee_uses() {
 #[test]
 fn without_field_views_the_conflict_is_reported_as_before() {
     let f = fx();
-    let b = overlap_body(&f);
-    let moves = MoveData::gather_moves(&b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
+    let mut b = overlap_body(&f);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
     let mut rg = regions(&b, &f, &[vec![at(0, 0), at(0, 1), at(0, 2), at(1, 0)], vec![at(0, 1), at(0, 2)]]);
     let r = crate::borrowck::check::mir_borrowck(&f.tcx, &f.prog, &b, &mut rg, &moves);
     assert_eq!(r.errors.len(), 1);
@@ -243,12 +245,12 @@ fn two_phase_body(f: &Fx, second_live: bool) -> Body {
 #[test]
 fn extended_two_phase_borrows_accept_a_reborrow_before_the_call() {
     let f = fx();
-    let b = two_phase_body(&f, false);
+    let mut b = two_phase_body(&f, false);
     let mut m = std::collections::HashMap::new();
     m.insert(f.def("count"), writer(&f, "count", &[0]));
     m.insert(f.def("add"), writer(&f, "add", &[0]));
     let bodies = Bodies(m);
-    let moves = MoveData::gather_moves(&b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
     // region 1 (the reservation) lives to the call; region 2 (the argument) ends at its call
     let run = |relaxed: bool| {
         let mut rg = regions(&b, &f, &[vec![at(0, 0), at(0, 1), at(0, 2), at(1, 0)], vec![at(0, 1), at(0, 2)]]);
@@ -280,7 +282,7 @@ fn rendered_notes_and_export_records_name_the_places() {
     b.var_debug_info.push(VarDebugInfo { name: "s".into(), source_info: SourceInfo::default(), place: p(1) });
     let bodies = bodies_with(&f, &[1]);
     let r = check(&f, &b, &bodies, true);
-    let moves = MoveData::gather_moves(&b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &f.prog, &f.tcx, TypingEnv::fully_monomorphized(&f.prog), &|_| true);
     let rg = regions(&b, &f, &[vec![], vec![]]);
     let borrows = BorrowSet::build(&f.tcx, &b, true, &moves);
     let names = UniversalNames::default();

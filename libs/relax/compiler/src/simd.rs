@@ -436,6 +436,7 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
     }
     let params = f.params.clone();
     let pos = f.blocks.first().and_then(|b| b.pos.first().copied()).unwrap_or(0);
+    let vregs_len = f.vregs.len();
     let mut b = Bd { f: &mut f, insts: Vec::new() };
     let mut vals = Vec::new();
     for (k, a) in args.iter().enumerate() {
@@ -465,6 +466,7 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
         Some(r) => r,
         None => {
             drop(b);
+            f.vregs.truncate(vregs_len);
             return f;
         }
     };
@@ -487,5 +489,31 @@ pub fn lower_intrinsic(options: &crate::options::Options, name: &str, consts: &[
     drop(b);
     let n = insts.len();
     f.blocks = vec![Block { insts, pos: vec![pos; n], term: Term::Ret(rets), term_pos: pos, count: -1.0 }];
+    f.digest = None;
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_intrinsic_unsupported_const_preserves_vregs_and_digest() {
+        let name = "core::arch::aarch64::vgetq_lane_u32";
+        let mut f = Func::new(name.into(), 0);
+        let arg = f.vreg(Cls::I);
+        let result = f.vreg(Cls::I);
+        f.params.push(arg);
+        f.rets.push(Cls::I);
+        f.block();
+        f.blocks[0].insts.push(Inst::Load(Mem::Int(4, false), result, arg, 0));
+        f.blocks[0].term = Term::Ret(vec![result]);
+        f.digest = Some(crate::gate::take(&f));
+        let vregs_len = f.vregs.len();
+
+        // Loading the vector allocates a vreg before the generator rejects lane 4.
+        let f = lower_intrinsic(&crate::options::Options::default(), name, &[4], f);
+        assert_eq!(f.vregs.len(), vregs_len);
+        assert_eq!(f.digest, Some(crate::gate::take(&f)));
+    }
 }

@@ -32,8 +32,8 @@ pub fn specialization_graph(tcx: &Tcx, prog: &Program, krate: u32, trait_def: De
 
 /// The impls of `trait_def` in program order (rustc_middle/src/ty/trait_def.rs trait_impls_of,
 /// which specialization_graph_provider walks as `all_impls`).
-pub fn impls_of_trait<'a>(tcx: &'a Tcx, _prog: &Program, trait_def: DefId) -> &'a [DefId] {
-    tcx.trait_impls_of.get(&trait_def).map_or(&[], |impls| impls.as_slice())
+pub fn impls_of_trait<'a>(tcx: &'a Tcx, prog: &Program, trait_def: DefId) -> &'a [DefId] {
+    tcx.trait_impls_of(prog, trait_def)
 }
 
 /// specialization_graph for `trait_def` given its impls in program order (impls_of_trait):
@@ -53,27 +53,27 @@ pub fn specialization_graph_of(tcx: &Tcx, prog: &Program, krate: u32, trait_def:
     let mut remote=Vec::new();
     for &imp in impls {
         // Declaration invalidation can remove a head before its index is rebuilt.
-        if tcx.impl_trait.get(&imp) != Some(&trait_def) { continue; }
+        if tcx.impl_trait(prog, imp) != Some(trait_def) { continue; }
         let owner=prog.def(imp).krate;
         if owner==krate {
-            if let Some(key)=simplify_type(&tcx.tys,tcx.impl_self[&imp]) {
+            if let Some(key)=simplify_type(&tcx.tys,tcx.impl_self(prog, imp).expect("collected impl")) {
                 if !local_keys.contains(&key) { local_keys.push(key); }
             } else { has_local_blanket=true; }
         } else if upstream[owner as usize] { remote.push(imp); }
     }
     remote.sort_unstable_by_key(|&def| (std::cmp::Reverse(prog.def(def).krate),def.0));
     for def in remote {
-        let key=simplify_type(&tcx.tys,tcx.impl_self[&def]);
+        let key=simplify_type(&tcx.tys,tcx.impl_self(prog, def).expect("collected impl"));
         if has_local_blanket || key.is_none() || local_keys.contains(&key.unwrap()) { children.insert_blindly(key,def); }
     }
     let mut ok=true;
     for &imp in impls {
-        if tcx.impl_trait.get(&imp) != Some(&trait_def) { continue; }
+        if tcx.impl_trait(prog, imp) != Some(trait_def) { continue; }
         if prog.def(imp).krate!=krate { continue; }
         let im=&prog.impls[prog.def(imp).sub as usize];
-        let key=simplify_type(&tcx.tys,tcx.impl_self[&im.def]);
+        let key=simplify_type(&tcx.tys,tcx.impl_self(prog, im.def).expect("collected impl"));
         let tr=tcx.impl_trait_ref(prog,im.def,&tcx.generic_indices_of(prog,im.def).identity_args(&tcx.tys));
-        let erroneous=tr.args.iter().any(|a| match a {
+        let erroneous=tcx.tys.list(tr.args).iter().any(|a| match a {
             crate::consts::GenericArg::Type(t)=>tcx.tys.has_error(*t),
             crate::consts::GenericArg::Const(c)=>match tcx.tys.const_kind(*c) {
                 crate::consts::ConstKind::Error=>true,
@@ -97,7 +97,7 @@ pub fn specialization_graph_of(tcx: &Tcx, prog: &Program, krate: u32, trait_def:
                     // rustc coherence: impls of different polarity that overlap are E0751, not E0119
                     let negative=|d:DefId| { let dd=prog.def(d); let ast=&prog.files[dd.file as usize].ast; ast.as_impl(&ast.item(dd.item).kind).is_some_and(|i| i.negative) };
                     if negative(sibling)!=negative(im.def) {
-                        let ty=crate::typeck::ty_to_string(false,prog,tcx,tcx.impl_self[&im.def]);
+                        let ty=crate::typeck::ty_to_string(false,prog,tcx,tcx.impl_self(prog, im.def).expect("collected impl"));
                         tcx.dcx.report(super::fulfill::ObligationCause { body_id:im.def,span },format!("E0751: found both positive and negative implementation of trait `{}` for type `{}`:",prog.def_path(trait_def),ty));
                         ok=false; failed=true; break;
                     }

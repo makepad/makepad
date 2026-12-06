@@ -1274,9 +1274,9 @@ mod x64_walk {
     }
 }
 
-/// Android arm64: JIT code and host code both keep frame records (x29 = fp: [fp] = the caller's
-/// fp, [fp+8] = the return address); a frame is kept while its return address is code.
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+/// Linux / Android arm64: JIT code and host code both keep frame records (x29 = fp: [fp] = the
+/// caller's fp, [fp+8] = the return address); a frame is kept while its return address is code.
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]
 mod arm64_walk {
     use super::{Raw, MAX_FRAMES};
 

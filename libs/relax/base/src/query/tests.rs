@@ -225,6 +225,141 @@ fn anonymous_cached_read_invalidates_and_preserves_early_cutoff() {
 }
 
 #[test]
+fn anon_index_64_shards_concurrent_dedup_and_cache_padding() {
+    let cx = Cx::new();
+    let engine = &cx.engine;
+    let inputs: Vec<_> = (0..16).map(|key| {
+        engine.with_anon_task(&mut || engine.input(0, key).unwrap()).1.0
+    }).collect();
+    assert!(engine.anon_index.get().is_none(), "single reads allocated the index");
+    let before = engine.state.lock().unwrap().graph.nodes.len();
+    let mut cases = vec![inputs[..2].to_vec(), inputs[..4].to_vec(), inputs[..12].to_vec()];
+
+    // Select two distinct three-read sequences per shard. Every worker also
+    // races the same hot inline and spilled sequences at the start of its run.
+    let mut counts = [0; dep_graph::ANON_SHARDS];
+    for &a in &inputs {
+        for &b in &inputs {
+            if a == b { continue; }
+            for &c in &inputs {
+                if c == a || c == b { continue; }
+                let reads = [a, b, c];
+                let (_, hash) = dep_graph::anon_fingerprint(engine.revision(), &reads);
+                let (shard, _) = AnonIndex::shard_and_bucket(hash);
+                if counts[shard] < 2 {
+                    cases.push(reads.to_vec());
+                    counts[shard] += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(counts, [2; 64], "every shard must receive two distinct sets");
+    let start = Barrier::new(16);
+    let indices = thread::scope(|scope| {
+        let workers: Vec<_> = (0..16).map(|_| scope.spawn(|| {
+            start.wait();
+            cases.iter().map(|reads| engine.with_anon_task(&mut || {
+                for &read in reads { engine.read_index(DepNodeIndex(read)); }
+            }).1).collect::<Vec<_>>()
+        })).collect();
+        let mut results = workers.into_iter().map(|worker| worker.join().unwrap());
+        let first = results.next().unwrap();
+        for other in results {
+            assert_eq!(other, first, "workers disagreed on an ordered read set");
+        }
+        first
+    });
+
+    let anon = engine.anon_index.get().unwrap();
+    assert_eq!(anon.shard_alignment(), std::mem::align_of::<crate::CachePadded<u8>>());
+    assert_eq!(anon.mem_stats().0, cases.len());
+    let state = engine.state.lock().unwrap();
+    assert_eq!(state.graph.nodes.len() - before, cases.len(), "one graph node per distinct set");
+    for (index, reads) in indices.into_iter().zip(&cases) {
+        assert_eq!(state.graph.reads(index), reads.as_slice(), "wrong edges for {index:?}");
+    }
+}
+
+#[test]
+fn anon_index_revision_clear_preserves_empty_anon_and_skipped_revision_green_validation() {
+    let mut engine = QueryEngine::new();
+    engine.register_input(0, 0, fp(&0)).unwrap();
+    let empty = engine.with_anon_task(&mut || ()).1;
+    assert!(engine.anon_index.get().is_none(), "empty reads allocated the index");
+    assert!(engine.mem_lines().iter().any(|(name, bytes)| name.starts_with("query graph anon (0)") && *bytes == 0));
+
+    // Constant leaf queries have real graph nodes in revision 1, before the first input edit.
+    let leaf = QueryTable::new(1, fp, value_fp);
+    let pair = |engine: &QueryEngine| engine.with_anon_task(&mut || {
+        let mut sum = 0;
+        for key in [1, 2] {
+            sum += leaf.get(engine, key, &mut |k| Ok(u64::from(k)), &no_force).unwrap();
+        }
+        sum
+    });
+    let (sum, original) = pair(&engine);
+    let cached = QueryTable::new(2, fp, value_fp);
+    assert_eq!(cached.get(&engine, 0, &mut |_| {
+        engine.read_index(original);
+        Ok(sum)
+    }, &no_force), Ok(3));
+    let query = cached.query_id(&0).unwrap();
+    assert_eq!(engine.revision(), 1);
+    engine.set_input(0, 0, value_fp(&1)).unwrap();
+    assert_eq!(engine.anon_index.get().unwrap().mem_stats().0, 0, "obsolete entries survived the edit");
+    engine.set_input(0, 0, value_fp(&2)).unwrap();
+    assert_eq!(engine.revision(), 3);
+    assert_eq!(engine.with_anon_task(&mut || ()).1, empty);
+    let (_, fresh) = pair(&engine);
+    assert_ne!(fresh, original, "multi-read nodes are revision scoped");
+    engine.set_input(0, 0, value_fp(&2)).unwrap();
+    assert_eq!(pair(&engine).1, fresh, "equal input cleared the index");
+    assert_eq!(engine.color(query), DepNodeColor::Unknown);
+    assert_eq!(cached.get(&engine, 0, &mut |_| panic!("green provider reran"), &no_force), Ok(3));
+    assert_eq!(engine.color(query), DepNodeColor::Green);
+    let state = engine.state.lock().unwrap();
+    assert_eq!(state.graph.reads(state.graph.find(query).unwrap()), &[original.0]);
+    assert_eq!(state.graph.revision(original, false), 3, "the old anon was validated");
+    assert_eq!(state.graph.revision(original, true), 1, "validation preserved the change revision");
+}
+
+#[test]
+fn anon_index_mem_lines_does_not_deadlock_under_contention() {
+    let cx = Arc::new(Cx::new());
+    let start = Arc::new(Barrier::new(9));
+    let (done, completed) = mpsc::channel();
+    let mut threads = Vec::new();
+    for worker in 0..9 {
+        let cx = Arc::clone(&cx);
+        let start = Arc::clone(&start);
+        let done = done.clone();
+        threads.push(thread::spawn(move || {
+            start.wait();
+            if worker == 8 {
+                for _ in 0..64 { cx.engine.mem_lines(); }
+            } else {
+                for offset in 0..16 {
+                    for width in 2..=8 {
+                        cx.engine.with_anon_task(&mut || {
+                            for i in 0..width {
+                                cx.engine.input(0, (worker + offset + i) % 16).unwrap();
+                            }
+                        });
+                    }
+                }
+            }
+            done.send(()).unwrap();
+        }));
+    }
+    drop(done);
+    for _ in &threads {
+        completed.recv_timeout(Duration::from_secs(5)).expect("anon interning or memory reporting stalled");
+    }
+    for worker in threads { worker.join().unwrap(); }
+    assert!(cx.engine.mem_lines().iter().any(|(name, bytes)| name.starts_with("query graph anon (112)") && *bytes > 0));
+}
+
+#[test]
 fn cached_reads_and_anonymous_tasks_record_ordered_edges() {
     let cx = Cx::new();
     cx.leaf(0).unwrap();

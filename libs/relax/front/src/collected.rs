@@ -140,6 +140,13 @@ impl<T: Codec> Codec for Arc<[T]> {
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Vec::<T>::get(r)?.into()) }
 }
+impl<T: Codec> Codec for Box<[T]> {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.len().put(w);
+        for v in self.iter() { v.put(w); }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Vec::<T>::get(r)?.into()) }
+}
 impl<T: Codec + 'static> Codec for crate::arena::Arena<T> {
     fn put(&self, w: &mut Vec<u8>) {
         self.len().put(w);
@@ -1044,6 +1051,513 @@ impl<T: Codec> Codec for ImageVec<T> {
     fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Vec::<T>::get(r)?.into()) }
 }
 
+// DefId is one u32: a dense table's key rows are read in place as DefIds.
+unsafe impl crate::image::Pod for crate::program::DefId {}
+
+/// A plain array of a collected table: a heap Vec while the table is built, the image's own
+/// bytes once read in place (a restore, or `adopt`). The first mutation of a mapped array copies
+/// it to the heap; cutting a suffix off a mapped one shortens the view (no copy).
+pub enum PodStore<T: Copy + 'static> {
+    Owned(Vec<T>),
+    Mapped(&'static [T]),
+}
+impl<T: Copy + 'static> Default for PodStore<T> {
+    fn default() -> Self { Self::Owned(Vec::new()) }
+}
+impl<T: crate::image::Pod> PodStore<T> {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[T] {
+        match self { Self::Owned(v) => v, Self::Mapped(s) => s }
+    }
+    #[inline]
+    pub fn len(&self) -> usize { self.as_slice().len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_mapped(&self) -> bool { matches!(self, Self::Mapped(_)) }
+    /// The heap Vec (a mapped array is copied first).
+    pub fn to_mut(&mut self) -> &mut Vec<T> {
+        if let Self::Mapped(s) = *self { *self = Self::Owned(s.to_vec()); }
+        match self { Self::Owned(v) => v, Self::Mapped(_) => unreachable!() }
+    }
+    /// At least `n` elements, the new ones `fill`.
+    pub fn grow(&mut self, n: usize, fill: T) {
+        if self.len() < n { self.to_mut().resize(n, fill); }
+    }
+    /// The first `n` elements (a mapped array: a shorter view of the same bytes).
+    pub fn truncate(&mut self, n: usize) {
+        match self { Self::Owned(v) => v.truncate(n), Self::Mapped(s) => *s = &s[..n.min(s.len())] }
+    }
+    /// Heap bytes (a mapped array has none).
+    pub fn heap_bytes(&self) -> usize {
+        match self { Self::Owned(v) => v.capacity() * std::mem::size_of::<T>(), Self::Mapped(_) => 0 }
+    }
+    /// One section: the elements' bytes (a mapped array's by reference).
+    pub fn write_image(&self, image: &mut crate::image::Writer<'_>, id: u32) {
+        match self { Self::Owned(v) => image.add_owned(id, v), Self::Mapped(s) => image.add_mapped(id, s) }
+    }
+    pub fn read_image(image: &crate::image::Reader, k: usize, id: u32) -> Option<Self> {
+        Some(Self::Mapped(image.slice(k, id)?))
+    }
+    /// The heap array becomes `image`'s (read_image of the array `write_image` wrote from it):
+    /// the caller knows nothing changed since. The freed Vec goes to `retired`.
+    pub fn adopt(&mut self, image: Self, retired: &mut Vec<Box<dyn Send>>) -> Adopt where T: Send {
+        let Self::Owned(v) = self else { return Adopt::Mapped };
+        if v.is_empty() { return Adopt::Empty; }
+        let Self::Mapped(m) = image else { return Adopt::Mismatch };
+        if m.len() != v.len() { return Adopt::Mismatch; }
+        retired.push(Box::new(std::mem::take(v)));
+        *self = Self::Mapped(m);
+        Adopt::Adopted(m.len())
+    }
+}
+
+/// A value of a `DensePodMap`: plain bytes, with one value that means "no entry".
+pub trait DensePodVal: Copy + PartialEq + crate::image::Pod + 'static {
+    const ABSENT: Self;
+}
+impl DensePodVal for crate::program::DefId {
+    const ABSENT: Self = crate::program::NO_DEF;
+}
+
+/// A table keyed by DefId whose values are plain bytes: one slot per definition, `ABSENT` where
+/// there is no entry. A lookup is one array load (no hash, no search); the image is the array
+/// itself, read in place.
+pub struct DensePodMap<V: DensePodVal> {
+    store: PodStore<V>,
+    live: usize,
+    /// as ImageMap::snap
+    snap: std::sync::atomic::AtomicBool,
+}
+impl<V: DensePodVal> Default for DensePodMap<V> {
+    fn default() -> Self { Self { store: PodStore::default(), live: 0, snap: Default::default() } }
+}
+impl<V: DensePodVal> DensePodMap<V> {
+    #[inline(always)]
+    pub fn get(&self, k: &crate::program::DefId) -> Option<&V> {
+        let v = self.store.as_slice().get(k.0 as usize)?;
+        (*v != V::ABSENT).then_some(v)
+    }
+    #[inline]
+    pub fn contains_key(&self, k: &crate::program::DefId) -> bool { self.get(k).is_some() }
+    pub fn len(&self) -> usize { self.live }
+    pub fn is_empty(&self) -> bool { self.live == 0 }
+    pub fn is_mapped(&self) -> bool { self.store.is_mapped() }
+    pub fn heap_bytes(&self) -> usize { self.store.heap_bytes() }
+    pub fn insert(&mut self, k: crate::program::DefId, v: V) -> Option<V> {
+        debug_assert!(v != V::ABSENT, "a dense table's absent value is no entry");
+        *self.snap.get_mut() = false;
+        let i = k.0 as usize;
+        let s = self.store.to_mut();
+        if s.len() <= i { s.resize(i + 1, V::ABSENT); }
+        let old = std::mem::replace(&mut s[i], v);
+        if old == V::ABSENT { self.live += 1; None } else { Some(old) }
+    }
+    pub fn remove(&mut self, k: &crate::program::DefId) -> Option<V> {
+        // (an absent key changes nothing: a mapped array stays mapped)
+        if !self.contains_key(k) { return None; }
+        *self.snap.get_mut() = false;
+        self.live -= 1;
+        Some(std::mem::replace(&mut self.store.to_mut()[k.0 as usize], V::ABSENT))
+    }
+    /// Removes every entry from definition `lo` on: the array is cut there (a mapped one by its view).
+    pub fn remove_from(&mut self, lo: u128) {
+        let cut = usize::try_from(lo).unwrap_or(usize::MAX);
+        if cut >= self.store.len() { return; }
+        let dropped = self.store.as_slice()[cut..].iter().filter(|v| **v != V::ABSENT).count();
+        *self.snap.get_mut() = false;
+        self.store.truncate(cut);
+        self.live -= dropped;
+    }
+    /// Keeps the entries `f` says so; an array none of whose entries goes stays as it is.
+    pub fn retain(&mut self, mut f: impl FnMut(&crate::program::DefId, &V) -> bool) {
+        let gone: Vec<usize> = self.iter().filter(|(d, v)| !f(d, v)).map(|(d, _)| d.0 as usize).collect();
+        if gone.is_empty() { return; }
+        *self.snap.get_mut() = false;
+        let s = self.store.to_mut();
+        for i in gone { s[i] = V::ABSENT; }
+        self.live = s.iter().filter(|v| **v != V::ABSENT).count();
+    }
+    pub fn clear(&mut self) {
+        *self.snap.get_mut() = false;
+        self.store = PodStore::default();
+        self.live = 0;
+    }
+    /// Entries in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (crate::program::DefId, &V)> + '_ {
+        self.store.as_slice().iter().enumerate().filter(|(_, v)| **v != V::ABSENT).map(|(i, v)| (crate::program::DefId(i as u32), v))
+    }
+    pub fn keys(&self) -> impl Iterator<Item = crate::program::DefId> + '_ { self.iter().map(|(k, _)| k) }
+    pub fn values(&self) -> impl Iterator<Item = &V> + '_ { self.iter().map(|(_, v)| v) }
+    /// One section: the slot array.
+    pub fn write_image_with(&self, image: &mut crate::image::Writer<'_>, id: &mut u32, stop: &dyn Fn() -> bool) -> Option<()> {
+        if stop() { return None; }
+        self.snap.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.store.write_image(image, *id);
+        *id += 1;
+        Some(())
+    }
+    pub fn read_image(image: &crate::image::Reader, k: &mut usize, id: &mut u32) -> Option<Self> {
+        let store = PodStore::read_image(image, *k, *id)?;
+        let live = store.as_slice().iter().filter(|v| **v != V::ABSENT).count();
+        *k += 1; *id += 1;
+        Some(Self { store, live, snap: Default::default() })
+    }
+    /// As ImageMap::adopt.
+    pub fn adopt(&mut self, image: Self, retired: &mut Vec<Box<dyn Send>>) -> Adopt where V: Send {
+        if self.store.is_mapped() { return Adopt::Mapped; }
+        if self.live == 0 { return Adopt::Empty; }
+        if !*self.snap.get_mut() { return Adopt::Dirty; }
+        if image.live != self.live || image.store.len() != self.store.len() { return Adopt::Mismatch; }
+        match self.store.adopt(image.store, retired) { Adopt::Adopted(_) => Adopt::Adopted(self.live), how => how }
+    }
+}
+/// Same encoding as an ImageMap<DefId, V> (verification compares tables across restore and rebuild).
+impl<V: DensePodVal + Codec> Codec for DensePodMap<V> {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.live.put(w);
+        for (k, v) in self.iter() { k.put(w); v.put(w); }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let mut out = Self::default();
+        for (k, v) in Vec::<(crate::program::DefId, V)>::get(r)? { out.insert(k, v); }
+        Some(out)
+    }
+}
+
+/// A table keyed by DefId whose values are encoded records (signatures, ADTs): a direct
+/// `DefId -> row` index, so a lookup neither hashes nor searches.
+/// - Built in the heap: `index[d] = row` (u32::MAX: none) into `owned` (a removed key's row
+///   keeps its place, empty, for the key's next insert).
+/// - Read in place from a collected image: the image's index, keys and entries, each row decoded
+///   once on first use. A change of a single entry then goes to `overlay` (None: removed), which
+///   every lookup asks first while it holds anything; the image's other rows stay undecoded.
+pub struct DenseImageMap<V> {
+    index: Vec<u32>,
+    owned: Vec<(crate::program::DefId, Option<V>)>,
+    mapped: Option<DenseMapped<V>>,
+    overlay: crate::fxhash::HashMap<crate::program::DefId, Option<V>>,
+    live: usize,
+    /// as ImageMap::snap
+    snap: std::sync::atomic::AtomicBool,
+}
+struct DenseMapped<V> {
+    /// `DefId.0 -> row` (u32::MAX: none); cut at the first removed definition (remove_from)
+    index: &'static [u32],
+    /// row -> its key, ascending
+    keys: &'static [crate::program::DefId],
+    /// the rows still in the table: a prefix (remove_from drops a suffix of definitions)
+    rows: usize,
+    offsets: MappedOffsets,
+    entries: &'static [u8],
+    slots: LazySlots<V>,
+}
+impl<V: Codec> DenseMapped<V> {
+    #[inline]
+    fn row(&self, k: crate::program::DefId) -> Option<usize> {
+        let r = *self.index.get(k.0 as usize)? as usize;
+        (r < self.rows).then_some(r)
+    }
+    #[inline]
+    fn entry(&self, i: usize) -> &V { self.slots.get_or_init(i, || self.decode(i)) }
+    fn decode(&self, i: usize) -> V {
+        let (start, end) = self.offsets.range(i);
+        self.entries.get(start..end).and_then(crate::crate_image::decode).expect("checksummed collected table")
+    }
+    /// Row `i`'s value out of the image (its decoded value if there is one).
+    fn take(&mut self, i: usize) -> V { match self.slots.take(i) { Some(v) => v, None => self.decode(i) } }
+}
+impl<V> Default for DenseImageMap<V> {
+    fn default() -> Self {
+        Self { index: Vec::new(), owned: Vec::new(), mapped: None, overlay: Default::default(), live: 0, snap: Default::default() }
+    }
+}
+impl<V: Codec> DenseImageMap<V> {
+    #[inline]
+    pub fn get(&self, k: &crate::program::DefId) -> Option<&V> {
+        if !self.overlay.is_empty() {
+            if let Some(ov) = self.overlay.get(k) { return ov.as_ref(); }
+        }
+        if let Some(m) = &self.mapped {
+            return Some(m.entry(m.row(*k)?));
+        }
+        let row = *self.index.get(k.0 as usize)?;
+        if row == u32::MAX { return None; }
+        self.owned[row as usize].1.as_ref()
+    }
+    /// (decodes nothing)
+    #[inline]
+    pub fn contains_key(&self, k: &crate::program::DefId) -> bool {
+        if !self.overlay.is_empty() {
+            if let Some(ov) = self.overlay.get(k) { return ov.is_some(); }
+        }
+        if let Some(m) = &self.mapped { return m.row(*k).is_some(); }
+        self.index.get(k.0 as usize).is_some_and(|&row| row != u32::MAX && self.owned[row as usize].1.is_some())
+    }
+    pub fn len(&self) -> usize { self.live }
+    pub fn is_empty(&self) -> bool { self.live == 0 }
+    pub fn capacity(&self) -> usize { self.owned.capacity() + self.overlay.capacity() + self.mapped.as_ref().map_or(0, |m| m.rows) }
+    /// Whether every entry is still read from the image (no mutation since the restore).
+    pub fn is_mapped(&self) -> bool { self.mapped.as_ref().is_some_and(|m| m.rows == m.keys.len()) && self.overlay.is_empty() }
+    /// Whether a mapped row's key is shadowed by the overlay.
+    fn shadowed(&self, k: &crate::program::DefId) -> bool { !self.overlay.is_empty() && self.overlay.contains_key(k) }
+    /// Entries: the heap rows in insertion order, or the image's rows in key order and then the
+    /// overlay's in hash order; neither is semantic.
+    pub fn iter(&self) -> Box<dyn Iterator<Item = (&crate::program::DefId, &V)> + '_> {
+        match &self.mapped {
+            None => Box::new(self.owned.iter().filter_map(|(k, v)| v.as_ref().map(|v| (k, v)))),
+            Some(m) => Box::new((0..m.rows).filter(move |&i| !self.shadowed(&m.keys[i])).map(move |i| (&m.keys[i], m.entry(i)))
+                .chain(self.overlay.iter().filter_map(|(k, v)| v.as_ref().map(|v| (k, v))))),
+        }
+    }
+    /// The keys (decodes nothing), in `iter`'s order.
+    pub fn keys(&self) -> Box<dyn Iterator<Item = &crate::program::DefId> + '_> {
+        match &self.mapped {
+            None => Box::new(self.owned.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
+            Some(m) => Box::new(m.keys[..m.rows].iter().filter(move |k| !self.shadowed(k))
+                .chain(self.overlay.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k))),
+        }
+    }
+    pub fn values(&self) -> impl Iterator<Item = &V> + '_ { self.iter().map(|(_, v)| v) }
+    /// The keys from definition `lo` on (decodes nothing).
+    pub fn keys_from(&self, lo: u128) -> Vec<&crate::program::DefId> {
+        match &self.mapped {
+            None => self.owned.iter().filter(|(k, v)| v.is_some() && k.0 as u128 >= lo).map(|(k, _)| k).collect(),
+            Some(m) => {
+                let first = m.keys[..m.rows].partition_point(|k| (k.0 as u128) < lo);
+                let mut out: Vec<_> = m.keys[first..m.rows].iter().filter(|k| !self.shadowed(k)).collect();
+                out.extend(self.overlay.iter().filter(|(k, v)| v.is_some() && k.0 as u128 >= lo).map(|(k, _)| k));
+                out
+            }
+        }
+    }
+    /// Removes every entry from definition `lo` on, decoding none of the image's other rows.
+    pub fn remove_from(&mut self, lo: u128) {
+        let cut = usize::try_from(lo).unwrap_or(usize::MAX);
+        let live = self.live;
+        if let Some(m) = &mut self.mapped {
+            let first = m.keys[..m.rows].partition_point(|k| (k.0 as u128) < lo);
+            for i in first..m.rows {
+                if !self.overlay.contains_key(&m.keys[i]) { self.live -= 1; }
+                drop(m.slots.take(i));
+            }
+            m.rows = first;
+            m.index = &m.index[..cut.min(m.index.len())];
+            let mut dropped = 0;
+            self.overlay.retain(|k, v| (k.0 as u128) < lo || { dropped += v.is_some() as usize; false });
+            self.live -= dropped;
+        } else if cut < self.index.len() {
+            self.owned.retain(|(k, v)| v.is_some() && (k.0 as u128) < lo);
+            self.reindex(cut);
+        }
+        if self.live != live { *self.snap.get_mut() = false; }
+    }
+    /// The heap index again over `owned` (its empty rows dropped), `len` slots.
+    fn reindex(&mut self, len: usize) {
+        self.owned.retain(|(_, v)| v.is_some());
+        self.index.clear();
+        self.index.resize(len, u32::MAX);
+        for (row, (k, _)) in self.owned.iter().enumerate() {
+            let i = k.0 as usize;
+            if self.index.len() <= i { self.index.resize(i + 1, u32::MAX); }
+            self.index[i] = row as u32;
+        }
+        self.live = self.owned.len();
+    }
+    pub fn insert(&mut self, k: crate::program::DefId, v: V) -> Option<V> {
+        *self.snap.get_mut() = false;
+        if let Some(m) = &mut self.mapped {
+            if let Some(slot) = self.overlay.get_mut(&k) {
+                let prev = slot.replace(v);
+                if prev.is_none() { self.live += 1; }
+                return prev;
+            }
+            // (the image's row is gone: the key is in one of the two at most)
+            let prev = m.row(k).map(|i| m.take(i));
+            if prev.is_none() { self.live += 1; }
+            self.overlay.insert(k, Some(v));
+            return prev;
+        }
+        let i = k.0 as usize;
+        if self.index.len() <= i { self.index.resize(i + 1, u32::MAX); }
+        match self.index[i] {
+            u32::MAX => {
+                self.index[i] = u32::try_from(self.owned.len()).expect("dense table size");
+                self.owned.push((k, Some(v)));
+                self.live += 1;
+                None
+            }
+            row => {
+                let prev = self.owned[row as usize].1.replace(v);
+                if prev.is_none() { self.live += 1; }
+                prev
+            }
+        }
+    }
+    pub fn remove(&mut self, k: &crate::program::DefId) -> Option<V> {
+        // (an absent key changes nothing: the table stays as it is)
+        if !self.contains_key(k) { return None; }
+        *self.snap.get_mut() = false;
+        self.live -= 1;
+        if let Some(m) = &mut self.mapped {
+            if let Some(slot) = self.overlay.get_mut(k) { return slot.take(); }
+            let i = m.row(*k).expect("a live key");
+            let prev = m.take(i);
+            self.overlay.insert(*k, None);
+            return Some(prev);
+        }
+        self.owned[self.index[k.0 as usize] as usize].1.take()
+    }
+    pub fn get_mut(&mut self, k: &crate::program::DefId) -> Option<&mut V> {
+        if !self.contains_key(k) { return None; }
+        *self.snap.get_mut() = false;
+        if let Some(m) = &mut self.mapped {
+            if !self.overlay.contains_key(k) {
+                let v = m.take(m.row(*k).expect("a live key"));
+                self.overlay.insert(*k, Some(v));
+            }
+            return self.overlay.get_mut(k).and_then(Option::as_mut);
+        }
+        self.owned[self.index[k.0 as usize] as usize].1.as_mut()
+    }
+    pub fn clear(&mut self) { *self = Self::default(); }
+    /// decoded_values_mut, read only
+    pub fn decoded_values(&self) -> Box<dyn Iterator<Item = &V> + '_> {
+        let owned = self.owned.iter().filter_map(|(_, v)| v.as_ref()).chain(self.overlay.values().filter_map(Option::as_ref));
+        match &self.mapped {
+            None => Box::new(owned),
+            // (a shadowed or dropped row's slot is empty)
+            Some(m) => Box::new(owned.chain(m.slots.decoded())),
+        }
+    }
+    /// The values a reader can have changed through a lazy cell: every heap value, only the
+    /// decoded rows of the image (the others are as the image holds them).
+    pub fn decoded_values_mut(&mut self) -> Box<dyn Iterator<Item = &mut V> + '_> {
+        let owned = self.owned.iter_mut().filter_map(|(_, v)| v.as_mut()).chain(self.overlay.values_mut().filter_map(Option::as_mut));
+        match &mut self.mapped {
+            None => Box::new(owned),
+            Some(m) => Box::new(owned.chain(m.slots.decoded_mut())),
+        }
+    }
+    /// Sections of a collected image: the `DefId -> row` index, the row keys (ascending), offsets
+    /// (or a fixed-stride header) and the value-only entries. Asks `stop` every 1024 rows (None:
+    /// it said yes, nothing was added).
+    pub fn write_image_with(&self, image: &mut crate::image::Writer<'_>, id: &mut u32, stop: &dyn Fn() -> bool) -> Option<()> {
+        self.snap.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut rows: Vec<(crate::program::DefId, Option<(usize, usize)>, Option<&V>)> = match &self.mapped {
+            None => self.owned.iter().filter_map(|(k, v)| v.as_ref().map(|v| (*k, None, Some(v)))).collect(),
+            // An entry nobody decoded is unchanged; a decoded one may have filled a lazy cell.
+            Some(m) => (0..m.rows).filter(|&i| !self.shadowed(&m.keys[i])).map(|i| match m.slots.get(i) {
+                Some(v) => (m.keys[i], None, Some(v)),
+                None => (m.keys[i], Some(m.offsets.range(i)), None),
+            }).chain(self.overlay.iter().filter_map(|(k, v)| v.as_ref().map(|v| (*k, None, Some(v))))).collect(),
+        };
+        if stop() { return None; }
+        rows.sort_unstable_by_key(|r| r.0);
+        let mut index = vec![u32::MAX; rows.last().map_or(0, |r| r.0.0 as usize + 1)];
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut entries = ImageEntries::default();
+        let mut fixed_stride: Option<usize> = None;
+        let mut is_fixed = true;
+        for (i, (key, raw, v)) in rows.into_iter().enumerate() {
+            if i % 1024 == 1023 && stop() { return None; }
+            index[key.0 as usize] = i as u32;
+            keys.push(key);
+            let start = entries.len();
+            offsets.push(u32::try_from(start).expect("collected table size"));
+            match (raw, v) {
+                (Some((s, e)), _) => entries.raw(self.mapped.as_ref().unwrap().entries, s, e),
+                (None, Some(v)) => v.put(&mut entries.generated),
+                (None, None) => unreachable!(),
+            }
+            let len = entries.len() - start;
+            match fixed_stride {
+                None => fixed_stride = Some(len),
+                Some(s) if s != len => is_fixed = false,
+                _ => {}
+            }
+        }
+        offsets.push(u32::try_from(entries.len()).expect("collected table size"));
+        if stop() { return None; }
+        image.add_owned(*id, &index);
+        image.add_owned(*id + 1, &keys);
+        if keys.is_empty() {
+            image.add_owned::<u32>(*id + 2, &[]);
+        } else if is_fixed {
+            let stride = u32::try_from(fixed_stride.unwrap()).expect("collected table stride");
+            image.add_owned::<u32>(*id + 2, &[u32::MAX, stride]);
+        } else {
+            image.add_owned(*id + 2, &offsets);
+        }
+        image.add_chunks(*id + 3, entries.finish());
+        *id += 4;
+        Some(())
+    }
+    pub fn read_image(image: &crate::image::Reader, k: &mut usize, id: &mut u32) -> Option<Self> {
+        let index: &'static [u32] = image.slice(*k, *id)?;
+        let keys: &'static [crate::program::DefId] = image.slice(*k + 1, *id + 1)?;
+        let raw_offsets: &'static [u32] = image.slice(*k + 2, *id + 2)?;
+        let entries = image.bytes(*k + 3, *id + 3)?;
+        let n = keys.len();
+        if keys.last().is_some_and(|d| d.0 as usize >= index.len()) { return None; }
+        let offsets = if n == 0 {
+            if !raw_offsets.is_empty() || !entries.is_empty() || !index.is_empty() { return None; }
+            MappedOffsets::Fixed(0)
+        } else if raw_offsets.len() == 2 && raw_offsets[0] == u32::MAX {
+            let stride = raw_offsets[1] as usize;
+            if n.checked_mul(stride) != Some(entries.len()) { return None; }
+            MappedOffsets::Fixed(stride)
+        } else {
+            if raw_offsets.len() != n + 1 || raw_offsets[0] != 0 || *raw_offsets.last()? as usize != entries.len() { return None; }
+            MappedOffsets::Var(raw_offsets)
+        };
+        *k += 4; *id += 4;
+        Some(Self { mapped: Some(DenseMapped { index, keys, rows: n, offsets, entries, slots: LazySlots::new(n) }), live: n, ..Self::default() })
+    }
+    /// As ImageMap::adopt.
+    pub fn adopt(&mut self, image: Self, retired: &mut Vec<Box<dyn Send>>) -> Adopt where V: Send + 'static {
+        if self.is_mapped() { return Adopt::Mapped; }
+        if self.is_empty() { return Adopt::Empty; }
+        if !*self.snap.get_mut() { return Adopt::Dirty; }
+        let Some(m) = image.mapped else { return Adopt::Mismatch };
+        if m.keys.len() != self.live { return Adopt::Mismatch; }
+        let n = m.keys.len();
+        retired.push(Box::new(std::mem::take(&mut self.owned)));
+        retired.push(Box::new(std::mem::take(&mut self.index)));
+        retired.push(Box::new(std::mem::take(&mut self.overlay)));
+        if let Some(old) = self.mapped.replace(m) { retired.push(Box::new(old)); }
+        Adopt::Adopted(n)
+    }
+}
+impl<V: Codec> FromIterator<(crate::program::DefId, V)> for DenseImageMap<V> {
+    fn from_iter<I: IntoIterator<Item = (crate::program::DefId, V)>>(it: I) -> Self {
+        let mut out = Self::default();
+        for (k, v) in it { out.insert(k, v); }
+        out
+    }
+}
+impl<V: Codec> std::ops::Index<&crate::program::DefId> for DenseImageMap<V> {
+    type Output = V;
+    #[track_caller]
+    fn index(&self, k: &crate::program::DefId) -> &V { self.get(k).expect("key in collected table") }
+}
+impl<'a, V: Codec> IntoIterator for &'a DenseImageMap<V> {
+    type Item = (&'a crate::program::DefId, &'a V);
+    type IntoIter = Box<dyn Iterator<Item = (&'a crate::program::DefId, &'a V)> + 'a>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+/// Same encoding as an ImageMap<DefId, V>.
+impl<V: Codec> Codec for DenseImageMap<V> {
+    fn put(&self, w: &mut Vec<u8>) {
+        let mut v: Vec<_> = self.iter().collect();
+        v.sort_by_key(|(k, _)| **k);
+        v.len().put(w);
+        for (k, v) in v { k.put(w); v.put(w); }
+    }
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        Some(Vec::<(crate::program::DefId, V)>::get(r)?.into_iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod image_table_tests {
     use super::*;
@@ -1056,7 +1570,7 @@ mod image_table_tests {
         b.copy_from_slice(&bytes);
         b
     }
-    fn image(write: impl FnOnce(&mut crate::image::Writer<'_>)) -> crate::image::Reader {
+    fn image<'a>(write: impl FnOnce(&mut crate::image::Writer<'a>)) -> crate::image::Reader {
         let mut w = crate::image::Writer::default();
         write(&mut w);
         crate::image::Reader::new(mapped(w.finish())).unwrap()
@@ -1389,6 +1903,95 @@ mod image_table_tests {
         let re = image(|w| empty.write_image(w, &mut 0));
         let se: ImageSet<DefId> = ImageSet::read_image(&re, &mut 0, &mut 0).unwrap();
         assert!(se.is_empty() && !se.contains(&DefId(0)));
+    }
+
+    #[test]
+    fn dense_pod_map_and_dense_image_map_roundtrip_adopt_and_overlay() {
+        let mut retired: Vec<Box<dyn Send>> = Vec::new();
+        // a dense plain table: one array load per lookup, the image is the array itself
+        let mut pods: DensePodMap<DefId> = Default::default();
+        let mut pods_want: ImageMap<DefId, DefId> = Default::default();
+        for i in (0..300u32).step_by(3) { pods.insert(DefId(i), DefId(i + 10)); pods_want.insert(DefId(i), DefId(i + 10)); }
+        assert_eq!((pods.len(), pods.get(&DefId(3)), pods.get(&DefId(4)), pods.get(&DefId(9999))), (100, Some(&DefId(13)), None, None));
+        assert_eq!(crate::crate_image::encode(&pods), crate::crate_image::encode(&pods_want), "the same encoding as an ImageMap");
+        let r = image(|w| { pods.write_image_with(w, &mut 0, &|| false); });
+        let mut back: DensePodMap<DefId> = DensePodMap::read_image(&r, &mut 0, &mut 0).unwrap();
+        assert!(back.is_mapped() && back.len() == 100 && back.heap_bytes() == 0);
+        assert_eq!(crate::crate_image::encode(&back), crate::crate_image::encode(&pods_want));
+        back.remove_from(150);
+        assert!(back.is_mapped(), "cutting a suffix keeps the image's array");
+        assert_eq!((back.len(), back.get(&DefId(147)), back.get(&DefId(150))), (50, Some(&DefId(157)), None));
+        assert_eq!(back.insert(DefId(151), DefId(1)), None);
+        assert!(!back.is_mapped() && back.len() == 51 && back.get(&DefId(151)) == Some(&DefId(1)));
+        assert_eq!((back.remove(&DefId(0)), back.remove(&DefId(0)), back.len()), (Some(DefId(10)), None, 50));
+        assert_eq!(pods.adopt(DensePodMap::read_image(&r, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Adopted(100));
+        assert!(pods.is_mapped() && pods.heap_bytes() == 0 && retired.len() == 1, "the heap array is retired");
+        assert_eq!(crate::crate_image::encode(&pods), crate::crate_image::encode(&pods_want));
+        assert_eq!(pods.adopt(DensePodMap::read_image(&r, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Mapped);
+        let mut edited: DensePodMap<DefId> = (0..5u32).fold(Default::default(), |mut m, i| { m.insert(DefId(i), DefId(i)); m });
+        let re = image(|w| { edited.write_image_with(w, &mut 0, &|| false); });
+        edited.insert(DefId(9), DefId(9));
+        assert_eq!(edited.adopt(DensePodMap::read_image(&re, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Dirty);
+
+        // a dense table of encoded records: an index row per definition, rows decoded on demand
+        let mut heap: DenseImageMap<String> = Default::default();
+        let mut want: ImageMap<DefId, String> = Default::default();
+        for i in (0..800u32).step_by(2) { heap.insert(DefId(i), format!("v{i}")); want.insert(DefId(i), format!("v{i}")); }
+        assert_eq!(crate::crate_image::encode(&heap), crate::crate_image::encode(&want), "the same encoding as an ImageMap");
+        let r = image(|w| { heap.write_image_with(w, &mut 0, &|| false); });
+        let mut m: DenseImageMap<String> = DenseImageMap::read_image(&r, &mut 0, &mut 0).unwrap();
+        assert!(m.is_mapped() && m.len() == 400);
+        assert!(m.contains_key(&DefId(798)) && !m.contains_key(&DefId(799)) && !m.contains_key(&DefId(5000)));
+        assert_eq!(m.decoded_values().count(), 0, "a key test decodes nothing");
+        assert_eq!((m.get(&DefId(10)).map(String::as_str), m.get(&DefId(11))), (Some("v10"), None));
+        assert_eq!(m.decoded_values().count(), 1, "a lookup decodes only its row");
+        assert_eq!(m.keys_from(600).len(), 100);
+        assert_eq!(m.decoded_values().count(), 1, "keys decode nothing");
+        m.remove_from(600);
+        assert_eq!((m.len(), m.get(&DefId(600)), m.contains_key(&DefId(598))), (300, None, true));
+        assert_eq!(m.decoded_values().count(), 1, "the retained rows stay undecoded");
+        // single entries move to the overlay: an insert, a replacement, two removals and a change
+        assert_eq!(m.insert(DefId(1001), "new".into()), None);
+        assert_eq!(m.insert(DefId(10), "ten".into()), Some("v10".into()));
+        assert_eq!(m.remove(&DefId(12)), Some("v12".into()));
+        assert_eq!(m.remove(&DefId(12)), None);
+        m.get_mut(&DefId(14)).unwrap().push('!');
+        assert!(!m.is_mapped());
+        assert_eq!(m.len(), 300);
+        assert_eq!((m.get(&DefId(10)).unwrap().as_str(), m.get(&DefId(14)).unwrap().as_str(), m.get(&DefId(1001)).unwrap().as_str(), m.get(&DefId(12))), ("ten", "v14!", "new", None));
+        assert_eq!(m.decoded_values().count(), 3, "only the overlay's values: the image's rows stay undecoded");
+        assert_eq!(m.keys().count(), 300);
+        assert!(m.keys_from(600).iter().map(|d| d.0).eq([1001]));
+        let mut want: ImageMap<DefId, String> = Default::default();
+        for i in (0..600u32).step_by(2) { if i != 12 { want.insert(DefId(i), format!("v{i}")); } }
+        want.insert(DefId(1001), "new".into()); want.insert(DefId(10), "ten".into()); want.insert(DefId(14), "v14!".into());
+        assert_eq!(crate::crate_image::encode(&m), crate::crate_image::encode(&want));
+        let again = image(|w| { m.write_image_with(w, &mut 0, &|| false); });
+        let back: DenseImageMap<String> = DenseImageMap::read_image(&again, &mut 0, &mut 0).unwrap();
+        assert_eq!(crate::crate_image::encode(&back), crate::crate_image::encode(&want), "the overlay folds into the next image");
+        // the table just written adopts that image: its overlay and image rows retire
+        assert_eq!(m.adopt(DenseImageMap::read_image(&again, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Adopted(300));
+        assert!(m.is_mapped() && m.decoded_values().count() == 0);
+        assert_eq!(crate::crate_image::encode(&m), crate::crate_image::encode(&want));
+        // a heap table adopts its image; a changed one does not
+        let n = retired.len();
+        assert_eq!(heap.adopt(DenseImageMap::read_image(&r, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Adopted(400));
+        assert!(heap.is_mapped() && retired.len() > n);
+        assert_eq!(heap.adopt(DenseImageMap::read_image(&r, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Mapped);
+        heap.remove(&DefId(0));
+        assert_eq!(heap.adopt(DenseImageMap::read_image(&r, &mut 0, &mut 0).unwrap(), &mut retired), Adopt::Dirty);
+        // the heap table cuts a suffix and reuses a removed key's row
+        let mut owned: DenseImageMap<String> = (0..50u32).map(|i| (DefId(i), format!("o{i}"))).collect();
+        assert_eq!(owned.remove(&DefId(3)), Some("o3".into()));
+        assert_eq!((owned.insert(DefId(3), "again".into()), owned.len()), (None, 50));
+        owned.remove_from(40);
+        assert_eq!((owned.len(), owned.get(&DefId(39)).map(String::as_str), owned.get(&DefId(40))), (40, Some("o39"), None));
+        assert_eq!(owned.insert(DefId(45), "late".into()), None);
+        assert_eq!((owned.len(), owned[&DefId(45)].as_str(), owned[&DefId(3)].as_str()), (41, "late", "again"));
+        let empty: DenseImageMap<String> = Default::default();
+        let re = image(|w| { empty.write_image_with(w, &mut 0, &|| false); });
+        let be: DenseImageMap<String> = DenseImageMap::read_image(&re, &mut 0, &mut 0).unwrap();
+        assert!(be.is_empty() && be.get(&DefId(0)).is_none());
     }
 }
 

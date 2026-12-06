@@ -56,7 +56,7 @@ fn docs(p: &Program,d: DefId) -> String {
 fn signature_args(s: &Session,d: DefId,args: &[TyId]) -> String {
     let p = &s.unit.prog;
     if let Some(sig) = s.unit.tcx.fn_sig(&s.unit.prog, d) {
-        let params = sig.params.iter().map(|t|ty(s,s.unit.tcx.tys.subst(*t,args))).collect::<Vec<_>>().join(", ");
+        let params = sig.params(&s.unit.tcx.tys).iter().map(|t|ty(s,s.unit.tcx.tys.subst(*t,args))).collect::<Vec<_>>().join(", ");
         format!("{}fn {}({}) -> {}",if sig.header.safety == crate::types::Safety::Unsafe { "unsafe " } else { "" },p.name(d),params,ty(s,s.unit.tcx.tys.subst(sig.ret,args)))
     } else if let Some(t) = s.unit.tcx.const_ty(&s.unit.prog, d) { ty(s,t) }
     else if p.def(d).kind == DefKind::TypeAlias { ty(s,s.unit.tcx.alias_ty(&crate::tcx::EvalCx::new(p, &s.unit.tcx, crate::tcx::TypingEnv::fully_monomorphized(&p), &crate::tcx::EvalState::new()), p,d)) }
@@ -121,7 +121,7 @@ pub fn schema(s: &mut Session,path: &str) -> Result<String,String> {
     for imp in &p.impls {
         let idef = p.def(imp.def);
         if { let a=&p.files[idef.file as usize].ast; a.as_impl(&a.item(idef.item).kind).is_some_and(|i| i.negative) } { continue; }
-        let Some(&pattern) = tcx.impl_self.get(&imp.def) else { continue; };
+        let Some(pattern) = tcx.impl_self(p, imp.def) else { continue; };
         // rustc_hir_typeck/src/method/probe.rs:2034-2085: instantiate the
         // impl header, relate Self, and evaluate its predicates in native inference.
         let env = tcx.param_env_id(p, d);
@@ -142,18 +142,18 @@ pub fn schema(s: &mut Session,path: &str) -> Result<String,String> {
                 crate::consts::GenericArg::Lifetime(_) => {}
             }
         }
-        let blanket = matches!(tcx.tys.kind(pattern), TyKind::Param(_)) && matched && binds.iter().all(Option::is_some) && tcx.impl_trait.contains_key(&imp.def);
+        let blanket = matches!(tcx.tys.kind(pattern), TyKind::Param(_)) && matched && binds.iter().all(Option::is_some) && tcx.impl_trait(p, imp.def).is_some();
         let direct = matches!(tcx.tys.kind(pattern),TyKind::Adt(target,_, _) if *target == d) && matched;
         if direct || blanket {
             let args: Vec<_> = binds.into_iter().enumerate().map(|(i,t)|t.unwrap_or_else(||tcx.tys.intern(TyKind::Param(i as u32)))).collect();
-            if let Some(tr) = tcx.impl_trait.get(&imp.def) { traits.push(p.def_path(*tr)); }
+            if let Some(tr) = tcx.impl_trait(p, imp.def) { traits.push(p.def_path(tr)); }
             for &m in &imp.items {
                 if matches!(p.def(m).kind,DefKind::Fn|DefKind::AssocFn) { methods.push(m); method_args.insert(m,args.clone()); }
             }
-            if let Some(tr) = tcx.impl_trait.get(&imp.def) {
+            if let Some(tr) = tcx.impl_trait(p, imp.def) {
                 let mut trait_args = vec![target.unwrap_or(pattern)];
-                trait_args.extend(tcx.impl_trait_args.get(&imp.def).into_iter().flatten().map(|t|tcx.tys.subst(*t,&args)));
-                for &m in &p.traits[p.def(*tr).sub as usize] {
+                trait_args.extend(tcx.impl_trait_args(p, imp.def).iter().map(|t|tcx.tys.subst(*t,&args)));
+                for &m in &p.traits[p.def(tr).sub as usize] {
                     if matches!(p.def(m).kind,DefKind::Fn|DefKind::AssocFn) && !imp.items.iter().any(|i|p.name(*i)==p.name(m)) {
                         methods.push(m); method_args.insert(m,trait_args.clone());
                     }
@@ -245,7 +245,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
         }
         for i in 0..body.expr_ty.len() {
             let id = body.expr_at(i); let e = pf.ast.expr(id);
-            match e.kind {
+            match e.kind() {
                 ExprKind::MethodCall(_, row) if hit(p,body.file,pf.ast.seg_name(pf.ast.row(row).seg).lo,query_path,at) => {
                     if let Some(m) = body.methods.get(&id.0) { return Ok(answer(hover_args(s,m.def,s.unit.tcx.tys.list(m.args)),definition(p,m.def),only)); }
                 }

@@ -121,7 +121,7 @@ impl Context {
     pub fn parse(
         &self,
         src: Vec<u8>,
-        pre: Option<Vec<crate::lexer::Tok>>,
+        pre: Option<crate::lexer::LexToks>,
         edition: u16,
         macros: Option<crate::macros::MacroScope>,
         ctx: Rc<FileCtx>,
@@ -132,7 +132,7 @@ impl Context {
     pub(crate) fn parse_input(
         &self,
         src: Vec<u8>,
-        pre: Option<Vec<crate::lexer::Tok>>,
+        pre: Option<crate::lexer::LexToks>,
         edition: u16,
         macros: Option<crate::macros::MacroScope>,
         ctx: Rc<FileCtx>,

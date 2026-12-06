@@ -25,27 +25,49 @@ enum Ctx {
     Foreign,
 }
 
+/// The crate's items, from its root through its module files (`check_file` of each file).
 pub fn check_crate(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32) -> Vec<String> {
+    check_crate_in(prog, tcx, krate, None).into_iter().map(|(_, e)| e).collect()
+}
+
+/// `check_crate` of the files `files` (None: every module file, reached from the root), its
+/// errors with the file each is in. Each file is walked on its own (an out-of-line module's
+/// file is a walk of its own in the crate's walk too): a resident check walks the files a body
+/// edit changed only and keeps the others' errors.
+fn check_crate_in(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, files: Option<&std::collections::HashSet<u32>>) -> Vec<(u32, String)> {
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let root_file = prog.mods[info.root_mod as usize].file;
-    let mut w = Gates::new(prog, tcx, krate, root_file, feats);
-    w.crate_features();
-    w.cfg_scan();
-    w.root_attrs();
-    let pf = &prog.files[root_file as usize];
-    let items: Vec<ItemId> = pf.ast.root_items.iter().copied().collect();
-    w.items(&items, Ctx::Free);
+    let mut errors = Vec::new();
+    let walk = |file: u32, errors: &mut Vec<(u32, String)>| {
+        let mut w = Gates::new(prog, tcx, krate, file, feats);
+        // (the root's walk reaches each module file; a filtered one walks just its own)
+        w.recurse = files.is_none();
+        if file == root_file { w.crate_features(); }
+        w.cfg_scan();
+        w.root_attrs();
+        let items: Vec<ItemId> = w.ast.root_items.iter().copied().collect();
+        w.items(&items, Ctx::Free);
+        errors.append(&mut w.errors);
+    };
+    match files {
+        None => walk(root_file, &mut errors),
+        Some(fs) => {
+            let mut fs: Vec<u32> = fs.iter().copied().filter(|&f| prog.file_crate.get(f as usize).copied() == Some(krate)).collect();
+            fs.sort_unstable();
+            for f in fs { walk(f, &mut errors); }
+        }
+    }
     // the attributes written on macro calls the parser expanded (it records them under makepad check)
     let mut seen = std::collections::HashSet::new();
     for (path, pos, name) in crate::macros::uses::mac_call_attrs() {
-        let Some(file) = prog.file_paths.iter().position(|p| *p == path) else { continue };
-        if prog.file_crate.get(file).copied() != Some(krate) || !seen.insert((file, pos)) { continue; }
-        let mut g = w.in_file(file as u32);
+        let Some(file) = prog.current_file_by_path(&path, Some(krate)) else { continue };
+        if prog.file_crate.get(file).copied() != Some(krate) || !crate::lint::in_files(files, file as u32) || !seen.insert((file, pos)) { continue; }
+        let mut g = Gates::new(prog, tcx, krate, file as u32, feats);
         g.gate_attr_name(&name, pos);
-        w.errors.append(&mut g.errors);
+        errors.append(&mut g.errors);
     }
-    w.errors
+    errors
 }
 
 struct Gates<'a> {
@@ -64,7 +86,9 @@ struct Gates<'a> {
     cur_pos: u32,
     /// what a body's lexical ribs bind, innermost last -- for `future_proof_import`
     binders: Vec<Binder>,
-    errors: Vec<String>,
+    /// whether an out-of-line module's file is walked where its `mod` item is (`check_crate_in`)
+    recurse: bool,
+    errors: Vec<(u32, String)>,
 }
 
 /// One thing a body's ribs bind. A pattern's names are read only when a `use` in the body asks
@@ -80,7 +104,7 @@ enum Binder {
 impl<'a> Gates<'a> {
     fn new(prog: &'a Program, tcx: &'a crate::tcx::Tcx, krate: u32, file: u32, feats: &'a Features) -> Gates<'a> {
         let pf = &*prog.files[file as usize];
-        Gates { prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), errors: Vec::new() }
+        Gates { prog, tcx, scope: prog.crates[krate as usize].root_mod, krate, file, pf, ast: &pf.ast, src: prog.src(file), cfg: &prog.crates[krate as usize].cfg, feats, cur_pos: 0, binders: Vec::new(), recurse: true, errors: Vec::new() }
     }
 
     /// A walker over another file of the crate (an out-of-line module), sharing nothing.
@@ -109,17 +133,17 @@ impl<'a> Gates<'a> {
         if self.feats.has(feature) || !self.is_source(pos) {
             return;
         }
-        self.errors.push(self.prog.record_error(self.file, pos, "typeck", format!("E0658: {}", msg)));
+        self.errors.push((self.file, self.prog.record_error(self.file, pos, "typeck", format!("E0658: {}", msg))));
     }
 
     fn uncoded(&mut self, pos: u32, msg: &str) {
         if !self.is_source(pos) { return; }
-        self.errors.push(self.prog.record_uncoded_error(self.file, pos, "typeck", msg.to_string()));
+        self.errors.push((self.file, self.prog.record_uncoded_error(self.file, pos, "typeck", msg.to_string())));
     }
 
     fn coded(&mut self, code: &str, pos: u32, msg: &str) {
         if !self.is_source(pos) { return; }
-        self.errors.push(self.prog.record_error(self.file, pos, "typeck", format!("{}: {}", code, msg)));
+        self.errors.push((self.file, self.prog.record_error(self.file, pos, "typeck", format!("{}: {}", code, msg))));
     }
 
     // ---------------------------------------------------------------- the crate
@@ -606,6 +630,7 @@ impl<'a> Gates<'a> {
                 self.items(&items, Ctx::Free);
             }
             ItemKind::Mod(crate::ast::Opt::None) => {
+                if !self.recurse { return; }
                 let Some(&d) = self.prog.item_defs.get(&(self.file, id.0)) else { return };
                 let def = self.prog.def(d);
                 if def.kind != DefKind::Mod { return; }
@@ -852,14 +877,14 @@ impl<'a> Gates<'a> {
             // (no module of rustc's library: its resolve error for the path)
             // (at the segment that does not resolve, rustc's span)
             if !self.feats.has(RELAX_INTERNALS) {
-                self.errors.push(self.prog.record_error(self.file, self.ast.seg_name(segs[1]).lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`")));
+                self.errors.push((self.file, self.prog.record_error(self.file, self.ast.seg_name(segs[1]).lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`"))));
             }
             return;
         }
         if let Some((feature, reason)) = table_entry(&names) {
             if self.feats.has(&feature) { return; }
             let msg = match reason { Some(r) => format!("E0658: use of unstable library feature `{}`: {}", feature, r), None => format!("E0658: use of unstable library feature `{}`", feature) };
-            self.errors.push(self.prog.record_error(self.file, p.lo, "typeck", msg));
+            self.errors.push((self.file, self.prog.record_error(self.file, p.lo, "typeck", msg)));
         }
     }
 
@@ -1135,10 +1160,10 @@ impl<'a> Gates<'a> {
         if !ast.has_expr(e) { return; }
         let ex = *ast.expr(e);
         let outer = std::mem::replace(&mut self.cur_pos, ex.lo);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(k) => {
                 if matches!(k, LitKind::Int | LitKind::Float) {
-                    let text = self.pf.bytes(ex.lo, ex.hi);
+                    let text = self.pf.bytes(ex.lo, ast.expr_hi(e));
                     // (`0x1f16` is hex digits: a hex literal has no float suffix)
                     if !(text.starts_with(b"0x") || text.starts_with(b"0X")) {
                         if text.ends_with(b"f16") { self.gate("f16", ex.lo, "the type `f16` is unstable"); }
@@ -1149,7 +1174,7 @@ impl<'a> Gates<'a> {
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::TupleField(a, _) | ExprKind::AddrOf(_, _, a)
             | ExprKind::Try(a) | ExprKind::Await(a) | ExprKind::Paren(a) | ExprKind::Box(a) | ExprKind::Let(_, a) => {
-                if let ExprKind::Let(p, _) = ex.kind { self.pat(p); }
+                if let ExprKind::Let(p, _) = ex.kind() { self.pat(p); }
                 self.expr(a);
             }
             ExprKind::Cast(a, t) => {
@@ -1266,6 +1291,12 @@ enum Part<'a> {
 /// The feature gates of each of `crates` once their bodies are loaded (`check_crate`, then
 /// `check_bodies` and `check_imports`), the crates on the pool: by crate, its errors in that order.
 pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Vec<Vec<String>> {
+    check_crates_in(prog, tcx, crates, None).into_iter().map(|v| v.into_iter().map(|(_, e)| e).collect()).collect()
+}
+
+/// `check_crates` of what the files `files` hold (None: all): by crate, its errors in that order,
+/// each with the file it is in (a resident check keeps the errors of the files an edit left).
+pub fn check_crates_in(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32], files: Option<&std::collections::HashSet<u32>>) -> Vec<Vec<(u32, String)>> {
     // each crate's definitions and imports, in their order
     let mut slot = vec![usize::MAX; prog.crates.len()];
     let mut uniq: Vec<u32> = Vec::new();
@@ -1275,11 +1306,13 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
     let mut defs: Vec<Vec<crate::program::DefId>> = vec![Vec::new(); uniq.len()];
     for i in 0..prog.defs.len() {
         let d = crate::program::DefId(i as u32);
+        if !prog.is_live_def(d) || !crate::lint::in_files(files, prog.def(d).file) { continue; }
         if let Some(&s) = slot.get(prog.def(d).krate as usize).filter(|&&s| s != usize::MAX) { defs[s].push(d); }
     }
     let mut imports: Vec<Vec<usize>> = vec![Vec::new(); uniq.len()];
     for (i, imp) in prog.imports.iter().enumerate() {
         let Some(&k) = prog.file_crate.get(imp.file as usize) else { continue };
+        if !crate::lint::in_files(files, imp.file) { continue; }
         if let Some(&s) = slot.get(k as usize).filter(|&&s| s != usize::MAX) { imports[s].push(i); }
     }
     let mut order: Vec<usize> = (0..uniq.len()).collect();
@@ -1291,11 +1324,11 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
             .chain(defs[s].chunks(BODIES_PER_TASK).map(move |c| (s, Part::Bodies(c))))
             .chain(std::iter::once((s, Part::Imports)))
     }).collect();
-    let mut by: Vec<Vec<String>> = vec![Vec::new(); uniq.len()];
+    let mut by: Vec<Vec<(u32, String)>> = vec![Vec::new(); uniq.len()];
     for ((s, _), v) in tasks.iter().zip(crate::lint::par_each(&tasks, |(s, part)| {
         let k = uniq[*s];
         match part {
-            Part::Items => check_crate(prog, tcx, k),
+            Part::Items => check_crate_in(prog, tcx, k, files),
             Part::Bodies(c) => check_bodies(prog, tcx, k, c),
             Part::Imports => check_imports(prog, k, &imports[*s]),
         }
@@ -1305,7 +1338,7 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
 
 /// The bodies of a checked crate's owners (fn bodies and const / static initializers) and the
 /// items nested in them, once the bodies are loaded.
-fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, defs: &[crate::program::DefId]) -> Vec<String> {
+fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, defs: &[crate::program::DefId]) -> Vec<(u32, String)> {
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let mut out = Vec::new();
@@ -1407,7 +1440,7 @@ fn stability_table() -> &'static std::collections::HashMap<&'static str, (&'stat
 
 /// rustc_passes stability.rs `check_path` on `use` declarations: every module and item a checked
 /// crate's import names must be stable or have its feature enabled.
-fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<String> {
+fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<(u32, String)> {
     let feats = prog.crates[krate as usize].features(prog);
     let mut out = Vec::new();
     for &i in imports {
@@ -1420,14 +1453,14 @@ fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<String> {
         if let Some(root) = relax_internal(&names) {
             // (no module of rustc's library: rustc's unresolved import)
             if !feats.has(RELAX_INTERNALS) {
-                out.push(prog.record_error(imp.file, import_segment_pos(prog, imp, "intrinsics_mem"), "typeck", format!("E0432: unresolved import `{root}::intrinsics_mem`")));
+                out.push((imp.file, prog.record_error(imp.file, import_segment_pos(prog, imp, "intrinsics_mem"), "typeck", format!("E0432: unresolved import `{root}::intrinsics_mem`"))));
             }
             continue;
         }
         if let Some((feature, reason)) = table_entry(&names) {
             if feats.has(&feature) { continue; }
             let msg = match reason { Some(r) => format!("E0658: use of unstable library feature `{}`: {}", feature, r), None => format!("E0658: use of unstable library feature `{}`", feature) };
-            out.push(prog.record_error(imp.file, imp.pos, "typeck", msg));
+            out.push((imp.file, prog.record_error(imp.file, imp.pos, "typeck", msg)));
         }
     }
     out

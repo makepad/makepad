@@ -80,7 +80,7 @@ impl EvalCtxt<'_, '_> {
         }
     }
     pub(super) fn next_term_infer_of_alias_kind(&mut self, alias: &AliasTerm) -> Term {
-        let term = match alias { AliasTerm::Ty(_) => Term::Ty(self.delegate.next_ty_var()), AliasTerm::Const(_) => Term::Const(self.delegate.next_const_var()) };
+        let term = match alias { AliasTerm::Ty(_) => Term::Ty(self.delegate.next_ty_var()), AliasTerm::Const { .. } => Term::Const(self.delegate.next_const_var()) };
         self.inspect.add_var_value(match term { Term::Ty(t) => GenericArg::Type(t), Term::Const(c) => GenericArg::Const(c) }); term
     }
     pub(super) fn shallow_resolve_term(&self, term: Term) -> Term {
@@ -90,7 +90,7 @@ impl EvalCtxt<'_, '_> {
         let term = self.shallow_resolve_term(term);
         let alias = match term {
             Term::Ty(ty) => match self.delegate.tcx.tys.kind(ty) { TyKind::Alias(IsRigid::No, _) => Some(AliasTerm::Ty(ty)), _ => None },
-            Term::Const(ct) => match self.delegate.tcx.tys.const_kind(ct) { ConstKind::Alias(IsRigid::No, alias) => Some(AliasTerm::Const(alias)), _ => None },
+            Term::Const(ct) => match self.delegate.tcx.tys.const_kind(ct) { ConstKind::Alias(IsRigid::No, alias) => Some(AliasTerm::from_const(alias)), _ => None },
         };
         let Some(alias) = alias else { return Ok(term); };
         let value = self.next_term_infer_of_alias_kind(&alias);
@@ -102,7 +102,7 @@ impl EvalCtxt<'_, '_> {
         let tcx = self.delegate.tcx;
         let def = alias.kind.def_id();
         let ty = tcx.type_of(self.solver.prog, def)?;
-        Ok(tcx.instantiate_ty(self.solver.prog, def, &alias.args, ty))
+        Ok(tcx.instantiate_ty(self.solver.prog, def, self.delegate.tcx.tys.list(alias.args), ty))
     }
     pub(super) fn evaluate_const(&mut self, env: &ParamEnvId, alias: &crate::consts::AliasConst) -> Result<Option<crate::consts::Const>, NoSolutionOrRerunNonErased> {
         use crate::types::fold::TypeFolder;
@@ -123,7 +123,7 @@ impl EvalCtxt<'_, '_> {
         // must not depend on them -- it is evaluated with its identity arguments in its own
         // post-analysis environment (a value that needs them is too generic); any other constant
         // with generic parameters or placeholders among its arguments is too generic to evaluate.
-        let (args, typing_env) = if matches!(alias.kind, crate::consts::AliasConstKind::Anon { .. }) && prog.repeat_expr_counts.contains(&def) {
+        let (args, typing_env) = if matches!(alias.kind, crate::consts::AliasConstKind::Anon { .. }) && prog.is_repeat_expr_count(def) {
             // (Relax evaluates by running monomorphic code. A count whose body mentions none of its
             // parameters has the same value under any arguments. One that mentions them is too
             // generic when its value needs them, as rustc's evaluation fails on the layout of a
@@ -137,7 +137,7 @@ impl EvalCtxt<'_, '_> {
             }
             (args, typing_env)
         } else {
-            let generic = alias.args.iter().any(|a| match *a {
+            let generic = self.delegate.tcx.tys.list(alias.args).iter().any(|a| match *a {
                 GenericArg::Type(t) => tcx.tys.flags(t).intersects(crate::types::TypeFlags::HAS_PARAM | crate::types::TypeFlags::HAS_PLACEHOLDER),
                 GenericArg::Const(c) => tcx.tys.flags(tcx.tys.intern(TyKind::Const(c))).intersects(crate::types::TypeFlags::HAS_PARAM | crate::types::TypeFlags::HAS_PLACEHOLDER),
                 GenericArg::Lifetime(_) => false,
@@ -148,7 +148,7 @@ impl EvalCtxt<'_, '_> {
             {
                 return Err(self.opaque_accesses.rerun_always());
             }
-            (alias.args.clone(), crate::tcx::TypingEnv { limit: self.delegate.recursion_limit, param_env: *env, mode: self.delegate.typing_mode.get() })
+            (Arc::from(tcx.tys.list(alias.args)), crate::tcx::TypingEnv { limit: self.delegate.recursion_limit, param_env: *env, mode: self.delegate.typing_mode.get() })
         };
         match tcx.const_eval_resolve(prog, typing_env, def, &args) {
             Ok(value) => Ok(Some(crate::consts::Const::new_value(&tcx.tys, value, self.const_type(&alias)?))),
@@ -170,7 +170,7 @@ fn repeat_count_args(tcx: &crate::tcx::Tcx, prog: &crate::program::Program, def:
     tcx.generic_indices_of(prog, def).identity_args(tys).into_iter().map(|a| match a {
         GenericArg::Type(t) if tys.flags(t).intersects(TypeFlags::HAS_TY_PARAM) => GenericArg::Type(match probe {
             0 => tys.unit,
-            _ if !sized.is_some_and(|s| tcx.type_implements_trait(prog, typing_env, crate::next_solver::TraitRef { def_id: s, args: vec![GenericArg::Type(t)] }).must_apply_modulo_regions()) => tys.str_,
+            _ if !sized.is_some_and(|s| tcx.type_implements_trait(prog, typing_env, crate::next_solver::TraitRef { def_id: s, args: tys.mk_list(&[GenericArg::Type(t)]) }).must_apply_modulo_regions()) => tys.str_,
             _ => tys.mk_array(tys.prim(crate::program::Prim::U16), crate::consts::Const::from_target_usize(tys, 3)),
         }),
         GenericArg::Const(c) if matches!(tys.const_kind(c), ConstKind::Param(_)) => GenericArg::Const(crate::consts::Const::from_target_usize(tys, 0)),

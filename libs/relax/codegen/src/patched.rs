@@ -14,6 +14,7 @@
 //! fns that inlined the body), a frame that returned from a call or crossed a back edge leaves at
 //! its next exit, a stretch with no wait point may finish its old copies.
 
+use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use relax_backend::passes::map_inst;
 use relax_backend::regalloc::{for_defs, for_uses, term_uses, term_vregs_mut};
 use relax_backend::rir::*;
@@ -286,8 +287,8 @@ fn check_transfers(f: &Func, e: &ExitLayout) -> Result<(), &'static str> {
     let insts = &f.blocks[e.block as usize].insts;
     let end = insts.iter().rposition(|i| matches!(i, Inst::Store(..) | Inst::VStore(..) | Inst::Copy(..))).map_or(0, |k| k + 1);
     let mut fields = e.fields.iter().map(|x| &x.1).filter(|x| !matches!(x, RecordValue::SharedBase(_)));
-    let mut addrs = std::collections::HashMap::new();
-    let mut loaded = std::collections::HashMap::new();
+    let mut addrs = FxHashMap::default();
+    let mut loaded = FxHashMap::default();
     let bad = "incomplete exit transfer";
     for i in &insts[..end] {
         let value = match *i {
@@ -514,7 +515,8 @@ fn verify_dispatch(out: &OutlinedPart, b: u32, exits: &[ExitLayout]) -> Result<(
         // Decode the unpacked fields from their actual loads and stores. Address
         // temporaries may differ; a restore must reach the original slot offset.
         let mut fields = e.fields.iter();
-        let mut addr = std::collections::HashMap::from([(p.params[0], (NONE, 0i64))]);
+        let mut addr = FxHashMap::default();
+        addr.insert(p.params[0], (NONE, 0i64));
         let mut insts = leaf.insts.strip_suffix(e.remakes.as_slice()).ok_or("missing exit remake")?.iter();
         while let Some(i) = insts.next() {
             let (a, off, kind, reg) = match *i {
@@ -790,7 +792,7 @@ fn copy_ver_compares(f: &Func) -> Vec<bool> {
 /// The blocks `succ` reaches from `entries` in reverse postorder, and each block's rank in it
 /// (usize::MAX: not reached). An edge to a block not after its source closes a cycle (a loop's back
 /// edge, also in irreducible flow).
-fn rpo(succ: &[Vec<u32>], entries: &[u32]) -> (Vec<usize>, Vec<usize>) {
+pub(crate) fn rpo(succ: &[Vec<u32>], entries: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let nb = succ.len();
     let mut seen = vec![false; nb];
     let mut post = Vec::with_capacity(nb);
@@ -826,7 +828,7 @@ fn rpo(succ: &[Vec<u32>], entries: &[u32]) -> (Vec<usize>, Vec<usize>) {
     (post, rank)
 }
 
-fn preds_in(succ: &[Vec<u32>], order: &[usize]) -> Vec<Vec<u32>> {
+pub(crate) fn preds_in(succ: &[Vec<u32>], order: &[usize]) -> Vec<Vec<u32>> {
     let mut preds = vec![Vec::new(); succ.len()];
     for &b in order {
         for &s in &succ[b] {
@@ -977,6 +979,7 @@ impl ByteMap<'_> {
     /// elsewhere is read by the call as before: the cost is fill bytes, not correctness.
     fn access(&self, i: &Inst, at: &mut dyn FnMut(Acc, usize, usize)) {
         let size = |m: Mem| relax_backend::passes::mem_size(m) as i64;
+        let vector_size = |v: VReg| if self.f.vregs[v.0 as usize] == Cls::V256 { 32 } else { 16 };
         if let Some((r, rest)) = result_buffer(self.f, self.tp, i).filter(|(r, _)| !self.tp.kept[self.tp.slot[r.0 as usize] as usize]) {
             for &u in rest {
                 self.put(at, Acc::Read, u, 0, 0);
@@ -987,9 +990,9 @@ impl ByteMap<'_> {
         }
         let (a, off, len, v) = match *i {
             Inst::Load(m, _, a, off) => return self.put(at, Acc::Read, a, off as i64, size(m)),
-            Inst::VLoad(_, a, off) => return self.put(at, Acc::Read, a, off as i64, 16),
+            Inst::VLoad(v, a, off) => return self.put(at, Acc::Read, a, off as i64, vector_size(v)),
             Inst::Store(m, a, off, v) => (a, off as i64, size(m), Some(v)),
-            Inst::VStore(a, off, v) => (a, off as i64, 16, Some(v)),
+            Inst::VStore(a, off, v) => (a, off as i64, vector_size(v), Some(v)),
             Inst::Copy(d, src, n) => {
                 self.put(at, Acc::Read, src, 0, n as i64);
                 (d, 0, n as i64, None)
@@ -1007,7 +1010,7 @@ impl ByteMap<'_> {
             self.put(at, Acc::Read, v, 0, 0);
             self.put(at, Acc::Write, v, 0, 0);
         }
-        let exact = self.tp.slot[a.0 as usize] != MIXED && self.tp.off[a.0 as usize].is_some();
+        let exact = self.tp.slot[a.0 as usize] != MIXED && self.tp.off[a.0 as usize].is_some() && !self.tp.other[a.0 as usize];
         self.put(at, if exact { Acc::Kill } else { Acc::Write }, a, off, len);
     }
 }
@@ -1117,9 +1120,9 @@ fn patched_pos(p: u64) -> u64 {
 
 /// Whether an exit ran at the start of block `b` on every path since a frame last may have waited:
 /// from the entry (a frame that has not waited may finish old copies, as `opt::unguard_prefix`
-/// lets it) or from an exit, through no call and no back edge.
-fn ran_at(b: usize, preds: &[Vec<u32>], rank: &[usize], out: &[bool]) -> bool {
-    preds[b].iter().all(|&p| rank[p as usize] < rank[b] && out[p as usize])
+/// lets it) or from an exit, through no call or potentially unbounded back edge.
+fn ran_at(b: usize, preds: &[Vec<u32>], rank: &[usize], out: &[bool], elide_back: &[bool]) -> bool {
+    preds[b].iter().all(|&p| if rank[p as usize] < rank[b] { out[p as usize] } else { elide_back[b] })
 }
 
 /// Per block of a split body: its exit, as (hit, miss, the index of its word read): the block
@@ -1158,24 +1161,27 @@ fn fast_succs(f: &Func, ex: &[Option<(u32, u32, usize)>]) -> Vec<Vec<u32>> {
     }).collect()
 }
 
-fn is_wait(f: &Func, b: usize, ii: usize) -> bool {
+pub(crate) fn is_wait(f: &Func, b: usize, ii: usize) -> bool {
     matches!(f.blocks[b].insts[ii], Inst::Call(..)) && !f.guard_call(b, ii)
 }
 
-/// The fast half's flow from the entry, where a frame may have waited: per block, whether an exit
-/// ran at its start (`ran_at`), and whether it is in the patched path (an exit's block or after).
+/// Per block: membership in the patched path (an exit's block or after), then whether
+/// an exit covers the start of the block on the fast path (`ran_at`).
 /// The second inlining round takes a copy a patch must reach into the fast half only where one
 /// ran (`opt::inline_calls_ordered`).
-pub fn exit_cover(f: &Func) -> (Vec<bool>, Vec<bool>) {
+pub fn exit_cover(options: &relax_session::Options, f: &Func) -> (Vec<bool>, Vec<bool>) {
+    let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
     let nb = f.blocks.len();
     let ex = exits_of(f);
     let succ = fast_succs(f, &ex);
     let (order, rank) = rpo(&succ, &[0]);
     let preds = preds_in(&succ, &order);
+    let elide_back = if livehoist { bounded_call_free_headers(f, &succ, &order, &rank, &preds, GuardLoads::PostSplit(&ex)) }
+                     else { vec![false; nb] };
     let mut out = vec![false; nb];
     let mut ran_in = vec![false; nb];
     for &b in &order {
-        let mut ran = ran_at(b, &preds, &rank, &out);
+        let mut ran = ran_at(b, &preds, &rank, &out, &elide_back);
         ran_in[b] = ran;
         for ii in 0..f.blocks[b].insts.len() {
             if ex[b].is_some_and(|e| e.2 == ii) {
@@ -1271,7 +1277,7 @@ fn result_buffer<'a>(f: &Func, t: &Taint, i: &'a Inst) -> Option<(VReg, &'a [VRe
     let Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), args, _) = i else { return None };
     let (&r, rest) = args.split_first().filter(|_| f.sret_callees.contains(id))?;
     let s = t.slot[r.0 as usize];
-    (s != NONE && s != MIXED && f.slots[s as usize].ret && matches!(t.off[r.0 as usize], Some((0, _))) && rest.iter().all(|u| !matches!(t.slot[u.0 as usize], x if x == s || x == MIXED))).then_some((r, rest))
+    (s != NONE && s != MIXED && !t.other[r.0 as usize] && f.slots[s as usize].ret && matches!(t.off[r.0 as usize], Some((0, _))) && rest.iter().all(|u| !matches!(t.slot[u.0 as usize], x if x == s || x == MIXED))).then_some((r, rest))
 }
 
 fn slot_taint(f: &Func, blocks: &[bool]) -> Taint {
@@ -1287,6 +1293,8 @@ fn slot_taint(f: &Func, blocks: &[bool]) -> Taint {
             return true;
         }
         if cur == MIXED {
+            // A third slot flowing into this register escapes just as the first two did.
+            if s != MIXED { t.escaped[s as usize] = true; }
             return false;
         }
         if s == MIXED || s != cur {
@@ -1650,12 +1658,355 @@ fn idoms_in(order: &[usize], rank: &[usize], preds: &[Vec<u32>]) -> Vec<usize> {
     }
 }
 
+const MAX_ELIDED_TRIPS: u64 = 4096;
+
+/// Number of IV updates before the controlling comparison first leaves the loop.
+/// For ordered comparisons the progression must stay in the comparison's integer domain.
+fn compute_trips(init: i64, step: i64, bound: i64, cond: Cond, signed: bool, do_while: bool) -> Option<u64> {
+    if step == 0 { return None; }
+    if cond == Cond::Ne {
+        let delta = if step > 0 { (bound as u64).wrapping_sub(init as u64) }
+                    else { (init as u64).wrapping_sub(bound as u64) };
+        let stride = step.unsigned_abs();
+        return (delta % stride == 0 && (!do_while || delta != 0)).then_some(delta / stride);
+    }
+    let widen = |v: i64| if signed { i128::from(v) } else { i128::from(v as u64) };
+    let domain = if signed { i128::from(i64::MIN)..=i128::from(i64::MAX) } else { 0..=i128::from(u64::MAX) };
+    let bound = widen(bound);
+    let step = i128::from(step);
+    let first = i128::from(do_while);
+    let at = widen(init) + first * step;
+    if !domain.contains(&at) || !domain.contains(&(bound + step)) { return None; }
+    let distance = match cond {
+        Cond::Lt | Cond::Le if step > 0 => bound - at + i128::from(cond == Cond::Le),
+        Cond::Gt | Cond::Ge if step < 0 => at - bound + i128::from(cond == Cond::Ge),
+        _ => return None,
+    };
+    let stride = step.abs();
+    u64::try_from(first + (distance.max(0) + stride - 1) / stride).ok()
+}
+
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    while b != a {
+        let p = idom[b];
+        if p == b || p == usize::MAX { return false; }
+        b = p;
+    }
+    true
+}
+
+/// Visit each union of natural loops with the same header. Only their header is
+/// allowed to have an incoming edge from outside. Reuse the membership bits.
+fn for_natural_loops(order: &[usize], rank: &[usize], preds: &[Vec<u32>], idom: &[usize],
+                     mut visit: impl FnMut(usize, &[usize], &[usize], &[bool])) {
+    let mut inside = vec![false; rank.len()];
+    let (mut latches, mut blocks) = (Vec::new(), Vec::new());
+    for &h in order {
+        latches.clear();
+        latches.extend(preds[h].iter().map(|&p| p as usize).filter(|&p| rank[p] >= rank[h]));
+        if latches.is_empty() || !latches.iter().all(|&l| dominates(idom, h, l)) { continue; }
+        blocks.clear();
+        inside[h] = true;
+        blocks.push(h);
+        for &l in &latches {
+            if !inside[l] { inside[l] = true; blocks.push(l); }
+        }
+        let mut i = 1; // stop the reverse walk at the header
+        while i < blocks.len() {
+            for &p in &preds[blocks[i]] {
+                let p = p as usize;
+                if !inside[p] { inside[p] = true; blocks.push(p); }
+            }
+            i += 1;
+        }
+        visit(h, &latches, &blocks, &inside);
+        for &b in &blocks { inside[b] = false; }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DefSite {
+    Absent,
+    One(usize, usize),
+    Multiple,
+}
+
+impl DefSite {
+    fn record(&mut self, b: usize, ii: usize) {
+        *self = match self { Self::Absent => Self::One(b, ii), _ => Self::Multiple };
+    }
+}
+
+fn writes(i: &Inst, v: VReg) -> bool {
+    let mut found = false;
+    for_defs(i, |d| found |= d == v);
+    found
+}
+
+struct LoopProof<'a> {
+    f: &'a Func,
+    preds: &'a [Vec<u32>],
+    idom: &'a [usize],
+    defs: &'a [DefSite],
+    local: &'a [DefSite],
+    inside: &'a [bool],
+}
+
+impl LoopProof<'_> {
+    fn constant(&self, v: VReg, b: usize, ii: usize) -> Option<i64> {
+        let DefSite::One(db, di) = self.defs[v.0 as usize] else { return None };
+        if !dominates(self.idom, db, b) || db == b && di >= ii { return None; }
+        match self.f.blocks[db].insts[di] { Inst::Iconst(_, k) => Some(k), _ => None }
+    }
+
+    /// The branch must test the last definition of its condition and the same IV
+    /// value as the comparison. Normalize to "iv cond bound" on the staying edge.
+    fn comparison(&self, b: usize) -> Option<(VReg, i64, Cond, bool, usize)> {
+        let block = &self.f.blocks[b];
+        let (iv, bound, cond, signed, ii, yes, no) = match block.term {
+            Term::BranchCmp(Cmp::K(cond, signed, iv, k), yes, no) =>
+                (iv, k, cond, signed, block.insts.len(), yes, no),
+            Term::Branch(flag, yes, no) => {
+                let ii = block.insts.iter().rposition(|i| writes(i, flag))?;
+                let (iv, k, cond, signed) = match block.insts[ii] {
+                    Inst::ICmpI(cond, signed, _, iv, k) => (iv, k, cond, signed),
+                    Inst::ICmp(cond, signed, _, a, c) => {
+                        if let Some(k) = self.constant(c, b, ii) { (a, k, cond, signed) }
+                        else { (c, self.constant(a, b, ii)?, relax_backend::passes::swap_cond(cond), signed) }
+                    }
+                    _ => return None,
+                };
+                if block.insts[ii..].iter().any(|i| writes(i, iv)) { return None; }
+                (iv, k, cond, signed, ii, yes, no)
+            }
+            _ => return None,
+        };
+        let stay = match (self.inside[yes as usize], self.inside[no as usize]) {
+            (true, false) => cond, (false, true) => cond.not(), _ => return None,
+        };
+        Some((iv, bound, stay, signed, ii))
+    }
+
+    fn step(&self, iv: VReg) -> Option<(usize, usize, i64)> {
+        let DefSite::One(b, ii) = self.local[iv.0 as usize] else { return None };
+        let insts = &self.f.blocks[b].insts;
+        let (update, dest) = match insts[ii] {
+            Inst::Mov(_, t) => {
+                let DefSite::One(tb, ti) = self.local[t.0 as usize] else { return None };
+                if tb != b || ti >= ii { return None; }
+                // iv and t each have only one definition in the loop.
+                (&insts[ti], t)
+            }
+            _ => (&insts[ii], iv),
+        };
+        let Inst::IBinI(op, ty, d, src, k) = *update else { return None };
+        if d != dest || src != iv || ty.bits != 64 || k == 0 { return None; }
+        let step = match op { IOp::Add => k, IOp::Sub => k.checked_neg()?, _ => return None };
+        Some((b, ii, step))
+    }
+
+    fn entry_value(&self, iv: VReg, mut pre: usize) -> Option<i64> {
+        for hops in 0..=4 {
+            let insts = &self.f.blocks[pre].insts;
+            if let Some(ii) = insts.iter().rposition(|i| writes(i, iv)) {
+                return match insts[ii] {
+                    Inst::Iconst(_, k) => Some(k),
+                    Inst::Mov(_, c) => self.constant(c, pre, ii),
+                    _ => None,
+                };
+            }
+            let &[p] = self.preds[pre].as_slice() else { return None };
+            pre = p as usize;
+            if hops == 4 || self.inside[pre] { break; }
+        }
+        None
+    }
+
+    fn trips(&self, h: usize, b: usize, latches: &[usize]) -> Option<u64> {
+        let (iv, bound, stay, signed, cmp_idx) = self.comparison(b)?;
+        let (sb, step_idx, step) = self.step(iv)?;
+        if !latches.iter().all(|&l| dominates(self.idom, b, l) && dominates(self.idom, sb, l)) { return None; }
+        let do_while = if b == sb { step_idx < cmp_idx }
+            else if dominates(self.idom, b, sb) { false }
+            else if dominates(self.idom, sb, b) { true }
+            else { return None };
+        let mut entries = self.preds[h].iter().map(|&p| p as usize).filter(|&p| !self.inside[p]);
+        let init = self.entry_value(iv, entries.next()?)?;
+        if !entries.all(|pre| self.entry_value(iv, pre) == Some(init)) { return None; }
+        compute_trips(init, step, bound, stay, signed, do_while)
+    }
+}
+
+enum GuardLoads<'a> {
+    PostSplit(&'a [Option<(u32, u32, usize)>]),
+    PreSplit { test: &'a [Option<(u32, u32)>], slow: &'a [bool] },
+}
+
+/// Pure `copy_ver` flag-check block as `opt::inline_site_with_tracker` emits it:
+/// only `Addr` (at a patch-flag offset `!= word_off`), relaxed 8-byte `AtomicLoad`
+/// of those addresses, `Or` combines, a final `ICmpI(Eq|Ne, false, fc, _, 0)`, and
+/// `Branch(fc, fast, slow_blk)` directly into a `POS_GUARD` slow block.
+fn is_flag_check(
+    f: &Func,
+    check: usize,
+    fast: u32,
+    test: &[Option<(u32, u32)>],
+    slow: &[bool],
+    defs: &[DefSite],
+    word_off: i64,
+) -> bool {
+    let Some((t, s)) = test[check] else { return false };
+    if t != fast || !slow[s as usize] {
+        return false;
+    }
+    let blk = &f.blocks[check];
+    let Term::Branch(fc, x, y) = blk.term else { return false };
+    if !((x == fast && y == s) || (x == s && y == fast)) {
+        return false;
+    }
+    let Some(Inst::ICmpI(Cond::Eq | Cond::Ne, false, c, _, 0)) = blk.insts.last() else {
+        return false;
+    };
+    if *c != fc {
+        return false;
+    }
+    let mut saw_load = false;
+    for i in &blk.insts[..blk.insts.len() - 1] {
+        match *i {
+            Inst::Addr(_, sym) if sym.off != word_off => {}
+            Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, _, a)
+                if matches!(defs[a.0 as usize], DefSite::One(db, di)
+                    if db == check && matches!(f.blocks[db].insts[di], Inst::Addr(_, sym) if sym.off != word_off)) =>
+            {
+                saw_load = true;
+            }
+            Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, _, _, _) => {}
+            _ => return false,
+        }
+    }
+    saw_load
+}
+
+/// Per vreg: whether it is defined by a Relax pre-split `copy_ver` guard `AtomicLoad`
+/// that `split` will turn dead and delete via `drop_dead_reads`.
+fn pre_split_guard_loads(f: &Func, test: &[Option<(u32, u32)>], slow: &[bool]) -> Vec<bool> {
+    let nv = f.vregs.len();
+    let mut exempt = vec![false; nv];
+    let Some((word, ver)) = f.copy_ver else { return exempt };
+    let mut defs = vec![DefSite::Absent; nv];
+    for p in &f.params {
+        defs[p.0 as usize] = DefSite::Multiple;
+    }
+    let mut uses = vec![0u32; nv];
+    let mut guard_branch_uses = vec![0u32; nv];
+    let mut tu = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            for_defs(i, |d| defs[d.0 as usize].record(bi, ii));
+            for_uses(i, |u| uses[u.0 as usize] += 1);
+        }
+        term_uses(&b.term, &mut tu);
+        for &u in &tu {
+            uses[u.0 as usize] += 1;
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let Term::Branch(h, x, y) = b.term else { continue };
+        let Some((fast, check)) = test[bi] else { continue };
+        if ((x == fast && y == check) || (x == check && y == fast))
+            && is_flag_check(f, check as usize, fast, test, slow, &defs, word.off)
+        {
+            guard_branch_uses[h.0 as usize] += 1;
+        }
+    }
+    let mut guard_cmp_uses = vec![0u32; nv];
+    let mut cmp_ver_ok = vec![true; nv];
+    for b in &f.blocks {
+        for i in &b.insts {
+            if let Inst::ICmpI(Cond::Eq | Cond::Ne, false, h, w, k) = *i {
+                let hk = h.0 as usize;
+                if matches!(defs[hk], DefSite::One(..)) && uses[hk] > 0 && uses[hk] == guard_branch_uses[hk] {
+                    guard_cmp_uses[w.0 as usize] += 1;
+                    if k != ver as i64 {
+                        cmp_ver_ok[w.0 as usize] = false;
+                    }
+                }
+            }
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, w, a) = *i else { continue };
+            let wk = w.0 as usize;
+            if !matches!(defs[wk], DefSite::One(db, di) if db == bi && di == ii) {
+                continue;
+            }
+            if uses[wk] == 0 || uses[wk] != guard_cmp_uses[wk] {
+                continue;
+            }
+            let DefSite::One(ab, ai) = defs[a.0 as usize] else { continue };
+            let Inst::Addr(_, sym) = f.blocks[ab].insts[ai] else { continue };
+            if sym.off == word.off && (sym != word || cmp_ver_ok[wk]) {
+                exempt[wk] = true;
+            }
+        }
+    }
+    exempt
+}
+
+fn bounded_call_free_headers(f: &Func, succ: &[Vec<u32>], order: &[usize], rank: &[usize], preds: &[Vec<u32>],
+                             loads: GuardLoads<'_>) -> Vec<bool> {
+    let mut elide = vec![false; rank.len()];
+    if !order.iter().any(|&b| b != 0 && preds[b].iter().any(|&p| rank[p as usize] >= rank[b])) { return elide; }
+    let idom = idoms_in(order, rank, preds);
+    let mut defs = vec![DefSite::Absent; f.vregs.len()];
+    for p in &f.params { defs[p.0 as usize] = DefSite::Multiple; }
+    for &b in order {
+        for (ii, i) in f.blocks[b].insts.iter().enumerate() {
+            for_defs(i, |d| defs[d.0 as usize].record(b, ii));
+        }
+    }
+    let pre_exempt = match loads {
+        GuardLoads::PreSplit { test, slow } => pre_split_guard_loads(f, test, slow),
+        GuardLoads::PostSplit(_) => Vec::new(),
+    };
+    let mut local = vec![DefSite::Absent; defs.len()];
+    for_natural_loops(order, rank, preds, &idom, |h, latches, blocks, inside| {
+        if h == 0 || blocks.iter().any(|&b| succ[b].iter().any(|&s| s as usize != h && rank[s as usize] <= rank[b])) {
+            return;
+        }
+        for &b in blocks {
+            let blk = &f.blocks[b];
+            if matches!(blk.term, Term::Invoke(..) | Term::Resume) || blk.insts.iter().enumerate().any(|(ii, i)| match i {
+                Inst::Call(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) => true,
+                Inst::AtomicLoad(_, _, d, _) => match loads {
+                    GuardLoads::PostSplit(ex) => !ex[b].is_some_and(|e| e.2 == ii),
+                    GuardLoads::PreSplit { .. } => !pre_exempt[d.0 as usize],
+                },
+                _ => false,
+            }) { return; }
+        }
+        for &b in blocks {
+            for (ii, i) in f.blocks[b].insts.iter().enumerate() {
+                for_defs(i, |d| local[d.0 as usize].record(b, ii));
+            }
+        }
+        let proof = LoopProof { f, preds, idom: &idom, defs: &defs, local: &local, inside };
+        elide[h] = blocks.iter().any(|&b| succ[b].len() == 2 && proof.trips(h, b, latches).is_some_and(|n| n <= MAX_ELIDED_TRIPS));
+        for &b in blocks {
+            for i in &f.blocks[b].insts { for_defs(i, |d| local[d.0 as usize] = DefSite::Absent); }
+        }
+    });
+    elide
+}
+
 /// The fast half's flow before the split.
 struct Flow<'a> {
     order: &'a [usize],
     rank: &'a [usize],
     preds: &'a [Vec<u32>],
     test: &'a [Option<(u32, u32)>],
+    elide_back: &'a [bool],
 }
 
 /// The first point, in the flow's order, that needs an exit none covers, with exits at the points
@@ -1665,7 +2016,7 @@ struct Flow<'a> {
 fn first_need(f: &Func, fl: &Flow, takes: &dyn Fn(&Callee) -> bool, pts: &[Vec<usize>], extra: Option<(usize, usize)>, out: &mut [bool]) -> Option<(usize, usize, bool)> {
     out.fill(false);
     for &b in fl.order {
-        let mut ran = ran_at(b, fl.preds, fl.rank, out);
+        let mut ran = ran_at(b, fl.preds, fl.rank, out, fl.elide_back);
         let blk = &f.blocks[b];
         for ii in 0..=blk.insts.len() {
             if pts[b].contains(&ii) || extra == Some((b, ii)) {
@@ -1704,20 +2055,22 @@ fn first_need(f: &Func, fl: &Flow, takes: &dyn Fn(&Callee) -> bool, pts: &[Vec<u
 /// on a way to the exit, a load and a store each, so the fast half's slot stays a promotable
 /// temporary and only those cells stay live at the exit. None: nothing to split (no guard, no
 /// call to cover), or a guard whose shape the tests do not know.
-pub fn split_patched_path(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<SplitStats> {
-    split(f, get, None)
+pub fn split_patched_path(options: &relax_session::Options, f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<SplitStats> {
+    let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
+    split(f, get, None, livehoist)
 }
 
 /// Make the same in-function split, retaining the information needed to extract
 /// it. A refusal still leaves the complete split in `f`.
-pub fn split_patched_path_with_layout(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<(SplitStats, Result<SplitLayout, &'static str>)> {
+pub fn split_patched_path_with_layout(options: &relax_session::Options, f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>) -> Option<(SplitStats, Result<SplitLayout, &'static str>)> {
+    let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
     let mut layout = None;
-    let stats = split(f, get, Some(&mut layout))?;
+    let stats = split(f, get, Some(&mut layout), livehoist)?;
     Some((stats, layout.expect("a completed split captured its layout")))
 }
 
 fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
-         layout: Option<&mut Option<Result<SplitLayout, &'static str>>>) -> Option<SplitStats> {
+         layout: Option<&mut Option<Result<SplitLayout, &'static str>>>, livehoist: bool) -> Option<SplitStats> {
     let (word, ver) = f.copy_ver?;
     if f.patched_path || f.blocks.is_empty() {
         return None;
@@ -1740,7 +2093,9 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     }
     let preds = preds_in(&succ, &order);
     let mut st = SplitStats::default();
-    let fl = Flow { order: &order, rank: &rank, preds: &preds, test: &test };
+    let elide_back = if livehoist { bounded_call_free_headers(f, &succ, &order, &rank, &preds, GuardLoads::PreSplit { test: &test, slow: &slow }) }
+                     else { vec![false; nb] };
+    let fl = Flow { order: &order, rank: &rank, preds: &preds, test: &test, elide_back: &elide_back };
     let tp_all = slot_taint(f, &vec![true; nb]);
     let remake = remakes(f, &tp_all);
     // each exit at the point of its stretch where it carries the least (`Estimate`), from where a
@@ -1749,15 +2104,24 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     // again, until none does
     let mut pts: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut out = vec![false; nb];
-    first_need(f, &fl, &takes, &pts, None, &mut out)?;
+    let has_test = order.iter().any(|&b| test[b].is_some());
+    if first_need(f, &fl, &takes, &pts, None, &mut out).is_none() && !has_test {
+        return None;
+    }
     let est = Estimate::new(f, &order, &preds, &remake, tp_all);
     let idom = idoms_in(&order, &rank, &preds);
+    let mut loop_depth = vec![0u32; nb];
+    if livehoist {
+        for_natural_loops(&order, &rank, &preds, &idom, |_, _, blocks, _| {
+            for &b in blocks { loop_depth[b] += 1; }
+        });
+    }
     let mut costs: Vec<Option<Vec<u32>>> = vec![None; nb];
     let mut sites = 0u32;
     while let Some(need) = first_need(f, &fl, &takes, &pts, None, &mut out) {
         let (nbk, ni, site) = need;
-        // (cost, distance, block, index)
-        let mut best: Option<(u32, u32, usize, usize)> = None;
+        // Prefer an eligible preheader even if the exit carries more values there.
+        let mut best: Option<(u32, u32, u32, usize, usize)> = None;
         let (mut d, mut hi, mut dist) = (nbk, ni, 0u32);
         loop {
             if d != nbk && first_need(f, &fl, &takes, &pts, Some((d, f.blocks[d].insts.len())), &mut out) == Some(need) {
@@ -1766,8 +2130,8 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
             let lo = f.blocks[d].insts[..hi].iter().rposition(|i| matches!(i, Inst::Call(..))).map_or(0, |k| k + 1);
             let c = costs[d].get_or_insert_with(|| est.costs(f, d, &preds));
             for ii in (lo..=hi).rev() {
-                if best.is_none_or(|x| (c[ii], dist) < (x.0, x.1)) {
-                    best = Some((c[ii], dist, d, ii));
+                if best.is_none_or(|x| (loop_depth[d], c[ii], dist) < (x.0, x.1, x.2)) {
+                    best = Some((loop_depth[d], c[ii], dist, d, ii));
                 }
                 dist += 1;
             }
@@ -1777,7 +2141,7 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
             d = idom[d];
             hi = f.blocks[d].insts.len();
         }
-        let (_, _, b, ii) = best.expect("the point that needs the exit");
+        let (_, _, _, b, ii) = best.expect("the point that needs the exit");
         pts[b].push(ii);
         if site {
             st.site_exits += 1;
@@ -2031,244 +2395,23 @@ fn split(f: &mut Func, get: &dyn Fn(u32) -> Option<(*const Func, u8)>,
     // filled at each exit
     let fast: Vec<bool> = (0..f.blocks.len()).map(|b| b < base).collect();
     let t = slot_taint(f, &fast);
-    let ns = f.slots.len();
-    let (mut in_fast, mut in_pat_slot) = (vec![false; ns], vec![false; ns]);
-    for (bi, b) in f.blocks.iter().enumerate().take(base + np) {
-        for i in &b.insts {
-            if let Inst::SlotAddr(_, s) = i {
-                if bi < base { in_fast[*s as usize] = true } else { in_pat_slot[*s as usize] = true }
-            }
-        }
-    }
-    let mut escaped = t.escaped.clone();
-    for b in &f.blocks[x0..] {
-        for i in &b.insts {
-            if let Inst::Mov(_, v) = *i {
-                let s = t.slot[v.0 as usize];
-                if s != NONE && s != MIXED {
-                    in_pat_slot[s as usize] = true;
-                    // (remade from the copy only at a known offset)
-                    escaped[s as usize] |= t.off[v.0 as usize].is_none() || t.other[v.0 as usize];
-                }
-            }
-        }
-    }
-    let mut smap = vec![u32::MAX; ns];
-    let mut cloned: Vec<u32> = Vec::new();
-    for s in 0..ns {
-        if !(in_fast[s] && in_pat_slot[s]) {
-            continue;
-        }
-        if escaped[s] {
-            st.shared += 1;
-            continue;
-        }
-        smap[s] = f.slots.len() as u32;
-        let c = Slot { born: false, ..f.slots[s].clone() };
-        f.slots.push(c);
-        cloned.push(s as u32);
-    }
-    st.cloned = cloned.len() as u32;
+    let pat = (0..f.blocks.len()).map(|b| (base..base + np).contains(&b)).collect::<Vec<_>>();
+    let exit_heads: Vec<_> = xhead.into_iter().enumerate().map(|(i, h)| (x0 + i, vec![h])).collect();
     let mut exit_fills = layout.as_ref().map(|_| (0..exits.len()).map(|_| ExitFills::default()).collect::<Vec<_>>());
-    if !cloned.is_empty() {
-        for b in &mut f.blocks[base..base + np] {
-            for i in &mut b.insts {
-                if let Inst::SlotAddr(_, s) = i {
-                    if smap[*s as usize] != u32::MAX {
-                        *s = smap[*s as usize];
-                    }
-                }
-            }
-        }
-        let nc = cloned.len();
-        // a copy's index among them, by the copy's slot
-        let mut cof = vec![u32::MAX; f.slots.len()];
-        for (k, &s) in cloned.iter().enumerate() {
-            cof[smap[s as usize] as usize] = k as u32;
-        }
-        // the exits' blocks: an address of a copied slot carried across is the copy's, at the
-        // same offset (remade there)
-        for xb in x0..f.blocks.len() {
-            if !matches!(f.blocks[xb].term, Term::Jump(_)) {
-                continue;
-            }
-            let mut moves = Vec::new();
-            for i in std::mem::take(&mut f.blocks[xb].insts) {
-                let Inst::Mov(d, v) = i else { unreachable!("an exit block holds moves") };
-                let s = t.slot[v.0 as usize];
-                if s == NONE || s == MIXED || smap[s as usize] == u32::MAX {
-                    moves.push(i);
-                    continue;
-                }
-                let (off, ty) = t.off[v.0 as usize].expect("a copied slot's address carried across has a known offset");
-                if off == 0 {
-                    moves.push(Inst::SlotAddr(d, smap[s as usize]));
-                } else {
-                    let a = f.vreg(Cls::I);
-                    moves.extend([Inst::SlotAddr(a, smap[s as usize]), Inst::IBinI(IOp::Add, ty, d, a, off)]);
-                }
-            }
-            let p = f.blocks[xb].term_pos;
-            f.blocks[xb].pos = vec![p; moves.len()];
-            f.blocks[xb].insts = moves;
-        }
-        // which bytes of the copies the patched path reads before it writes them, live into each
-        // of its blocks: an exit fills only those (a byte it does not read keeps no fast cell live)
-        let mut bit0 = vec![0usize; nc + 1];
-        for (k, &s) in cloned.iter().enumerate() {
-            bit0[k + 1] = bit0[k] + f.slots[s as usize].size as usize;
-        }
-        let words = bit0[nc].div_ceil(64);
-        let pmask: Vec<bool> = (0..f.blocks.len()).map(|b| b >= base && b < base + np || b >= x0).collect();
-        let tp = slot_taint(f, &pmask);
-        let pbl: Vec<usize> = (base..base + np).collect();
-        let mut at = vec![u32::MAX; f.blocks.len()];
-        for (k, &b) in pbl.iter().enumerate() {
-            at[b] = k as u32;
-        }
-        let (gen, kill) = byte_gen_kill(f, &pbl, &ByteMap { f, tp: &tp, cof: &cof, bit0: &bit0 }, words);
-        let live = liveness_in(f, &pbl, &at, words, &gen, &kill);
-        drop((gen, kill, at, pbl));
-        // and the bytes the fast half may have written on a way to each exit: the others hold no
-        // value yet (padding, a buffer not filled), so no exit fills them
-        let mut fof = vec![u32::MAX; f.slots.len()];
-        for (k, &s) in cloned.iter().enumerate() {
-            fof[s as usize] = k as u32;
-        }
-        let fsucc: Vec<Vec<u32>> = (0..f.blocks.len()).map(|b| if b < base { f.blocks[b].term.succs().filter(|&x| (x as usize) < base).collect() } else { Vec::new() }).collect();
-        let (forder, _) = rpo(&fsucc, &[0]);
-        let fpreds = preds_in(&fsucc, &forder);
-        let written = may_written(f, &forder, &fpreds, &ByteMap { f, tp: &t, cof: &fof, bit0: &bit0 }, words);
-        drop((fsucc, forder, fpreds, fof));
-        // the fast half's cells of each copied slot (its typed accesses at known offsets), whether
-        // it has others (an indexed or atomic access: it stays in memory, copied whole) and
-        // whether a copy fills it
-        let mut cells: Vec<Vec<(i64, Option<Mem>)>> = vec![Vec::new(); nc];
-        let mut untyped = vec![false; nc];
-        let mut copied_in = vec![false; nc];
-        {
-            let ci = |v: VReg| -> Option<usize> {
-                let s = t.slot[v.0 as usize];
-                (s != NONE && s != MIXED && smap[s as usize] != u32::MAX).then(|| cof[smap[s as usize] as usize] as usize)
-            };
-            for b in &f.blocks[..base] {
-                for i in &b.insts {
-                    let (a, off, m) = match *i {
-                        Inst::Load(m, _, a, off) | Inst::Store(m, a, off, _) => (a, off, Some(m)),
-                        Inst::VLoad(_, a, off) | Inst::VStore(a, off, _) => (a, off, None),
-                        Inst::Copy(d, _, _) => {
-                            if let Some(c) = ci(d) {
-                                copied_in[c] = true;
-                            }
-                            continue;
-                        }
-                        Inst::LoadX(_, _, a, ..) | Inst::StoreX(_, a, ..) | Inst::VLoadX(_, a, ..) | Inst::VStoreX(a, ..) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicStore(_, _, a, _) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) => {
-                            if let Some(c) = ci(a) {
-                                untyped[c] = true;
-                            }
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    let Some(c) = ci(a) else { continue };
-                    match t.off[a.0 as usize] {
-                        Some((o, _)) => cells[c].push((o + off as i64, m)),
-                        None => untyped[c] = true,
-                    }
-                }
-            }
-        }
-        for c in cells.iter_mut() {
-            c.sort_unstable_by_key(|&(o, m)| (o, m.map_or(0, |m| relax_backend::passes::mem_size(m))));
-            c.dedup();
-        }
-        let has = |w: &[u64], k: usize| w[k / 64] >> (k % 64) & 1 != 0;
-        for xb in x0..f.blocks.len() {
-            let Term::Jump(e2) = f.blocks[xb].term else { continue };
-            let p = f.blocks[xb].term_pos;
-            let ek = e2 as usize - base;
-            let h = xhead[xb - x0];
-            let lw: Vec<u64> = live[ek * words..(ek + 1) * words].iter().zip(&written[h * words..(h + 1) * words]).map(|(l, w)| l & w).collect();
-            let mut fill = Vec::new();
-            for (c, &s) in cloned.iter().enumerate() {
-                let size = f.slots[s as usize].size as usize;
-                let lb: Vec<bool> = (0..size).map(|k| has(&lw, bit0[c] + k)).collect();
-                let Some(first) = lb.iter().position(|&x| x) else { continue };
-                st.filled += 1;
-                st.fill_bytes += lb.iter().filter(|&&x| x).count() as u32;
-                let last = lb.iter().rposition(|&x| x).unwrap_or(first);
-                let (ad, asrc) = (f.vreg(Cls::I), f.vreg(Cls::I));
-                fill.extend([Inst::SlotAddr(ad, smap[s as usize]), Inst::SlotAddr(asrc, s)]);
-                let mut covered = vec![false; size];
-                if !untyped[c] {
-                    // a load and a store per cell the patched path reads: the fast slot's cells
-                    // stay its registers (a whole copy keeps it in memory: passes::sroa's copy
-                    // limits) and only the cells read stay live at the exit
-                    for &(o, m) in &cells[c] {
-                        let len = m.map_or(16, |m| relax_backend::passes::mem_size(m)) as usize;
-                        let (lo, hi) = (o as usize, o as usize + len);
-                        if !lb[lo..hi.min(size)].iter().any(|&x| x) {
-                            continue;
-                        }
-                        if let Some(exits) = &mut exit_fills {
-                            exits[xb - x0].values.push(RecordValue::Fill { src: s, dst: smap[s as usize], offset: o,
-                                kind: m.map_or(FillKind::Vector, FillKind::Cell) });
-                        }
-                        match m {
-                            Some(m) => {
-                                let v = f.vreg(match m { Mem::F32 => Cls::F32, Mem::F64 => Cls::F64, Mem::Int(..) => Cls::I });
-                                fill.extend([Inst::Load(m, v, asrc, o as i32), Inst::Store(m, ad, o as i32, v)]);
-                            }
-                            None => {
-                                let v = f.vreg(Cls::V128);
-                                fill.extend([Inst::VLoad(v, asrc, o as i32), Inst::VStore(ad, o as i32, v)]);
-                            }
-                        }
-                        covered[lo..hi.min(size)].iter_mut().for_each(|x| *x = true);
-                    }
-                }
-                // bytes no cell names: copied as they are when something may have filled them
-                // (an untyped access or a copy; the others the fast half never wrote)
-                let mut k = first;
-                while k <= last {
-                    if !lb[k] || covered[k] || !(untyped[c] || copied_in[c]) {
-                        k += 1;
-                        continue;
-                    }
-                    let lo = k;
-                    while k <= last && lb[k] && !covered[k] {
-                        k += 1;
-                    }
-                    if let Some(exits) = &mut exit_fills {
-                        exits[xb - x0].values.push(RecordValue::Fill { src: s, dst: smap[s as usize], offset: lo as i64,
-                            kind: FillKind::Bytes((k - lo) as u32) });
-                    }
-                    if lo == 0 {
-                        fill.push(Inst::Copy(ad, asrc, (k - lo) as u32));
-                    } else {
-                        let (d2, s2) = (f.vreg(Cls::I), f.vreg(Cls::I));
-                        fill.extend([Inst::IBinI(IOp::Add, U64, d2, ad, lo as i64), Inst::IBinI(IOp::Add, U64, s2, asrc, lo as i64), Inst::Copy(d2, s2, (k - lo) as u32)]);
-                    }
-                }
-            }
-            if let Some(exits) = &mut exit_fills { exits[xb - x0].insts = fill.len(); }
-            fill.extend(std::mem::take(&mut f.blocks[xb].insts));
-            let n = fill.len();
-            let blk = &mut f.blocks[xb];
-            blk.insts = fill;
-            blk.pos = vec![p; n];
-        }
-    }
+    let (smap, shared) = clone_private_slots(f, &fast, &pat, &exit_heads, &t, &mut st, exit_fills.as_deref_mut(), None);
     drop_dead_reads(f);
     f.patched_path = true;
+    if exits.is_empty() {
+        f.guard_calls.clear();
+        f.guard_size = GuardSize::default();
+    }
     if relax_backend::rir::verify_passes_on() {
         if let Err(e) = verify_patched_path(f) {
             panic!("relax: patched path broken in {}: {}\n{}", f.name, e, f.dump());
         }
     }
     if let (Some(out), Some(fills)) = (layout, exit_fills) {
-        let shared: Vec<_> = (0..ns).filter(|&s| in_fast[s] && in_pat_slot[s] && smap[s] == NONE).map(|s| s as u32).collect();
-        *out = Some(capture_layout(f, base..x0, vmap, smap, &shared, &t, fills));
+        *out = Some(if exits.is_empty() { Err("no exits") } else { capture_layout(f, base..x0, vmap, smap, &shared, &t, fills) });
     }
     Some(st)
 }
@@ -2299,6 +2442,316 @@ fn halves(f: &Func) -> (Vec<Option<(u32, u32, usize)>>, Vec<bool>, Vec<bool>, Ve
         pat[b] = true;
     }
     (ex, fast, xb, pat)
+}
+
+/// Revisit a split after optimization and inlining. A formerly shared slot can now be
+/// private in the fast half even when a patched guard call still takes its address.
+pub fn unshare_fast_slots(f: &mut Func) -> u32 {
+    if !f.patched_path || f.blocks.is_empty() || f.slots.is_empty() { return 0; }
+    let (ex, fast, xb, pat) = halves(f);
+    if !pat.iter().any(|&p| p) { return 0; }
+    let mut heads = vec![Vec::new(); f.blocks.len()];
+    for b in 0..f.blocks.len() {
+        if fast[b] && (xb[b] || pat[b]) || xb[b] && (pat[b] || !matches!(f.blocks[b].term, Term::Jump(t) if pat[t as usize])) {
+            return 0;
+        }
+        if fast[b] {
+            if let Some((_, miss, _)) = ex[b] { heads[miss as usize].push(b); }
+        }
+    }
+    let exit_heads: Vec<_> = heads.into_iter().enumerate().filter(|(b, _)| xb[*b]).collect();
+    let t = slot_taint(f, &fast);
+    let mut st = SplitStats::default();
+    clone_private_slots(f, &fast, &pat, &exit_heads, &t, &mut st, None, Some(&ex));
+    st.cloned
+}
+
+/// Clone slots shared only by name, and materialize the patched continuation's live bytes
+/// on each incoming exit. After inlining, exits may share predecessors' transfers and CSE
+/// may have carried a fast register directly into the patched half.
+fn clone_private_slots(f: &mut Func, fast: &[bool], pat: &[bool], exit_heads: &[(usize, Vec<usize>)],
+                       t: &Taint, st: &mut SplitStats, mut exit_fills: Option<&mut [ExitFills]>,
+                       exits: Option<&[Option<(u32, u32, usize)>]>) -> (Vec<u32>, Vec<u32>) {
+    let post_inline = exits.is_some();
+    let ns = f.slots.len();
+    let (mut in_fast, mut in_pat_slot) = (vec![false; ns], vec![false; ns]);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !fast[bi] && !pat[bi] { continue; }
+        for i in &b.insts {
+            if let Inst::SlotAddr(_, s) = i {
+                if fast[bi] { in_fast[*s as usize] = true } else { in_pat_slot[*s as usize] = true }
+            }
+        }
+    }
+    let mut escaped = t.escaped.clone();
+    let mut term = Vec::new();
+    let leaks = |u: VReg, escaped: &mut [bool]| {
+        let s = t.slot[u.0 as usize];
+        if s != NONE && s != MIXED { escaped[s as usize] = true; }
+    };
+    for &(xb, _) in exit_heads {
+        let b = &f.blocks[xb];
+        // The live-in set is computed at the patched target. If an optimized exit already
+        // consumes a transferred address itself, keep its original storage in that exit.
+        let mut exit_uses = FxHashSet::default();
+        if post_inline {
+            for i in &b.insts { for_uses(i, |u| { exit_uses.insert(u.0); }); }
+        }
+        for i in &b.insts {
+            match *i {
+                Inst::Mov(d, v) => {
+                    let s = t.slot[v.0 as usize];
+                    if s != NONE && s != MIXED {
+                        in_pat_slot[s as usize] = true;
+                        escaped[s as usize] |= t.off[v.0 as usize].is_none() || t.other[v.0 as usize] || exit_uses.contains(&d.0);
+                    }
+                }
+                Inst::SlotAddr(_, s) => escaped[s as usize] = true,
+                _ => for_uses(i, |u| leaks(u, &mut escaped)),
+            }
+        }
+        term_uses(&b.term, &mut term);
+        for &u in &term { leaks(u, &mut escaped); }
+    }
+    if post_inline {
+        for (_, b) in f.blocks.iter().enumerate().filter(|(bi, _)| pat[*bi]) {
+            for i in &b.insts { for_uses(i, |u| leaks(u, &mut escaped)); }
+            term_uses(&b.term, &mut term);
+            for &u in &term { leaks(u, &mut escaped); }
+        }
+    }
+    let mut smap = vec![u32::MAX; ns];
+    let mut shared = Vec::new();
+    let mut cloned: Vec<u32> = Vec::new();
+    for s in 0..ns {
+        if !(in_fast[s] && in_pat_slot[s]) {
+            continue;
+        }
+        if escaped[s] {
+            st.shared += 1;
+            shared.push(s as u32);
+            continue;
+        }
+        smap[s] = f.slots.len() as u32;
+        let c = Slot { born: false, ..f.slots[s].clone() };
+        f.slots.push(c);
+        cloned.push(s as u32);
+    }
+    st.cloned = cloned.len() as u32;
+    if !cloned.is_empty() {
+        for (_, b) in f.blocks.iter_mut().enumerate().filter(|(bi, _)| pat[*bi]) {
+            for i in &mut b.insts {
+                if let Inst::SlotAddr(_, s) = i {
+                    if smap[*s as usize] != u32::MAX {
+                        *s = smap[*s as usize];
+                    }
+                }
+            }
+        }
+        let nc = cloned.len();
+        // a copy's index among them, by the copy's slot
+        let mut cof = vec![u32::MAX; f.slots.len()];
+        for (k, &s) in cloned.iter().enumerate() {
+            cof[smap[s as usize] as usize] = k as u32;
+        }
+        // the exits' blocks: an address of a copied slot carried across is the copy's, at the
+        // same offset (remade there)
+        for &(xb, _) in exit_heads {
+            let mut k = 0;
+            while k < f.blocks[xb].insts.len() {
+                if let Inst::Mov(d, v) = f.blocks[xb].insts[k] {
+                    let s = t.slot[v.0 as usize];
+                    if let Some(&dst) = smap.get(s as usize).filter(|&&s| s != NONE) {
+                        let (off, ty) = t.off[v.0 as usize].expect("an address remade at an exit has a known offset");
+                        if off == 0 {
+                            f.blocks[xb].insts[k] = Inst::SlotAddr(d, dst);
+                        } else {
+                            let a = f.vreg(Cls::I);
+                            let b = &mut f.blocks[xb];
+                            b.insts[k] = Inst::SlotAddr(a, dst);
+                            b.insts.insert(k + 1, Inst::IBinI(IOp::Add, ty, d, a, off));
+                            if b.pos.len() + 1 == b.insts.len() { b.pos.insert(k + 1, b.pos[k]); }
+                            k += 1;
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+        // which bytes of the copies the patched path reads before it writes them, live into each
+        // of its blocks: an exit fills only those (a byte it does not read keeps no fast cell live)
+        let mut bit0 = vec![0usize; nc + 1];
+        for (k, &s) in cloned.iter().enumerate() {
+            bit0[k + 1] = bit0[k] + f.slots[s as usize].size as usize;
+        }
+        let words = bit0[nc].div_ceil(64);
+        let mut pmask = pat.to_vec();
+        for &(xb, _) in exit_heads { pmask[xb] = true; }
+        let tp = slot_taint(f, &pmask);
+        let pbl: Vec<_> = (0..pat.len()).filter(|&b| pat[b]).collect();
+        let mut at = vec![u32::MAX; f.blocks.len()];
+        for (k, &b) in pbl.iter().enumerate() {
+            at[b] = k as u32;
+        }
+        let (gen, kill) = byte_gen_kill(f, &pbl, &ByteMap { f, tp: &tp, cof: &cof, bit0: &bit0 }, words);
+        let live = liveness_in(f, &pbl, &at, words, &gen, &kill);
+        drop((gen, kill, pbl));
+        // and the bytes the fast half may have written on a way to each exit: the others hold no
+        // value yet (padding, a buffer not filled), so no exit fills them
+        let mut fof = vec![u32::MAX; f.slots.len()];
+        for (k, &s) in cloned.iter().enumerate() {
+            fof[s as usize] = k as u32;
+        }
+        let fsucc = if let Some(ex) = exits {
+            fast_succs(f, ex)
+        } else {
+            f.blocks.iter().enumerate().map(|(bi, b)| {
+                if fast[bi] { b.term.succs().filter(|&x| fast[x as usize]).collect() } else { Vec::new() }
+            }).collect()
+        };
+        let (forder, _) = rpo(&fsucc, &[0]);
+        let fpreds = preds_in(&fsucc, &forder);
+        let written = may_written(f, &forder, &fpreds, &ByteMap { f, tp: t, cof: &fof, bit0: &bit0 }, words);
+        drop((fsucc, forder, fpreds, fof));
+        // the fast half's cells of each copied slot (its typed accesses at known offsets), whether
+        // it has others (an indexed or atomic access: it stays in memory, copied whole) and
+        // whether a copy fills it
+        let mut cells: Vec<Vec<(i64, Option<Mem>)>> = vec![Vec::new(); nc];
+        let mut untyped = vec![false; nc];
+        let mut copied_in = vec![false; nc];
+        {
+            let ci = |v: VReg| -> Option<usize> {
+                let s = t.slot[v.0 as usize];
+                (s != NONE && s != MIXED && smap[s as usize] != u32::MAX).then(|| cof[smap[s as usize] as usize] as usize)
+            };
+            for (_, b) in f.blocks.iter().enumerate().filter(|(bi, _)| fast[*bi]) {
+                for i in &b.insts {
+                    let (a, off, m) = match *i {
+                        Inst::Load(m, _, a, off) | Inst::Store(m, a, off, _) => (a, off, Some(m)),
+                        // Outline records have 128-bit vector cells. Transfer wider values by byte runs.
+                        Inst::VLoad(v, a, _) | Inst::VStore(a, _, v) if f.vregs[v.0 as usize] == Cls::V256 => {
+                            if let Some(c) = ci(a) { untyped[c] = true; }
+                            continue;
+                        }
+                        Inst::VLoad(_, a, off) | Inst::VStore(a, off, _) => (a, off, None),
+                        Inst::Copy(d, _, _) => {
+                            if let Some(c) = ci(d) {
+                                copied_in[c] = true;
+                            }
+                            continue;
+                        }
+                        Inst::LoadX(_, _, a, ..) | Inst::StoreX(_, a, ..) | Inst::VLoadX(_, a, ..) | Inst::VStoreX(a, ..) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicStore(_, _, a, _) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) => {
+                            if let Some(c) = ci(a) {
+                                untyped[c] = true;
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let Some(c) = ci(a) else { continue };
+                    match t.off[a.0 as usize] {
+                        Some((o, _)) if o.checked_add(i64::from(off)).is_some_and(|start|
+                            (0..=i64::from(i32::MAX)).contains(&start)
+                                && start + i64::from(m.map_or(16, relax_backend::passes::mem_size)) <= f.slots[cloned[c] as usize].size as i64) =>
+                            cells[c].push((o + i64::from(off), m)),
+                        _ => untyped[c] = true,
+                    }
+                }
+            }
+        }
+        for c in cells.iter_mut() {
+            c.sort_unstable_by_key(|&(o, m)| (o, m.map_or(0, |m| relax_backend::passes::mem_size(m))));
+            c.dedup();
+        }
+        let has = |w: &[u64], k: usize| w[k / 64] >> (k % 64) & 1 != 0;
+        let track_pos = !post_inline || f.blocks.iter().any(|b| !b.pos.is_empty());
+        for (exit_idx, (xb, heads)) in exit_heads.iter().enumerate() {
+            let xb = *xb;
+            let Term::Jump(e2) = f.blocks[xb].term else { continue };
+            let p = f.blocks[xb].term_pos;
+            let ek = at[e2 as usize] as usize;
+            let mut lw = vec![0; words];
+            for &h in heads {
+                for (word, &w) in lw.iter_mut().zip(&written[h * words..(h + 1) * words]) { *word |= w; }
+            }
+            for (word, &l) in lw.iter_mut().zip(&live[ek * words..(ek + 1) * words]) { *word &= l; }
+            let mut fill = Vec::new();
+            for (c, &s) in cloned.iter().enumerate() {
+                let size = f.slots[s as usize].size as usize;
+                let lb: Vec<bool> = (0..size).map(|k| has(&lw, bit0[c] + k)).collect();
+                let Some(first) = lb.iter().position(|&x| x) else { continue };
+                st.filled += 1;
+                st.fill_bytes += lb.iter().filter(|&&x| x).count() as u32;
+                let last = lb.iter().rposition(|&x| x).unwrap_or(first);
+                let (ad, asrc) = (f.vreg(Cls::I), f.vreg(Cls::I));
+                fill.extend([Inst::SlotAddr(ad, smap[s as usize]), Inst::SlotAddr(asrc, s)]);
+                let mut covered = vec![false; size];
+                if !untyped[c] && !(post_inline && copied_in[c]) {
+                    // a load and a store per cell the patched path reads: the fast slot's cells
+                    // stay its registers (a whole copy keeps it in memory: passes::sroa's copy
+                    // limits) and only the cells read stay live at the exit
+                    for &(o, m) in &cells[c] {
+                        let len = m.map_or(16, |m| relax_backend::passes::mem_size(m)) as usize;
+                        let (lo, hi) = (o as usize, o as usize + len);
+                        if !lb[lo..hi.min(size)].iter().any(|&x| x) {
+                            continue;
+                        }
+                        if let Some(exits) = &mut exit_fills {
+                            exits[exit_idx].values.push(RecordValue::Fill { src: s, dst: smap[s as usize], offset: o,
+                                kind: m.map_or(FillKind::Vector, FillKind::Cell) });
+                        }
+                        match m {
+                            Some(m) => {
+                                let v = f.vreg(match m { Mem::F32 => Cls::F32, Mem::F64 => Cls::F64, Mem::Int(..) => Cls::I });
+                                fill.extend([Inst::Load(m, v, asrc, o as i32), Inst::Store(m, ad, o as i32, v)]);
+                            }
+                            None => {
+                                let v = f.vreg(Cls::V128);
+                                fill.extend([Inst::VLoad(v, asrc, o as i32), Inst::VStore(ad, o as i32, v)]);
+                            }
+                        }
+                        covered[lo..hi.min(size)].iter_mut().for_each(|x| *x = true);
+                    }
+                }
+                // bytes no cell names: copied as they are when something may have filled them
+                // (an untyped access or a copy; the others the fast half never wrote)
+                let mut k = first;
+                while k <= last {
+                    if !lb[k] || covered[k] || !(untyped[c] || copied_in[c]) {
+                        k += 1;
+                        continue;
+                    }
+                    let lo = k;
+                    while k <= last && lb[k] && !covered[k] {
+                        k += 1;
+                    }
+                    if let Some(exits) = &mut exit_fills {
+                        exits[exit_idx].values.push(RecordValue::Fill { src: s, dst: smap[s as usize], offset: lo as i64,
+                            kind: FillKind::Bytes((k - lo) as u32) });
+                    }
+                    if lo == 0 {
+                        fill.push(Inst::Copy(ad, asrc, (k - lo) as u32));
+                    } else {
+                        let (d2, s2) = (f.vreg(Cls::I), f.vreg(Cls::I));
+                        fill.extend([Inst::IBinI(IOp::Add, U64, d2, ad, lo as i64), Inst::IBinI(IOp::Add, U64, s2, asrc, lo as i64), Inst::Copy(d2, s2, (k - lo) as u32)]);
+                    }
+                }
+            }
+            if let Some(exits) = &mut exit_fills { exits[exit_idx].insts = fill.len(); }
+            let blk = &mut f.blocks[xb];
+            if track_pos && blk.pos.len() == blk.insts.len() {
+                blk.pos.splice(..0, std::iter::repeat_n(p, fill.len()));
+            }
+            fill.append(&mut blk.insts);
+            blk.insts = fill;
+        }
+        debug_assert!(f.blocks.iter().enumerate().all(|(bi, b)| b.insts.iter().all(|i| match *i {
+            Inst::SlotAddr(_, s) if pat[bi] => smap.get(s as usize).is_none_or(|&into| into == NONE),
+            Inst::SlotAddr(_, s) if fast[bi] => (s as usize) < ns,
+            _ => true,
+        })));
+    }
+    (smap, shared)
 }
 
 /// The split's invariants, after it (and in its tests): the halves are apart (the only edges into
@@ -2373,8 +2826,8 @@ pub fn verify_patched_path(f: &Func) -> Result<(), String> {
     for b in (0..nb).filter(|&b| xb[b]) {
         let blk = &f.blocks[b];
         // (an address: its slot and offset; a loaded value: the slot and offset it came from)
-        let mut slot_of = std::collections::HashMap::new();
-        let mut loaded = std::collections::HashMap::new();
+        let mut slot_of = FxHashMap::default();
+        let mut loaded = FxHashMap::default();
         let pair = |ss: u32, sd: u32| addressed[ss as usize] & 2 == 0 && addressed[sd as usize] & 1 == 0 && f.slots[ss as usize].size == f.slots[sd as usize].size;
         for i in &blk.insts {
             match *i {
@@ -2460,7 +2913,8 @@ pub fn verify_patched_path(f: &Func) -> Result<(), String> {
 /// after the second inlining round (a copy it took in left no call between two exits) and after
 /// full unrolling (a constant loop's back edge is gone). Their blocks into the patched path, and
 /// what only they reach of it, go. The number deleted.
-pub fn share_exits(f: &mut Func) -> u32 {
+pub fn share_exits(options: &relax_session::Options, f: &mut Func) -> u32 {
+    let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
     let ex = exits_of(f);
     if ex.iter().all(|e| e.is_none()) {
         return 0;
@@ -2469,10 +2923,12 @@ pub fn share_exits(f: &mut Func) -> u32 {
     let succ = fast_succs(f, &ex);
     let (order, rank) = rpo(&succ, &[0]);
     let preds = preds_in(&succ, &order);
+    let elide_back = if livehoist { bounded_call_free_headers(f, &succ, &order, &rank, &preds, GuardLoads::PostSplit(&ex)) }
+                     else { vec![false; nb] };
     let mut out = vec![false; nb];
     let mut gone: Vec<usize> = Vec::new();
     for &b in &order {
-        let mut ran = ran_at(b, &preds, &rank, &out);
+        let mut ran = ran_at(b, &preds, &rank, &out, &elide_back);
         for ii in 0..f.blocks[b].insts.len() {
             if ex[b].is_some_and(|e| e.2 == ii) {
                 if ran {
@@ -2501,7 +2957,8 @@ pub fn share_exits(f: &mut Func) -> u32 {
 /// back edges where a frame may wait) holds no instruction of a copy a patch must reach (an inline
 /// context of a slot `patchable` names, or inside one) become jumps. An exit before a call the
 /// round did not take is one. The number deleted.
-pub fn prune_exits(f: &mut Func, patchable: &dyn Fn(u32) -> bool) -> u32 {
+pub fn prune_exits(options: &relax_session::Options, f: &mut Func, patchable: &dyn Fn(u32) -> bool) -> u32 {
+    let livehoist = !relax_backend::stats::opt_off(options, "-livehoist");
     let ex = exits_of(f);
     if ex.iter().all(|e| e.is_none()) {
         return 0;
@@ -2518,7 +2975,10 @@ pub fn prune_exits(f: &mut Func, patchable: &dyn Fn(u32) -> bool) -> u32 {
         c != 0 && (c > nc || pc[c])
     };
     let succ = fast_succs(f, &ex);
-    let (_, rank) = rpo(&succ, &[0]);
+    let (order, rank) = rpo(&succ, &[0]);
+    let preds = preds_in(&succ, &order);
+    let elide_back = if livehoist { bounded_call_free_headers(f, &succ, &order, &rank, &preds, GuardLoads::PostSplit(&ex)) }
+                     else { vec![false; nb] };
     let mut stamp = vec![0u32; nb];
     let mut gone: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -2548,7 +3008,7 @@ pub fn prune_exits(f: &mut Func, patchable: &dyn Fn(u32) -> bool) -> u32 {
                 break;
             }
             for &s in &succ[x] {
-                if rank[s as usize] > rank[x] && stamp[s as usize] != mark {
+                if (rank[s as usize] > rank[x] || elide_back[s as usize]) && stamp[s as usize] != mark {
                     stamp[s as usize] = mark;
                     stack.push(s as usize);
                 }
@@ -2724,7 +3184,7 @@ mod tests {
         let lf = leaf("patchable", Some(FLAG));
         let get = |id| (id == 1).then_some((&lf as *const Func, ATTR_ALWAYS));
         inline_calls(&relax_session::Options::default(), &mut f, 0, &get, &|_| false, &InlineLimits::tier1());
-        let (_, layout) = split_patched_path_with_layout(&mut f, &get).unwrap();
+        let (_, layout) = split_patched_path_with_layout(&Default::default(), &mut f, &get).unwrap();
         let layout = layout.unwrap();
         assert_eq!(layout.exits.len(), 3, "one exit after each wait");
         (f, layout)
@@ -2944,6 +3404,290 @@ mod tests {
         assert!(verify_outline(&f, &out).is_err(), "the host exit cannot own a cleanup");
     }
 
+    fn proved_headers(f: &Func) -> Vec<bool> {
+        let ex = exits_of(f);
+        let succ = fast_succs(f, &ex);
+        let (order, rank) = rpo(&succ, &[0]);
+        bounded_call_free_headers(f, &succ, &order, &rank, &preds_in(&succ, &order), GuardLoads::PostSplit(&ex))
+    }
+
+    // Inline the leaf using its caller's copy version. A prepared body brings these
+    // guards along when it is spliced into a root with its own copy version.
+    fn bounded_inline_loop(wait: bool, copy_ver: (Sym, u64)) -> Func {
+        let lf = leaf("leaf", Some(FLAG));
+        let get = |id| (id == 1).then_some((&lf as *const Func, ATTR_ALWAYS));
+        let (mut f, v) = new_root();
+        let iv = f.vreg(Cls::I);
+        let cmp = f.vreg(Cls::I);
+        root(vec![Inst::Iconst(iv, 0)], &[1], vec![Inst::IBinI(IOp::Add, I64, iv, iv, 1),
+             Inst::ICmpI(Cond::Lt, false, cmp, iv, 64)], v, &mut f);
+        f.blocks[1].term = Term::Branch(cmp, 1, 2);
+        if wait {
+            f.blocks[0].insts.push(Inst::Call(Callee::Fn(5), vec![], vec![]));
+            f.blocks[0].pos.push(8);
+        }
+        let pre = f.block();
+        f.blocks[0].term = Term::Jump(pre);
+        f.blocks[pre as usize].term = Term::Jump(1);
+        f.copy_ver = Some(copy_ver);
+        assert_eq!(inline_calls(&Default::default(), &mut f, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+        assert!(f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Addr(_, s) if *s == copy_ver.0)));
+        f.copy_ver = Some((WORD, 3));
+        f.verify().unwrap();
+        f
+    }
+
+    fn single_fast_exit(f: &Func) -> (usize, u32) {
+        let (ex, fast, _, _) = halves(f);
+        let mut sites = ex.iter().enumerate().filter(|(b, e)| fast[*b] && e.is_some());
+        let (b, _) = sites.next().expect("a fast exit");
+        assert!(sites.next().is_none(), "multiple fast exits: {}", f.dump());
+        let depth = relax_backend::regalloc::loop_depths(f, &relax_backend::regalloc::reachable(f));
+        (b, depth[b])
+    }
+
+    #[test]
+    fn patched_elides_copy_ver_in_bounded_call_free_loop() {
+        let original = bounded_inline_loop(true, (WORD, 3));
+        for livehoist in [false, true] {
+            let mut opts = relax_session::Options::default();
+            if !livehoist { opts.opt.push("-livehoist".into()); }
+            let mut f = original.clone();
+            let st = split_patched_path(&opts, &mut f, &|_| None).unwrap();
+            assert_eq!(st.site_exits, 1);
+            let (exit, depth) = single_fast_exit(&f);
+            assert_eq!(depth, if livehoist { 0 } else { 1 }, "{}", f.dump());
+            if livehoist {
+                let succ = fast_succs(&f, &exits_of(&f));
+                let (order, rank) = rpo(&succ, &[0]);
+                assert!(dominates(&idoms_in(&order, &rank, &preds_in(&succ, &order)), exit, 1));
+            }
+            assert_eq!(exit_cover(&opts, &f).1[1], livehoist);
+            assert_eq!(prune_exits(&opts, &mut f, &|s| s == 1), 0);
+            assert_eq!(share_exits(&opts, &mut f), 0);
+            verify_patched_path(&f).unwrap();
+        }
+    }
+
+    #[test]
+    fn wait_free_bounded_loop_splits_without_exits() {
+        let mut f = bounded_inline_loop(false, (WORD, 3));
+        let (st, layout) = split_patched_path_with_layout(&Default::default(), &mut f, &|_| None).unwrap();
+        assert_eq!((st.site_exits, st.call_exits, st.covered), (0, 0, 1));
+        assert!(matches!(layout, Err("no exits")));
+        assert!(f.patched_path && f.guard_calls.is_empty());
+        assert_eq!(f.guard_size, GuardSize::default());
+        assert!(f.blocks.iter().flat_map(|b| &b.insts).all(|i| !matches!(i, Inst::AtomicLoad(..) | Inst::Call(..))));
+        f.verify().unwrap();
+        verify_patched_path(&f).unwrap();
+    }
+
+    #[test]
+    fn prepared_callee_version_guard_hoists_to_preheader() {
+        let c_word = Sym { id: 19, off: WORD.off };
+        let mut f = bounded_inline_loop(true, (c_word, 7));
+        split_patched_path(&Default::default(), &mut f, &|_| None).unwrap();
+        assert_eq!(single_fast_exit(&f).1, 0);
+        let (_, fast, _, _) = halves(&f);
+        assert_eq!(count(&f, &fast, |i| matches!(i, Inst::Addr(_, s) if *s == c_word)), 0);
+        assert_eq!(count(&f, &fast, |i| matches!(i, Inst::AtomicLoad(..))), 1);
+        verify_patched_path(&f).unwrap();
+    }
+
+    #[test]
+    fn user_atomic_at_version_offset_keeps_inner_poll() {
+        for into_empty_guard in [false, true] {
+            let (mut f, iv) = new_root();
+            let [ua, uw, uh, a, w, h, fa, fw, fc, cmp] = std::array::from_fn(|_| f.vreg(Cls::I));
+            let user = Sym { id: 20, off: WORD.off };
+            let blocks = [
+                (vec![Inst::Iconst(iv, 0)], Term::Jump(1)),
+                (vec![Inst::Addr(ua, user), Inst::AtomicLoad(M8, AtomOrd::Relaxed, uw, ua),
+                      Inst::ICmpI(Cond::Eq, false, uh, uw, 3)], Term::Branch(uh, if into_empty_guard { 3 } else { 7 }, 2)),
+                (vec![Inst::Addr(a, WORD), Inst::AtomicLoad(M8, AtomOrd::Relaxed, w, a),
+                      Inst::ICmpI(Cond::Eq, false, h, w, 3)], Term::Branch(h, 3, 5)),
+                (vec![Inst::IBinI(IOp::Add, I64, iv, iv, 1), Inst::ICmpI(Cond::Lt, false, cmp, iv, 64)], Term::Branch(cmp, 1, 4)),
+                (vec![], Term::Ret(vec![iv])),
+                (vec![Inst::Addr(fa, FLAG), Inst::AtomicLoad(M8, AtomOrd::Relaxed, fw, fa),
+                      Inst::ICmpI(Cond::Eq, false, fc, fw, 0)], Term::Branch(fc, 3, 6)),
+                (vec![Inst::Call(Callee::Fn(1), vec![], vec![])], Term::Jump(3)),
+                (vec![], Term::Jump(3)),
+            ];
+            let site = POS_GUARD | 20;
+            for (insts, term) in blocks {
+                let b = f.block() as usize;
+                f.blocks[b].pos = vec![if b == 6 { site } else { 10 }; insts.len()];
+                f.blocks[b].insts = insts;
+                f.blocks[b].term = term;
+            }
+            f.guard_calls.push((site, 1));
+            f.copy_ver = Some((WORD, 3));
+            let (test, slow) = guard_tests(&f);
+            assert_eq!(test[1].is_some(), into_empty_guard, "user branch can look like a chained test");
+            let exempt = pre_split_guard_loads(&f, &test, &slow);
+            assert!(exempt[w.0 as usize] && !exempt[uw.0 as usize]);
+            let succ: Vec<Vec<u32>> = f.blocks.iter().enumerate().map(|(b, blk)| match test[b] {
+                Some((fast, _)) => vec![fast], None => blk.term.succs().collect(),
+            }).collect();
+            let (order, rank) = rpo(&succ, &[0]);
+            let headers = bounded_call_free_headers(&f, &succ, &order, &rank, &preds_in(&succ, &order),
+                GuardLoads::PreSplit { test: &test, slow: &slow });
+            assert!(!headers[1]);
+            split_patched_path(&Default::default(), &mut f, &|_| None).unwrap();
+            assert_eq!(single_fast_exit(&f).1, 1);
+            verify_patched_path(&f).unwrap();
+        }
+    }
+
+    #[test]
+    fn patched_share_and_prune_follow_only_proved_back_edges() {
+        // A poll after the only patchable copy can reach that copy only on the next
+        // iteration. With coverage from entry, the same poll is also redundant.
+        let (mut f, iv) = new_root();
+        let (addr, word, cmp) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        for _ in 0..6 { f.block(); }
+        f.patched_path = true;
+        f.copy_ver = Some((WORD, 3));
+        f.inl.push((9, 10));
+        f.inl_slots.push(1);
+        f.blocks[0].insts.push(Inst::Iconst(iv, 0));
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].term_pos = pos_with_ctx(1, 1);
+        f.blocks[1].term = Term::Jump(2);
+        f.blocks[2].insts = vec![Inst::Addr(addr, WORD), Inst::AtomicLoad(M8, AtomOrd::Relaxed, word, addr),
+            Inst::ICmpI(Cond::Eq, false, cmp, word, 3)];
+        f.blocks[2].term = Term::Branch(cmp, 3, 5);
+        f.blocks[3].insts.push(Inst::IBinI(IOp::Add, I64, iv, iv, 1));
+        f.blocks[3].term = Term::BranchCmp(Cmp::K(Cond::Lt, false, iv, 64), 1, 4);
+        f.blocks[4].term = Term::Ret(vec![iv]);
+        f.blocks[5].term = Term::Unreachable;
+        for livehoist in [false, true] {
+            let mut options = relax_session::Options::default();
+            if !livehoist { options.opt.push("-livehoist".into()); }
+            assert_eq!(exit_cover(&options, &f).1[1], livehoist);
+            assert_eq!(share_exits(&options, &mut f.clone()), u32::from(livehoist));
+            assert_eq!(prune_exits(&options, &mut f.clone(), &|s| s == 1), u32::from(!livehoist));
+        }
+        f.blocks[2].insts.insert(0, Inst::AtomicLoad(M8, AtomOrd::Acquire, cmp, f.params[0]));
+        assert!(!proved_headers(&f)[1], "the exit exemption covers exactly its own relaxed load");
+    }
+
+    #[test]
+    fn patched_keeps_copy_ver_in_unbounded_or_atomic_or_calling_loop() {
+        let (mut f, iv) = new_root();
+        let flag = f.params[0];
+        let cmp = f.vreg(Cls::I);
+        for _ in 0..4 { f.block(); }
+        f.blocks[0].insts = vec![Inst::Iconst(iv, 0)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::ICmpI(Cond::Lt, false, cmp, iv, 64)];
+        f.blocks[1].term = Term::Branch(cmp, 2, 3);
+        f.blocks[2].insts = vec![Inst::IBinI(IOp::Add, I64, iv, iv, 1)];
+        f.blocks[2].term = Term::Jump(1);
+        f.blocks[3].term = Term::Ret(vec![iv]);
+        assert!(proved_headers(&f)[1], "the control loop is bounded");
+        let rejects = |g: &Func, why: &str| assert!(!proved_headers(g)[1], "{why}");
+        let mut g = f.clone();
+        g.blocks[0].insts = vec![Inst::Mov(iv, flag)];
+        rejects(&g, "runtime init");
+        g = f.clone();
+        g.blocks[1].insts[0] = Inst::ICmp(Cond::Lt, false, cmp, iv, flag);
+        rejects(&g, "runtime bound");
+        g.blocks[1].insts[0] = Inst::ICmpI(Cond::Ne, false, cmp, iv, 5);
+        g.blocks[2].insts[0] = Inst::IBinI(IOp::Add, I64, iv, iv, 2);
+        rejects(&g, "step skips bound");
+        g = f.clone();
+        g.blocks[2].insts[0] = Inst::IBinI(IOp::Add, I32, iv, iv, 1);
+        rejects(&g, "narrow wrapping step");
+        g = f.clone();
+        g.blocks[2].insts.push(Inst::Mov(iv, flag));
+        rejects(&g, "second IV definition");
+        g = f.clone();
+        g.blocks[1].insts.push(Inst::Mov(cmp, flag));
+        rejects(&g, "stale branch comparison");
+        g = f.clone();
+        let check = g.block() as usize;
+        g.blocks[check] = g.blocks[1].clone();
+        g.blocks[1].term = Term::Branch(flag, check as u32, 2);
+        rejects(&g, "a latch can bypass the controlling exit");
+        g = f.clone();
+        g.blocks[1].insts[0] = Inst::ICmpI(Cond::Lt, false, cmp, iv, 4097);
+        rejects(&g, "too many trips");
+        for (i, why) in [
+            (Inst::Call(Callee::Fn(2), vec![], vec![]), "call"),
+            (Inst::AtomicLoad(M8, AtomOrd::Relaxed, cmp, flag), "atomic load"),
+            (Inst::AtomicStore(M8, AtomOrd::Relaxed, flag, iv), "atomic store"),
+            (Inst::Fence(AtomOrd::SeqCst, false), "fence"),
+        ] {
+            g = f.clone();
+            g.blocks[2].insts.push(i);
+            rejects(&g, why);
+        }
+        // Two independent entries: a copied single-def constant at either entry is OK,
+        // but disagreement, or a definition after the copy, invalidates the proof.
+        g = f.clone();
+        let (a, b) = (g.block(), g.block());
+        let c = g.vreg(Cls::I);
+        g.blocks[0].insts = vec![Inst::Iconst(c, 0)];
+        g.blocks[0].term = Term::Branch(flag, a, b);
+        for pre in [a, b] {
+            g.blocks[pre as usize].term = Term::Jump(1);
+            g.blocks[pre as usize].insts.push(Inst::Mov(iv, c));
+        }
+        assert!(proved_headers(&g)[1]);
+        g.blocks[b as usize].insts[0] = Inst::Iconst(iv, 2);
+        rejects(&g, "entries disagree");
+        g.blocks[0].insts.clear();
+        g.blocks[a as usize].insts.push(Inst::Iconst(c, 2));
+        rejects(&g, "constant definition follows the move");
+
+        // A reversed register comparison with the false arm staying, updated via a temp.
+        g = f.clone();
+        let (k, t) = (g.vreg(Cls::I), g.vreg(Cls::I));
+        g.blocks[0].insts.push(Inst::Iconst(k, 64));
+        g.blocks[1].insts[0] = Inst::ICmp(Cond::Le, false, cmp, k, iv);
+        g.blocks[1].term = Term::Branch(cmp, 3, 2);
+        g.blocks[2].insts = vec![Inst::IBinI(IOp::Sub, I64, t, iv, -1), Inst::Mov(iv, t)];
+        assert!(proved_headers(&g)[1]);
+        g.blocks[2].insts.insert(1, Inst::Mov(t, flag));
+        rejects(&g, "step temp overwritten");
+
+        // Outer and inner IVs each run 0..64. Only the inner header can borrow coverage.
+        let inner_iv = f.vreg(Cls::I);
+        let (inner_pre, inner) = (f.block(), f.block());
+        f.blocks[1].term = Term::Branch(cmp, inner_pre, 3);
+        f.blocks[inner_pre as usize].insts = vec![Inst::Iconst(inner_iv, 0)];
+        f.blocks[inner_pre as usize].term = Term::Jump(inner);
+        f.blocks[inner as usize].insts = vec![Inst::IBinI(IOp::Add, I64, inner_iv, inner_iv, 1)];
+        f.blocks[inner as usize].term = Term::BranchCmp(Cmp::K(Cond::Lt, false, inner_iv, 64), inner, 2);
+        assert_eq!(proved_headers(&f), [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn patched_trip_counts_respect_width_and_first_step() {
+        for (init, step, bound, cond, signed, bottom, trips) in [
+            (0, 3, 5, Cond::Lt, true, false, Some(2)),
+            (0, 3, 6, Cond::Le, true, false, Some(3)),
+            (-1, -3, -7, Cond::Ge, false, false, Some(3)),
+            (8, -2, 2, Cond::Gt, false, true, Some(3)),
+            (6, -2, 0, Cond::Gt, false, true, None),
+            (10, 1, 0, Cond::Lt, true, true, Some(1)),
+            (0, 1, 0, Cond::Lt, true, false, Some(0)),
+            (i64::MAX, 1, 5, Cond::Lt, true, true, None),
+            (0, -1, 5, Cond::Gt, false, true, None),
+            (0, 1, i64::MAX, Cond::Le, true, false, None),
+            (0, -1, 0, Cond::Ge, false, false, None),
+            (-2, 2, 2, Cond::Ne, false, true, Some(2)),
+            (2, -2, -2, Cond::Ne, false, true, Some(2)),
+            (0, 2, 0, Cond::Ne, false, true, None),
+            (0, 2, 0, Cond::Ne, false, false, Some(0)),
+            (0, 2, 0, Cond::Eq, false, false, None),
+        ] {
+            assert_eq!(compute_trips(init, step, bound, cond, signed, bottom), trips,
+                       "{init} {step} {bound} {cond:?} signed={signed} bottom={bottom}");
+        }
+    }
+
     #[test]
     fn a_split_body_exits_once_per_stretch_into_its_patched_path() {
         // three guarded copies in a loop, a call between the second and the third: the first
@@ -2957,7 +3701,7 @@ mod tests {
         root(Vec::new(), &[1, 1, 5, 1], Vec::new(), v, &mut f);
         assert_eq!(inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 3);
         assert_eq!(f.guard_calls.len(), 3, "{}", f.dump());
-        let st = split_patched_path(&mut f, &get).expect("a split");
+        let st = split_patched_path(options, &mut f, &get).expect("a split");
         assert_eq!((st.site_exits, st.covered, st.call_exits), (2, 1, 0), "{:?} {}", st, f.dump());
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
@@ -2985,7 +3729,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(share_exits(&mut f), 1, "{}", f.dump());
+        assert_eq!(share_exits(options, &mut f), 1, "{}", f.dump());
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         let (ex, fast, _, pat) = halves(&f);
@@ -3031,7 +3775,7 @@ mod tests {
         let (mut f, _, k, _) = build(true);
         assert_eq!(inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 2, "each call is a site: {}", f.dump());
         assert_eq!(f.guard_calls.len(), 2, "{}", f.dump());
-        split_patched_path(&mut f, &get).expect("a split");
+        split_patched_path(options, &mut f, &get).expect("a split");
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         assert!(keeps_check(&f, k), "the fast half keeps the bounds check: {}", f.dump());
@@ -3043,7 +3787,7 @@ mod tests {
         f.blocks[ok].pos.insert(0, 10);
         assert_eq!(f.guard_calls.len(), 1, "{}", f.dump());
         assert!(!f.guard_call(ok, 0), "a plain call at a guarded copy's place is no slow call: {}", f.dump());
-        split_patched_path(&mut f, &get).expect("a split");
+        split_patched_path(options, &mut f, &get).expect("a split");
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         assert!(keeps_check(&f, k), "the fast half keeps the bounds check before a plain call: {}", f.dump());
@@ -3085,7 +3829,7 @@ mod tests {
         f.guard_calls.push((slow_pos, 1));
         f.copy_ver = Some((WORD, 3));
         f.verify().unwrap();
-        split_patched_path(&mut f, &get).expect("a split");
+        split_patched_path(&Default::default(), &mut f, &get).expect("a split");
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         let (_, fast, _, pat) = halves(&f);
@@ -3094,6 +3838,117 @@ mod tests {
         assert_eq!(count(&f, &fast, |i| matches!(i, Inst::Store(M8, x, 0, _) if *x == p)), 1, "the fast half keeps the store: {}", f.dump());
         assert_eq!((guard_calls_in(&f, &fast), count(&f, &fast, |i| matches!(i, Inst::Addr(_, x) if *x == FLAG))), (0, 0), "and no guard: {}", f.dump());
         assert_eq!(guard_calls_in(&f, &pat), 1, "the patched path keeps it: {}", f.dump());
+    }
+
+    // Before the split, both a plain call and a patchable call take the slot. Remove the
+    // plain fast call as a later inlining round would. The patched guard still needs all bytes.
+    fn formerly_shared_slot(looping: bool) -> (Func, u32, VReg) {
+        let options = &relax_session::Options::default();
+        let mut reader = leaf("reader", Some(FLAG));
+        let result = reader.vreg(Cls::I);
+        reader.blocks[0].insts = vec![Inst::Load(M8, result, reader.params[0], 0)];
+        reader.blocks[0].pos = vec![1];
+        reader.blocks[0].term = Term::Ret(vec![result]);
+        let get = |id| (id == 1).then_some((&reader as *const Func, ATTR_ALWAYS));
+        let (mut f, v) = new_root();
+        let (src, tmp, a) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.push(src);
+        let (builder, shared) = (f.slot(144, 8), f.slot(144, 8));
+        let before = vec![Inst::SlotAddr(tmp, builder), Inst::SlotAddr(a, shared), Inst::Copy(tmp, src, 144),
+            Inst::Copy(a, tmp, 144), Inst::Call(Callee::Fn(5), vec![a], vec![])];
+        root(before, &[], vec![Inst::Call(Callee::Fn(1), vec![a], vec![v])], v, &mut f);
+        if !looping { f.blocks[1].term = Term::Jump(2); }
+        inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1());
+        let st = split_patched_path(options, &mut f, &get).unwrap();
+        assert_eq!(st.shared, 1);
+        let (_, fast, _, pat) = halves(&f);
+        assert!(guard_calls_in(&f, &pat) > 0);
+        for (bi, b) in f.blocks.iter_mut().enumerate().filter(|(bi, _)| fast[*bi]) {
+            if let Some(k) = b.insts.iter().position(|i| matches!(i, Inst::Call(Callee::Fn(5), ..))) {
+                b.insts.remove(k);
+                b.pos.remove(k);
+                assert_eq!(bi, 0);
+            }
+        }
+        (f, shared, a)
+    }
+
+    #[test]
+    fn unshare_fast_slots_splits_slot_escaping_only_at_patched_guard_call() {
+        let (mut f, s, _) = formerly_shared_slot(true);
+        let clone = f.slots.len() as u32;
+        assert_eq!(unshare_fast_slots(&mut f), 1, "{}", f.dump());
+        f.verify().unwrap();
+        let (_, fast, xb, pat) = halves(&f);
+        let sc = relax_backend::passes::slot_scan(&f);
+        assert_eq!(count(&f, &pat, |i| matches!(i, Inst::SlotAddr(_, sl) if *sl == s)), 0);
+        assert!(f.blocks.iter().enumerate().any(|(b, block)| pat[b] && block.insts.iter().enumerate().any(|(ii, i)|
+            f.guard_call(b, ii) && matches!(i, Inst::Call(_, args, _) if sc.vs[args[0].0 as usize] == (clone, 0)))));
+        assert_eq!(count(&f, &xb, |i| matches!(i, Inst::Copy(d, a, 144)
+            if (sc.vs[d.0 as usize], sc.vs[a.0 as usize]) == ((clone, 0), (s, 0)))), 1);
+        assert!(crate::opt::coalesce_slot_copies(&mut f, true));
+        assert_eq!(count(&f, &fast, |i| matches!(i, Inst::Copy(..))), 1, "only the copy from the parameter remains");
+
+        // A 256-bit vector store defines all 32 bytes even when no Copy fills the fast slot.
+        let (mut f, _, a) = formerly_shared_slot(true);
+        let k = f.blocks[0].insts.iter().position(|i| matches!(i, Inst::Copy(d, _, 144) if *d == a)).unwrap();
+        let Inst::Copy(_, src, _) = f.blocks[0].insts[k] else { unreachable!() };
+        let v = f.vreg(Cls::V256);
+        let b = &mut f.blocks[0];
+        b.insts.splice(k..=k, [Inst::VLoad(v, src, 0), Inst::VStore(a, 0, v)]);
+        b.pos.insert(k, b.pos[k]);
+        assert_eq!(unshare_fast_slots(&mut f), 1);
+        assert_eq!(count(&f, &xb, |i| matches!(i, Inst::Copy(_, _, 32))), 1);
+        f.verify().unwrap();
+
+        // Without the loop condition, only the slot is live across the exit.
+        let (mut f, _, _) = formerly_shared_slot(false);
+        let (_, _, xb, _) = halves(&f);
+        let x = xb.iter().position(|&b| b).unwrap();
+        assert!(f.blocks[x].insts.is_empty() && f.blocks[x].pos.is_empty());
+        assert_eq!(unshare_fast_slots(&mut f), 1);
+        assert!(f.blocks[x].insts.iter().any(|i| matches!(i, Inst::Copy(_, _, 144))));
+        assert!(f.blocks.iter().all(|b| b.pos.len() == b.insts.len()));
+        let all = vec![true; f.blocks.len()];
+        assert_eq!(guard_calls_in(&f, &all), 1);
+        relax_backend::passes::merge_blocks(&mut f);
+        relax_backend::passes::sink_consts(&mut f);
+        assert!(f.blocks.iter().all(|b| b.pos.len() == b.insts.len()));
+        assert_eq!(guard_calls_in(&f, &all), 1);
+    }
+
+    #[test]
+    fn unshare_fast_slots_skips_slot_with_cse_leaked_fast_address_in_patched() {
+        let (mut f, _, a) = formerly_shared_slot(true);
+        let (_, _, _, pat) = halves(&f);
+        let b = pat.iter().position(|&p| p).unwrap();
+        let v = f.vreg(Cls::I);
+        f.blocks[b].insts.insert(0, Inst::Load(M8, v, a, 0));
+        let pos = f.blocks[b].term_pos;
+        f.blocks[b].pos.insert(0, pos);
+        let before = f.dump();
+        assert_eq!(unshare_fast_slots(&mut f), 0);
+        assert_eq!(before, f.dump());
+
+        // An exit optimized to use the destination of a transfer itself needs the original
+        // bytes even when the patched target has no use for that register.
+        let (mut f, _, a) = formerly_shared_slot(true);
+        let (_, _, xb, _) = halves(&f);
+        let x = xb.iter().position(|&b| b).unwrap();
+        let (addr, v) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        let b = &mut f.blocks[x];
+        b.insts.extend([Inst::Mov(addr, a), Inst::Load(M8, v, addr, 8)]);
+        b.pos.extend([b.term_pos; 2]);
+        assert_eq!(unshare_fast_slots(&mut f), 0);
+    }
+
+    #[test]
+    fn unshare_fast_slots_noop_after_extract_patched_part() {
+        let (mut f, layout) = outline_fixture(false, false);
+        extract_patched_part(&mut f, layout, OutlineBody::Native).unwrap();
+        let before = (f.dump(), f.slots.len(), f.vregs.len());
+        assert_eq!(unshare_fast_slots(&mut f), 0);
+        assert_eq!(before, (f.dump(), f.slots.len(), f.vregs.len()));
     }
 
     #[test]
@@ -3135,8 +3990,8 @@ mod tests {
         root_head(before, head, &[1], each, v, &mut f);
         inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1());
         let mut captured = f.clone();
-        let st = split_patched_path(&mut f, &get).expect("a split");
-        let (stats, layout) = split_patched_path_with_layout(&mut captured, &get).unwrap();
+        let st = split_patched_path(options, &mut f, &get).expect("a split");
+        let (stats, layout) = split_patched_path_with_layout(options, &mut captured, &get).unwrap();
         assert_eq!(stats, st);
         assert_eq!(captured.dump(), f.dump(), "capturing layouts preserves the split");
         let layout = layout.unwrap();
@@ -3180,7 +4035,7 @@ mod tests {
         let each = vec![Inst::Call(Callee::Fn(2), vec![ra, v], vec![]), Inst::Load(M8, wr, ra, 8), Inst::IBin(IOp::Add, I64, v, v, wr), Inst::Call(Callee::Fn(1), vec![ra], vec![wl])];
         root_head(vec![Inst::SlotAddr(ra, r)], Vec::new(), &[1], each, v, &mut f);
         inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1());
-        let st = split_patched_path(&mut f, &get).expect("a split");
+        let st = split_patched_path(options, &mut f, &get).expect("a split");
         assert_eq!((st.cloned, st.filled, st.fill_bytes), (1, 1, 16), "{:?} {}", st, f.dump());
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
     }
@@ -3203,7 +4058,7 @@ mod tests {
         };
         let (mut f, v) = new_root();
         root(Vec::new(), &[6, 1, 7], Vec::new(), v, &mut f);
-        let st = split_patched_path(&mut f, &get).expect("a split");
+        let st = split_patched_path(&Default::default(), &mut f, &get).expect("a split");
         assert_eq!((st.site_exits, st.call_exits), (0, 2), "{:?} {}", st, f.dump());
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         let options = &relax_session::Options { opt: vec!["-inl@6".into()], ..Default::default() };
@@ -3216,7 +4071,7 @@ mod tests {
         let why = |w: u8| stats.remarks.iter().filter(|r| r.why == w).count();
         assert_eq!(why(WHY_NO_EXIT), 1, "{}", f.dump());
         assert!(why(WHY_PATCHED_PATH) >= 3, "{}", f.dump());
-        assert_eq!(prune_exits(&mut f, &|s| s == 1 || s == 6), 1, "{}", f.dump());
+        assert_eq!(prune_exits(&Default::default(), &mut f, &|s| s == 1 || s == 6), 1, "{}", f.dump());
         f.verify().unwrap();
         verify_patched_path(&f).unwrap_or_else(|e| panic!("{}\n{}", e, f.dump()));
         let (ex, fast, _, pat) = halves(&f);

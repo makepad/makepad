@@ -1905,8 +1905,9 @@ fn a_relaunched_runs_loader_is_the_loader_not_its_own_executable() {
 /// other features and other build environments, are live at once on a copy of the runner; each
 /// launches its own executable through a shell with another environment, then starts itself ten
 /// times. Both runs have one executable; the shell's launch is its own run's program (its feature)
-/// built with its own run's build environment (its mark); and the loader file has one link more
-/// than before them through all 22 runs and after. A shell's launch of that executable from no run
+/// built with its own run's build environment (its mark). On macOS all 22 runs share a link of
+/// the clone and leave the loader inode untouched. Elsewhere on Unix the loader gains one link.
+/// A shell's launch of that executable from no run
 /// (this test) ends non-zero and says why: two runs are live and neither started it, then none is.
 #[cfg(unix)]
 #[test]
@@ -1961,8 +1962,8 @@ fn main() {
     let loader = ws.join("loader/makepad");
     std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
     copy_executable(std::path::Path::new(&runner()), &loader);
-    let links = || std::fs::metadata(&loader).unwrap().nlink();
-    let before = links();
+    let loader_metadata = || std::fs::metadata(&loader).unwrap();
+    let before = loader_metadata();
     let start = |feature: &str, mark: &str| {
         let (mut command, _) = loader_in(&loader, &ws);
         command.args(["run", "--quiet", "--unattended", "shared-link", "--features", feature, "--", "hold"]).arg(&ws).env("SHARED_MARK", mark);
@@ -1978,28 +1979,40 @@ fn main() {
     wait_for(&ws.join("exe-a"), &mut [&mut a, &mut b]);
     wait_for(&ws.join("exe-b"), &mut [&mut a, &mut b]);
     let (exe_a, exe_b) = (std::fs::read_to_string(ws.join("exe-a")).unwrap_or_default(), std::fs::read_to_string(ws.join("exe-b")).unwrap_or_default());
-    let live = links();
+    let live = loader_metadata();
     let shell = |exe: &str| Command::new("/bin/sh").args(["-c", "exec \"$0\" which"]).arg(exe).output().unwrap();
     let two_live = shell(&exe_a);
     std::fs::write(ws.join("go"), "").unwrap();
     wait_for(&ws.join("done-a"), &mut [&mut a, &mut b]);
     wait_for(&ws.join("done-b"), &mut [&mut a, &mut b]);
-    let after_runs = links();
+    let after_runs = loader_metadata();
     std::fs::write(ws.join("end"), "").unwrap();
     let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
     let none_live = shell(&exe_a);
-    let after = links();
+    let after = loader_metadata();
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("shared-link-{}-run-{}", std::process::id(), std::process::id())));
     let _ = std::fs::remove_dir_all(&ws);
     let text = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(a.status.success() && b.status.success(), "both runs end well:\n{}\n{}", text(&a), text(&b));
     assert!(!exe_a.is_empty() && exe_a == exe_b, "both runs have one executable: {exe_a:?} {exe_b:?}\n{}\n{}", text(&a), text(&b));
-    let n = before + 1;
+    #[cfg(target_os = "macos")]
+    let n = {
+        let stamp = |m: &std::fs::Metadata| (m.ctime(), m.ctime_nsec(), m.nlink());
+        for m in [&live, &after_runs, &after] {
+            assert_eq!(stamp(m), stamp(&before), "the runs changed the original loader inode");
+        }
+        2 // the clone in +copy and the program's executable
+    };
+    #[cfg(not(target_os = "macos"))]
+    let n = {
+        let n = before.nlink() + 1;
+        assert_eq!((live.nlink(), after_runs.nlink(), after.nlink()), (n, n, n), "all runs share one link of the loader");
+        n
+    };
     for (run, mark, feature) in [(&a, "ma", "a"), (&b, "mb", "b")] {
         let want = format!("shell: {mark} {feature} links {n}\n{}", format!("again: {mark} {feature} links {n}\n").repeat(10));
         assert_eq!(String::from_utf8_lossy(&run.stdout), want, "the shell's launch is this run's program and build; no run made a link of the loader: {}", String::from_utf8_lossy(&run.stderr));
     }
-    assert_eq!((live, after_runs, after), (n, n, n), "the loader's links: one more than before ({before}) with two runs live, after their 20 runs of themselves, and after they ended");
     assert!(!two_live.status.success() && String::from_utf8_lossy(&two_live.stderr).contains("2 runs of this program are live and none of them started this process"), "a shell's launch from no run while two are live: {}", text(&two_live));
     assert!(!none_live.status.success() && String::from_utf8_lossy(&none_live.stderr).contains("no run of this program is live"), "a shell's launch from no run once none is live: {}", text(&none_live));
 }

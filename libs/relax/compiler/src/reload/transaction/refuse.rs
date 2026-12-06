@@ -11,7 +11,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     let (full_inputs, ctfe_relevant, carry, imports0, journal_start) = (*full_inputs, *ctfe_relevant, *carry, *imports0, *journal_start);
     let (saved_adts, saved_variants, saved_consts, saved_failed) = (std::mem::take(saved_adts), std::mem::take(saved_variants), std::mem::take(saved_consts), std::mem::take(saved_failed));
     let Rebuild { slots, fresh, .. } = rebuild;
-    let Staged { copies_before, .. } = staged;
+    let Staged { copies_before, aliases_before, evicted_exemplars, .. } = staged;
     let LayoutPause { staged_keeps, pre_paused, .. } = pause;
     let pre_paused = *pre_paused;
     if pre_paused {
@@ -21,9 +21,7 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     // a host noted only there is built again for nothing, never left out)
     for (id, hosts) in copies_before.drain(..) {
         for h in hosts {
-            if !u.fns[id as usize].history().inlined_into.contains(&h) {
-                crate::zone_alloc::slots_with(|| u.fns[id as usize].history.get_or_insert_with(Default::default).inlined_into.push(h));
-            }
+            crate::jit::insert_inlined_into(u, id, h);
         }
     }
     if !staged_keeps.is_empty() {
@@ -71,6 +69,21 @@ pub(super) unsafe fn rollback_refused(up: *mut Unit, consts_hit: &[DefId], added
     drop(fw);
     if rekeyed { crate::cache::rekey_after_revert(up); }
     jit::bump_patch_epoch();
+    // (no callee summary made from the refused text stays)
+    u.ip_summaries.clear_all();
+    // SPCS: nor a parameter summary. The rebuilt aliases stay aliases of the exemplars they ran
+    // (the install that detaches them never came; one detached otherwise runs its exemplar's
+    // code again, its word untouched); the exemplars the build evicted stay out of the pool (an
+    // instance of their key compiled from here on becomes the key's exemplar)
+    u.param_summaries.clear();
+    u.shape_pool = Default::default();
+    trace_count("spcs_exemplars_evicted", evicted_exemplars.len());
+    for &(l, p) in aliases_before.iter() {
+        let (lf, pf) = (&u.fns[l as usize], &u.fns[p as usize]);
+        if lf.alias_of.is_none() && !lf.compiled && pf.compiled && pf.alias_of.is_none() && pf.build_err.is_none() && crate::stale::lookup(pf.code).is_none() {
+            u.attach_alias(l, p);
+        }
+    }
     let mut invalidated = u.reload_rir.take().unwrap_or_default();
     invalidated.extend(slots.iter().chain(fresh.iter()).copied());
     invalidated.extend((journal_start..u.fns.len()).map(|i| i as u32));

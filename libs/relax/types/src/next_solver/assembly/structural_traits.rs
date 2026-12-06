@@ -94,7 +94,7 @@ pub fn extract_tupled_inputs_and_output_from_callable(ecx: &EvalCtxt<'_, '_>, ty
             let d = ecx.solver.prog.def(*def); let ast = &ecx.solver.prog.files[d.file as usize].ast;
             if !sig.header.is_fn_trait_compatible() || crate::lang_items::has_attr(ecx.solver.prog, d.file, ast.list(ast.item(d.item).attrs), "target_feature") { return Err(NoSolution); }
             let full = tcx.complete_args(ecx.solver.prog, *def, tcx.tys.list(*args), *rs);
-            tcx.instantiate_ty(ecx.solver.prog, *def, &full, tcx.tys.intern(TyKind::FnPtr(tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions)))
+            tcx.instantiate_ty(ecx.solver.prog, *def, &full, tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions)))
         }
         TyKind::Closure(_, _, crate::types::ClosureArgs { closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, .. }) if !tcx.is_coroutine(ty) => {
             let kind = ecx.delegate.shallow_resolve(*closure_kind_ty);
@@ -132,7 +132,7 @@ pub fn extract_tupled_inputs_and_output_from_async_callable(ecx: &EvalCtxt<'_, '
                 Some(_) => {}
                 None => {
                     let helper = tcx.lang_items.get(crate::lang_items::LangItem::AsyncFnKindHelper).ok_or(NoSolution)?;
-                    nested.push(super::super::collect::trait_predicate(helper, vec![GenericArg::Type(kind_ty), GenericArg::Type(tcx.tys.from_closure_kind(goal_kind))]));
+                    nested.push(super::super::collect::trait_predicate(&tcx.tys, helper, &[GenericArg::Type(kind_ty), GenericArg::Type(tcx.tys.from_closure_kind(goal_kind))]));
                 }
             }
             Ok((args.sig_as_fn_ptr_ty(), nested))
@@ -144,8 +144,8 @@ pub fn extract_tupled_inputs_and_output_from_async_callable(ecx: &EvalCtxt<'_, '
 /// regions are the predicate's bound variables.
 fn bound_predicate(tcx: &crate::tcx::Tcx, future: crate::program::DefId, bound_sig: TyId) -> Predicate {
     let TyKind::FnPtr(_, output, _, bound) = tcx.tys.kind(bound_sig) else { unreachable!() };
-    let mut predicate = super::super::collect::trait_predicate(future, vec![GenericArg::Type(*output)]);
-    predicate.bound_vars = vec![BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); *bound as usize].into();
+    let mut predicate = super::super::collect::trait_predicate(&tcx.tys, future, &[GenericArg::Type(*output)]);
+    predicate.bound_vars = tcx.tys.mk_anon_bound_regions(*bound as usize);
     predicate
 }
 /// The binder's contents (structural_traits.rs:499-514,571-580): the tupled inputs, the

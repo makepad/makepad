@@ -1,6 +1,7 @@
 //! Loop transformations for hot code (run by O3 after the optimiser): unrolling of small
 //! single-block counted loops.
 
+use relax_base::fxhash::{HashMap as FxHashMap, HashSet as FxHashSet};
 use relax_backend::regalloc::{for_defs, for_uses};
 use relax_backend::rir::*;
 
@@ -22,7 +23,7 @@ fn unroll_on(options: &relax_session::Options) -> bool {
 ///
 /// Every iteration U runs is one the original would have run: from H, `i < n` with `n - i >= K`
 /// means the K - 1 compares U leaves out would all have continued. K = 4 for bodies of up to 12
-/// instructions, 2 up to 32. Returns whether anything changed.
+/// instructions, 2 up to 32 non-trivial instructions (44 total). Returns whether anything changed.
 pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     if !unroll_on(options) {
         return false;
@@ -62,7 +63,8 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         let b = &f.blocks[bi];
         let n = b.insts.len();
-        if n < 2 || n > 32 || nuse[c.0 as usize] != 1 || b.insts.iter().any(|i| matches!(i, Inst::Call(..))) {
+        if !(2..=44).contains(&n) || nuse[c.0 as usize] != 1 || b.insts.iter().any(|i| matches!(i, Inst::Call(..)))
+            || (n > 32 && b.insts.iter().filter(|i| !matches!(i, Inst::Mov(..) | Inst::SlotAddr(..) | Inst::Iconst(..) | Inst::Fconst(..))).count() > 32) {
             continue;
         }
         // the compare: the last instruction, on the counter
@@ -154,7 +156,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         let span = k * step;
         let h = f.blocks.len() as u32;
         let pos = f.blocks[bi].term_pos;
-        let body: Vec<(Inst, u64)> = f.blocks[bi].insts[..n - 1].iter().cloned().zip(f.blocks[bi].pos[..n - 1].iter().copied()).collect();
+        let body: Vec<_> = b.insts[..n - 1].iter().enumerate().map(|(j, i)| (i.clone(), b.pos.get(j).copied().unwrap_or(pos))).collect();
         let bvreg = match bound {
             Ok(m) => m,
             Err(_) => f.vreg(Cls::I),
@@ -183,7 +185,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
         }
         // single-def temporaries get fresh names in every copy, so single-def passes (address
         // modes) still see them as such; ones read after the loop get their original back at the end
-        let mut cur: std::collections::HashMap<u32, VReg> = std::collections::HashMap::new();
+        let mut cur: FxHashMap<u32, VReg> = FxHashMap::default();
         for copy in 0..k {
             let mut off = copy;
             let _ = copy;
@@ -198,7 +200,7 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
                 let t = tv[off as usize];
                 let mut defs: Vec<VReg> = Vec::new();
                 for_defs(&i2, |d| defs.push(d));
-                let mut newdef: std::collections::HashMap<u32, VReg> = std::collections::HashMap::new();
+                let mut newdef: FxHashMap<u32, VReg> = FxHashMap::default();
                 for d in &defs {
                     if ndef[d.0 as usize] == 1 && *d != iv {
                         let nd = f.vreg(f.vregs[d.0 as usize]);
@@ -281,6 +283,384 @@ pub fn unroll_loops(options: &relax_session::Options, f: &mut Func) -> bool {
     // Larger pairs paid for the duplicated conditional body on AArch64.
     let body_limit = if options.target.starts_with("aarch64-") { 48 } else { 28 };
     changed | unroll_conditional_loops(f, nb0, body_limit, options.target.starts_with("x86_64-"))
+}
+
+/// Arithmetic that can run whether or not its result is wanted: no memory, no trap, no call.
+fn speculable(i: &Inst) -> bool {
+    use IOp::*;
+    match i {
+        Inst::SlotAddr(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::Mov(..) | Inst::INeg(..) | Inst::INot(..) | Inst::FCmp(..) | Inst::ICmp(..)
+        | Inst::ICmpI(..) | Inst::Sel(..) | Inst::SelCmp(..) | Inst::FUnary(FUn::Neg | FUn::Abs, ..) => true,
+        Inst::IBin(op, ..) | Inst::IBinI(op, ..) => matches!(op, Add | Sub | Mul | And | Or | Xor | Shl | Shr),
+        Inst::FBin(op, ..) => !matches!(op, FOp::Div),
+        Inst::Conv(c, ..) => matches!(c, Conv::IntToInt(_) | Conv::IntToF(..) | Conv::F32ToF64 | Conv::F64ToF32 | Conv::FToBits(_) | Conv::BitsToF(_)),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddrRoot { Slot(u32), Param(VReg), Base(VReg) }
+type AddrKey = (AddrRoot, Option<VReg>, i64);
+
+/// A key identifies a byte address. Require its one reachable definition to dominate
+/// the instructions using it, so a saved address cannot hold a previous iteration's index.
+fn cond_store_addr_keys(f: &Func, reach: &[bool], ndef: &[u32], sites: &[Option<(u32, usize)>]) -> Vec<Option<AddrKey>> {
+    let mut keys: Vec<Option<AddrKey>> = vec![None; ndef.len()];
+    let dom = relax_backend::dom::Dom::new(f);
+    let depth = relax_backend::regalloc::loop_depths(f, reach);
+    let mut single: Vec<bool> = ndef.iter().map(|&n| n == 1).collect();
+    for (bi, b) in f.blocks.iter().enumerate().filter(|(bi, _)| reach[*bi]) {
+        for (k, i) in b.insts.iter().enumerate() {
+            for_uses(i, |u| {
+                let v = u.0 as usize;
+                if single[v] && sites[v].is_some_and(|at| !dom.before(at, (bi as u32, k))) { single[v] = false; }
+            });
+        }
+    }
+    let base_key = |v: VReg| (f.vregs[v.0 as usize] == Cls::I).then_some((AddrRoot::Base(v), None, 0));
+    for &p in &f.params {
+        if single[p.0 as usize] { keys[p.0 as usize] = base_key(p); }
+    }
+    for &p in &f.noalias {
+        if single[p.0 as usize] { keys[p.0 as usize] = Some((AddrRoot::Param(p), None, 0)); }
+    }
+    for bi in relax_backend::frame::block_rpo(f) {
+        if !reach[bi as usize] { continue; }
+        for i in &f.blocks[bi as usize].insts {
+            let (d, key) = match *i {
+                Inst::SlotAddr(d, s) => (d, Some((AddrRoot::Slot(s), None, 0))),
+                Inst::Call(_, _, ref rets) => {
+                    for &d in rets {
+                        if single[d.0 as usize] { keys[d.0 as usize] = base_key(d); }
+                    }
+                    continue;
+                }
+                Inst::Load(Mem::Int(8, _), d, ..) | Inst::Addr(d, _) | Inst::Sel(d, ..) => (d, base_key(d)),
+                Inst::Mov(d, x) => (d, keys[x.0 as usize]),
+                Inst::IBinI(IOp::Add, ty, d, p, k) if ty.bits == 64 =>
+                    (d, keys[p.0 as usize].and_then(|(r, x, off)| off.checked_add(k).map(|offset| (r, x, offset)))),
+                Inst::IBin(IOp::Add, ty, d, a, b) if ty.bits == 64 => {
+                    let key = [(a, b), (b, a)].into_iter().filter_map(|(p, x)| {
+                        let (r, None, off) = keys[p.0 as usize]? else { return None };
+                        // Prefer a known root, then the more loop-invariant base, in either operand order.
+                        let rank = match r {
+                            AddrRoot::Slot(_) | AddrRoot::Param(_) => (0, 0, p.0),
+                            AddrRoot::Base(_) => (1, sites[p.0 as usize].map_or(0, |(bi, _)| depth[bi as usize]), p.0),
+                        };
+                        single[x.0 as usize].then_some((rank, (r, Some(x), off)))
+                    }).min_by_key(|&(rank, _)| rank).map(|(_, key)| key);
+                    (d, key)
+                }
+                _ => continue,
+            };
+            if single[d.0 as usize] { keys[d.0 as usize] = key; }
+        }
+    }
+    keys
+}
+
+fn forwarded_load(m: Mem, dst: VReg, src: VReg) -> Inst {
+    match m {
+        Mem::Int(w, signed) if w < 8 => Inst::Conv(Conv::IntToInt(IntTy { bits: w * 8, signed }), dst, src),
+        _ => Inst::Mov(dst, src),
+    }
+}
+
+/// A one-sided arm that only overwrites what its head just stored becomes selects:
+///
+/// ```text
+/// head: ..; store [a] = x; ..; branch c -> arm, next        head: ..; y = ..; m = c ? y : x
+/// arm:  y = ..; store [a] = y; jump next              =>          store [a] = m; (next's code)
+/// ```
+///
+/// (`if p.y < 0.0 { p.y = -p.y; v.y = -v.y * 0.9 }` after both were updated: a bounce, a clamp.)
+/// The arm (at most 12 instructions, 1 to 4 stores) holds arithmetic that cannot trap, stores
+/// to places the head stored to, and loads of places already accessed by the head.
+/// None of its values is used after it. Each head store that moves down to its
+/// select passes only arithmetic and loads and stores of other bytes: the same base register at
+/// other offsets, or bases the function's pointer roots keep apart (two noalias parameters, two
+/// stack slots, one of each -- local_cse's rule), and its address is computed in the head (an
+/// element per iteration, not one place carried round a loop). When `next` has no other way in it joins the
+/// head, reading the selected values instead of loading them back: a loop that was head, arm
+/// and latch is one block, which unroll_loops and the vectorisers take. If the accesses may
+/// alias, keep the head stores, read the current value at each conditional store, and keep
+/// all arm and latch accesses in program order.
+/// RELAX_OPT=-condstore: off. Returns whether anything changed.
+pub(crate) fn fold_overwriting_arm_stores(options: &relax_session::Options, f: &mut Func) -> bool {
+    if relax_backend::stats::opt_off(options, "-condstore") {
+        return false;
+    }
+    let shape = |f: &Func, head: usize| -> Option<(VReg, u32, u32, bool)> {
+        let Term::Branch(c, t, e) = f.blocks[head].term else { return None };
+        if t == e { return None; }
+        [(t, e, true), (e, t, false)].into_iter().find_map(|(arm, next, on_true)| {
+            let a = f.blocks.get(arm as usize)?;
+            (arm as usize != head && next as usize != head && matches!(a.term, Term::Jump(n) if n == next)
+                && (1..=12).contains(&a.insts.len())
+                && (1..=4).contains(&a.insts.iter().filter(|i| matches!(i, Inst::Store(..))).count())
+                && a.insts.iter().all(|i| speculable(i) || matches!(i, Inst::Load(..) | Inst::Store(..))))
+            .then_some((c, arm, next, on_true))
+        })
+    };
+    let mut changed = false;
+    let mut from = 0;
+    // (the tables below are built only for a function with a candidate, again after each fold)
+    while let Some(first) = (from..f.blocks.len()).find(|&h| shape(f, h).is_some()) {
+        let reach = relax_backend::regalloc::reachable(f);
+        let preds = relax_backend::regalloc::preds_of(f, &reach);
+        let nv = f.vregs.len();
+        let (mut ndef_reach, mut nuse_reach) = (vec![0u32; nv], vec![0u32; nv]);
+        for p in &f.params { ndef_reach[p.0 as usize] += 1; }
+        let mut ndef_all = ndef_reach.clone();
+        let mut sites = vec![None; nv];
+        let mut tu = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (k, i) in b.insts.iter().enumerate() {
+                for_defs(i, |d| {
+                    ndef_all[d.0 as usize] += 1;
+                    if reach[bi] {
+                        ndef_reach[d.0 as usize] += 1;
+                        sites[d.0 as usize] = Some((bi as u32, k));
+                    }
+                });
+                if reach[bi] { for_uses(i, |u| nuse_reach[u.0 as usize] += 1); }
+            }
+            if !reach[bi] { continue; }
+            relax_backend::regalloc::term_uses(&b.term, &mut tu);
+            for v in &tu { nuse_reach[v.0 as usize] += 1; }
+        }
+        let (root, captured, _) = relax_backend::passes::noalias_roots(f, &ndef_all);
+        let private = (!f.slots.is_empty()).then(|| crate::vectorize::private_slots(f)).flatten();
+        let keys = cond_store_addr_keys(f, &reach, &ndef_reach, &sites);
+        let address = |base: VReg, off: i32| {
+            let (r, x, delta) = keys[base.0 as usize]?;
+            Some((r, x, delta.checked_add(i64::from(off))?))
+        };
+        let same = |a, ao, b, bo| a == b && ao == bo || address(a, ao).is_some_and(|key| Some(key) == address(b, bo));
+        let components = |base: VReg| {
+            let key = keys[base.0 as usize];
+            let root = key.and_then(|(r, _, _)| match r { AddrRoot::Param(p) | AddrRoot::Base(p) => Some(p), AddrRoot::Slot(_) => None });
+            [Some(base), root, key.and_then(|(_, x, _)| x)].into_iter().flatten()
+        };
+        let no_noalias = relax_backend::passes::no_noalias(options);
+        let loaded = relax_backend::passes::LOADED_ROOT;
+        // [a + ao, +an) and [b + bo, +bn) share no byte
+        let apart = |a: VReg, ao: i32, an: i32, b: VReg, bo: i32, bn: i32| -> bool {
+            if a == b {
+                return i64::from(ao) + i64::from(an) <= i64::from(bo) || i64::from(bo) + i64::from(bn) <= i64::from(ao);
+            }
+            if let (Some((ra, xa, da)), Some((rb, xb, db))) = (address(a, ao), address(b, bo)) {
+                if (ra, xa) == (rb, xb) {
+                    return da.checked_add(i64::from(an)).zip(db.checked_add(i64::from(bn)))
+                        .is_some_and(|(ae, be)| ae <= db || be <= da);
+                }
+            }
+            let (ra, rb) = (root[a.0 as usize], root[b.0 as usize]);
+            let private_vs_other = |r: u64, other: VReg| r != 0 && r >> 40 == 0 && private.as_ref().is_some_and(|(der, slots)| {
+                let s = (r - 1) as u32;
+                slots.get(s as usize) == Some(&true) && der[other.0 as usize] != s
+            });
+            if private_vs_other(ra, b) || private_vs_other(rb, a) { return true; }
+            let na_vs_loaded = |x: u64, y: u64| x >> 40 == 1 && y == loaded && !captured.contains(&((x & 0xffff_ffff) as u32));
+            if (na_vs_loaded(ra, rb) || na_vs_loaded(rb, ra)) && !no_noalias {
+                return true;
+            }
+            let param = |r: u64| r >> 40 == 1;
+            ra != 0 && rb != 0 && ra != loaded && rb != loaded && ra != rb && !(no_noalias && (param(ra) || param(rb)))
+        };
+        let mut folded = false;
+        for head in first..f.blocks.len() {
+            let Some((cond, arm, next, on_true)) = shape(f, head) else { continue };
+            if !reach[head] || preds[arm as usize] != [head as u32] { continue; }
+            let (hb, ab) = (&f.blocks[head], &f.blocks[arm as usize]);
+            // the head's last store to a place and what has to hold after it; `moves`: the store
+            // itself goes down past the rest of the head (else only its value is read)
+            let settled = |hb: &Block, m: Mem, base: VReg, off: i32, moves: bool| {
+                let at = hb.insts.iter().rposition(|i| matches!(*i, Inst::Store(m2, b2, o2, _) if m2 == m && same(base, off, b2, o2)))?;
+                let Inst::Store(_, head_base, head_off, val) = hb.insts[at] else { return None };
+                let n = relax_backend::passes::mem_size(m);
+                hb.insts[at + 1..].iter().all(|i| {
+                    let mut kept = true;
+                    for_defs(i, |d| kept &= d != val && !components(head_base).any(|v| d == v));
+                    kept && match *i {
+                        Inst::Load(m2, _, b2, o2) => !moves || apart(head_base, head_off, n, b2, o2, relax_backend::passes::mem_size(m2)),
+                        Inst::Store(m2, b2, o2, _) => apart(head_base, head_off, n, b2, o2, relax_backend::passes::mem_size(m2)),
+                        ref other => speculable(other),
+                    }
+                }).then_some((at, head_base, head_off, val))
+            };
+            // the arm's stores (place, head store, old value, new value) and its other code
+            let mut over: Vec<(Mem, VReg, i32, usize, VReg, VReg)> = Vec::new();
+            let mut moved: Vec<(Inst, u64)> = Vec::new();
+            let mut ok = true;
+            // Both paths require every arm definition to be private to the arm.
+            for i in &ab.insts {
+                for_defs(i, |d| {
+                    let mut n = 0;
+                    for j in &ab.insts { for_uses(j, |u| n += u32::from(u == d)); }
+                    ok &= ndef_reach[d.0 as usize] == 1 && nuse_reach[d.0 as usize] == n;
+                });
+            }
+            if !ok { continue; }
+            for (k, i) in ab.insts.iter().enumerate() {
+                let pos = ab.pos.get(k).copied().unwrap_or(ab.term_pos);
+                match *i {
+                    Inst::Store(m, base, off, new) => {
+                        let n = relax_backend::passes::mem_size(m);
+                        let Some((at, base, off, old)) = settled(hb, m, base, off, true) else { ok = false; break };
+                        // The place moves with the head (its address is computed there: an
+                        // element per iteration). One fixed place written every time round is a
+                        // recurrence through memory (`phase += step; if phase >= 1.0 { phase -=
+                        // 1.0 }`): the select would sit on its path where a predicted branch does
+                        // not (measured on AArch64: an oscillator loop 13% slower).
+                        let mut local = false;
+                        for j in &hb.insts[..at] { for_defs(j, |d| local |= d == base); }
+                        if !local { ok = false; break; }
+                        // one store per place, the places apart from each other, values of one class
+                        if over.iter().any(|&(m2, b2, o2, ..)| !apart(base, off, n, b2, o2, relax_backend::passes::mem_size(m2)))
+                            || f.vregs[old.0 as usize] != f.vregs[new.0 as usize] {
+                            ok = false;
+                            break;
+                        }
+                        over.push((m, base, off, at, old, new));
+                    }
+                    Inst::Load(m, d, base, off) => {
+                        // the value the arm stored there itself, else the head's
+                        let val = match over.iter().find(|x| x.0 == m && same(x.1, x.2, base, off)) {
+                            Some(x) => x.5,
+                            None => {
+                                let n = relax_backend::passes::mem_size(m);
+                                let Some((_, _, _, val)) = settled(hb, m, base, off, false) else { ok = false; break };
+                                if over.iter().any(|&(m2, b2, o2, ..)| !apart(base, off, n, b2, o2, relax_backend::passes::mem_size(m2))) {
+                                    ok = false;
+                                    break;
+                                }
+                                val
+                            }
+                        };
+                        if f.vregs[d.0 as usize] != f.vregs[val.0 as usize] { ok = false; break; }
+                        moved.push((forwarded_load(m, d, val), pos));
+                    }
+                    _ => moved.push((i.clone(), pos)),
+                }
+            }
+            let in_place = !ok;
+            if in_place {
+                // In-place stores need a preceding write; a speculative load needs a preceding
+                // access of the same type. A call or other barrier invalidates earlier witnesses.
+                let mut last_def = FxHashMap::default();
+                let mut start = 0;
+                for (k, i) in hb.insts.iter().enumerate() {
+                    for_defs(i, |d| { last_def.insert(d, k); });
+                    if !(speculable(i) || matches!(i, Inst::Load(..) | Inst::Store(..))) { start = k + 1; }
+                }
+                let witnessed = |m, base, off, write: bool| {
+                    hb.insts[start..].iter().enumerate().rev().any(|(k, i)| {
+                        let (m2, b2, o2) = match *i {
+                            Inst::Store(m2, b2, o2, _) => (m2, b2, o2),
+                            Inst::Load(m2, _, b2, o2) if !write => (m2, b2, o2),
+                            _ => return false,
+                        };
+                        let at = start + k;
+                        m == m2 && same(base, off, b2, o2)
+                            && (!write || last_def.contains_key(&b2))
+                            // Include the witness: a load may itself overwrite its address.
+                            && components(b2).all(|v| last_def.get(&v).is_none_or(|&def| def < at))
+                    })
+                };
+                if !ab.insts.iter().all(|i| match *i {
+                    Inst::Store(m, base, off, new) => {
+                        let cls = match m { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 };
+                        f.vregs[new.0 as usize] == cls && witnessed(m, base, off, true)
+                    }
+                    Inst::Load(m, _, base, off) => witnessed(m, base, off, false),
+                    _ => true,
+                }) { continue; }
+                over.clear();
+                moved.clear();
+            }
+            let join = next as usize != 0 && preds[next as usize].len() == 2 && preds[next as usize].iter().all(|&p| p as usize == head || p == arm);
+            let term_pos = hb.term_pos;
+            let had_pos = hb.pos.len() == hb.insts.len() && !hb.pos.is_empty();
+            let dead = Block { insts: Vec::new(), pos: Vec::new(), term: Term::Unreachable, term_pos, count: -1.0 };
+            let ab = std::mem::replace(&mut f.blocks[arm as usize], dead.clone());
+            if in_place {
+                for (k, i) in ab.insts.into_iter().enumerate() {
+                    let pos = ab.pos.get(k).copied().unwrap_or(ab.term_pos);
+                    if let Inst::Store(m, base, off, new) = i {
+                        let cls = f.vregs[new.0 as usize];
+                        let cur = f.vreg(cls);
+                        let sel = f.vreg(cls);
+                        let (t, e) = if on_true { (new, cur) } else { (cur, new) };
+                        moved.extend([(Inst::Load(m, cur, base, off), pos), (Inst::Sel(sel, cond, t, e), pos), (Inst::Store(m, base, off, sel), pos)]);
+                    } else {
+                        moved.push((i, pos));
+                    }
+                }
+            }
+            let merged: Vec<VReg> = over.iter().map(|x| f.vreg(f.vregs[x.4.0 as usize])).collect();
+            let tail = join.then(|| {
+                let mut tail = std::mem::replace(&mut f.blocks[next as usize], dead);
+                if tail.pos.len() != tail.insts.len() { tail.pos = vec![tail.term_pos; tail.insts.len()]; }
+                if in_place { return tail; }
+                let mut defined = FxHashSet::default();
+                for i in &mut tail.insts {
+                    if let Inst::Load(m, d, base, off) = *i {
+                        let source = if let Some(k) = over.iter().position(|x| x.0 == m && same(x.1, x.2, base, off)) {
+                            Some((over[k].1, merged[k]))
+                        } else {
+                            // A settled head store survives the arm if every selected store writes other bytes.
+                            settled(&f.blocks[head], m, base, off, false).and_then(|(_, p, o, val)| {
+                                over.iter().all(|&(m2, b2, o2, ..)| apart(p, o, relax_backend::passes::mem_size(m), b2, o2, relax_backend::passes::mem_size(m2)))
+                                    .then_some((p, val))
+                            })
+                        };
+                        if let Some((p, val)) = source {
+                            if !defined.contains(&val) && !components(p).any(|v| defined.contains(&v))
+                                && f.vregs[d.0 as usize] == f.vregs[val.0 as usize] {
+                                *i = forwarded_load(m, d, val);
+                            }
+                        }
+                    } else if !speculable(i) {
+                        break;
+                    }
+                    for_defs(i, |d| { defined.insert(d); });
+                }
+                tail
+            });
+            let b = &mut f.blocks[head];
+            if !had_pos { b.pos = vec![term_pos; b.insts.len()]; }
+            let mut gone: Vec<usize> = over.iter().map(|x| x.3).collect();
+            gone.sort_unstable_by(|x, y| y.cmp(x));
+            for at in gone {
+                b.insts.remove(at);
+                b.pos.remove(at);
+            }
+            for (i, pos) in moved {
+                b.insts.push(i);
+                b.pos.push(pos);
+            }
+            for (&(m, base, off, _, old, new), &d) in over.iter().zip(&merged) {
+                let (t, e) = if on_true { (new, old) } else { (old, new) };
+                b.insts.extend([Inst::Sel(d, cond, t, e), Inst::Store(m, base, off, d)]);
+                b.pos.extend([term_pos; 2]);
+            }
+            b.term = Term::Jump(next);
+            if let Some(mut tail) = tail {
+                b.insts.append(&mut tail.insts);
+                b.pos.append(&mut tail.pos);
+                b.term = tail.term;
+                b.term_pos = tail.term_pos;
+            }
+            if !had_pos { f.blocks[head].pos.clear(); }
+            changed = true;
+            folded = true;
+            from = head;
+            break;
+        }
+        if !folded { break; }
+    }
+    changed
 }
 
 /// A rotated counted loop with one optional arm. Keep the arm and all its effects
@@ -433,7 +813,9 @@ pub(crate) fn head_pos(f: &Func, head: usize) -> u64 {
 /// wrapping arithmetic. K = 16 (u32) or 8 (u64) elements per round. Returns whether anything changed.
 pub fn vectorize_reductions(options: &relax_session::Options, f: &mut Func) -> bool {
     let fast = crate::opt::simd_fast(f);
-    let mut changed = fast && crate::opt::fast_float_folds(f);
+    // first: a loop whose only branch this folds is one block for everything below and for unroll_loops
+    let mut changed = fold_overwriting_arm_stores(options, f);
+    changed |= fast && crate::opt::fast_float_folds(f);
     if fast { changed |= crate::opt::fast_minmax_selects(f); }
     if !vectorize_on(options) {
         return changed | (fast && crate::opt::contract_fast_products(options, f));
@@ -1017,7 +1399,7 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
         }
     }
     // merged constants: one definition each, at the top of the entry block
-    let mut consts: std::collections::HashMap<i64, VReg> = std::collections::HashMap::new();
+    let mut consts: FxHashMap<i64, VReg> = FxHashMap::default();
     let mut new_consts: Vec<(VReg, i64)> = Vec::new();
     let mut changed = false;
     for bi in 0..f.blocks.len() {
@@ -1026,7 +1408,7 @@ pub fn merge_stores(options: &relax_session::Options, f: &mut Func) -> bool {
             continue;
         }
         // single-def values defined in this block: index of their def
-        let mut def_at: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut def_at: FxHashMap<u32, usize> = FxHashMap::default();
         for (k, i) in f.blocks[bi].insts.iter().enumerate() {
             for_defs(i, |d| {
                 if ndef[d.0 as usize] == 1 {
@@ -1341,7 +1723,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
         }
     }
     // the single definitions (block, instruction): base-relative counters below
-    let mut def1: std::collections::HashMap<u32, (u32, Inst)> = std::collections::HashMap::new();
+    let mut def1: FxHashMap<u32, (u32, Inst)> = FxHashMap::default();
     for (bi, b) in f.blocks.iter().enumerate() {
         for i in &b.insts {
             for_defs(i, |d| {
@@ -1797,7 +2179,7 @@ pub fn unroll_const_loops(options: &relax_session::Options, f: &mut Func) -> boo
                 Base::Reg(x) => x,
                 Base::Const => rj,
             };
-            let mut fresh: std::collections::HashMap<u32, VReg> = std::collections::HashMap::new();
+            let mut fresh: FxHashMap<u32, VReg> = FxHashMap::default();
             for &lv in &local {
                 let cls = f.vregs[lv as usize];
                 fresh.insert(lv, f.vreg(cls));
@@ -1911,7 +2293,7 @@ enum Base {
 
 /// `v` as a base plus a constant, through single definitions (constants, slot addresses, moves,
 /// adds and subtracts of constants); any other single definition or parameter is its own base.
-fn affine(def1: &std::collections::HashMap<u32, (u32, Inst)>, ndef: &[u32], v: VReg) -> Option<(Base, i64)> {
+fn affine(def1: &FxHashMap<u32, (u32, Inst)>, ndef: &[u32], v: VReg) -> Option<(Base, i64)> {
     let (mut v, mut off) = (v, 0i64);
     for _ in 0..32 {
         if ndef.get(v.0 as usize).copied() != Some(1) {
@@ -2509,4 +2891,400 @@ pub fn zero_fill_loops(options: &relax_session::Options, f: &mut Func) -> bool {
 pub(crate) unsafe fn reset_statics() {
     use relax_session::reset_static as reset;
     reset(&MEMSET, std::sync::OnceLock::new());
+}
+
+#[cfg(test)]
+mod cond_store_tests {
+    use super::*;
+    use relax_session::Options;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Arm { Bounce, Divide, StrayLoad }
+
+    /// `fn(p: *mut [f32; 2], v: *mut [f32; 2]) -> f32` over eight elements, as a particle step:
+    /// `v.y += g; p.y += v.y; if p.y < 0.0 { p.y = -p.y; v.y = -v.y } e += v.y`, with the arm in
+    /// its own block (b2) between the head (b1) and the latch (b3).
+    fn bounce(noalias: bool, arm: Arm) -> Func {
+        bounce_at(noalias, arm, false)
+    }
+
+    /// `fixed`: the two addresses are computed once in front of the loop (element 0 every time).
+    fn bounce_at(noalias: bool, arm: Arm, fixed: bool) -> Func {
+        let mut f = Func::new("bounce".into(), 0);
+        let [p, v, i, off, pv, pp, c, more] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let [zero, g, e, vy, vy2, py, py2, npy, l, nl, r, k] = std::array::from_fn(|_| f.vreg(Cls::F32));
+        f.params.extend([p, v]);
+        if noalias { f.noalias.extend([p, v]); }
+        f.rets.push(Cls::F32);
+        for _ in 0..5 { f.block(); }
+        f.blocks[0].insts = vec![
+            Inst::Iconst(i, 0),
+            Inst::Fconst(zero, 0, false),
+            Inst::Fconst(g, u64::from((-0.75f32).to_bits()), false),
+            Inst::Fconst(e, 0, false),
+            Inst::Fconst(k, u64::from(0.5f32.to_bits()), false),
+        ];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::IBinI(IOp::Shl, U64_TY, off, i, 3),
+            Inst::IBin(IOp::Add, U64_TY, pv, v, off),
+            Inst::IBin(IOp::Add, U64_TY, pp, p, off),
+            Inst::Load(Mem::F32, vy, pv, 4),
+            Inst::FBin(FOp::Add, false, vy2, vy, g),
+            Inst::Store(Mem::F32, pv, 4, vy2),
+            Inst::Load(Mem::F32, py, pp, 4),
+            Inst::FBin(FOp::Add, false, py2, py, vy2),
+            Inst::Store(Mem::F32, pp, 4, py2),
+            Inst::FCmp(Cond::Lt, false, c, py2, zero),
+        ];
+        f.blocks[1].term = Term::Branch(c, 2, 3);
+        f.blocks[2].insts = vec![
+            Inst::FUnary(FUn::Neg, false, npy, py2),
+            Inst::Store(Mem::F32, pp, 4, npy),
+            match arm {
+                Arm::StrayLoad => Inst::Load(Mem::F32, l, pv, 0), // the head stored nothing there
+                _ => Inst::Load(Mem::F32, l, pv, 4),
+            },
+            match arm {
+                Arm::Divide => Inst::FBin(FOp::Div, false, nl, l, k),
+                _ => Inst::FUnary(FUn::Neg, false, nl, l),
+            },
+            Inst::Store(Mem::F32, pv, 4, nl),
+        ];
+        f.blocks[2].term = Term::Jump(3);
+        f.blocks[3].insts = vec![
+            Inst::Load(Mem::F32, r, pv, 4),
+            Inst::FBin(FOp::Add, false, e, e, r),
+            Inst::IBinI(IOp::Add, U64_TY, i, i, 1),
+            Inst::ICmpI(Cond::Lt, false, more, i, 8),
+        ];
+        f.blocks[3].term = Term::Branch(more, 1, 4);
+        f.blocks[4].term = Term::Ret(vec![e]);
+        if fixed {
+            let address: Vec<Inst> = f.blocks[1].insts.drain(..3).collect();
+            f.blocks[0].insts.extend(address);
+        }
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        f.verify().unwrap();
+        f
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn fold_overwriting_arm_stores_collapses_bounce_diamond_into_single_block_loop() {
+        use relax_backend::standalone::{emit, Alloc};
+        let options = Options::default();
+        let scalar = bounce(true, Arm::Bounce);
+        let mut folded = scalar.clone();
+        assert!(fold_overwriting_arm_stores(&options, &mut folded));
+        folded.verify().unwrap();
+        let head = &folded.blocks[1];
+        assert!(matches!(head.term, Term::Branch(_, 1, 4)), "head, arm and latch are one self-loop:\n{}", folded.dump());
+        assert_eq!(head.insts.iter().filter(|i| matches!(i, Inst::Sel(..))).count(), 2, "one select per overwritten place");
+        assert_eq!(head.insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 2, "each place is stored once");
+        assert_eq!(head.insts.iter().filter(|i| matches!(i, Inst::Load(..))).count(), 2, "the arm's and the latch's reloads read registers");
+        assert!(folded.blocks[2].insts.is_empty() && folded.blocks[3].insts.is_empty());
+        let blocks = folded.blocks.len();
+        assert!(unroll_loops(&options, &mut folded), "the single block unrolls:\n{}", folded.dump());
+        assert!(folded.blocks.len() > blocks);
+        folded.verify().unwrap();
+        let run = |f: &Func, p: &mut [f32; 16], v: &mut [f32; 16]| -> u32 {
+            let code = emit(&options, f, Alloc::Thorough, &|_| None).unwrap();
+            let entry: relax_backend::host_fn_ptr!(fn(*mut f32, *mut f32) -> f32) = unsafe { std::mem::transmute(code.code.ptr()) };
+            unsafe { entry(p.as_mut_ptr(), v.as_mut_ptr()) }.to_bits()
+        };
+        // p.y after the step: positive, negative, both zeros, NaN, an infinity (y is every odd element)
+        let ys = [3.0f32, 0.5, 0.75, -0.0, f32::NAN, f32::NEG_INFINITY, -7.25, 1.5];
+        let vs = [0.0f32, 0.0, 0.75, 0.75, 1.0, 2.0, f32::NAN, -0.0];
+        let fill = |ys: [f32; 8]| std::array::from_fn::<f32, 16, _>(|k| if k % 2 == 1 { ys[k / 2] } else { k as f32 });
+        let (mut p0, mut v0, mut p1, mut v1) = (fill(ys), fill(vs), fill(ys), fill(vs));
+        for round in 0..3 {
+            let want = run(&scalar, &mut p0, &mut v0);
+            let got = run(&folded, &mut p1, &mut v1);
+            assert_eq!(got, want, "round {round}: the sum");
+            assert_eq!(p1.map(f32::to_bits), p0.map(f32::to_bits), "round {round}: positions");
+            assert_eq!(v1.map(f32::to_bits), v0.map(f32::to_bits), "round {round}: velocities");
+        }
+    }
+
+    #[test]
+    fn fold_overwriting_arm_stores_base_vreg_and_aliasing() {
+        let mut options = Options::default();
+        options.opt.push("+checkra".into());
+        let mut scalar = bounce(false, Arm::Bounce);
+        let Inst::IBin(_, _, pv, v, index) = scalar.blocks[1].insts[1] else { unreachable!() };
+        let Inst::IBin(_, _, pp, p, _) = scalar.blocks[1].insts[2] else { unreachable!() };
+        let [copy, arm_p, arm_v] = std::array::from_fn(|_| scalar.vreg(Cls::I));
+        let arm = &mut scalar.blocks[2].insts;
+        // Recompute both addresses with the opposite operand order, including a copy of p.
+        for i in arm.iter_mut() {
+            if let Inst::Load(_, _, b, _) | Inst::Store(_, b, _, _) = i {
+                *b = if *b == pp { arm_p } else { arm_v };
+            }
+        }
+        arm.splice(0..0, [Inst::Mov(copy, p), Inst::IBin(IOp::Add, U64_TY, arm_p, index, copy),
+            Inst::IBin(IOp::Add, U64_TY, arm_v, index, v)]);
+        let py = scalar.vreg(Cls::F32);
+        let tail = &mut scalar.blocks[3].insts;
+        let Inst::FBin(_, _, sum, ..) = tail[1] else { unreachable!() };
+        tail.splice(1..1, [Inst::Load(Mem::F32, py, pp, 4), Inst::FBin(FOp::Add, false, sum, sum, py)]);
+        for (bi, b) in scalar.blocks.iter_mut().enumerate() {
+            b.pos = (0..b.insts.len()).map(|k| (100 * bi + k) as u64).collect();
+        }
+        let mut folded = scalar.clone();
+        assert!(fold_overwriting_arm_stores(&options, &mut folded));
+        folded.verify().unwrap();
+        let head = &folded.blocks[1];
+        assert!(matches!(head.term, Term::Branch(_, 1, 4)), "head, arm and latch form one loop block");
+        let n = scalar.blocks[1].insts.len();
+        assert_eq!(head.insts[..n], scalar.blocks[1].insts, "potentially aliasing head stores stay in place");
+        let tail_at = head.insts.len() - scalar.blocks[3].insts.len();
+        assert_eq!(head.insts[tail_at..], scalar.blocks[3].insts, "both array loads survive the join");
+        let expected_pos: Vec<_> = scalar.blocks[2].insts.iter().zip(&scalar.blocks[2].pos)
+            .flat_map(|(i, &pos)| std::iter::repeat_n(pos, if matches!(i, Inst::Store(..)) { 3 } else { 1 })).collect();
+        assert_eq!(head.pos[n..tail_at], expected_pos, "each conditional store expands at its original position");
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            use relax_backend::standalone::{emit, Alloc};
+            let run = |f: &Func, alias| {
+                let code = emit(&options, f, Alloc::Thorough, &|_| None).unwrap();
+                let step: relax_backend::host_fn_ptr!(fn(*mut f32, *mut f32) -> f32) = unsafe { std::mem::transmute(code.code.ptr()) };
+                let mut pos: [f32; 16] = std::array::from_fn(|k| k as f32 - 7.0);
+                let mut vel: [f32; 16] = std::array::from_fn(|k| k as f32 * 0.125);
+                let p = pos.as_mut_ptr();
+                let v = if alias { p } else { vel.as_mut_ptr() };
+                let sum = unsafe { step(p, v) };
+                (sum.to_bits(), pos.map(f32::to_bits), vel.map(f32::to_bits))
+            };
+            for alias in [false, true] {
+                assert_eq!(run(&folded, alias), run(&scalar, alias), "array contents and both latch reads, alias={alias}");
+            }
+        }
+
+        // vec_step has a private velocity array. Its stores can move past accesses to p.
+        let mut private = scalar.clone();
+        let input = private.vreg(Cls::I);
+        private.params[1] = input;
+        let slot = private.slot(64, 8);
+        private.blocks[0].insts.extend([Inst::SlotAddr(v, slot), Inst::Copy(v, input, 64)]);
+        private.blocks[0].pos.extend([0; 2]);
+        assert!(fold_overwriting_arm_stores(&options, &mut private));
+        private.verify().unwrap();
+        let insts = &private.blocks[1].insts;
+        let stores: Vec<_> = insts.iter().enumerate().filter(|(_, i)| matches!(i, Inst::Store(..))).collect();
+        assert_eq!(stores.len(), 2);
+        for (k, store) in stores {
+            assert!(matches!((store, &insts[k - 1]), (Inst::Store(_, b, 4, val), Inst::Sel(d, ..))
+                if (*b == pp || *b == pv) && val == d), "the head store moved to its select");
+        }
+        assert_eq!(insts.iter().filter(|i| matches!(i, Inst::Load(..))).count(), 2, "only the head's original loads remain");
+        assert!(unroll_loops(&options, &mut private), "the private-slot loop unrolls");
+
+        let mut disabled = bounce(true, Arm::Bounce);
+        options.no_noalias = true;
+        assert!(fold_overwriting_arm_stores(&options, &mut disabled));
+        assert_eq!(disabled.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 4,
+            "disabling noalias keeps both unconditional stores");
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn subword_arm_and_latch_forwarding_extends_dirty_i8_and_u8() {
+        use relax_backend::standalone::{emit, Alloc};
+        let options = Options::default();
+        for signed in [false, true] {
+            let byte = Mem::Int(1, signed);
+            let word = Mem::Int(8, false);
+            let mut f = Func::new("bytes".into(), 0);
+            let [p, take, base, old, new, fixed, a, b, sum, x, y, z] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.extend([p, take]);
+            f.rets.push(Cls::I);
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts.extend([
+                Inst::Mov(base, p), Inst::Iconst(old, 0x1234_5681), Inst::Iconst(new, 0x2345_6792),
+                Inst::Iconst(fixed, 0x3456_78a3), Inst::Store(byte, base, 1, fixed),
+                Inst::Store(byte, base, 0, old), Inst::Store(word, base, 8, take),
+            ]);
+            f.blocks[0].term = Term::Branch(take, 1, 2);
+            f.blocks[1].insts.extend([
+                Inst::Store(byte, base, 0, new), Inst::Load(byte, a, base, 0), Inst::Load(byte, b, base, 1),
+                Inst::IBin(IOp::Add, U64_TY, sum, a, b), Inst::Store(word, base, 8, sum),
+            ]);
+            f.blocks[1].term = Term::Jump(2);
+            f.blocks[2].insts.extend([
+                Inst::Load(byte, x, base, 0), Inst::Load(byte, y, base, 1), Inst::Load(word, z, base, 8),
+                Inst::IBin(IOp::Add, U64_TY, z, z, x), Inst::IBin(IOp::Add, U64_TY, z, z, y),
+            ]);
+            f.blocks[2].term = Term::Ret(vec![z]);
+            for block in &mut f.blocks { block.pos.resize(block.insts.len(), 0); }
+            let mut clobbered = f.clone();
+            clobbered.blocks[2].insts.insert(0, Inst::Iconst(fixed, 0));
+            clobbered.blocks[2].pos.insert(0, 0);
+            assert!(fold_overwriting_arm_stores(&options, &mut clobbered));
+            assert!(clobbered.blocks[0].insts.contains(&Inst::Load(byte, y, base, 1)), "the head's value was redefined");
+
+            assert!(fold_overwriting_arm_stores(&options, &mut f));
+            f.verify().unwrap();
+            for dst in [a, b, x, y] {
+                assert!(f.blocks[0].insts.iter().any(|i| matches!(i,
+                    Inst::Conv(Conv::IntToInt(ty), d, _) if *d == dst && ty.bits == 8 && ty.signed == signed)));
+            }
+            let code = emit(&options, &f, Alloc::Thorough, &|_| None).unwrap();
+            let run: relax_backend::host_fn_ptr!(fn(*mut i64, i64) -> i64) = unsafe { std::mem::transmute(code.code.ptr()) };
+            let extend = |v: u8| if signed { i64::from(v as i8) } else { i64::from(v) };
+            for take in [0, 1] {
+                let mut words = [0i64; 2];
+                let got = unsafe { run(words.as_mut_ptr(), take) };
+                let bytes = extend(if take == 1 { 0x92 } else { 0x81 }) + extend(0xa3);
+                assert_eq!(words[1], bytes * take, "arm reads, signed={signed}, take={take}");
+                assert_eq!(got, bytes + words[1], "latch reads, signed={signed}, take={take}");
+            }
+        }
+    }
+
+    #[test]
+    fn recomputed_indexed_slot_folds_against_loaded_root_and_unrolls() {
+        let options = Options::default();
+        let mut f = bounce(false, Arm::Bounce);
+        let Inst::IBin(_, _, pv, v, index) = f.blocks[1].insts[1] else { unreachable!() };
+        let Inst::IBin(_, _, pp, ..) = f.blocks[1].insts[2] else { unreachable!() };
+        let Inst::Load(m, vy, _, _) = f.blocks[1].insts[3] else { unreachable!() };
+        let [entry_slot, head_slot, arm_slot, arm_ptr, arm_y, tail_slot, tail_ptr, indirect] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let x = f.vreg(Cls::F32);
+        let [px, vx] = std::array::from_fn(|_| f.vreg(Cls::F32));
+        let [slot_x, ptr_x] = std::array::from_fn(|_| f.vreg(Cls::I));
+        let s = f.slot(64, 8);
+        let p = std::mem::replace(&mut f.params[0], indirect);
+        f.blocks[0].insts.extend([Inst::SlotAddr(entry_slot, s), Inst::Copy(entry_slot, v, 64), Inst::Load(Mem::Int(8, false), p, indirect, 0)]);
+        f.blocks[1].insts[1] = Inst::IBin(IOp::Add, U64_TY, pv, head_slot, index);
+        f.blocks[1].insts.insert(1, Inst::SlotAddr(head_slot, s));
+        f.blocks[1].insts.insert(5, Inst::Store(m, pv, 0, vy)); // x survives both arms
+        // Moving the y store past this read of x requires comparing byte ranges
+        // on two independently computed pointers into the same slot.
+        f.blocks[1].insts.extend([Inst::SlotAddr(slot_x, s), Inst::IBin(IOp::Add, U64_TY, ptr_x, slot_x, index),
+            Inst::Load(m, vx, ptr_x, 0), Inst::Load(m, px, pp, 0), Inst::FBin(FOp::Add, false, px, px, vx), Inst::Store(m, pp, 0, px)]);
+        let arm = &mut f.blocks[2].insts;
+        for i in arm.iter_mut() {
+            match i {
+                Inst::Load(_, _, b, o) | Inst::Store(_, b, o, _) if *b == pv => { *b = arm_y; *o = 0; }
+                _ => {}
+            }
+        }
+        arm.splice(2..2, [Inst::SlotAddr(arm_slot, s), Inst::IBin(IOp::Add, U64_TY, arm_ptr, index, arm_slot),
+            Inst::IBinI(IOp::Add, U64_TY, arm_y, arm_ptr, 4)]);
+        let tail = &mut f.blocks[3].insts;
+        let Inst::Load(_, r, _, _) = tail[0] else { unreachable!() };
+        tail[0] = Inst::Load(m, r, tail_ptr, 4);
+        tail.splice(0..0, [Inst::SlotAddr(tail_slot, s), Inst::IBin(IOp::Add, U64_TY, tail_ptr, tail_slot, index),
+            Inst::Load(m, x, tail_ptr, 0)]);
+        // Accumulate both components' squared length into the energy.
+        let Inst::FBin(_, _, e, _, _) = tail[4] else { unreachable!() };
+        tail.splice(4..5, [Inst::FBin(FOp::Mul, false, r, r, r), Inst::FBin(FOp::Mul, false, x, x, x),
+            Inst::FBin(FOp::Add, false, e, e, r), Inst::FBin(FOp::Add, false, e, e, x)]);
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let original = f.clone();
+        let mut escaped = f.clone();
+        escaped.blocks[0].insts.push(Inst::Call(Callee::Fn(7), vec![entry_slot], vec![]));
+        escaped.blocks[0].pos.push(0);
+        assert!(fold_overwriting_arm_stores(&options, &mut escaped));
+        assert_eq!(escaped.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 6,
+            "a published slot may alias the loaded pointer, so all four head stores stay");
+        assert!(fold_overwriting_arm_stores(&options, &mut f));
+        f.verify().unwrap();
+        let head = &f.blocks[1].insts;
+        assert!(head.contains(&Inst::Mov(x, vy)), "the latch reads the surviving x store");
+        assert_eq!(head.iter().filter(|i| matches!(i, Inst::Load(..))).count(), 4, "arm and latch both reuse the head's addresses");
+        assert!(head.iter().any(|i| matches!(i, Inst::Store(_, b, 4, _) if *b == pv)), "the merged store uses the head base");
+        assert!((33..=44).contains(&head.len()), "folded size {}", head.len());
+        assert!(unroll_loops(&options, &mut f));
+        f.verify().unwrap();
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            use relax_backend::standalone::{emit, Alloc};
+            let run = |func: &Func| {
+                let code = emit(&options, func, Alloc::Thorough, &|_| None).unwrap();
+                let step: relax_backend::host_fn_ptr!(fn(*const *mut f32, *const f32) -> f32) = unsafe { std::mem::transmute(code.code.ptr()) };
+                let mut pos: [f32; 16] = std::array::from_fn(|i| i as f32 - 8.0);
+                let vel: [f32; 16] = std::array::from_fn(|i| i as f32 * 0.125);
+                let energy = unsafe { step(&pos.as_mut_ptr(), vel.as_ptr()) };
+                (energy.to_bits(), pos.map(f32::to_bits))
+            };
+            assert_eq!(run(&f), run(&original), "unrolling preserves the energy and all position fields across both arms");
+        }
+    }
+
+    #[test]
+    fn unreachable_slotaddr_cannot_supply_a_root_or_disqualify_an_arm_temp() {
+        let options = Options::default();
+        for noalias in [false, true] {
+            let mut f = bounce(noalias, Arm::Bounce);
+            let Inst::IBin(_, _, pv, ..) = f.blocks[1].insts[1] else { unreachable!() };
+            let Inst::FUnary(_, _, tmp, _) = f.blocks[2].insts[0] else { unreachable!() };
+            let s = f.slot(64, 8);
+            let dead = f.block() as usize;
+            if noalias {
+                f.blocks[dead].insts.push(Inst::Mov(tmp, tmp));
+            } else {
+                // pv is actually loaded-root + index; the two arrays can coincide.
+                f.blocks[dead].insts.push(Inst::SlotAddr(pv, s));
+            }
+            assert!(fold_overwriting_arm_stores(&options, &mut f));
+            assert_eq!(f.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), if noalias { 2 } else { 4 },
+                "only reachable definitions determine whether the head stores can move");
+        }
+    }
+
+    #[test]
+    fn fold_overwriting_arm_stores_rejects_trapping_div_and_unknown_load_in_arm() {
+        for arm in [Arm::Divide, Arm::StrayLoad] {
+            let mut f = bounce(true, arm);
+            let before = f.dump();
+            assert!(!fold_overwriting_arm_stores(&Options::default(), &mut f));
+            assert_eq!(f.dump(), before);
+        }
+        // A head read at the same address makes the arm read safe to speculate. It cannot
+        // authorize a write, and neither a call nor a changed address preserves its proof.
+        let options = Options::default();
+        let mut read = bounce(false, Arm::StrayLoad);
+        let Inst::Load(m, _, pv, _) = read.blocks[2].insts[2] else { unreachable!() };
+        let witness = read.vreg(Cls::F32);
+        read.blocks[1].insts.push(Inst::Load(m, witness, pv, 0));
+        read.blocks[1].pos.push(0);
+        for invalidate in [Inst::Call(Callee::Fn(7), vec![], vec![]), Inst::Mov(pv, read.params[0])] {
+            let mut f = read.clone();
+            f.blocks[1].insts.push(invalidate);
+            f.blocks[1].pos.push(0);
+            assert!(!fold_overwriting_arm_stores(&options, &mut f));
+        }
+        let mut no_write = read.clone();
+        let Inst::Store(_, b, off, _) = no_write.blocks[1].insts[5] else { unreachable!() };
+        let loaded = no_write.vreg(Cls::F32);
+        no_write.blocks[1].insts[5] = Inst::Load(m, loaded, b, off);
+        assert!(!fold_overwriting_arm_stores(&options, &mut no_write), "the arm write needs an unconditional write");
+        assert!(fold_overwriting_arm_stores(&options, &mut read), "the unconditional read suffices for an arm read");
+        // one fixed place updated every time round keeps its branch: a recurrence through memory
+        let mut f = bounce_at(true, Arm::Bounce, true);
+        let before = f.dump();
+        assert!(!fold_overwriting_arm_stores(&Options::default(), &mut f));
+        assert_eq!(f.dump(), before);
+    }
+
+    #[test]
+    fn fold_overwriting_arm_stores_respects_toggle() {
+        let mut options = Options::default();
+        options.opt = vec!["-condstore".into()];
+        let mut f = bounce(true, Arm::Bounce);
+        let before = f.dump();
+        assert!(!fold_overwriting_arm_stores(&options, &mut f));
+        assert_eq!(f.dump(), before);
+        // the pass runs from vectorize_reductions: there too only without the token
+        let selects = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Sel(..))).count();
+        vectorize_reductions(&options, &mut f);
+        assert_eq!((selects(&f), &f.blocks[1].term), (0, &Term::Branch(VReg(6), 2, 3)), "{}", f.dump());
+        let mut on = bounce(true, Arm::Bounce);
+        assert!(vectorize_reductions(&Options::default(), &mut on));
+        assert_eq!(selects(&on), 2);
+    }
 }

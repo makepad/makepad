@@ -4,7 +4,6 @@ use super::path_utils::{borrow_of_local_data, each_borrow_involving_path, is_act
 use super::place_ext::ignore_borrow;
 use super::places_conflict::{borrow_conflicts_with_place, places_conflict, AccessDepth, ArtificialField, PlaceConflictBias};
 use super::prefixes::{prefixes, PrefixSet};
-use crate::mir::move_paths::MoveData;
 use crate::mir::visit::{MutatingUseContext as M, NonMutatingUseContext as N, NonUseContext as U, PlaceContext, Visitor};
 use crate::mir::*;
 use crate::program::{DefId, Program};
@@ -13,7 +12,7 @@ use crate::types::{RegionArgsId, RegionId, TyId, TyKind};
 use std::ops::ControlFlow;
 
 fn place(local: u32, projection: Vec<PlaceElem>) -> Place {
-    Place { local: Local(local), projection }
+    crate::mir::place_table::fixture::place(Local(local), &projection)
 }
 fn local(i: u32) -> Place {
     Place::local(Local(i))
@@ -52,7 +51,7 @@ fn body(types: &[TyId], basic_blocks: Vec<BasicBlockData>) -> Body {
         arg_count: 0,
         spread_arg: None,
         promoted: Vec::new(),
-        coroutine: None,
+        coroutine: None, projs: crate::mir::place_table::fixture::projs(),
     }
 }
 fn empty_body(types: &[TyId]) -> Body {
@@ -61,10 +60,10 @@ fn empty_body(types: &[TyId]) -> Body {
 fn borrow(dest: u32, source: Place, kind: BorrowKind) -> StatementKind {
     StatementKind::Assign(local(dest), Rvalue::Ref(Region(7), kind, source))
 }
-fn gather(tcx: &Tcx, b: &Body, invalidated: bool) -> BorrowSet {
+fn gather(tcx: &Tcx, b: &mut Body, invalidated: bool) -> BorrowSet {
     let session = std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(&session);
-    let moves = MoveData::gather_moves(b, &prog, tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let moves = crate::mir::place_table::fixture::gather_moves(b, &prog, tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
     BorrowSet::build(tcx, b, invalidated, &moves)
 }
 fn reference(tcx: &Tcx, mutable: bool, ty: TyId) -> TyId {
@@ -73,10 +72,10 @@ fn reference(tcx: &Tcx, mutable: bool, ty: TyId) -> TyId {
 const MUT: BorrowKind = BorrowKind::Mut { kind: MutBorrowKind::Default };
 const TWO_PHASE: BorrowKind = BorrowKind::Mut { kind: MutBorrowKind::TwoPhaseBorrow };
 fn conflict(tcx: &Tcx, b: &Body, borrow: &Place, access: &Place) -> bool {
-    places_conflict(tcx, b, borrow, access, PlaceConflictBias::Overlap)
+    places_conflict(tcx, &crate::mir::place_table::fixture::refreshed(b), borrow, access, PlaceConflictBias::Overlap)
 }
 fn depth(tcx: &Tcx, b: &Body, borrow: &Place, access: &Place, depth: AccessDepth) -> bool {
-    borrow_conflicts_with_place(tcx, b, borrow, MUT, access, depth, PlaceConflictBias::Overlap)
+    borrow_conflicts_with_place(tcx, &crate::mir::place_table::fixture::refreshed(b), borrow, MUT, access, depth, PlaceConflictBias::Overlap)
 }
 fn collect(source: &str) -> (Program, Tcx) {
     let session = std::sync::Arc::new(crate::Session::default());
@@ -109,14 +108,14 @@ fn gather_all_borrow_kinds_and_maps() {
         BorrowKind::Fake(FakeBorrowKind::Shallow),
         BorrowKind::Fake(FakeBorrowKind::Deep),
     ];
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, reference(&tcx, true, t)],
         vec![
             block(kinds.iter().map(|&kind| borrow(2, local(1), kind)).collect(), TerminatorKind::Return),
             block(vec![borrow(2, local(1), MUT)], TerminatorKind::Return), // unreachable
         ],
     );
-    let set = gather(&tcx, &b, true);
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set.len(), kinds.len());
     assert_eq!(set.iter().count(), kinds.len());
     assert_eq!(set.borrows_on_local(Local(1)), Some(&[0, 1, 2, 3, 4][..]));
@@ -140,7 +139,7 @@ fn two_phase_preorder_activation_and_nonuses() {
     let t = tcx.tys.i32_;
     let r = reference(&tcx, true, t);
     // Block numbering deliberately places the activation before its reservation.
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, r, r],
         vec![
             block(vec![], TerminatorKind::Goto { target: BasicBlock(2) }),
@@ -151,7 +150,7 @@ fn two_phase_preorder_activation_and_nonuses() {
             ),
         ],
     );
-    let set = gather(&tcx, &b, true);
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set.len(), 1);
     assert_eq!(set[0].reserve_location, at(2, 0));
     assert_eq!(set[0].activation_location, TwoPhaseActivation::ActivatedAt(at(1, 0)));
@@ -164,7 +163,7 @@ fn two_phase_call_activates_multiple_borrows() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, true, t);
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, t, r, r],
         vec![block(
             vec![borrow(3, local(1), TWO_PHASE), borrow(4, local(2), TWO_PHASE)],
@@ -184,7 +183,7 @@ fn two_phase_call_activates_multiple_borrows() {
             },
         )],
     );
-    let set = gather(&tcx, &b, true);
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set.activations_at_location(&at(0, 2)), &[0, 1]);
     assert!(set.iter().all(|b| b.activation_location == TwoPhaseActivation::ActivatedAt(at(0, 2))));
 }
@@ -193,8 +192,8 @@ fn two_phase_call_activates_multiple_borrows() {
 fn unactivated_two_phase_borrow() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
-    let b = body(&[tcx.tys.unit, t, reference(&tcx, true, t)], vec![block(vec![borrow(2, local(1), TWO_PHASE)], TerminatorKind::Return)]);
-    let set = gather(&tcx, &b, true);
+    let mut b = body(&[tcx.tys.unit, t, reference(&tcx, true, t)], vec![block(vec![borrow(2, local(1), TWO_PHASE)], TerminatorKind::Return)]);
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set[0].activation_location, TwoPhaseActivation::NotActivated);
     assert!(!is_active(|_, _| true, &set[0], at(0, 1)));
 }
@@ -204,14 +203,14 @@ fn unactivated_two_phase_borrow() {
 fn two_phase_rejects_multiple_activations() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, reference(&tcx, true, t)],
         vec![block(
             vec![borrow(2, local(1), TWO_PHASE), StatementKind::PlaceMention(local(2)), StatementKind::PlaceMention(local(2))],
             TerminatorKind::Return,
         )],
     );
-    gather(&tcx, &b, true);
+    gather(&tcx, &mut b, true);
 }
 
 #[test]
@@ -225,18 +224,18 @@ fn ignore_shared_raw_and_thread_local_exception() {
         &[tcx.tys.unit, shared, raw, mutable, shared, mutable],
         vec![block((1..=4).map(|i| borrow(5, place(i, vec![PlaceElem::Deref]), MUT)).collect(), TerminatorKind::Return)],
     );
-    b.local_decls[4].local_info = LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: true };
-    let set = gather(&tcx, &b, true);
+    b.local_decls.set_local_info(Local(4), LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: true });
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set.iter().map(|d| d.borrowed_place.local).collect::<Vec<_>>(), vec![Local(3), Local(4)]);
-    b.local_decls[4].local_info = LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: false };
-    assert_eq!(gather(&tcx, &b, true).len(), 1);
+    b.local_decls.set_local_info(Local(4), LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: false });
+    assert_eq!(gather(&tcx, &mut b, true).len(), 1);
     let nested = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[shared])));
-    b.local_decls[4].ty = nested;
-    b.local_decls[4].local_info = LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: true };
+    *b.local_decls.ty_mut(Local(4)) = nested;
+    b.local_decls.set_local_info(Local(4), LocalInfo::StaticRef { def_id: DefId(0), is_thread_local: true });
     assert!(ignore_borrow(
         &place(4, vec![PlaceElem::Field(FieldIdx(0), shared), PlaceElem::Deref]),
         &tcx,
-        &b,
+        &crate::mir::place_table::fixture::refreshed(&b),
         &LocalsStateAtExit::AllAreInvalidated
     ));
 }
@@ -259,17 +258,17 @@ fn immutable_exit_state_storage_dead_move_and_promoted_isolation() {
             TerminatorKind::Return,
         )],
     );
-    for decl in &mut b.local_decls[1..4] {
-        decl.mutability = Mutability::Not;
+    for l in 1..4 {
+        b.local_decls.set_mutability(Local(l), Mutability::Not);
     }
     b.promoted.push(body(&[tcx.tys.unit, t], vec![block(vec![StatementKind::StorageDead(Local(1))], TerminatorKind::Return)]));
-    let set = gather(&tcx, &b, false);
+    let set = gather(&tcx, &mut b, false);
     assert_eq!(set.iter().map(|d| d.borrowed_place.local).collect::<Vec<_>>(), vec![Local(2), Local(3)]);
     let LocalsStateAtExit::SomeAreInvalidated { has_storage_dead_or_moved } = set.locals_state_at_exit() else { panic!() };
     assert!(!has_storage_dead_or_moved.contains(1));
     assert!(has_storage_dead_or_moved.contains(2));
     assert!(has_storage_dead_or_moved.contains(3));
-    assert_eq!(gather(&tcx, &b, true).len(), 3);
+    assert_eq!(gather(&tcx, &mut b, true).len(), 3);
 }
 
 #[test]
@@ -350,7 +349,7 @@ fn dereferences_shallow_drop_box_and_destructor() {
     }
     assert!(!depth(&tcx, &b, &place(1, vec![PlaceElem::Deref]), &local(1), AccessDepth::Drop));
     assert!(depth(&tcx, &b, &place(3, vec![PlaceElem::Deref]), &local(3), AccessDepth::Drop));
-    assert!(!ignore_borrow(&place(3, vec![PlaceElem::Deref]), &tcx, &b, &LocalsStateAtExit::AllAreInvalidated));
+    assert!(!ignore_borrow(&place(3, vec![PlaceElem::Deref]), &tcx, &crate::mir::place_table::fixture::refreshed(&b), &LocalsStateAtExit::AllAreInvalidated));
     for i in [4, 5] {
         let p = place(i, vec![PlaceElem::Field(FieldIdx(0), r), PlaceElem::Deref]);
         assert_eq!(depth(&tcx, &b, &p, &local(i), AccessDepth::Drop), i == 4);
@@ -378,12 +377,12 @@ fn fake_borrow_and_artificial_fields() {
     }
     for kind in [FakeBorrowKind::Shallow, FakeBorrowKind::Deep] {
         assert_eq!(
-            borrow_conflicts_with_place(&tcx, &b, &local(1), BorrowKind::Fake(kind), &p, AccessDepth::Deep, PlaceConflictBias::Overlap),
+            borrow_conflicts_with_place(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &local(1), BorrowKind::Fake(kind), &p, AccessDepth::Deep, PlaceConflictBias::Overlap),
             kind == FakeBorrowKind::Deep
         );
         assert!(borrow_conflicts_with_place(
             &tcx,
-            &b,
+            &crate::mir::place_table::fixture::refreshed(&b),
             &p,
             BorrowKind::Fake(kind),
             &local(1),
@@ -428,8 +427,8 @@ fn constant_indices_and_subslice_boundaries() {
         for bias in [PlaceConflictBias::Overlap, PlaceConflictBias::NoOverlap] {
             let p = place(1, vec![left.clone()]);
             let q = place(1, vec![right.clone()]);
-            assert_eq!(places_conflict(&tcx, &b, &p, &q, bias), expected, "{left:?} vs {right:?}");
-            assert_eq!(places_conflict(&tcx, &b, &q, &p, bias), expected, "{right:?} vs {left:?}");
+            assert_eq!(places_conflict(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &p, &q, bias), expected, "{left:?} vs {right:?}");
+            assert_eq!(places_conflict(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &q, &p, bias), expected, "{right:?} vs {left:?}");
         }
     }
 }
@@ -443,9 +442,9 @@ fn runtime_index_bias_and_later_disjoint_fields() {
     let p = place(1, vec![PlaceElem::Index(Local(2))]);
     for elem in [PlaceElem::Index(Local(2)), index(0, 4, false), slice(1, 3, false)] {
         let q = place(1, vec![elem]);
-        assert!(places_conflict(&tcx, &b, &p, &q, PlaceConflictBias::Overlap));
-        assert!(!places_conflict(&tcx, &b, &p, &q, PlaceConflictBias::NoOverlap));
-        assert!(!places_conflict(&tcx, &b, &q, &p, PlaceConflictBias::NoOverlap));
+        assert!(places_conflict(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &p, &q, PlaceConflictBias::Overlap));
+        assert!(!places_conflict(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &p, &q, PlaceConflictBias::NoOverlap));
+        assert!(!places_conflict(&tcx, &crate::mir::place_table::fixture::refreshed(&b), &q, &p, PlaceConflictBias::NoOverlap));
     }
     let p = place(1, vec![PlaceElem::Index(Local(2)), PlaceElem::Field(FieldIdx(0), t)]);
     let q = place(1, vec![index(0, 4, false), PlaceElem::Field(FieldIdx(1), t)]);
@@ -469,17 +468,19 @@ fn prefixes_skip_indices_casts_and_downcasts_stop_at_deref() {
             PlaceElem::Field(FieldIdx(1), t),
         ],
     );
-    let all: Vec<_> = prefixes(&p, PrefixSet::All).collect();
-    assert_eq!(all.iter().map(|p| p.projection.len()).collect::<Vec<_>>(), vec![8, 2, 1, 0]);
+    let field = place(1, vec![PlaceElem::Field(FieldIdx(0), t)]);
+    let projs = crate::mir::place_table::fixture::projs();
+    let all: Vec<_> = prefixes(&projs, p, PrefixSet::All).collect();
+    assert_eq!(all.iter().map(|p| projs.len(p.proj)).collect::<Vec<_>>(), vec![8, 2, 1, 0]);
     assert!(all.iter().all(|p| p.local == Local(1)));
-    assert_eq!(prefixes(&p, PrefixSet::Shallow).map(|p| p.projection.len()).collect::<Vec<_>>(), vec![8, 2, 1]);
+    assert_eq!(prefixes(&projs, p, PrefixSet::Shallow).map(|p| projs.len(p.proj)).collect::<Vec<_>>(), vec![8, 2, 1]);
     let root = local(1);
-    let mut iter = prefixes(&root, PrefixSet::All);
-    assert_eq!(iter.next(), Some(root.clone()));
+    let mut iter = prefixes(&projs, root, PrefixSet::All);
+    assert_eq!(iter.next(), Some(root));
     assert_eq!(iter.next(), None);
     assert_eq!(iter.next(), None);
-    assert!(!borrow_of_local_data(&p));
-    assert!(borrow_of_local_data(&place(1, vec![PlaceElem::Field(FieldIdx(0), t)])));
+    assert!(!borrow_of_local_data(&projs, &p));
+    assert!(borrow_of_local_data(&projs, &field));
 }
 
 #[test]
@@ -488,14 +489,14 @@ fn each_borrow_filters_candidates_conflicts_and_breaks() {
     let t = tcx.tys.i32_;
     let pair = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[t, t])));
     let f = |n| place(1, vec![PlaceElem::Field(FieldIdx(n), t)]);
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, pair, t, reference(&tcx, true, t)],
         vec![block(
             vec![borrow(3, f(0), MUT), borrow(3, f(1), MUT), borrow(3, f(0), MUT), borrow(3, local(2), MUT)],
             TerminatorKind::Return,
         )],
     );
-    let set = gather(&tcx, &b, true);
+    let set = gather(&tcx, &mut b, true);
     let mut seen = Vec::new();
     each_borrow_involving_path(
         &tcx,
@@ -575,7 +576,7 @@ fn def_use_through_mir_visitor() {
         }
     }
     let mut uses = Uses(Vec::new());
-    uses.visit_basic_block_data(BasicBlock(0), &b.basic_blocks[0]);
+    uses.visit_basic_block_data(&b.projs, BasicBlock(0), &b.basic_blocks[0]);
     assert_eq!(
         uses.0,
         vec![
@@ -604,7 +605,7 @@ fn generic_array_subslice_does_not_evaluate_unused_length() {
     let b = empty_body(&[tcx.tys.unit, array]);
     let p = place(1, vec![slice(1, 1, true)]);
     assert!(conflict(&tcx, &b, &p, &p));
-    assert!(!ignore_borrow(&p, &tcx, &b, &LocalsStateAtExit::AllAreInvalidated));
+    assert!(!ignore_borrow(&p, &tcx, &crate::mir::place_table::fixture::refreshed(&b), &LocalsStateAtExit::AllAreInvalidated));
 }
 
 #[test]
@@ -613,14 +614,14 @@ fn two_phase_destination_must_be_a_local() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, true, t);
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[r])))],
         vec![block(
             vec![StatementKind::Assign(place(2, vec![PlaceElem::Field(FieldIdx(0), r)]), Rvalue::Ref(Region(7), TWO_PHASE, local(1)))],
             TerminatorKind::Return,
         )],
     );
-    gather(&tcx, &b, true);
+    gather(&tcx, &mut b, true);
 }
 
 #[test]
@@ -630,7 +631,7 @@ fn inline_asm_gathering_stops_without_operand_metadata() {
     let session = std::sync::Arc::new(crate::Session::default());
     let prog = Program::new(&session);
     let mut b = empty_body(&[tcx.tys.unit]);
-    let moves = MoveData::gather_moves(&b, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
+    let moves = crate::mir::place_table::fixture::gather_moves(&mut b, &prog, &tcx, TypingEnv::fully_monomorphized(&prog), &|_| true);
     // MoveData also refuses inline asm; isolate BorrowSet's own boundary check.
     b.basic_blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::InlineAsm(InlineAsmUnsupported);
     BorrowSet::build(&tcx, &b, true, &moves);
@@ -641,7 +642,7 @@ fn preorder_visits_loop_once_and_includes_unwind() {
     let tcx = Tcx::new();
     let t = tcx.tys.i32_;
     let r = reference(&tcx, true, t);
-    let b = body(
+    let mut b = body(
         &[tcx.tys.unit, t, r],
         vec![
             block(
@@ -656,7 +657,7 @@ fn preorder_visits_loop_once_and_includes_unwind() {
             block(vec![borrow(2, local(1), BorrowKind::Shared)], TerminatorKind::UnwindResume),
         ],
     );
-    let set = gather(&tcx, &b, true);
+    let set = gather(&tcx, &mut b, true);
     assert_eq!(set.len(), 2);
     assert_eq!(set[0].reserve_location, at(0, 0));
     assert_eq!(set[1].reserve_location, at(1, 0));

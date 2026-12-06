@@ -72,7 +72,7 @@ struct FnBody {
 /// Fn bodies inside `macro_rules!` transcribers (`(..) => { .. fn f(..) -> T { body } .. }`):
 /// the body brace groups of non-const fns, as byte ranges. Matchers are left alone (a literal
 /// `fn` there is part of the macro's syntax).
-fn macro_fn_bodies(toks: &[crate::lexer::Tok], range: crate::ast::TokRange, out: &mut Vec<(u32, u32)>) {
+fn macro_fn_bodies(toks: &crate::parser::lazy_bodies::Toks<'_>, range: crate::ast::TokRange, out: &mut Vec<(u32, u32)>) {
     use crate::lexer::T;
     let (lo, hi) = (range.lo as usize, range.hi as usize);
     let is_open = |k: T| matches!(k, T::OpenParen | T::OpenBracket | T::OpenBrace);
@@ -82,9 +82,9 @@ fn macro_fn_bodies(toks: &[crate::lexer::Tok], range: crate::ast::TokRange, out:
         let mut d = 0i32;
         let mut j = i;
         while j < hi {
-            if is_open(toks[j].kind) {
+            if is_open(toks.kind_at(j)) {
                 d += 1;
-            } else if is_close(toks[j].kind) {
+            } else if is_close(toks.kind_at(j)) {
                 d -= 1;
                 if d == 0 {
                     return j + 1;
@@ -97,12 +97,12 @@ fn macro_fn_bodies(toks: &[crate::lexer::Tok], range: crate::ast::TokRange, out:
     let mut i = lo;
     while i < hi {
         // rule: matcher group, `=>`, transcriber group, optional `;`
-        if !is_open(toks[i].kind) {
+        if !is_open(toks.kind_at(i)) {
             i += 1;
             continue;
         }
         let m_end = group_end(i);
-        if m_end >= hi || toks[m_end].kind != T::FatArrow || m_end + 1 >= hi || !is_open(toks[m_end + 1].kind) {
+        if m_end >= hi || toks.kind_at(m_end) != T::FatArrow || m_end + 1 >= hi || !is_open(toks.kind_at(m_end + 1)) {
             i = m_end;
             continue;
         }
@@ -110,25 +110,25 @@ fn macro_fn_bodies(toks: &[crate::lexer::Tok], range: crate::ast::TokRange, out:
         let t_end = group_end(t_lo);
         let mut j = t_lo + 1;
         while j + 1 < t_end {
-            if toks[j].kind == T::KwFn && !(j > t_lo && toks[j - 1].kind == T::KwConst) {
+            if toks.kind_at(j) == T::KwFn && !(j > t_lo && toks.kind_at(j - 1) == T::KwConst) {
                 // the parameter list, then the first `{` at this level (no body before `;`)
                 let mut k = j + 1;
-                while k < t_end && toks[k].kind != T::OpenParen {
+                while k < t_end && toks.kind_at(k) != T::OpenParen {
                     k += 1;
                 }
                 if k < t_end {
                     k = group_end(k);
                 }
-                while k < t_end && !matches!(toks[k].kind, T::OpenBrace | T::Semi) {
-                    if is_open(toks[k].kind) {
+                while k < t_end && !matches!(toks.kind_at(k), T::OpenBrace | T::Semi) {
+                    if is_open(toks.kind_at(k)) {
                         k = group_end(k);
                     } else {
                         k += 1;
                     }
                 }
-                if k < t_end && toks[k].kind == T::OpenBrace {
+                if k < t_end && toks.kind_at(k) == T::OpenBrace {
                     let e = group_end(k);
-                    out.push((toks[k].lo, toks[e - 1].hi));
+                    out.push((toks.lo_at(k), toks.span_at(e - 1).hi));
                     j = e;
                     continue;
                 }
@@ -140,7 +140,7 @@ fn macro_fn_bodies(toks: &[crate::lexer::Tok], range: crate::ast::TokRange, out:
 }
 
 /// The fn bodies of one file.
-fn scan(ast: &Ast, toks: &[crate::lexer::Tok], items: &[ItemId], fns: &mut Vec<FnBody>) {
+fn scan(ast: &Ast, toks: &crate::parser::lazy_bodies::Toks<'_>, items: &[ItemId], fns: &mut Vec<FnBody>) {
     for &id in items {
         let it = ast.item(id);
         match &it.kind {
@@ -253,7 +253,7 @@ pub fn surface_text(sess: &std::sync::Arc<crate::Session>, src: &[u8], commit: &
         format!("{}:{}: {}", l, c, msg)
     })?;
     let mut fns = Vec::new();
-    scan(&p.ast, p.toks.as_slice(), &p.ast.root_items, &mut fns);
+    scan(&p.ast, &p.toks, &p.ast.root_items, &mut fns);
     let mut ranges = Vec::new();
     for b in fns {
         match b.own {

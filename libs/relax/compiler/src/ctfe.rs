@@ -265,6 +265,120 @@ fn same_target(u: &mut Unit, pa: u64, pb: u64, depth: u32) -> bool {
     })
 }
 
+const MASK_ARRAY_CAP: usize = 1 << 20;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_undefined_array_beyond_cutoff_preserves_tail_element() {
+        isolated_test!(zero_undefined_array_beyond_cutoff_preserves_tail_element);
+        const TAIL: usize = 1 << 20;
+        let (mut u, _) = crate::jit::tests::unit_of("array_mask", r#"
+            #![no_std]
+            #[repr(C)] pub struct Pair { a: u8, b: u32 }
+            #[repr(u8)] pub enum OptU8 { None, Some(u8) }
+            pub type ArrU8 = [u8; 1048577];
+            pub type ArrPair = [Pair; 1048577];
+            pub type ArrOptU8Over = [OptU8; 1048577];
+            pub type ArrOptU8Small = [OptU8; 2];
+        "#, &[], false);
+        let mut zero = |name: &str, bytes: &mut [u8]| {
+            let d = crate::program::DefId(u.prog.defs.iter().position(|d| u.prog.syms.str(d.name) == name).unwrap() as u32);
+            let t = u.tcx.type_of(&u.prog, d).unwrap();
+            assert_eq!(u.layout_of(t).size as usize, bytes.len(), "{name} layout");
+            zero_undefined(&mut u, t, bytes.as_mut_ptr() as u64);
+        };
+        let mut bytes = vec![0; TAIL + 1];
+        bytes[TAIL] = 0x5a;
+        zero("ArrU8", &mut bytes);
+        assert_eq!(bytes[TAIL], 0x5a, "scalar tail");
+
+        let mut pairs = vec![0xaa; (TAIL + 1) * 8];
+        for i in [0, TAIL * 8] {
+            pairs[i] = 7;
+            pairs[i + 4..i + 8].copy_from_slice(&42u32.to_ne_bytes());
+        }
+        zero("ArrPair", &mut pairs);
+        for i in [0, TAIL * 8] {
+            assert_eq!(&pairs[i..i + 4], &[7, 0, 0, 0], "field a and padding at {i}");
+            assert_eq!(&pairs[i + 4..i + 8], &42u32.to_ne_bytes(), "field b at {i}");
+        }
+        let mut enums = vec![0; (TAIL + 1) * 2];
+        enums[TAIL * 2..].copy_from_slice(&[1, 0x7b]);
+        zero("ArrOptU8Over", &mut enums);
+        assert_eq!(&enums[TAIL * 2..], &[1, 0x7b], "active tail payload");
+        let mut small = [0, 0xaa, 1, 0x7b];
+        zero("ArrOptU8Small", &mut small);
+        assert_eq!(small, [0, 0, 1, 0x7b], "mask follows each active variant");
+    }
+}
+
+fn is_std_once_lock_def(u: &Unit, d: crate::program::DefId) -> bool {
+    use crate::lang_items::LangItem;
+    let def = u.prog.def(d);
+    let krate = &u.prog.crates[def.krate as usize];
+    if u.prog.syms.str(def.name) != "OnceLock" || u.prog.syms.str(krate.name) != "std" {
+        return false;
+    }
+    if u.prog.def_path(d) != "std::sync::once::OnceLock" {
+        return false;
+    }
+    let Some(adt) = u.tcx.adts.get(&d) else { return false };
+    if adt.is_enum || adt.is_union { return false; }
+    let [v] = adt.variants.as_ref() else { return false };
+    let [f0, f1, f2] = v.fields.as_ref() else { return false };
+    let f0_ok = matches!(u.tcx.tys.kind(f0.ty), TyKind::Adt(o, o_args, _)
+        if o_args.is_empty() && u.prog.def(*o).krate == def.krate && u.prog.def_path(*o) == "std::sync::once::Once");
+    let f1_ok = matches!(u.tcx.tys.kind(f1.ty), TyKind::Adt(uc, uc_args, _)
+        if u.tcx.lang_items.get(LangItem::UnsafeCell) == Some(*uc)
+            && matches!(u.tcx.tys.list(*uc_args), [mu_ty]
+                if matches!(u.tcx.tys.kind(*mu_ty), TyKind::Adt(mu, mu_args, _)
+                    if u.tcx.lang_items.get(LangItem::MaybeUninit) == Some(*mu)
+                        && u.tcx.tys.list(*mu_args).len() == 1)));
+    let f2_ok = matches!(u.tcx.tys.kind(f2.ty), TyKind::Adt(pd, _, _)
+        if u.tcx.lang_items.get(LangItem::PhantomData) == Some(*pd));
+    if !(f0_ok && f1_ok && f2_ok) { return false; }
+    let std_dir = format!("{}/", crate::vfs::canonical(&crate::std_dir()).trim_end_matches('/'));
+    crate::vfs::canonical(krate.root_path()).starts_with(&std_dir)
+}
+
+/// An incomplete OnceLock has never published a value.
+fn is_incomplete_once_lock(u: &Unit, d: crate::program::DefId, l: &crate::layout::Layout, a: u64) -> bool {
+    if !is_std_once_lock_def(u, d) { return false; }
+    let Some(&once_off) = l.fields.first() else { return false };
+    let once_size = if u.web_target { 1usize } else { 4usize };
+    if once_off as usize + once_size > l.size as usize { return false; }
+    let p = (a + once_off as u64) as *const u8;
+    let state = unsafe { if once_size == 1 { *p as u32 } else { (p as *const u32).read_unaligned() } };
+    state == 3 // INCOMPLETE in std/std/sync/once.rs
+}
+
+/// Whether the mask reads a tag or OnceLock state from this particular element.
+fn mask_is_value_dependent(u: &Unit, t: TyId, depth: u32) -> bool {
+    if depth > 16 { return true; }
+    let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+    let Ok(t) = u.tcx.try_normalize_erasing_regions(&u.prog, env, t) else { return true };
+    match u.tcx.tys.kind(t).clone() {
+        TyKind::Tuple(ts) => u.tcx.tys.list(ts).iter().any(|&x| mask_is_value_dependent(u, x, depth + 1)),
+        TyKind::Array(e, _) => mask_is_value_dependent(u, e, depth + 1),
+        TyKind::Adt(d, args, _) => match u.tcx.adts.get(&d) {
+            Some(a) if a.is_union => false,
+            Some(a) if a.is_enum => true,
+            Some(_) if is_std_once_lock_def(u, d) => true,
+            Some(a) => a.variants.first().is_some_and(|v| {
+                (0..v.fields.len()).any(|fi| {
+                    let ft = u.tcx.field_ty(&u.prog, env, d, 0, fi as u32, u.tcx.tys.list(args));
+                    mask_is_value_dependent(u, ft, depth + 1)
+                })
+            }),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Marks the bytes a value of type `t` at `a` defines (mask[off..] = 1): scalars and pointers
 /// whole, struct/tuple/array fields, an enum's tag and its ACTIVE variant's fields; padding and
 /// inactive-variant bytes stay 0. Unions and unknown types count as fully defined.
@@ -286,8 +400,35 @@ pub fn defined_mask(u: &mut Unit, t: TyId, a: u64, mask: &mut [u8], off: usize, 
         TyKind::Array(et, n) => {
             let n = n.try_to_target_usize(&u.tcx.tys).expect("normalized array length");
             let es = u.layout_of(et).size as usize;
-            for i in 0..(n as usize).min(1 << 20) {
-                defined_mask(u, et, a + (i * es) as u64, mask, off + i * es, depth + 1);
+            let avail = mask.len().saturating_sub(off);
+            if n == 0 || es == 0 || avail == 0 { return; }
+            let Some((n, raw_total)) = usize::try_from(n).ok().and_then(|n| Some((n, n.checked_mul(es)?))) else {
+                return all(mask);
+            };
+            let total = raw_total.min(avail);
+            if !mask_is_value_dependent(u, et, 0) {
+                defined_mask(u, et, a, mask, off, depth + 1);
+                if total <= es { return; }
+                if mask[off..off + es].iter().all(|&b| b == 1) {
+                    mask[off..off + total].fill(1);
+                    return;
+                }
+                let mut filled = es;
+                while filled < total {
+                    let take = filled.min(total - filled);
+                    mask.copy_within(off..off + take, off + filled);
+                    filled += take;
+                }
+                return;
+            }
+            if n > MASK_ARRAY_CAP {
+                mask[off..off + total].fill(1);
+                return;
+            }
+            for i in 0..n {
+                let Some(elem_off) = off.checked_add(i * es) else { break };
+                if elem_off >= mask.len() { break; }
+                defined_mask(u, et, a + (i * es) as u64, mask, elem_off, depth + 1);
             }
         }
         TyKind::Tuple(ts) => {
@@ -325,7 +466,8 @@ pub fn defined_mask(u: &mut Unit, t: TyId, a: u64, mask: &mut [u8], off: usize, 
                 Some(v) => v.fields.clone(),
                 None => return all(mask),
             };
-            for fi in 0..fields.len() {
+            let count = if !adt.is_enum && is_incomplete_once_lock(u, d, &l, a) { 1 } else { fields.len() };
+            for fi in 0..count {
                 let ft = u.tcx.field_ty(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), d, vi as u32, fi as u32, u.tcx.tys.list(args));
                 let fo = if adt.is_enum { l.variant_fields.get(vi).and_then(|v| v.get(fi)).copied() } else { l.fields.get(fi).copied() };
                 if let Some(fo) = fo {
@@ -446,8 +588,8 @@ impl<'a> Ctx<'a> {
         if result.is_none() && self.trace && self.reason.is_none() {
             let file = &self.u.prog.files[b.file as usize];
             let ex = file.ast.expr(e);
-            let source: String = String::from_utf8_lossy(file.bytes(ex.lo, ex.hi)).chars().take(200).collect();
-            let call = match ex.kind {
+            let source: String = String::from_utf8_lossy(file.bytes(ex.lo, file.ast.expr_hi(e))).chars().take(200).collect();
+            let call = match ex.kind() {
                 ExprKind::Call(f, _) => match self.kind(b.ty(f)) {
                     TyKind::FnDef(d, _, _) => Some(d),
                     _ => None,
@@ -455,7 +597,7 @@ impl<'a> Ctx<'a> {
                 ExprKind::MethodCall { .. } => b.methods.get(&e.0).map(|m| m.def),
                 _ => None,
             };
-            self.reason = Some(format!("{}: {:?}, call {:?}, coercion {:?}, source {:?}", self.u.prog.def_path(b.def), ex.kind, call.map(|d| self.u.prog.def_path(d)), b.coerce(e.0), source));
+            self.reason = Some(format!("{}: {:?}, call {:?}, coercion {:?}, source {:?}", self.u.prog.def_path(b.def), ex.kind(), call.map(|d| self.u.prog.def_path(d)), b.coerce(e.0), source));
         }
         result
     }
@@ -500,7 +642,7 @@ impl<'a> Ctx<'a> {
     fn eval_raw(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<Vec<u8>> {
         let t = b.ty(e);
         let file = b.file as usize;
-        let kind = self.u.prog.files[file].ast.expr(e).kind.clone();
+        let kind = self.u.prog.files[file].ast.expr(e).kind();
         match kind {
             ExprKind::Closure(_) => match self.kind(t) {
                 TyKind::Closure(_, _, crate::types::ClosureArgs { tupled_upvars_ty: captures, .. }) if matches!(self.kind(captures), TyKind::Tuple(ref ts) if ts.is_empty()) => Some(Vec::new()),
@@ -517,9 +659,9 @@ impl<'a> Ctx<'a> {
                 if op == UnOp::Neg {
                     if let Some((n, true)) = self.int_of(t) {
                         let literal = crate::lit::strip_paren(&self.u.prog.files[file].ast, x);
-                        if matches!(self.u.prog.files[file].ast.expr(literal).kind, ExprKind::Lit(LitKind::Int)) {
-                            let ex = self.u.prog.files[file].ast.expr(literal);
-                            let text = std::str::from_utf8(self.u.prog.files[file].bytes(ex.lo, ex.hi)).ok()?;
+                        if matches!(self.u.prog.files[file].ast.expr(literal).kind(), ExprKind::Lit(LitKind::Int)) {
+                            let (lo, hi) = self.u.prog.files[file].ast.expr_span(literal);
+                            let text = std::str::from_utf8(self.u.prog.files[file].bytes(lo, hi)).ok()?;
                             let magnitude = crate::const_fold::parse_int_lit(text)?;
                             if magnitude > 1u128 << (n * 8 - 1) { return None; }
                             return Some(store_int(magnitude.wrapping_neg() as i128, n));
@@ -739,7 +881,7 @@ impl<'a> Ctx<'a> {
                 if m.autoref == 1 {
                     if let TyKind::Array(_, n) = self.kind(rt) {
                         let sig = self.u.tcx.fn_sig(&self.u.prog, m.def)?;
-                        let st = self.u.tcx.tys.subst_erasing_regions(*sig.params.first()?, self.u.tcx.tys.list(m.args));
+                        let st = self.u.tcx.tys.subst_erasing_regions(*sig.params(&self.u.tcx.tys).first()?, self.u.tcx.tys.list(m.args));
                         if matches!(self.kind(st), TyKind::Ref(_, p, _) if matches!(self.kind(p), TyKind::Slice(_))) {
                             let n = n.try_to_target_usize(&self.u.tcx.tys)?;
                             if rv.len() != 8 { return None; }
@@ -823,7 +965,7 @@ impl<'a> Ctx<'a> {
                 // `while cond { body }` (no label, no `while let`): body blocks without break or
                 // continue (those are outside the subset and end the evaluation)
                 let crate::ast::WhileRow { cond, body, label } = *self.u.prog.files[file].ast.row(row);
-                if label.is_some() || matches!(self.u.prog.files[file].ast.expr(cond).kind, ExprKind::Let(..)) {
+                if label.is_some() || matches!(self.u.prog.files[file].ast.expr(cond).kind(), ExprKind::Let(..)) {
                     return None;
                 }
                 loop {
@@ -947,7 +1089,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn owned_local_place(&self, b: &Body, e: ExprId) -> bool {
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Path(_) => matches!(b.res.get(&e.0), Some(Res::Local(_))),
             ExprKind::Paren(x) => self.owned_local_place(b, x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => b.field_idx.get(&e.0).is_none_or(|f| f.0 == 0) && self.owned_local_place(b, x),
@@ -961,7 +1103,7 @@ impl<'a> Ctx<'a> {
     /// derefs stay outside the subset.
     fn borrow(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<Vec<u8>> {
         if self.owned_local_place(b, e) { return None; }
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Paren(x) => return self.borrow(b, env, x),
             ExprKind::Unary(UnOp::Deref, x) if matches!(self.kind(b.ty(x)), TyKind::Ref(..)) => return self.eval(b, env, x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -1027,7 +1169,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn local_place(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<(usize, usize)> {
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Paren(x) => self.local_place(b, env, x),
             ExprKind::Path(_) => match b.res.get(&e.0) {
                 Some(Res::Local(li)) => Some((*li as usize, 0)),
@@ -1077,30 +1219,30 @@ impl<'a> Ctx<'a> {
         let (ul, base, field) = (*b.pat_local.get(&up.0)?, *b.pat_local.get(&bp.0)?, *b.pat_local.get(&fp.0)?);
         let TyKind::Adt(mu, _, _) = self.kind(b.ty(*ui)) else { return None };
         if self.u.tcx.lang_items.get(crate::lang_items::LangItem::MaybeUninit) != Some(mu) { return None; }
-        let ExprKind::Call(f, args) = ast.expr(*ui).kind else { return None };
+        let ExprKind::Call(f, args) = ast.expr(*ui).kind() else { return None };
         let TyKind::FnDef(d, _, _) = self.kind(b.ty(f)) else { return None };
         if !args.is_empty() || self.u.prog.def(d).krate != self.u.core_crate || self.u.prog.name(d) != "uninit" { return None; }
-        let ExprKind::MethodCall(recv, mrow) = ast.expr(*bi).kind else { return None };
+        let ExprKind::MethodCall(recv, mrow) = ast.expr(*bi).kind() else { return None };
         let args = ast.row(mrow).args;
         let m = b.methods.get(&bi.0)?;
         if !args.is_empty() || b.res.get(&recv.0) != Some(&Res::Local(ul)) || m.derefs != 0 || m.autoref != 1
             || self.u.prog.def(m.def).krate != self.u.core_crate || self.u.prog.name(m.def) != "as_ptr" { return None; }
-        let ExprKind::Unsafe(fb) = ast.expr(*fi).kind else { return None };
+        let ExprKind::Unsafe(fb) = ast.expr(*fi).kind() else { return None };
         let [Stmt::Expr(false, addr)] = ast.stmts(fb) else { return None };
-        let ExprKind::AddrOf(true, false, place) = ast.expr(*addr).kind else { return None };
+        let ExprKind::AddrOf(true, false, place) = ast.expr(*addr).kind() else { return None };
         // The tail is exactly `unsafe { <*const _>::cast::<u8>(field).offset_from_unsigned(base as *const u8) }`.
-        let ExprKind::Unsafe(tb) = ast.expr(*tail).kind else { return None };
+        let ExprKind::Unsafe(tb) = ast.expr(*tail).kind() else { return None };
         let [Stmt::Expr(false, dist)] = ast.stmts(tb) else { return None };
-        let ExprKind::MethodCall(recv, mrow) = ast.expr(*dist).kind else { return None };
+        let ExprKind::MethodCall(recv, mrow) = ast.expr(*dist).kind() else { return None };
         let m = b.methods.get(&dist.0)?;
         if self.u.prog.def(m.def).krate != self.u.core_crate || self.u.prog.name(m.def) != "offset_from_unsigned" { return None; }
         let [origin] = ast.list(ast.row(mrow).args) else { return None };
-        let ExprKind::Call(cast, cargs) = ast.expr(recv).kind else { return None };
+        let ExprKind::Call(cast, cargs) = ast.expr(recv).kind() else { return None };
         let TyKind::FnDef(cd, _, _) = self.kind(b.ty(cast)) else { return None };
         if self.u.prog.def(cd).krate != self.u.core_crate || self.u.prog.name(cd) != "cast" { return None; }
         let [fv] = ast.list(cargs) else { return None };
         if b.res.get(&fv.0) != Some(&Res::Local(field)) { return None; }
-        let ExprKind::Cast(value, _) = ast.expr(*origin).kind else { return None };
+        let ExprKind::Cast(value, _) = ast.expr(*origin).kind() else { return None };
         if b.res.get(&value.0) != Some(&Res::Local(base)) { return None; }
         for e in [recv, *origin] {
             if !matches!(self.kind(b.ty(e)), TyKind::Ptr(false, p) if matches!(self.kind(p), TyKind::Int(crate::program::Prim::U8))) { return None; }
@@ -1110,7 +1252,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn place_offset(&mut self, b: &Body, e: ExprId, base: u32) -> Option<u32> {
-        let kind = self.u.prog.files[b.file as usize].ast.expr(e).kind;
+        let kind = self.u.prog.files[b.file as usize].ast.expr(e).kind();
         let (x, fi) = match kind {
             ExprKind::Paren(x) => return self.place_offset(b, x, base),
             ExprKind::Unary(UnOp::Deref, x) if b.res.get(&x.0) == Some(&Res::Local(base)) => return Some(0),
@@ -1143,15 +1285,15 @@ impl<'a> Ctx<'a> {
         let crate::instance::InstanceKind::Item(d) = instance.def else { return None; };
         let args = instance.compact_args(&self.u.tcx);
         // Foreign symbols and track_caller shims have different entry conventions.
-        if self.u.prog.def(d).kind == DefKind::ForeignFn || self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.track_caller) { return None; }
+        if self.u.prog.def(d).kind == DefKind::ForeignFn || self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.track_caller()) { return None; }
         let id = self.u.fn_id(crate::jit::FnKey::Inst(d, args));
         Some(self.u.entry(id).to_le_bytes().to_vec())
     }
 
     fn lit(&mut self, b: &Body, e: ExprId, k: LitKind, t: TyId) -> Option<Vec<u8>> {
         let file = b.file as usize;
-        let ex = self.u.prog.files[file].ast.expr(e);
-        let text = std::str::from_utf8(self.u.prog.files[file].bytes(ex.lo, ex.hi)).ok()?.to_string();
+        let (lo, hi) = self.u.prog.files[file].ast.expr_span(e);
+        let text = std::str::from_utf8(self.u.prog.files[file].bytes(lo, hi)).ok()?.to_string();
         match k {
             LitKind::Int | LitKind::Float => match self.kind(t) {
                 TyKind::Float(p) => {
@@ -1316,7 +1458,7 @@ impl<'a> Ctx<'a> {
         }
         let ast = &self.u.prog.files[b.file as usize].ast;
         let x = crate::lit::strip_paren(ast, x);
-        if !matches!(ast.expr(x).kind, ExprKind::Path(_)) {
+        if !matches!(ast.expr(x).kind(), ExprKind::Path(_)) {
             return None;
         }
         let Some(&Res::Def(d)) = b.res.get(&x.0) else { return None };

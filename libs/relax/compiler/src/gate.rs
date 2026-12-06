@@ -73,6 +73,22 @@ pub(crate) struct CodeDigest {
 
 pub(crate) const NO_SLOT: u32 = u32::MAX;
 
+impl CodeDigest {
+    /// Whether a digest of it is still as taken at lowering (its body digest's lists alive).
+    pub(crate) fn holds_taken(&self) -> bool {
+        matches!(self.own, Dg::Taken(_)) || self.ctx.iter().any(|c| matches!(c.1, Dg::Taken(_)))
+    }
+
+    /// Heap bytes it holds: its contexts and the taken body digests only it keeps alive.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let taken = |g: &Dg| match g {
+            Dg::Taken(b) if Arc::strong_count(b) == 1 => std::mem::size_of::<BodyDigest>() + 16 + (b.slots.capacity() + b.syms.capacity()) * 4,
+            _ => 0,
+        };
+        self.ctx.len() * std::mem::size_of::<(u32, Dg, bool)>() + taken(&self.own) + self.ctx.iter().map(|c| taken(&c.1)).sum::<usize>()
+    }
+}
+
 /// cpu ns and bodies of the lowering digests taken this run (their cost: a cold start pays it on
 /// every body)
 static DIGEST_NS: AtomicU64 = AtomicU64::new(0);
@@ -109,10 +125,67 @@ pub(crate) fn note_lowering(ns: u64) {
     }
 }
 
-/// Whether the code index keeps each code version's digests: a live session, where a patch
-/// compares them (records take theirs from the build either way). A run without edits keeps none.
+/// Whether the code index keeps each code version's digests: a live session whose patches
+/// compare them, which today only the counts and probes do (RELAX_RELOAD_TRACE,
+/// RELAX_GATE_TRACE, RELAX_GATE_PROBE; records take theirs from the build either way). A run
+/// without edits, and a live session nobody counts, keeps none: a large app held a digest per
+/// code body it ever installed.
 pub(crate) fn keeping() -> bool {
-    crate::layout::LIVE_SESSION.load(Ordering::Relaxed)
+    crate::layout::LIVE_SESSION.load(Ordering::Relaxed) && (counting() || trace_or_probe())
+}
+
+/// RELAX_GATE_TRACE or RELAX_GATE_PROBE is set: digests stay as taken, for their listings.
+pub(crate) fn trace_or_probe() -> bool {
+    gate_trace() || !probe_parts().is_empty()
+}
+
+/// The digests of the code bodies at `starts` that are still as taken at lowering become their
+/// resolved form, as a patch's comparison would resolve them (the same identities, so the same
+/// value), and the body digests they held (their slot and symbol lists) are let go. One that
+/// does not resolve (an identity that cannot be named) becomes unknown, which is what it compares
+/// as. Nothing under RELAX_GATE_TRACE or RELAX_GATE_PROBE, whose listings read the taken form.
+/// Returns how many bodies' digests changed. On the owner; a batch of a few hundred is well
+/// under a frame's budget.
+pub(crate) fn compact_taken_digests_at(u: &mut Unit, starts: &[u64]) -> usize {
+    if trace_or_probe() || starts.is_empty() {
+        return 0;
+    }
+    let olds: Vec<(u64, Arc<CodeDigest>)> = {
+        let code = u.code.read().unwrap_or_else(|e| e.into_inner());
+        starts.iter().filter_map(|&at| code.digest_at(at).filter(|d| d.holds_taken()).map(|d| (at, d))).collect()
+    };
+    if olds.is_empty() {
+        return 0;
+    }
+    // (the resolver's memo is by digest address: `olds` keeps them alive while it runs)
+    let news: Vec<(u64, Arc<CodeDigest>)> = with_resolver(u, |r| {
+        let mut fix = |g: &Dg| match g {
+            Dg::Taken(_) => r.resolve(g).map_or(Dg::Unknown, Dg::Resolved),
+            g => g.clone(),
+        };
+        olds.iter().map(|(at, d)| {
+            let (own, ctx): (Dg, Vec<(u32, Dg, bool)>) = (fix(&d.own), d.ctx.iter().map(|(s, g, w)| (*s, fix(g), *w)).collect());
+            (*at, crate::zone_alloc::kept_with(|| Arc::new(CodeDigest { own, ctx: ctx.into() })))
+        }).collect()
+    });
+    let n = news.len();
+    let mut code = u.code.write().unwrap_or_else(|e| e.into_inner());
+    for (at, d) in news {
+        code.replace_digest(at, d);
+    }
+    n
+}
+
+/// `compact_taken_digests_at` for the first `budget` code bodies that hold a taken digest.
+/// (The settle sweep hands its own batches to `compact_taken_digests_at`.)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compact_taken_digests(u: &mut Unit, budget: usize) -> usize {
+    if trace_or_probe() {
+        return 0;
+    }
+    let mut starts = u.code.read().unwrap_or_else(|e| e.into_inner()).taken_digest_starts();
+    starts.truncate(budget);
+    compact_taken_digests_at(u, &starts)
 }
 
 /// The digests of code built from `f`.
@@ -942,6 +1015,46 @@ mod tests {
         let mut none = Vec::new();
         encode(resolved, 3, None, &[], &mut none);
         assert_eq!(flat(&decode(&none, 3, &|_| None).unwrap()), (None, vec![]));
+    }
+
+    /// Resolving a code body's digests ahead of a patch (the settle sweep) gives what the
+    /// patch's own resolution would have, and lets go of the body digests they were taken as
+    /// (their slot and symbol lists). Contexts keep their slot and wait bit; a digest already
+    /// resolved or unknown stays as it is; a second pass finds nothing.
+    #[test]
+    fn compact_taken_digests_matches_on_demand_resolution() {
+        isolated_test!(compact_taken_digests_matches_on_demand_resolution);
+        let (mut u, ids) = crate::jit::tests::unit_of("gate_compact", "#![no_std]\npub fn a() {}\npub fn b() {}\n", &["a", "b"], false);
+        let (a, b) = (ids[0], ids[1]);
+        let own = Arc::new(BodyDigest { raw: 7, slots: vec![a, b], syms: Vec::new() });
+        let copied = Arc::new(BodyDigest { raw: 9, slots: vec![b], syms: Vec::new() });
+        let (own_weak, copied_weak) = (Arc::downgrade(&own), Arc::downgrade(&copied));
+        let digest = |own: &Arc<BodyDigest>, copied: &Arc<BodyDigest>| Arc::new(CodeDigest {
+            own: Dg::Taken(own.clone()),
+            ctx: vec![(b, Dg::Taken(copied.clone()), true), (NO_SLOT, Dg::Unknown, false), (a, Dg::Resolved(5), false)].into(),
+        });
+        let first = digest(&own, &copied);
+        let (want_own, want_copied) = with_resolver(&u, |r| (r.resolve(&first.own), r.resolve(&first.ctx[0].1)));
+        assert!(want_own.is_some() && want_copied.is_some() && want_own != want_copied, "the fixture's digests resolve");
+        {
+            let mut code = u.code.write().unwrap();
+            code.set_digest(0x1000, first, DigestOrigin::Built);
+            code.set_digest(0x2000, digest(&own, &copied), DigestOrigin::O3);
+        }
+        drop((own, copied));
+        assert!(own_weak.upgrade().is_some(), "the code index keeps the taken digests alive");
+        assert_eq!(compact_taken_digests(&mut u, 1), 1, "one body a call with a budget of one");
+        assert!(own_weak.upgrade().is_some(), "the other body still holds them");
+        assert_eq!(compact_taken_digests(&mut u, 256), 1);
+        assert_eq!(compact_taken_digests(&mut u, 256), 0, "nothing is left as taken");
+        assert!(own_weak.upgrade().is_none() && copied_weak.upgrade().is_none(), "the body digests are let go");
+        for at in [0x1000, 0x2000] {
+            let d = u.code.read().unwrap().digest_at(at).unwrap();
+            assert!(!d.holds_taken());
+            assert_eq!(flat(&d), (want_own, vec![(b, want_copied, true), (NO_SLOT, None, false), (a, Some(5), false)]), "the body at {at:#x}");
+        }
+        assert_eq!(with_resolver(&u, |r| r.resolve(&u.code.read().unwrap().digest_at(0x1000).unwrap().own)), want_own, "a patch's comparison reads the same value");
+        drop(u);
     }
 
     /// A symbol is named by what code reading it gets: a panic site by its message and location

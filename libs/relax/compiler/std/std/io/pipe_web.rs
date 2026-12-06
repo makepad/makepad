@@ -3,9 +3,9 @@
 
 use core::fmt;
 
-use crate::io::{IoSlice, IoSliceMut, Read, Result, Write};
+use crate::io::{IoSlice, Result};
 
-struct Pipe(!);
+pub(super) struct Pipe(!);
 
 impl fmt::Debug for Pipe {
     fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -13,77 +13,30 @@ impl fmt::Debug for Pipe {
     }
 }
 
-pub struct PipeReader(Pipe);
-pub struct PipeWriter(Pipe);
-
-impl fmt::Debug for PipeReader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PipeReader").field(&self.0).finish()
-    }
-}
-impl fmt::Debug for PipeWriter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PipeWriter").field(&self.0).finish()
-    }
-}
-
-/// `Err(Unsupported)`.
-pub fn pipe() -> Result<(PipeReader, PipeWriter)> {
+pub(super) fn pipe() -> Result<(Pipe, Pipe)> {
     Err(crate::io::Error::UNSUPPORTED_PLATFORM)
 }
 
-impl PipeReader {
-    pub(crate) fn diverge(&self) -> ! {
-        self.0 .0
+impl Pipe {
+    pub(super) fn diverge(&self) -> ! {
+        self.0
     }
-    pub fn try_clone(&self) -> Result<PipeReader> {
-        self.0 .0
+    pub(super) fn try_clone(&self) -> Result<Pipe> {
+        self.0
     }
-}
-impl PipeWriter {
-    pub(crate) fn diverge(&self) -> ! {
-        self.0 .0
+    pub(super) fn read(&self, _: &mut [u8]) -> Result<usize> {
+        self.0
     }
-    pub fn try_clone(&self) -> Result<PipeWriter> {
-        self.0 .0
+    pub(super) fn write(&self, _: &[u8]) -> Result<usize> {
+        self.0
     }
-}
-
-impl Read for &PipeReader {
-    fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
-        self.0 .0
+    pub(super) fn write_vectored(&self, _: &[IoSlice<'_>]) -> Result<usize> {
+        self.0
     }
-    fn read_vectored(&mut self, _bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
-        self.0 .0
+    pub(super) fn is_write_vectored(&self) -> bool {
+        false
     }
-}
-impl Read for PipeReader {
-    fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
-        self.0 .0
-    }
-    fn read_vectored(&mut self, _bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
-        self.0 .0
-    }
-}
-impl Write for &PipeWriter {
-    fn write(&mut self, _buf: &[u8]) -> Result<usize> {
-        self.0 .0
-    }
-    fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> Result<usize> {
-        self.0 .0
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.0 .0
-    }
-}
-impl Write for PipeWriter {
-    fn write(&mut self, _buf: &[u8]) -> Result<usize> {
-        self.0 .0
-    }
-    fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> Result<usize> {
-        self.0 .0
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.0 .0
+    pub(super) fn flush(&self) -> Result<()> {
+        self.0
     }
 }

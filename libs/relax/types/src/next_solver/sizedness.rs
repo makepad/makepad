@@ -129,7 +129,7 @@ impl Providers<'_> {
             if let Some(trait_def) = self.tcx.lang_items.get(lang) {
                 for p in self.tcx.clauses_of(self.prog, key.def) {
                     if let PredicateKind::Clause(ClauseKind::Trait(p)) = p.kind {
-                        if p.trait_ref.def_id == trait_def && p.trait_ref.args.first() == Some(&GenericArg::Type(ty)) { return Ok(None); }
+                        if p.trait_ref.def_id == trait_def && self.tcx.tys.list(p.trait_ref.args).first() == Some(&GenericArg::Type(ty)) { return Ok(None); }
                     }
                 }
             }

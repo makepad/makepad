@@ -2,6 +2,8 @@
 
 use super::*;
 
+const INLINE_MEMSET_MAX_BYTES: u64 = 64;
+
 impl<'a> Lcx<'a> {
     /// `a = v` for a place expression `a`: drops its old value (what of it was not moved out),
     /// then writes.
@@ -11,10 +13,10 @@ impl<'a> Lcx<'a> {
                 // rejects capturing an unassigned local): it takes the place path below, its old
                 // value dropped before the write (it leaked: app_main!'s `app_value = ..` kept
                 // every design re-run's app tree)
-                if let ExprKind::Path(_) = &self.ast().expr(strip_paren(self.ast(), a)).kind {
-                    if let Some(Res::Local(li)) = self.b.res.get(&strip_paren(self.ast(), a).0).copied().filter(|r| !matches!(r, Res::Local(li) if self.foreign[*li as usize] && !self.capture_flag.contains_key(li))) {
+                if let ExprKind::Path(_) = &self.ast().expr(strip_paren(self.ast(), a)).kind() {
+                    if let Some(Res::Local(li)) = self.b.res.get(&strip_paren(self.ast(), a).0).copied().filter(|r| !matches!(r, Res::Local(li) if self.scratch.foreign[*li as usize] && !self.capture_flag.contains_key(li))) {
                         let lt = self.monomorphize(self.b.locals[li as usize].ty);
-                        if self.foreign[li as usize] {
+                        if self.scratch.foreign[li as usize] {
                             // a by-value capture in a state with drop flags: the old value drops
                             // if its flag says it is there, and the state owns the new one
                             let (env, off) = self.capture_flag[&li];
@@ -35,7 +37,7 @@ impl<'a> Lcx<'a> {
                             self.emit(Inst::Store(Mem::Int(1, false), env, off, one));
                             return;
                         }
-                        let dynamic = self.unwind_on() && self.nounwind == 0 && self.needs_drop_glue(lt) && self.drop_flags[li as usize].is_some() && !self.foreign[li as usize] && self.u.drop_may_unwind(lt);
+                        let dynamic = self.unwind_on() && self.nounwind == 0 && self.needs_drop_glue(lt) && self.scratch.drop_flags[li as usize].is_some() && !self.scratch.foreign[li as usize] && self.u.drop_may_unwind(lt);
                         if dynamic && self.dead_blk != Some(self.cur) {
                             // rustc's drop-and-replace: if dropping the old value panics, the new
                             // one is still assigned on the unwind path (and dropped by the
@@ -126,7 +128,7 @@ impl<'a> Lcx<'a> {
             return;
         }
         let ae = strip_paren(self.ast(), a);
-        let ExprKind::Field(x, _) = &self.ast().expr(ae).kind else { return };
+        let ExprKind::Field(x, _) = &self.ast().expr(ae).kind() else { return };
         let x = *x;
         let Some(&(derefs, fi)) = self.b.field_idx.get(&ae.0) else { return };
         let mut t = self.body_ty(x);
@@ -172,9 +174,9 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let temp = src.is_none();
         let sub = |src: &Option<Option<(u32, Vec<(u32, u32)>)>>, vi: u32, fi: u32| src.as_ref().map(|r| r.as_ref().map(|(li, p)| { let mut p = p.clone(); p.push((vi, fi)); (*li, p) }));
-        let is_rest = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
-        match &ast.expr(a).kind {
-            ExprKind::Paren(x) if matches!(ast.expr(*x).kind, ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false)) => {
+        let is_rest = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
+        match &ast.expr(a).kind() {
+            ExprKind::Paren(x) if matches!(ast.expr(*x).kind(), ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false)) => {
                 if temp && self.needs_drop_glue(t) {
                     let ad = self.place_addr(pl, t);
                     self.drop_at(ad, t);
@@ -397,7 +399,7 @@ impl<'a> Lcx<'a> {
 
     /// Discriminant of the enum value of type `t` at `base + off` (tag decoded, a single
     /// variant's constant); `remap`: emit_decode_tag.
-    pub(super) fn load_disc(&mut self, base: VReg, off: i32, t: TyId, remap: bool) -> Option<Vec<VReg>> {
+    pub(super) fn load_disc(&mut self, base: VReg, off: i32, t: TyId, remap: bool) -> Option<SmallVRegs> {
         self.check_provided_opaque_enum(t, "matched on");
         let l = self.layout(t);
         let adt = match self.kind(t) {
@@ -409,7 +411,7 @@ impl<'a> Lcx<'a> {
         }
         let pos = ((self.b.file as u64) << 32) | self.pos as u64;
         let cur = self.cur;
-        emit_load_disc(self.u, &mut self.f, cur, pos, base, off, &l, &adt, remap)
+        glue::emit_load_disc_regs(self.u, &mut self.f, cur, pos, base, off, &l, &adt, remap)
     }
 
     /// Writes variant `vi`'s discriminant of an enum of type `t` at `base + off`.
@@ -477,7 +479,7 @@ impl<'a> Lcx<'a> {
                 // the source (the only array an unsizing can come from)
                 let len = if len == 0 && target == src { self.array_len_in(src, 0) } else { len };
                 // the thin pointer gets its length; a smart pointer's other fields stay
-                let mut add_len = |me: &mut Self, p: &mut Vec<VReg>, i: usize| {
+                let mut add_len = |me: &mut Self, p: &mut SmallVRegs, i: usize| {
                     if i >= p.len() {
                         return false;
                     }
@@ -515,7 +517,7 @@ impl<'a> Lcx<'a> {
                         return self.unit();
                     }
                 }
-                let mut add_vt = |_: &mut Self, p: &mut Vec<VReg>, i: usize| {
+                let mut add_vt = |_: &mut Self, p: &mut SmallVRegs, i: usize| {
                     if i >= p.len() {
                         return false;
                     }
@@ -545,7 +547,7 @@ impl<'a> Lcx<'a> {
                 // (data, vtable of Sub) -> (data, Sub's stored vtable for Super); a smart
                 // pointer's other fields stay (a Box's allocator)
                 let st = from;
-                let mut swap_vt = |me: &mut Self, p: &mut Vec<VReg>, i: usize| {
+                let mut swap_vt = |me: &mut Self, p: &mut SmallVRegs, i: usize| {
                     if i + 1 >= p.len() {
                         return false;
                     }
@@ -597,7 +599,7 @@ impl<'a> Lcx<'a> {
                     }
                 } else {
                     let a = self.place_addr(&pl, pt);
-                    Val::L(vec![a])
+                    Val::L(SmallVRegs::single(a))
                 }
             }
             Some(Coerce::ReifyFn) => {
@@ -605,7 +607,7 @@ impl<'a> Lcx<'a> {
                 if let TyKind::FnDef(d, args, _) = self.kind(t) {
                     // `<T as Trait>::method` as a value: the impl's method (or the default body)
                     let r = self.fn_item_addr(d, self.u.tcx.tys.list(args).to_vec());
-                    return Val::L(vec![r]);
+                    return Val::L(SmallVRegs::single(r));
                 }
                 v
             }
@@ -616,7 +618,7 @@ impl<'a> Lcx<'a> {
                 let id = self.u.instance_fn_id_for(instance, from);
                 let r = self.f.vreg(Cls::I);
                 self.emit(Inst::FnAddr(r, id));
-                Val::L(vec![r])
+                Val::L(SmallVRegs::single(r))
             }
         }
     }
@@ -625,7 +627,7 @@ impl<'a> Lcx<'a> {
         // the closure expression may be wrapped in parens
         let mut ce = e;
         loop {
-            match &self.ast().expr(ce).kind {
+            match &self.ast().expr(ce).kind() {
                 ExprKind::Paren(x) => ce = *x,
                 _ => break,
             }
@@ -665,7 +667,7 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn unit(&self) -> Val {
-        Val::L(Vec::new())
+        Val::L(SmallVRegs::default())
     }
 
     pub(super) fn lower_expr_inner(&mut self, e: ExprId, t: TyId) -> Val {
@@ -675,7 +677,7 @@ impl<'a> Lcx<'a> {
         // reference to one too (`&a + &b` on i128: built in, with both operands loaded). An
         // overloaded operator is the trait call whatever its operands' width (`w += 5u128` on a
         // Wrapping<u128>, `x * 3i128` with `impl Mul<i128> for X`).
-        let wide = !self.b.binops.contains_key(&e.0) && match &ex.kind {
+        let wide = !self.b.binops.contains_key(&e.0) && match &ex.kind() {
             ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => self.is_wide(self.prim_peeled(self.body_ty(*a))) || self.is_wide(self.prim_peeled(self.body_ty(*b))),
             ExprKind::Unary(UnOp::Neg | UnOp::Not, x) | ExprKind::Cast(x, _) => self.is_wide(self.body_ty(*x)) || self.is_wide(t),
             _ => false,
@@ -687,7 +689,7 @@ impl<'a> Lcx<'a> {
         // halves.
         let wide = wide
             && !(self.b.binops.contains_key(&e.0)
-                && match &ex.kind {
+                && match &ex.kind() {
                     ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => {
                         !(self.is_prim_int(self.prim_peeled(self.body_ty(*a))) && self.is_prim_int(self.prim_peeled(self.body_ty(*b))))
                     }
@@ -697,7 +699,7 @@ impl<'a> Lcx<'a> {
         if wide {
             return self.lower_wide(e, t);
         }
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Lit(k) => self.lower_lit(e, *k, t),
             ExprKind::Paren(x) => self.lower_expr(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
@@ -789,7 +791,7 @@ impl<'a> Lcx<'a> {
                                 let f64_ = self.is_f64(t);
                                 let d = self.f.vreg(if f64_ { Cls::F64 } else { Cls::F32 });
                                 self.emit(Inst::FUnary(FUn::Neg, f64_, d, v[0]));
-                                Val::L(vec![d])
+                                Val::L(SmallVRegs::single(d))
                             }
                             _ => {
                                 let it = self.int_ty(t);
@@ -800,7 +802,7 @@ impl<'a> Lcx<'a> {
                                     self.overflow_assert(overflow, "attempt to negate with overflow");
                                 }
                                 self.emit(Inst::INeg(it, d, v[0]));
-                                Val::L(vec![d])
+                                Val::L(SmallVRegs::single(d))
                             }
                         }
                     }
@@ -818,7 +820,7 @@ impl<'a> Lcx<'a> {
                             let it = self.int_ty(t);
                             self.emit(Inst::INot(it, d, v[0]));
                         }
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                 }
             }
@@ -898,7 +900,7 @@ impl<'a> Lcx<'a> {
                     return self.unit();
                 }
                 let r = self.arith(*op, pt, cur[0], rv[0], bt);
-                self.write_place(&pl, pt, Val::L(vec![r]));
+                self.write_place(&pl, pt, Val::L(SmallVRegs::single(r)));
                 self.watch_write(*a, &pl, pt);
                 self.unit()
             }
@@ -922,7 +924,7 @@ impl<'a> Lcx<'a> {
                     let brk = self.f.block();
                     let res = self.result_place(t);
                     let l = label.map(|x| self.lifetime_sym(x));
-                    self.loops.push(LoopCx { label: l, brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scopes.len(), temps_depth: self.stmt_temps.len() });
+                    self.loops.push(LoopCx { label: l, brk, cont: brk, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
                     let v = self.lower_block(*b);
                     self.loops.pop();
                     if !self.is_never(t) {
@@ -946,7 +948,7 @@ impl<'a> Lcx<'a> {
                 // uninitialized memory (ctfe.rs Ctx::offset_of)
                 if matches!(self.kind(t), TyKind::Int(Prim::Usize)) && crate::ctfe::in_offset_of(&self.u.prog, self.b.file, self.u.prog.files[self.b.file as usize].ast.block(*b).lo) {
                     if let Some(Ok(v)) = self.u.const_block_shared(self.b, *b, t, self.cur_fn).map(|v| <[u8; 8]>::try_from(&v[..])) {
-                        return Val::L(vec![self.iconst(i64::from_le_bytes(v))]);
+                        return Val::L(SmallVRegs::single(self.iconst(i64::from_le_bytes(v))));
                     }
                 }
                 let previous = self.overflow_checks;
@@ -975,7 +977,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::Iconst(res, 0));
                 self.goto(join);
                 self.switch(join);
-                Val::L(vec![res])
+                Val::L(SmallVRegs::single(res))
             }
             ExprKind::Match(x, arms) => self.lower_match(*x, ast.list(*arms), t),
             ExprKind::While(row) => {
@@ -990,15 +992,15 @@ impl<'a> Lcx<'a> {
                 let exit = self.f.block();
                 self.goto(head);
                 self.switch(head);
-                let outer = self.scopes.len();
+                let outer = self.scope_marks.len();
                 self.push_scope();
                 let mark = self.stmt_temps.len();
                 let l = label.map(|x| self.lifetime_sym(x));
                 self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: None, scope_depth: outer, temps_depth: mark });
                 self.lower_cond(*c, body, fail);
                 let ts = self.stmt_temps.split_off(mark);
-                if !self.scope_temps.is_empty() {
-                    let d = self.scope_temps.len() - 1;
+                if !self.scope_marks.is_empty() {
+                    let d = self.scope_marks.len() - 1;
                     for x in ts {
                         self.push_scope_temp(d, x);
                     }
@@ -1011,12 +1013,7 @@ impl<'a> Lcx<'a> {
                 self.switch(fail);
                 self.drop_scopes_from(outer);
                 self.goto(exit);
-                self.scopes.truncate(outer);
-                self.scope_temps.truncate(outer);
-                self.scope_temp_pos.truncate(outer);
-                self.scope_marks.truncate(outer);
-                self.tail_marks.truncate(outer);
-                self.sd_scope_marks.truncate(outer);
+                self.truncate_scopes(outer);
                 self.switch(exit);
                 self.unit()
             }
@@ -1028,7 +1025,7 @@ impl<'a> Lcx<'a> {
                 self.switch(head);
 
                 let l = label.map(|x| self.lifetime_sym(x));
-                self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: Some((res.clone(), t)), scope_depth: self.scopes.len(), temps_depth: self.stmt_temps.len() });
+                self.loops.push(LoopCx { label: l, brk: exit, cont: head, result: Some((res.clone(), t)), scope_depth: self.scope_marks.len(), temps_depth: self.stmt_temps.len() });
                 self.lower_block_tscope(*b);
                 self.loops.pop();
                 self.back_edge(head);
@@ -1160,12 +1157,29 @@ impl<'a> Lcx<'a> {
                         self.store_val(a, (i as u32 * stride) as i32, et, val.clone());
                     }
                 } else if let Some(byte) = fill_mem.and_then(|m| self.repeat_fill_byte(&val, m)) {
-                    // every byte of the array is one value (a byte element, or zero of any
-                    // scalar element): memset, as rustc's lowering of a repeat (MIR Rvalue::Repeat
-                    // -> `memset` for a byte-sized or all-zero operand); `[0u8; 1024]` buffers
-                    let len = self.iconst((n * stride as u64) as i64);
-                    let rt = self.u.rs.memset;
-                    self.emit(Inst::Call(Callee::Host(rt), vec![a, byte, len], Vec::new()));
+                    if let Some(total) = n.checked_mul(stride as u64).filter(|&t| t <= INLINE_MEMSET_MAX_BYTES) {
+                        let w64 = if let Some(b) = self.const_fill_byte(byte) {
+                            self.iconst(u64::from_ne_bytes([b; 8]) as i64)
+                        } else {
+                            // Keep just the low byte, including for a sign-extended i8.
+                            let b8 = self.f.vreg(Cls::I);
+                            self.emit(Inst::IBinI(IOp::And, U64, b8, byte, 0xff));
+                            let word = self.f.vreg(Cls::I);
+                            self.emit(Inst::IBinI(IOp::Mul, U64, word, b8, 0x0101_0101_0101_0101));
+                            word
+                        };
+                        let mut off = 0u64;
+                        for width in [8, 4, 2, 1] {
+                            while off + u64::from(width) <= total {
+                                self.emit(Inst::Store(Mem::Int(width, false), a, off as i32, w64));
+                                off += u64::from(width);
+                            }
+                        }
+                    } else {
+                        let len = self.iconst((n * stride as u64) as i64);
+                        let rt = self.u.rs.memset;
+                        self.emit(Inst::Call(Callee::Host(rt), vec![a, byte, len], Vec::new()));
+                    }
                 } else {
                     // loop: i in 0..n
                     let i = self.f.vreg(Cls::I);
@@ -1194,7 +1208,7 @@ impl<'a> Lcx<'a> {
                 Val::M(a, 0)
             }
             ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) => {
-                if let ExprKind::Index(a, i) = &ex.kind {
+                if let ExprKind::Index(a, i) = &ex.kind() {
                     if self.is_range_index(e, *i) {
                         return self.lower_slice_range(e, *a, *i, t);
                     }
@@ -1241,7 +1255,7 @@ impl<'a> Lcx<'a> {
                 // its temporaries have the initializer's 'static scope)
                 if !self.is_place_expr(*x) && (self.const_init || (!*m && self.promotable(*x))) {
                     if let Some(p) = self.promote_rvalue(*x, !*m) {
-                        return Val::L(vec![p]);
+                        return Val::L(SmallVRegs::single(p));
                     }
                 }
                 let saved = self.want_mut;
@@ -1255,7 +1269,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 let a = self.place_addr(&pl, pt);
-                Val::L(vec![a])
+                Val::L(SmallVRegs::single(a))
             }
             ExprKind::Call(f, args) => self.lower_call(e, *f, ast.list(*args), t),
             ExprKind::MethodCall(recv, row) => self.lower_method(e, *recv, ast.list(ast.row(*row).args), t),
@@ -1280,7 +1294,7 @@ impl<'a> Lcx<'a> {
                     let nf = self.u.tcx.adts.get(&d).map_or(0, |a| a.variants[0].fields.len());
                     while vals.len() < nf {
                         let z = self.iconst(0);
-                        vals.push((Val::L(vec![z]), self.u.tcx.tys.bool_));
+                        vals.push((Val::L(SmallVRegs::single(z)), self.u.tcx.tys.bool_));
                     }
                 }
                 self.build_record(t, 0, vals)
@@ -1321,7 +1335,7 @@ impl<'a> Lcx<'a> {
                     } else {
                         let a = self.place_addr(&pl, lt);
                         let pt = self.u.tcx.tys.intern(TyKind::Ptr(true, lt));
-                        vals.push((Val::L(vec![a]), pt));
+                        vals.push((Val::L(SmallVRegs::single(a)), pt));
                     }
                 }
                 // FnOnce closures: every capture starts owned (drop flags = 1), and the state
@@ -1331,7 +1345,7 @@ impl<'a> Lcx<'a> {
                     let n = vals.len();
                     for _ in 0..n {
                         let one = self.iconst(1);
-                        vals.push((Val::L(vec![one]), u8_));
+                        vals.push((Val::L(SmallVRegs::single(one)), u8_));
                     }
                     let v = self.build_record(up, 0, vals);
                     let slot = self.new_slot_for(t);
@@ -1420,11 +1434,11 @@ impl<'a> Lcx<'a> {
             (self.layout(t).clone(), self.partial_tys.get(&t).cloned().unwrap_or_default())
         };
         match l.leaves {
-            Some(ref leaves) => {
-                let mut out = Vec::with_capacity(leaves.len());
+            Some(_) => {
+                let mut out = SmallVRegs::default();
                 for (v, ft) in vals {
                     let r = self.to_leaves(v, ft);
-                    out.extend(r);
+                    out.extend(r.iter().copied());
                 }
                 Val::L(out)
             }
@@ -1470,7 +1484,7 @@ impl<'a> Lcx<'a> {
         let disc = disc128 as i64;
         if l.tag == Some((0, l.leaves.as_ref().and_then(|v| v.first()).map_or(Mem::Int(0, false), |x| x.mem))) && l.enc == crate::layout::TagEnc::Direct && l.leaves.as_ref().map_or(false, |v| v.len() == 1) {
             // fieldless enum: the tag itself
-            return Val::L(vec![self.iconst(disc)]);
+            return Val::L(SmallVRegs::single(self.iconst(disc)));
         }
         let a = self.new_slot_for(t);
         let _ = (disc, &l);
@@ -1627,5 +1641,69 @@ impl<'a> Lcx<'a> {
             self.write_place(&dst, ft, v);
         }
         self.load_val(a, 0, t)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeat_byte_up_to_64_avoids_memset_call() {
+    isolated_test!(repeat_byte_up_to_64_avoids_memset_call);
+    use std::fmt::Write;
+
+    // The JIT writes the array into caller-owned storage, so every byte is observable.
+    let mut source = String::from("#[repr(C)] pub struct Fill<T> { pub x: i64, pub out: T }\n");
+    let lengths: &[usize] = &[0, 1, 7, 17, 23, 24, 25, 32, 63, 64, 65];
+    let mut cases = Vec::new();
+    for (name, ty, operand, width, byte, counts) in [
+        ("unsigned", "u8", "f.x as u8", 1, 0xa5, lengths),
+        ("signed", "i8", "f.x as i8", 1, 0xa5, lengths),
+        ("zero_word", "u32", "0u32", 4, 0, lengths),
+        ("zero_double", "f64", "0.0f64", 8, 0, lengths),
+        ("zero_byte", "u8", "0u8", 1, 0, &[64][..]),
+        ("minus_one", "i8", "-1i8", 1, 0xff, &[24][..]),
+        ("zero_word", "u32", "0u32", 4, 0, &[16][..]),
+    ] {
+        for &n in counts {
+            let name = format!("{name}_{n}");
+            writeln!(source, "pub fn {name}(f: &mut Fill<[{ty}; {n}]>) {{ f.out = [{operand}; {n}]; }}").unwrap();
+            cases.push((name, n * width, byte));
+        }
+    }
+
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    let path = std::env::temp_dir().join(format!("relax-repeat-byte-{}.rs", std::process::id()));
+    std::fs::write(&path, source).unwrap();
+    let loaded = crate::load_with_std(&std::sync::Arc::new(crate::Session::default()), path.to_str().unwrap(), "repeat_byte", false);
+    std::fs::remove_file(path).unwrap();
+    let (prog, core, krate) = loaded.unwrap();
+    let root = prog.crates[krate as usize].root_mod;
+    let mut tcx = crate::tcx::Tcx::new();
+    tcx.collect(&prog);
+    let mut unit = Unit::new(prog, tcx, core);
+    #[repr(C)]
+    struct Buffer {
+        x: i64,
+        out: [u8; 65 * 8 + 8],
+    }
+    for (name, size, byte) in cases {
+        let (rir, entry) = crate::owner::call(crate::owner::Class::Program, || {
+            let sym = unit.prog.syms.get(&name).unwrap();
+            let def = unit.prog.lookup_in_module(root, sym, false, &mut Vec::new()).unwrap();
+            let id = unit.fn_id(FnKey::Inst(def, Vec::new()));
+            let rir = unsafe { crate::jit::source_rir(&mut *unit, id) }.unwrap_or_else(|e| panic!("{name} failed to lower: {e}"));
+            (rir, unit.entry(id))
+        });
+        let calls_memset = rir.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i,
+            Inst::Call(Callee::Host(sym), ..) if *sym == unit.rs.memset
+        ));
+        assert_eq!(calls_memset, size > 64, "{name} ({size} bytes) host memset");
+
+        let mut buf = Buffer { x: -91, out: [0x3c; 65 * 8 + 8] };
+        let mut expected = buf.out;
+        expected[..size].fill(byte);
+        unsafe { crate::jit::call_jit(&mut *unit, entry, &mut buf as *mut Buffer as u64) }
+            .unwrap_or_else(|p| panic!("{name} failed to run: {}", p.message));
+        assert_eq!(buf.out, expected, "{name} output and trailing guard");
+        assert_eq!(buf.x, -91, "{name} overwrote its input");
     }
 }

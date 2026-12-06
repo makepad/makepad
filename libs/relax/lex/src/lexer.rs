@@ -121,7 +121,16 @@ pub enum T {
     Interp,
     Comment,
     DocComment,
+    /// a skeleton lex's untokenised fn body (`lex_skeleton_into`): the bytes between the braces,
+    /// which `{` before and `}` after enclose; `LexToks::lazy_meta` holds its body flags
+    LazyBody,
 }
+
+const _: () = {
+    assert!(T::Interp as u8 == 106 && T::Comment as u8 == 107 && T::DocComment as u8 == 108 && T::LazyBody as u8 == 109);
+    // packed.rs and compact_toks.rs tag escaped tokens with the high bit
+    assert!((T::LazyBody as u8) < 0x80);
+};
 
 /// 9 bytes, packed (12 with padding): files keep their tokens (attributes, macro bodies,
 /// lazily parsed fn bodies), ~6 per source line. Fields are read by value only.
@@ -134,6 +143,144 @@ pub struct Tok {
 }
 
 
+/// Eight-byte, four-byte-aligned source span.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Span32 {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// A `T::LazyBody` token of a skeleton lex: its index and its body's `skip_body::SB_*` flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LazyBodyTok {
+    pub tok_idx: u32,
+    pub flags: u16,
+}
+
+/// Parallel token columns. A kind-only scan reads one byte per token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LexToks {
+    pub kinds: Vec<T>,
+    pub spans: Vec<Span32>,
+    /// One entry per `T::LazyBody` token (a skeleton lex's), by ascending `tok_idx`.
+    pub lazy_meta: Vec<LazyBodyTok>,
+}
+
+impl LexToks {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { kinds: Vec::with_capacity(cap), spans: Vec::with_capacity(cap), lazy_meta: Vec::new() }
+    }
+    #[inline]
+    pub fn len(&self) -> usize { self.kinds.len() }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.kinds.is_empty() }
+    #[inline]
+    pub fn push(&mut self, kind: T, lo: u32, hi: u32) {
+        self.kinds.push(kind);
+        self.spans.push(Span32 { lo, hi });
+    }
+    #[inline]
+    pub fn push_tok(&mut self, t: Tok) { self.push(t.kind, t.lo, t.hi); }
+    #[inline(always)]
+    pub fn kind_at(&self, i: usize) -> T { self.kinds[i] }
+    #[inline(always)]
+    pub fn span_at(&self, i: usize) -> Span32 { self.spans[i] }
+    #[inline(always)]
+    pub fn at(&self, i: usize) -> Tok { self.columns().at(i) }
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<Tok> { (i < self.len()).then(|| self.at(i)) }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.kinds.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.lazy_meta.shrink_to_fit();
+    }
+    pub fn clear(&mut self) {
+        self.kinds.clear();
+        self.spans.clear();
+        self.lazy_meta.clear();
+    }
+    pub fn truncate(&mut self, len: usize) {
+        self.kinds.truncate(len);
+        self.spans.truncate(len);
+        let keep = self.lazy_meta.partition_point(|m| (m.tok_idx as usize) < len);
+        self.lazy_meta.truncate(keep);
+    }
+    pub fn extend_range(&mut self, other: &Self, lo: usize, hi: usize) {
+        let at = self.len() as u32;
+        let kinds = &other.kinds[lo..hi];
+        let spans = &other.spans[lo..hi];
+        self.kinds.extend_from_slice(kinds);
+        self.spans.extend_from_slice(spans);
+        let a = other.lazy_meta.partition_point(|m| (m.tok_idx as usize) < lo);
+        let b = other.lazy_meta.partition_point(|m| (m.tok_idx as usize) < hi);
+        self.lazy_meta.extend(other.lazy_meta[a..b].iter().map(|m| LazyBodyTok { tok_idx: m.tok_idx - lo as u32 + at, flags: m.flags }));
+    }
+    /// The body flags of `T::LazyBody` token `i` (None: no such token, or no flags recorded).
+    pub fn lazy_flags(&self, i: usize) -> Option<u16> {
+        let k = self.lazy_meta.binary_search_by_key(&(i as u32), |m| m.tok_idx).ok()?;
+        Some(self.lazy_meta[k].flags)
+    }
+    pub fn to_aos(&self) -> Vec<Tok> { (0..self.len()).map(|i| self.at(i)).collect() }
+    pub fn from_aos(toks: &[Tok]) -> Self {
+        let mut out = Self::with_capacity(toks.len());
+        for &t in toks { out.push_tok(t); }
+        out
+    }
+    /// `from_aos` of a skeleton lex's rows with the `lazy_meta` its lex gave (`lex_skeleton_into`)
+    pub fn from_aos_with_meta(toks: &[Tok], lazy_meta: Vec<LazyBodyTok>) -> Self {
+        let mut out = Self::from_aos(toks);
+        out.lazy_meta = lazy_meta;
+        out
+    }
+
+    pub(crate) fn columns(&self) -> (&[T], &[Span32]) { (&self.kinds, &self.spans) }
+}
+
+/// Indexed access shared by validation and token-tree construction.
+pub(crate) trait TokenRead {
+    fn len(&self) -> usize;
+    fn kind_at(&self, i: usize) -> T;
+    fn span_at(&self, i: usize) -> Span32;
+    #[inline]
+    fn at(&self, i: usize) -> Tok {
+        let Span32 { lo, hi } = self.span_at(i);
+        Tok { kind: self.kind_at(i), lo, hi }
+    }
+}
+impl TokenRead for [Tok] {
+    fn len(&self) -> usize { <[Tok]>::len(self) }
+    fn kind_at(&self, i: usize) -> T { self[i].kind }
+    fn span_at(&self, i: usize) -> Span32 { Span32 { lo: self[i].lo, hi: self[i].hi } }
+    fn at(&self, i: usize) -> Tok { self[i] }
+}
+impl TokenRead for (&[T], &[Span32]) {
+    fn len(&self) -> usize {
+        assert_eq!(self.0.len(), self.1.len());
+        self.0.len()
+    }
+    fn kind_at(&self, i: usize) -> T { self.0[i] }
+    fn span_at(&self, i: usize) -> Span32 { self.1[i] }
+}
+
+/// Receives each token (including EOF) as soon as the scanner recognizes it.
+pub trait TokenSink {
+    fn push(&mut self, kind: T, lo: u32, hi: u32);
+}
+
+impl TokenSink for Vec<Tok> {
+    #[inline(always)]
+    fn push(&mut self, kind: T, lo: u32, hi: u32) { self.push(Tok { kind, lo, hi }); }
+}
+
+impl TokenSink for LexToks {
+    #[inline(always)]
+    fn push(&mut self, kind: T, lo: u32, hi: u32) { LexToks::push(self, kind, lo, hi); }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct LexError {
     pub pos: u32,
     pub msg: std::borrow::Cow<'static, str>,
@@ -156,7 +303,7 @@ pub struct TokenLexError {
 /// Append tokens, including a final `Eof`. Without trivia this is exactly `lex`.
 pub fn lex_with(src: &[u8], opts: &LexOptions, out: &mut Vec<Tok>) -> Result<(), TokenLexError> {
     let result = if opts.trivia {
-        scan::<true>(src, opts.edition, out, true)
+        scan::<true, _>(src, opts.edition, out, true, true)
     } else {
         lex(src, opts.edition, out)
     };
@@ -276,6 +423,107 @@ fn swar_eq(w: u64, rep: u64) -> u64 {
 #[inline(always)]
 fn load8(src: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(src[i..i + 8].try_into().unwrap())
+}
+
+const OPEN: u8 = T::OpenParen as u8;
+const _: () = {
+    assert!(T::Eof as u8 == 0);
+    assert!(T::CloseParen as u8 == OPEN + 1);
+    assert!(T::OpenBracket as u8 == OPEN + 2);
+    assert!(T::CloseBracket as u8 == OPEN + 3);
+    assert!(T::OpenBrace as u8 == OPEN + 4);
+    assert!(T::CloseBrace as u8 == OPEN + 5);
+};
+
+/// Index of the first delimiter or EOF at or after `start`, or the length when absent.
+pub fn next_delim_or_eof(kinds: &[T], start: usize) -> usize {
+    let Some(tail) = kinds.get(start..) else { return kinds.len() };
+    #[cfg(target_arch = "aarch64")]
+    let offset = delim_neon(tail);
+    #[cfg(all(target_arch = "x86_64", not(feature = "no-avx2")))]
+    let offset = unsafe {
+        if std::is_x86_feature_detected!("avx2") { delim_x86::avx2(tail) } else { delim_x86::sse2(tail) }
+    };
+    #[cfg(all(target_arch = "x86_64", feature = "no-avx2"))]
+    let offset = unsafe { delim_x86::sse2(tail) };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let offset = delim_swar(tail);
+    start + offset
+}
+
+#[inline]
+fn delim_swar(kinds: &[T]) -> usize {
+    let chunks = kinds.chunks_exact(8);
+    let tail = chunks.remainder();
+    for (i, chunk) in chunks.enumerate() {
+        // Each token is one byte. Lane zero must be the least significant byte.
+        let w = u64::from_le(unsafe { chunk.as_ptr().cast::<u64>().read_unaligned() });
+        // The guard bits keep the subtractions in their lanes. Only 7-bit kinds can match.
+        let ge_open = (w | HI) - LO * OPEN as u64;
+        let past_close = (w | HI) - LO * (OPEN + 6) as u64;
+        let mask = (ge_open & !past_close & !w & HI) | swar_eq(w, 0);
+        if mask != 0 { return i * 8 + (mask.trailing_zeros() / 8) as usize; }
+    }
+    let rest = tail.iter().position(|&k| k == T::Eof || (k as u8).wrapping_sub(OPEN) < 6);
+    kinds.len() - tail.len() + rest.unwrap_or(tail.len())
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(always)]
+fn delim_vectors<const WIDTH: usize>(kinds: &[T], first_match: impl Fn(*const u8) -> usize) -> usize {
+    let chunks = kinds.chunks_exact(WIDTH);
+    let tail = chunks.remainder();
+    for (i, chunk) in chunks.enumerate() {
+        let lane = first_match(chunk.as_ptr().cast());
+        if lane < WIDTH { return i * WIDTH + lane; }
+    }
+    kinds.len() - tail.len() + delim_swar(tail)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn delim_neon(kinds: &[T]) -> usize {
+    use core::arch::aarch64::*;
+    delim_vectors::<16>(kinds, |p| unsafe {
+        let v = vld1q_u8(p);
+        let delim = vcleq_u8(vsubq_u8(v, vdupq_n_u8(OPEN)), vdupq_n_u8(5));
+        let hits = vorrq_u8(delim, vceqzq_u8(v));
+        // Pack each half to a byte of lane bits by pairwise addition.
+        let weights = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let weighted = vandq_u8(hits, vld1q_u8(weights.as_ptr()));
+        let sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(weighted)));
+        let mask = vgetq_lane_u64::<0>(sums) as u32 | ((vgetq_lane_u64::<1>(sums) as u32) << 8);
+        mask.trailing_zeros() as usize
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+mod delim_x86 {
+    use super::{delim_vectors, T, OPEN};
+    use core::arch::x86_64::*;
+
+    // Shifting the unsigned distance by 128 turns the range 0..6 into -128..-122.
+    const BIAS: i8 = OPEN.wrapping_sub(128) as i8;
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn sse2(kinds: &[T]) -> usize {
+        delim_vectors::<16>(kinds, |p| {
+            let v = _mm_loadu_si128(p.cast());
+            let delim = _mm_cmpgt_epi8(_mm_set1_epi8(-122), _mm_sub_epi8(v, _mm_set1_epi8(BIAS)));
+            let hits = _mm_or_si128(delim, _mm_cmpeq_epi8(v, _mm_setzero_si128()));
+            _mm_movemask_epi8(hits).trailing_zeros() as usize
+        })
+    }
+
+    #[cfg(not(feature = "no-avx2"))]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn avx2(kinds: &[T]) -> usize {
+        delim_vectors::<32>(kinds, |p| {
+            let v = _mm256_loadu_si256(p.cast());
+            let delim = _mm256_cmpgt_epi8(_mm256_set1_epi8(-122), _mm256_sub_epi8(v, _mm256_set1_epi8(BIAS)));
+            let hits = _mm256_or_si256(delim, _mm256_cmpeq_epi8(v, _mm256_setzero_si256()));
+            _mm256_movemask_epi8(hits).trailing_zeros() as usize
+        })
+    }
 }
 
 /// Index of the first `a` at or after `i` (src.len() when there is none).
@@ -428,10 +676,28 @@ pub fn keyword(s: &[u8], edition: u16) -> Option<T> {
 /// literals the parser consumes that rustc reports where it lowers them (a suffix, an integer's
 /// size), by position; the parser reports those outside cfg-stripped code.
 pub fn validate_file(src: &[u8], toks: &[Tok], edition: u16) -> Result<Vec<LexError>, LexError> {
-    match crate::validate::validate(src, toks, edition) {
+    file_errors(crate::validate::validate(src, toks, edition))
+}
+
+pub fn validate_file_soa(src: &[u8], toks: &LexToks, edition: u16) -> Result<Vec<LexError>, LexError> {
+    file_errors(crate::validate::validate_soa(src, &toks.kinds, &toks.spans, edition))
+}
+
+fn file_errors(result: crate::validate::Validation) -> Result<Vec<LexError>, LexError> {
+    match result {
         Ok(lowers) => Ok(lowers.into_iter().map(|(pos, msg)| LexError { pos, msg }).collect()),
         Err((pos, msg)) => Err(LexError { pos, msg }),
     }
+}
+
+/// `validate::validate_body_soa`: a skeleton lex's body, lexed alone, validated as in place.
+pub fn validate_body_soa(src: &[u8], toks: &LexToks, edition: u16, base_offset: u32) -> (Option<LexError>, Vec<(u32, String)>) {
+    crate::validate::validate_body_soa(src, toks, edition, base_offset)
+}
+
+/// `validate::validate_lazy_slice`: the lexical errors of a body that is never parsed.
+pub fn validate_lazy_slice(src: &[u8], body_lo: u32, body_hi: u32, edition: u16) -> Option<LexError> {
+    crate::validate::validate_lazy_slice(src, body_lo, body_hi, edition)
 }
 
 /// A number literal cooked by the parser outside the file validation (an expansion's).
@@ -445,20 +711,358 @@ pub fn validate_quoted(text: &[u8]) -> Result<(), String> {
 }
 
 pub fn lex(src: &[u8], edition: u16, out: &mut Vec<Tok>) -> Result<(), LexError> {
-    scan::<false>(src, edition, out, true)
+    scan::<false, _>(src, edition, out, true, true)
 }
 
 /// `lex` for a file `include!`d as an expression or statement: rustc strips a shebang only from the files it
-/// parses as modules (`StripTokens::Nothing`), so a leading `#!` stays tokens there.
+/// parses as modules (`StripTokens::Nothing`), so a leading `#!` stays tokens there. A BOM is
+/// still stripped: rustc's source map drops it from every file it loads (`normalize_src`).
 pub fn lex_keep_shebang(src: &[u8], edition: u16, out: &mut Vec<Tok>) -> Result<(), LexError> {
-    scan::<false>(src, edition, out, false)
+    scan::<false, _>(src, edition, out, false, true)
 }
 
-fn scan<const TRIVIA: bool>(src: &[u8], edition: u16, out: &mut Vec<Tok>, strip_shebang: bool) -> Result<(), LexError> {
+pub fn lex_into<S: TokenSink>(src: &[u8], edition: u16, out: &mut S) -> Result<(), LexError> {
+    scan::<false, S>(src, edition, out, true, true)
+}
+
+pub fn lex_soa(src: &[u8], edition: u16, out: &mut LexToks) -> Result<(), LexError> {
+    lex_into(src, edition, out)
+}
+
+/// A slice of a file lexed alone (a skeleton lex's `T::LazyBody`): neither a shebang nor a BOM
+/// is stripped, so a body that starts with U+FEFF reports it as the file's lex does.
+pub fn lex_soa_keep_shebang(src: &[u8], edition: u16, out: &mut LexToks) -> Result<(), LexError> {
+    scan::<false, _>(src, edition, out, false, false)
+}
+
+fn scan<const TRIVIA: bool, S: TokenSink>(src: &[u8], edition: u16, out: &mut S, strip_shebang: bool, strip_bom: bool) -> Result<(), LexError> {
+    scan_hooked::<TRIVIA, S, NoHook>(src, edition, out, strip_shebang, strip_bom, &mut NoHook)
+}
+
+/// Sees every token the scanner emits (after the sink has it); answering a byte position
+/// resumes the scan there (the hook has emitted the tokens up to it).
+trait ScanHook {
+    fn token<S: TokenSink>(&mut self, src: &[u8], edition: u16, kind: T, lo: usize, hi: usize, out: &mut S) -> Option<usize>;
+}
+
+struct NoHook;
+
+impl ScanHook for NoHook {
+    #[inline(always)]
+    fn token<S: TokenSink>(&mut self, _: &[u8], _: u16, _: T, _: usize, _: usize, _: &mut S) -> Option<usize> { None }
+}
+
+/// The braces the skeleton lexer is inside of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContainerCtx {
+    /// the file root, an inline `mod`, `impl` or `trait` body: items, whose fn bodies may be lazy
+    ItemScope,
+    /// `extern [abi] { .. }`: foreign items have no bodies
+    ForeignMod,
+    /// anything else (struct, enum, use tree, macro, eager fn body, a brace in a header)
+    Opaque,
+}
+
+/// Where an item header at item scope stands on its way to a fn body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FnHeaderState {
+    Idle,
+    /// `fn` (expecting the name: `fn(` is a type)
+    SeenFn,
+    /// `fn name`, in its generics until `(`
+    SeenName { angle: u32 },
+    /// in the parameter list, `(` depth >= 1
+    InParams(u32),
+    /// after the parameters: return type and where clause until `{` or `;`
+    AfterParams { paren: u32, bracket: u32, angle: u32, arrow: bool },
+}
+
+/// Attributes that change nothing about how an item's tokens are read: an item with any other
+/// outer attribute (an attribute macro may take the item's tokens, body included) keeps its
+/// body as tokens.
+fn inert_attr(name: &[u8]) -> bool {
+    matches!(name, b"inline" | b"cold" | b"allow" | b"warn" | b"deny" | b"forbid" | b"expect" | b"deprecated"
+        | b"must_use" | b"doc" | b"track_caller" | b"cfg" | b"stable" | b"unstable" | b"rustfmt" | b"clippy"
+        | b"diagnostic" | b"no_mangle" | b"export_name" | b"link_section" | b"target_feature" | b"optimize"
+        | b"allow_internal_unstable" | b"must_not_suspend" | b"coverage" | b"instruction_set")
+        || name.starts_with(b"rustc_")
+}
+
+/// The skeleton lexer's state (`lex_skeleton_into`): stack only, about 100 bytes.
+struct SkeletonState<'m> {
+    ctx: [ContainerCtx; 64],
+    ctx_len: usize,
+    /// braces opened past the 64 the stack holds (all Opaque)
+    overflow: u32,
+    fn_state: FnHeaderState,
+    /// `mod`, `impl` or `trait` at item scope: its `{` opens an item scope
+    pending_container: bool,
+    pending_extern: bool,
+    header_paren: u32,
+    header_bracket: u32,
+    header_angle: u32,
+    /// braces opened inside the current item header (const generics, array lengths, patterns)
+    inner_brace: u32,
+    /// `[` depth of the attribute being read (0: none)
+    attr_depth: u32,
+    attr_outer: bool,
+    attr_name_next: bool,
+    /// the item's body stays tokens: a non-inert outer attribute, `const` or `async`, or `impl`
+    /// after the return arrow (cache/items.rs reads such bodies as interface text)
+    blocked: bool,
+    prev: T,
+    prev2: T,
+    /// tokens emitted so far
+    n: u32,
+    meta: Option<&'m mut Vec<LazyBodyTok>>,
+}
+
+impl<'m> SkeletonState<'m> {
+    fn new(meta: Option<&'m mut Vec<LazyBodyTok>>) -> Self {
+        let mut ctx = [ContainerCtx::Opaque; 64];
+        ctx[0] = ContainerCtx::ItemScope;
+        Self {
+            ctx, ctx_len: 1, overflow: 0, fn_state: FnHeaderState::Idle, pending_container: false, pending_extern: false,
+            header_paren: 0, header_bracket: 0, header_angle: 0, inner_brace: 0, attr_depth: 0, attr_outer: false,
+            attr_name_next: false, blocked: false, prev: T::Eof, prev2: T::Eof, n: 0, meta,
+        }
+    }
+
+    #[inline]
+    fn top(&self) -> ContainerCtx {
+        if self.overflow > 0 { ContainerCtx::Opaque } else { self.ctx[self.ctx_len - 1] }
+    }
+
+    fn push(&mut self, c: ContainerCtx) {
+        if self.overflow > 0 || self.ctx_len == self.ctx.len() {
+            self.overflow += 1;
+        } else {
+            self.ctx[self.ctx_len] = c;
+            self.ctx_len += 1;
+        }
+    }
+
+    fn reset_header(&mut self) {
+        self.fn_state = FnHeaderState::Idle;
+        self.pending_container = false;
+        self.pending_extern = false;
+        self.header_paren = 0;
+        self.header_bracket = 0;
+        self.header_angle = 0;
+        self.blocked = false;
+    }
+
+    fn close_brace(&mut self) {
+        if self.overflow > 0 {
+            self.overflow -= 1;
+        } else if self.ctx_len > 1 {
+            self.ctx_len -= 1;
+        } else {
+            return;
+        }
+        if self.top() == ContainerCtx::ItemScope {
+            if self.inner_brace > 0 { self.inner_brace -= 1; } else { self.reset_header(); }
+        }
+    }
+
+    /// A `{` at item scope: an item body (a lazily kept fn body, an item scope, an opaque
+    /// body) or a brace inside the header.
+    fn open_brace<S: TokenSink>(&mut self, src: &[u8], edition: u16, lo: usize, out: &mut S) -> Option<usize> {
+        // `name! {`: a macro's braces (`-> ! {` is a never-returning fn's body)
+        let bang = self.prev == T::Not && matches!(self.prev2, T::Ident | T::RawIdent);
+        if self.attr_depth > 0 {
+            self.push(ContainerCtx::Opaque);
+            self.inner_brace += 1;
+            return None;
+        }
+        match self.fn_state {
+            FnHeaderState::AfterParams { paren: 0, bracket: 0, angle: 0, .. } if !bang => {
+                let blocked = self.blocked;
+                self.reset_header();
+                let body = (!blocked).then(|| crate::skip_body::simd_skip_body(src, lo, edition)).flatten()
+                    .filter(|m| m.flags & crate::skip_body::SKELETON_REJECT_MASK == 0
+                        && (m.byte_hi - m.byte_lo) as usize <= crate::skip_body::LAZY_BODY_MAX_BYTES);
+                match body {
+                    Some(m) => {
+                        if let Some(meta) = self.meta.as_deref_mut() {
+                            meta.push(LazyBodyTok { tok_idx: self.n, flags: m.flags });
+                        }
+                        out.push(T::LazyBody, m.byte_lo, m.byte_hi);
+                        out.push(T::CloseBrace, m.byte_hi, m.byte_hi + 1);
+                        self.n += 2;
+                        self.prev2 = T::LazyBody;
+                        self.prev = T::CloseBrace;
+                        return Some(m.byte_hi as usize + 1);
+                    }
+                    // the body is lexed as tokens
+                    None => self.push(ContainerCtx::Opaque),
+                }
+            }
+            FnHeaderState::Idle if self.header_paren == 0 && self.header_bracket == 0 && self.header_angle == 0 => {
+                let c = if bang {
+                    ContainerCtx::Opaque
+                } else if self.pending_container && !self.blocked {
+                    ContainerCtx::ItemScope
+                } else if self.pending_extern {
+                    ContainerCtx::ForeignMod
+                } else {
+                    ContainerCtx::Opaque
+                };
+                self.reset_header();
+                self.push(c);
+            }
+            _ => {
+                self.push(ContainerCtx::Opaque);
+                self.inner_brace += 1;
+            }
+        }
+        None
+    }
+
+    /// A token other than a brace at item scope, outside attributes.
+    fn header_token(&mut self, src: &[u8], kind: T, lo: usize, hi: usize) {
+        let zero = self.header_paren == 0 && self.header_bracket == 0;
+        match self.fn_state {
+            FnHeaderState::Idle => {}
+            FnHeaderState::SeenFn => {
+                if matches!(kind, T::Ident | T::RawIdent) {
+                    self.fn_state = FnHeaderState::SeenName { angle: 0 };
+                    self.pending_container = false;
+                    self.pending_extern = false;
+                    return;
+                }
+                // `fn(..)`: a type; read on as the header
+                self.fn_state = FnHeaderState::Idle;
+            }
+            FnHeaderState::SeenName { angle } => {
+                self.fn_state = match kind {
+                    T::Lt => FnHeaderState::SeenName { angle: angle + 1 },
+                    T::Gt => FnHeaderState::SeenName { angle: angle.saturating_sub(1) },
+                    T::Shr => FnHeaderState::SeenName { angle: angle.saturating_sub(2) },
+                    T::OpenParen if angle == 0 => FnHeaderState::InParams(1),
+                    T::Semi | T::Not | T::Eq if angle == 0 => { self.reset_header(); return; }
+                    _ => FnHeaderState::SeenName { angle },
+                };
+                return;
+            }
+            FnHeaderState::InParams(d) => {
+                self.fn_state = match kind {
+                    T::OpenParen => FnHeaderState::InParams(d + 1),
+                    T::CloseParen if d == 1 => FnHeaderState::AfterParams { paren: 0, bracket: 0, angle: 0, arrow: false },
+                    T::CloseParen => FnHeaderState::InParams(d - 1),
+                    _ => FnHeaderState::InParams(d),
+                };
+                return;
+            }
+            FnHeaderState::AfterParams { mut paren, mut bracket, mut angle, mut arrow } => {
+                match kind {
+                    T::OpenParen => paren += 1,
+                    T::CloseParen => paren = paren.saturating_sub(1),
+                    T::OpenBracket => bracket += 1,
+                    T::CloseBracket => bracket = bracket.saturating_sub(1),
+                    T::Lt if paren == 0 && bracket == 0 => angle += 1,
+                    T::Gt if paren == 0 && bracket == 0 => angle = angle.saturating_sub(1),
+                    T::Shr if paren == 0 && bracket == 0 => angle = angle.saturating_sub(2),
+                    T::RArrow if paren == 0 && bracket == 0 => arrow = true,
+                    T::KwImpl if arrow => self.blocked = true,
+                    // a macro in the return type or where clause (`-> !` is the never type)
+                    T::Not if matches!(self.prev, T::Ident | T::RawIdent) => { self.reset_header(); return; }
+                    T::Semi | T::Eq if paren == 0 && bracket == 0 && angle == 0 => { self.reset_header(); return; }
+                    _ => {}
+                }
+                self.fn_state = FnHeaderState::AfterParams { paren, bracket, angle, arrow };
+                return;
+            }
+        }
+        // Idle: the header of some item
+        match kind {
+            // an item macro (`impl !Send` keeps its scope)
+            T::Not if matches!(self.prev, T::Ident | T::RawIdent) => {
+                self.pending_container = false;
+                self.pending_extern = false;
+            }
+            T::OpenParen => self.header_paren += 1,
+            T::CloseParen => self.header_paren = self.header_paren.saturating_sub(1),
+            T::OpenBracket => self.header_bracket += 1,
+            T::CloseBracket => self.header_bracket = self.header_bracket.saturating_sub(1),
+            T::Lt if zero => self.header_angle += 1,
+            T::Gt if zero => self.header_angle = self.header_angle.saturating_sub(1),
+            T::Shr if zero => self.header_angle = self.header_angle.saturating_sub(2),
+            T::Semi if zero => self.reset_header(),
+            T::KwMod | T::KwImpl | T::KwTrait if zero && self.header_angle == 0 => self.pending_container = true,
+            T::KwStruct | T::KwEnum | T::KwUse => self.pending_container = false,
+            T::KwExtern if zero => self.pending_extern = true,
+            T::KwConst | T::KwAsync if zero && self.header_angle == 0 => self.blocked = true,
+            T::KwFn if zero && self.header_angle == 0 && !matches!(self.prev, T::PathSep | T::Dot) => self.fn_state = FnHeaderState::SeenFn,
+            T::Ident if &src[lo..hi] == b"union" => self.pending_container = false,
+            _ => {}
+        }
+    }
+}
+
+impl ScanHook for SkeletonState<'_> {
+    fn token<S: TokenSink>(&mut self, src: &[u8], edition: u16, kind: T, lo: usize, hi: usize, out: &mut S) -> Option<usize> {
+        self.n += 1;
+        let mut skip = None;
+        match kind {
+            T::OpenBrace if self.top() == ContainerCtx::ItemScope => skip = self.open_brace(src, edition, lo, out),
+            T::OpenBrace => self.push(ContainerCtx::Opaque),
+            T::CloseBrace => self.close_brace(),
+            _ if self.top() != ContainerCtx::ItemScope => {}
+            _ if self.attr_depth > 0 => {
+                if self.attr_name_next {
+                    self.attr_name_next = false;
+                    let inert = matches!(kind, T::Ident) && inert_attr(&src[lo..hi]);
+                    if self.attr_outer && self.fn_state == FnHeaderState::Idle && !inert { self.blocked = true; }
+                }
+                match kind {
+                    T::OpenBracket => self.attr_depth += 1,
+                    T::CloseBracket => self.attr_depth -= 1,
+                    _ => {}
+                }
+            }
+            T::OpenBracket if self.prev == T::Pound || (self.prev == T::Not && self.prev2 == T::Pound) => {
+                self.attr_depth = 1;
+                self.attr_outer = self.prev == T::Pound;
+                self.attr_name_next = true;
+            }
+            T::Pound => {}
+            T::Not if self.prev == T::Pound => {}
+            _ => self.header_token(src, kind, lo, hi),
+        }
+        if skip.is_none() {
+            self.prev2 = self.prev;
+            self.prev = kind;
+        }
+        skip
+    }
+}
+
+/// A skeleton lex (W2.3a): `lex_into`'s tokens, except that the body of a fn item at item
+/// scope (the file, inline `mod`, `impl`, `trait`) whose `skip_body` flags allow a later parse
+/// of it alone stays one `T::LazyBody` token (`{`, `LazyBody` over the bytes between the
+/// braces, `}`). The answer is a function of `(src, edition)` alone: a compact token image
+/// re-lexes it (compact_toks.rs `FLAG_SKELETON_LEX`). `lazy_meta` receives each LazyBody's index
+/// and flags.
+pub fn lex_skeleton_into<S: TokenSink>(src: &[u8], edition: u16, sink: &mut S, lazy_meta: Option<&mut Vec<LazyBodyTok>>) -> Result<(), LexError> {
+    let mut state = SkeletonState::new(lazy_meta);
+    scan_hooked::<false, S, _>(src, edition, sink, true, true, &mut state)
+}
+
+/// `lex_skeleton_into` into columns, with `lazy_meta`.
+pub fn lex_skeleton_soa(src: &[u8], edition: u16) -> Result<LexToks, LexError> {
+    let mut toks = LexToks::with_capacity(src.len() / 6);
+    let mut meta = Vec::new();
+    lex_skeleton_into(src, edition, &mut toks, Some(&mut meta))?;
+    toks.lazy_meta = meta;
+    Ok(toks)
+}
+
+fn scan_hooked<const TRIVIA: bool, S: TokenSink, H: ScanHook>(src: &[u8], edition: u16, out: &mut S, strip_shebang: bool, strip_bom: bool, hook: &mut H) -> Result<(), LexError> {
     let n = src.len();
     let mut i = 0usize;
-    // BOM
-    if n >= 3 && &src[0..3] == b"\xEF\xBB\xBF" {
+    // BOM (a file's start only: a slice lexed alone keeps it)
+    if strip_bom && n >= 3 && &src[0..3] == b"\xEF\xBB\xBF" {
         i = 3;
     }
     // shebang (rustc_lexer::strip_shebang: `#!` unless the next token past whitespace and plain
@@ -489,7 +1093,7 @@ fn scan<const TRIVIA: bool>(src: &[u8], edition: u16, out: &mut Vec<Tok>, strip_
                 i += 1;
             }
             if TRIVIA {
-                out.push(Tok { kind: T::Comment, lo: lo as u32, hi: i as u32 });
+                out.push(T::Comment, lo as u32, i as u32);
             }
         }
     }
@@ -828,11 +1432,11 @@ fn scan<const TRIVIA: bool>(src: &[u8], edition: u16, out: &mut Vec<Tok>, strip_
                             }
                             if q < n && src[q] == b'{' {
                                 let end = skip_braced(src, q).ok_or_else(|| err(q, "unterminated macro body"))?;
-                                out.push(Tok { kind: T::Ident, lo: i as u32, hi: j as u32 });
-                                out.push(Tok { kind: T::Not, lo: m as u32, hi: m as u32 + 1 });
-                                out.push(Tok { kind: T::OpenBrace, lo: q as u32, hi: q as u32 + 1 });
-                                out.push(Tok { kind: T::RawBody, lo: q as u32 + 1, hi: end as u32 });
-                                out.push(Tok { kind: T::CloseBrace, lo: end as u32, hi: end as u32 + 1 });
+                                for (k, a, b) in [(T::Ident, i, j), (T::Not, m, m + 1), (T::OpenBrace, q, q + 1), (T::RawBody, q + 1, end), (T::CloseBrace, end, end + 1)] {
+                                    out.push(k, a as u32, b as u32);
+                                    // (a brace after `!` never starts a lazily kept body)
+                                    let _ = hook.token(src, edition, k, a, b, out);
+                                }
                                 i = end + 1;
                                 continue;
                             }
@@ -844,17 +1448,12 @@ fn scan<const TRIVIA: bool>(src: &[u8], edition: u16, out: &mut Vec<Tok>, strip_
             }
             _ => return Err(err(lo, "unexpected character")),
         };
-        out.push(Tok {
-            kind,
-            lo: lo as u32,
-            hi: i as u32,
-        });
+        out.push(kind, lo as u32, i as u32);
+        if let Some(next) = hook.token(src, edition, kind, lo, i, out) {
+            i = next;
+        }
     }
-    out.push(Tok {
-        kind: T::Eof,
-        lo: n as u32,
-        hi: n as u32,
-    });
+    out.push(T::Eof, n as u32, n as u32);
     Ok(())
 }
 
@@ -1126,4 +1725,186 @@ pub fn skip_braced(src: &[u8], open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::{from_toks, from_toks_no_docs, from_toks_no_docs_soa, from_toks_soa, Span};
+
+    fn check_delimiters(kinds: &[T]) {
+        let mut next = kinds.len();
+        for start in (0..=kinds.len()).rev() {
+            if matches!(kinds.get(start), Some(T::Eof | T::OpenParen | T::CloseParen |
+                T::OpenBracket | T::CloseBracket | T::OpenBrace | T::CloseBrace)) {
+                next = start;
+            }
+            assert_eq!(next_delim_or_eof(kinds, start), next, "native at {start}");
+            assert_eq!(delim_swar(&kinds[start..]) + start, next, "SWAR at {start}");
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(unsafe { delim_x86::sse2(&kinds[start..]) } + start, next, "SSE2 at {start}");
+        }
+        assert_eq!(next_delim_or_eof(kinds, usize::MAX), kinds.len());
+    }
+
+    /// The full lex of `src` rebuilt from its skeleton lex: each `T::LazyBody` lexed alone.
+    fn expand_skeleton(src: &[u8], edition: u16, sk: &LexToks) -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut m = 0;
+        for i in 0..sk.len() {
+            let t = sk.at(i);
+            if t.kind != T::LazyBody {
+                out.push(t);
+                continue;
+            }
+            assert_eq!(sk.lazy_meta[m].tok_idx as usize, i, "lazy_meta out of step");
+            m += 1;
+            assert_eq!((sk.kind_at(i - 1), sk.kind_at(i + 1)), (T::OpenBrace, T::CloseBrace));
+            assert_eq!((sk.span_at(i - 1).hi, sk.span_at(i + 1).lo), (t.lo, t.hi));
+            let mut body = Vec::new();
+            lex(&src[t.lo as usize..t.hi as usize], edition, &mut body).expect("a lazy body lexes alone");
+            body.pop();
+            out.extend(body.into_iter().map(|b| Tok { kind: b.kind, lo: b.lo + t.lo, hi: b.hi + t.lo }));
+        }
+        assert_eq!(m, sk.lazy_meta.len());
+        out
+    }
+
+    /// Which fn bodies of `src` the skeleton lex keeps (their text, trimmed).
+    fn lazy_bodies(src: &str) -> Vec<String> {
+        let sk = lex_skeleton_soa(src.as_bytes(), 2021).unwrap();
+        assert_eq!(expand_skeleton(src.as_bytes(), 2021, &sk), { let mut v = Vec::new(); lex(src.as_bytes(), 2021, &mut v).unwrap(); v }, "{src}");
+        (0..sk.len()).filter(|&i| sk.kind_at(i) == T::LazyBody)
+            .map(|i| src[sk.span_at(i).lo as usize..sk.span_at(i).hi as usize].trim().to_string()).collect()
+    }
+
+    /// W2.3a: exactly the fn item bodies become `T::LazyBody`, never a brace of a header, a
+    /// container or a macro.
+    #[test]
+    fn skeleton_lexer_complex_headers_and_const_generic_braces() {
+        let src = "fn f<const N: usize>() -> Foo<{ N + 1 }> where [(); { 1 + 1 }]: { body_f }
+impl<const N: usize> T<{ N }> { fn m(&self) { body_m } fn d(&self); }
+fn g() -> my_ty_mac! { i32 } { eager_g }
+fn empty() {}
+extern \"C\" { fn ext(); }
+extern \"C\" fn cb() { body_cb }
+struct S { f: fn() -> u32 }
+macro_rules! m { () => { fn x() { 1 } }; }
+mod inner { pub(crate) fn p(x: [u8; { 4 }], S { a }: S) -> Vec<Vec<u8>> { body_p } }
+trait Tr { fn dflt(&self) -> u8 { body_dflt } fn req(&self); }
+impl From<fn() -> u8> for S { fn from(_: fn() -> u8) -> S { body_from } }
+fn never() -> ! { loop {} }
+const fn kept_c() -> u8 { eager_const }
+async fn kept_a() { eager_async }
+fn ret_impl() -> impl Iterator<Item = u8> { eager_impl }
+#[inline] #[cfg(all())] fn inert() { body_inert }
+#[my_attr] fn attributed() { eager_attr }
+#[async_trait] impl A for S { fn inside() { eager_inside_attr } }
+fn outer() { fn nested() { eager_nested } }
+fn with_item() { struct L; }
+fn with_macro() { my_mac!(); }
+fn with_vec() { let v = vec![1]; }
+const C: [u8; { fn c() {} 1 }] = [0];
+impl !Send for S {}
+foo! { fn in_macro() { eager_macro } }
+";
+        assert_eq!(lazy_bodies(src), ["body_f", "body_m", "", "body_cb", "body_p", "body_dflt", "body_from", "loop {}",
+            "body_inert", "let v = vec![1];"]);
+        // the flags recorded for each body, and an oversized body kept as tokens
+        let sk = lex_skeleton_soa(b"fn a() { let x = vec![1]; } fn b() {}", 2021).unwrap();
+        assert_eq!(sk.lazy_meta.len(), 2);
+        assert_eq!(sk.lazy_flags(sk.lazy_meta[0].tok_idx as usize).unwrap() & crate::skip_body::SB_HAS_ANY_MAC, crate::skip_body::SB_HAS_ANY_MAC);
+        assert_eq!(sk.lazy_flags(sk.lazy_meta[1].tok_idx as usize), Some(0));
+        let big = format!("fn big() {{ {} }}", "x; ".repeat(crate::skip_body::LAZY_BODY_MAX_BYTES / 3 + 1));
+        assert!(lazy_bodies(&big).is_empty());
+        // a lex error ahead of or after the bodies is the full lex's
+        assert_eq!(lex_skeleton_soa(b"fn a() {} `", 2021).unwrap_err().pos, { let mut v = Vec::new(); lex(b"fn a() {} `", 2021, &mut v).unwrap_err().pos });
+    }
+
+    /// A lazy body that starts with U+FEFF: the full lex's validation reports it, and so does
+    /// the body's, lexed alone (a BOM is stripped only at a file's start, never at a slice's).
+    #[test]
+    fn skeleton_body_bom_reports_like_full_lex() {
+        let src = "fn f() {\u{FEFF}1}".as_bytes();
+        let mut toks = LexToks::default();
+        lex_soa(src, 2021, &mut toks).unwrap();
+        let full = validate_file_soa(src, &toks, 2021).unwrap_err();
+        assert!(full.msg.contains("feff"), "{full:?}");
+        let sk = lex_skeleton_soa(src, 2021).unwrap();
+        let body = sk.span_at(sk.lazy_meta.first().expect("the body stays lazy").tok_idx as usize);
+        let text = &src[body.lo as usize..body.hi as usize];
+        let mut alone = LexToks::default();
+        lex_soa_keep_shebang(text, 2021, &mut alone).unwrap();
+        assert_eq!(alone.span_at(0).lo, 0, "the body's U+FEFF starts its first token, as in the file's lex");
+        let (err, _) = validate_body_soa(text, &alone, 2021, body.lo);
+        assert_eq!(err.map(|e| (e.pos, e.msg)), Some((full.pos, full.msg.clone())));
+        assert_eq!(validate_lazy_slice(src, body.lo, body.hi, 2021).map(|e| (e.pos, e.msg)), Some((full.pos, full.msg)));
+        // a file's own BOM is still stripped, `include!`d files' too
+        assert!(lex(b"\xEF\xBB\xBFfn f() {}", 2021, &mut Vec::new()).is_ok());
+        assert!(lex_keep_shebang(b"\xEF\xBB\xBF1", 2021, &mut Vec::new()).is_ok());
+    }
+
+    /// Every Relax source: the skeleton lex with each lazy body lexed alone is the full lex.
+    #[test]
+    fn skeleton_lex_expands_to_full_lex_on_all_relax_sources() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let (mut files, mut lazy) = (0, 0);
+        let mut dirs = vec![root.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    if entry.file_name() != "target" { dirs.push(path); }
+                } else if path.extension().is_some_and(|s| s == "rs") {
+                    let src = std::fs::read(&path).unwrap();
+                    let mut full = Vec::new();
+                    if lex(&src, 2021, &mut full).is_err() { continue; }
+                    let sk = lex_skeleton_soa(&src, 2021).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+                    assert_eq!(expand_skeleton(&src, 2021, &sk), full, "{}", path.display());
+                    files += 1;
+                    lazy += sk.lazy_meta.len();
+                }
+            }
+        }
+        assert!(files > 100 && lazy > 1000, "{files} files, {lazy} lazy bodies");
+    }
+
+    #[test]
+    fn soa_lex_toks_roundtrip_all_relax_sources() {
+        assert_eq!((size_of::<T>(), size_of::<Span32>(), align_of::<Span32>()), (1, 8, 4));
+        let mut checked_parser = false;
+        crate::for_each_relax_source(|path, src| {
+            let mut aos = Vec::new();
+            let mut soa = LexToks::default();
+            assert_eq!(lex(src, 2021, &mut aos), lex_soa(src, 2021, &mut soa), "lex {path:?}");
+            assert_eq!(aos, soa.to_aos(), "token columns {path:?}");
+            assert_eq!(validate_file(src, &aos, 2021), validate_file_soa(src, &soa, 2021), "validate {path:?}");
+            if path.ends_with("front/src/parser.rs") {
+                check_delimiters(&soa.kinds);
+                checked_parser = true;
+            }
+        });
+        assert!(checked_parser, "missing parser corpus");
+        // Force long runs, unaligned loads, absent hits and EOF in the middle.
+        let mut kinds = [T::KwTry; 99];
+        for i in [31, 32, 63, 64, 98] {
+            for k in [T::OpenParen, T::CloseBrace, T::Eof, T::Semi] {
+                kinds[i] = k;
+                check_delimiters(&kinds);
+            }
+            kinds[i] = T::KwTry;
+        }
+        for src in [b"#! /bin/tool\n{ /// doc\n x::y }".as_slice(), b"(]"] {
+            let mut aos = Vec::new();
+            let mut soa = LexToks::default();
+            assert_eq!(lex_keep_shebang(src, 2018, &mut aos), lex_soa_keep_shebang(src, 2018, &mut soa));
+            assert_eq!(soa, LexToks::from_aos(&aos));
+            let span = |lo, hi| Span { lo, hi, ..Span::DUMMY };
+            assert_eq!(from_toks(src, &aos, &span).map(|s| s.to_string()),
+                       from_toks_soa(src, &soa, &span).map(|s| s.to_string()));
+            assert_eq!(from_toks_no_docs(src, &aos, &span).map(|s| s.to_string()),
+                       from_toks_no_docs_soa(src, &soa, &span).map(|s| s.to_string()));
+        }
+    }
 }

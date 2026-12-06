@@ -76,8 +76,8 @@ fn relate_ty_args(r: &mut dyn TypeRelation<'_>, def: DefId, a_ty: TyId, b_ty: Ty
         for i in 0..a.len() { args.push(r.tys(a[i], b[i])?); }
         for i in 0..ars.len() { regions.push(r.regions(ars[i], brs[i])?); }
     } else {
-        let indices = if let Some(adt) = tcx.adts.get(&def) { adt.generic_indices.clone() }
-            else { tcx.fn_item_sig(r.prog(), def).expect("variance declaration").generic_indices.clone() };
+        let indices = if let Some(adt) = tcx.adts.get(&def) { adt.generic_indices().clone() }
+            else { tcx.fn_item_sig(r.prog(), def).expect("variance declaration").generic_indices().clone() };
         let variances = if matches!(tcx.tys.kind(a_ty), TyKind::FnDef(..)) { tcx.fn_def_variances(r.prog(), def) } else { tcx.variances_of(r.prog(), def).to_vec() };
         for i in 0..a.len() {
             let variance = variances[indices.types_consts[i] as usize];
@@ -200,7 +200,7 @@ pub fn structurally_relate_consts(r: &mut dyn TypeRelation<'_>, a: Const, b: Con
         (ConstKind::Param(a), ConstKind::Param(b)) if a == b => {},
         (ConstKind::Placeholder(a), ConstKind::Placeholder(b)) if a == b => {},
         (ConstKind::Alias(ar, aa), ConstKind::Alias(br, ba)) if ar == br && aa.kind == ba.kind => {
-            relate_args(r, &aa.args, &ba.args)?;
+            relate_args(r, tys.list(aa.args), tys.list(ba.args))?;
         }
         (ConstKind::Value(a), ConstKind::Value(b)) => match (a.valtree.kind(), b.valtree.kind()) {
             (ValTreeKind::Leaf(a), ValTreeKind::Leaf(b)) if a == b => {},

@@ -34,7 +34,21 @@ impl FulfillmentCtxt {
         }
     }
     pub fn has_pending_obligations(&self) -> bool { !self.obligations.pending.is_empty() }
-    pub fn pending_obligations(&self) -> Vec<PredicateObligation> { self.obligations.pending.iter().map(|(o,_)| o.clone()).collect() }
+
+    /// Borrowed iterator over pending obligations in registration order (zero clones/allocs).
+    pub fn pending_obligations_iter(&self) -> impl ExactSizeIterator<Item = &PredicateObligation> + DoubleEndedIterator {
+        self.obligations.pending.iter().map(|(o, _)| o)
+    }
+
+    /// Consumes this context and yields pending obligations in registration order (zero clones/allocs).
+    pub fn into_pending_obligations(self) -> impl ExactSizeIterator<Item = PredicateObligation> + DoubleEndedIterator {
+        self.obligations.pending.into_iter().map(|(o, _)| o)
+    }
+
+    /// An owned snapshot of the pending obligations.
+    pub fn pending_obligations(&self) -> Vec<PredicateObligation> {
+        self.pending_obligations_iter().cloned().collect()
+    }
     pub fn try_evaluate_obligations(&mut self, infcx: &InferCtxt<'_>, prog: &Program) -> Vec<NextSolverError> {
         assert_eq!(self.usable_in_snapshot, infcx.num_open_snapshots());
         let mut errors = Vec::new();
@@ -60,7 +74,7 @@ impl FulfillmentCtxt {
                 // typeck has erased regions where rustc has region variables.)
                 if result.certainty.is_yes() && infcx.in_hir_typeck
                     && obligation.goal.predicate.flags(&infcx.tcx.tys) & (crate::types::TypeFlags::HAS_NON_REGION_INFER.bits() | crate::types::TypeFlags::HAS_FREE_REGIONS.bits() | crate::types::TypeFlags::HAS_RE_ERASED.bits()) != 0
-                    && !infcx.probe(|_| super::eval_ctxt::fast_path::compute_goal_fast_path(infcx, prog, &obligation.goal).is_some_and(|r| r.certainty.is_yes())) {
+                    && !super::eval_ctxt::fast_path::goal_proven_by_fast_path_readonly(infcx, prog, &obligation.goal) {
                     infcx.push_hir_typeck_potentially_region_dependent_goal(obligation.clone());
                 }
                 !result.certainty.is_yes()
@@ -73,12 +87,17 @@ impl FulfillmentCtxt {
     /// being type-checked (its witness is known once the body's MIR is built).
     pub fn drain_stalled_obligations_for_coroutines(&mut self, infcx: &InferCtxt<'_>) -> Vec<PredicateObligation> {
         if !matches!(infcx.typing_mode.get(), crate::tcx::TypingMode::Typeck { .. }) { return Vec::new(); }
+        let is_coro = |s: &Option<GoalStalledOn>| {
+            s.as_ref().is_some_and(|s| matches!(s.stalled_maybe_info.stalled_on_coroutines, crate::next_solver::StalledOnCoroutines::Yes))
+        };
+        if !self.obligations.pending.iter().any(|(_, s)| is_coro(s)) { return Vec::new(); }
         let mut stalled = Vec::new();
-        self.obligations.pending.retain(|(obligation, stalled_on)| {
-            let drain = stalled_on.as_ref().is_some_and(|s| matches!(s.stalled_maybe_info.stalled_on_coroutines, crate::next_solver::StalledOnCoroutines::Yes));
-            if drain { stalled.push(obligation.clone()); }
-            !drain
-        });
+        let prev = std::mem::take(&mut self.obligations.pending);
+        self.obligations.pending.reserve(prev.len());
+        for (obligation, stalled_on) in prev {
+            if is_coro(&stalled_on) { stalled.push(obligation); }
+            else { self.obligations.pending.push((obligation, stalled_on)); }
+        }
         stalled
     }
     pub fn evaluate_obligations_error_on_ambiguity(&mut self, infcx: &InferCtxt<'_>, prog: &Program) -> Vec<NextSolverError> {
@@ -122,4 +141,59 @@ impl<'a, 'tcx> ObligationCtxt<'a, 'tcx> {
     }
     /// rustc_trait_selection/src/traits/engine.rs (ObligationCtxt::try_evaluate_obligations).
     pub fn try_evaluate_obligations(&mut self) -> Vec<NextSolverError> { self.engine.try_evaluate_obligations(self.infcx, self.prog) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::build::pattern::tests::program;
+    use crate::tcx::TypingMode;
+
+    #[test]
+    fn fulfill_nested_snapshots_zero_clone_commit_rollback_and_suspended_sized_order() {
+        let (prog, tcx) = program(r#"#[lang = "sized"] trait Sized {}"#);
+        let infcx = InferCtxt::new(&tcx, TypingMode::non_body_analysis(), Default::default());
+        let sized = tcx.lang_items.get(crate::lang_items::LangItem::Sized).unwrap();
+        let obligation = |ty, span| PredicateObligation {
+            goal: Goal { param_env: ParamEnvId::EMPTY, predicate: collect::trait_predicate(&tcx.tys, sized, &[GenericArg::Type(ty)]) },
+            cause: ObligationCause { span, ..Default::default() }, recursion_depth: 0,
+        };
+        let span = |o: &PredicateObligation| o.cause.span;
+        let var = infcx.next_ty_var();
+        let other = infcx.next_ty_var();
+        let mut root = FulfillmentCtxt::new(&infcx);
+        root.register_predicate_obligation(&infcx, &prog, obligation(other, 1));
+        infcx.probe(|_| {
+            let mut outer = FulfillmentCtxt::new(&infcx);
+            outer.register_predicate_obligation(&infcx, &prog, obligation(other, 2));
+            let snapshot = infcx.start_snapshot();
+            let mut local = FulfillmentCtxt::new(&infcx);
+            for (ty, pos) in [(other, 3), (other, 4), (var, 5), (other, 6), (other, 7)] {
+                local.register_predicate_obligation(&infcx, &prog, obligation(ty, pos));
+            }
+            assert_eq!(local.pending_obligations_iter().len(), 5);
+            assert!(local.pending_obligations_iter().map(span).eq(local.pending_obligations().iter().map(span)));
+            assert!(local.pending_obligations_iter().rev().map(span).eq([7, 6, 5, 4, 3]));
+            assert!(local.drain_stalled_obligations_for_coroutines(&infcx).is_empty());
+            for (obligation, stall) in &mut local.obligations.pending {
+                if matches!(span(obligation), 4 | 6) {
+                    stall.as_mut().unwrap().stalled_maybe_info.stalled_on_coroutines = StalledOnCoroutines::Yes;
+                }
+            }
+            let drained = local.drain_stalled_obligations_for_coroutines(&infcx);
+            assert!(drained.iter().map(span).eq([4, 6]));
+            assert!(local.pending_obligations_iter().map(span).eq([3, 5, 7]));
+
+            let crate::types::TyKind::Infer(vid) = *tcx.tys.kind(var) else { unreachable!() };
+            infcx.inner.borrow_mut().type_variables().instantiate(vid, tcx.tys.u32_);
+            infcx.commit_from(snapshot);
+            for obligation in local.into_pending_obligations() {
+                outer.register_predicate_obligation(&infcx, &prog, obligation);
+            }
+            // The re-registered Sized goal at span 5 now succeeds on the fast path.
+            assert!(outer.pending_obligations_iter().map(span).eq([2, 3, 7]));
+        });
+        assert_eq!(infcx.shallow_resolve(var), var);
+        assert!(root.into_pending_obligations().map(|o| o.cause.span).eq([1]));
+    }
 }
