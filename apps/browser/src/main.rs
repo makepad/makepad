@@ -1,14 +1,18 @@
 //! browser: a Chrome-like browser as a plain full-window Makepad app.
-//! CEF renders the page (GPU-accelerated into a shared IOSurface texture);
-//! every bit of chrome is Makepad. Runs standalone or inside makepad-app-wm /
-//! Studio tiles via the shared --stdin-loop client runtime.
+//! The page is rendered by CEF (GPU-accelerated into a shared IOSurface
+//! texture) or by the pure-Rust native engine (`--native`, and wherever there
+//! is no browser host); every bit of chrome is Makepad. Runs standalone or
+//! inside makepad-app-wm / Studio tiles via the shared --stdin-loop client
+//! runtime.
 
 pub use makepad_widgets;
 use makepad_ai_services::port::{AiServicePort, PortEvent};
+use makepad_browser_view::BrowserViews;
 use makepad_widgets::*;
 
 mod ai;
 mod chrome;
+mod native_backend;
 mod tabs;
 mod theme;
 mod webview;
@@ -17,7 +21,7 @@ use chrome::{TabStrip, TabStripAction};
 use tabs::TabId;
 use std::cell::RefCell;
 use theme::Palette;
-use webview::{WebView, WebViewAction};
+use webview::{EngineMode, WebView, WebViewAction};
 
 app_main!(App);
 
@@ -39,6 +43,8 @@ script_mod! {
                         tab_strip := TabStrip{}
                         toolbar := MpToolbar{}
                         webview := WebView{}
+                        console_panel := MpConsolePanel{}
+                        status_bar := MpStatusBar{}
                     }
                     // The ⋮ menu: a square panel under the button.
                     menu_layer := View{
@@ -60,6 +66,8 @@ script_mod! {
                             menu_close_tab := MpMenuItem{text: "Close tab"}
                             menu_reload := MpMenuItem{text: "Reload"}
                             Hr{}
+                            menu_native_showcase := MpMenuItem{text: "Native test page"}
+                            menu_console := MpMenuItem{text: "Developer console"}
                             menu_gpu := MpMenuItem{text: "chrome://gpu"}
                             menu_about := MpMenuItem{text: "About browser"}
                         }
@@ -96,6 +104,7 @@ fn palette() -> Palette {
 
 /// Cmd shortcuts the browser chrome owns (never forwarded to the page).
 pub fn is_app_shortcut(key_event: &KeyEvent) -> bool {
+    if console_shortcut(key_event) || (key_event.modifiers.control && key_event.key_code==KeyCode::Tab) {return true;}
     if !key_event.modifiers.logo {
         return false;
     }
@@ -120,6 +129,46 @@ pub fn is_app_shortcut(key_event: &KeyEvent) -> bool {
     )
 }
 
+fn console_shortcut(ke: &KeyEvent) -> bool {
+    ke.key_code==KeyCode::F12 || (ke.modifiers.logo && ke.modifiers.alt && ke.key_code==KeyCode::KeyJ)
+}
+
+/// The engine asked for: `--native` or `--cef`, else
+/// `MAKEPAD_BROWSER_ENGINE=native|cef`, else whatever the machine has.
+fn engine_mode() -> EngineMode {
+    let flag = std::env::args().skip(1).find_map(|arg| match arg.as_str() {
+        "--native" => Some(EngineMode::Native),
+        "--cef" => Some(EngineMode::Cef),
+        _ => None,
+    });
+    flag.unwrap_or_else(|| match std::env::var("MAKEPAD_BROWSER_ENGINE").as_deref() {
+        Ok("native") => EngineMode::Native,
+        Ok("cef") => EngineMode::Cef,
+        _ => EngineMode::Auto,
+    })
+}
+
+/// The `file:` address of a file named on the command line.
+fn file_url(arg: &str) -> Option<String> {
+    if arg.contains("://") {
+        return None;
+    }
+    let path = std::fs::canonicalize(arg).ok()?;
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let mut url = String::from(if path.starts_with('/') { "file://" } else { "file:///" });
+    for c in path.chars() {
+        match c {
+            '%' => url.push_str("%25"),
+            ' ' => url.push_str("%20"),
+            '#' => url.push_str("%23"),
+            '?' => url.push_str("%3F"),
+            c => url.push(c),
+        }
+    }
+    Some(url)
+}
+
 /// URLs given on the command line (everything that is not a flag).
 fn initial_urls() -> Vec<String> {
     let mut urls = Vec::new();
@@ -132,7 +181,7 @@ fn initial_urls() -> Vec<String> {
         if arg.starts_with("--") {
             continue;
         }
-        urls.push(tabs::resolve_omnibox(&arg));
+        urls.push(file_url(&arg).unwrap_or_else(|| tabs::resolve_omnibox(&arg)));
     }
     urls
 }
@@ -149,6 +198,12 @@ pub struct App {
     shown_tab: Option<TabId>,
     #[rust]
     menu_open: bool,
+    #[rust]
+    console_open: bool,
+    #[rust]
+    focus_console_after_draw: bool,
+    #[rust]
+    console_revision: Option<(TabId,u64)>,
     #[rust]
     focus_omnibox_pending: bool,
     #[rust]
@@ -232,6 +287,7 @@ impl App {
     }
 
     fn focus_omnibox(&mut self, cx: &mut Cx) {
+        self.focus_console_after_draw = false;
         let omnibox = self.ui.text_input(cx, ids!(omnibox));
         omnibox.set_key_focus(cx);
         omnibox.borrow_mut().map(|mut inner| inner.select_all(cx));
@@ -265,7 +321,7 @@ impl App {
             strip.set_tabs(cx, summaries);
         }
 
-        let shown = if theme::is_new_tab_url(&info.url) {
+        let shown = if theme::is_new_tab_url(&info.url) || theme::is_native_welcome_url(&info.url) {
             String::new()
         } else {
             info.url.clone()
@@ -280,6 +336,9 @@ impl App {
                 self.ui.text_input(cx, ids!(omnibox)).set_text(cx, &shown);
             }
         }
+
+        self.refresh_status(cx, &info);
+        if self.console_open { self.refresh_console(cx); }
 
         let palette = palette();
         let on = theme::parse_hex(&palette.foreground).unwrap_or_default();
@@ -309,6 +368,61 @@ impl App {
         makepad_wm_api::set_title(cx, &title);
 
         self.ui.redraw(cx);
+    }
+
+    /// The status line: the address under the pointer or what is loading, and
+    /// the engine with the page's numbers.
+    fn refresh_status(&mut self, cx: &mut Cx, info: &webview::ActiveInfo) {
+        let left = match &info.hovered_url {
+            Some(url) => url.chars().take(300).collect(),
+            None if info.loading && !self.shown_url.is_empty() => {
+                format!("Loading {}", self.shown_url.chars().take(300).collect::<String>())
+            }
+            None if info.loading => "Loading".to_string(),
+            None => String::new(),
+        };
+        let right = match info.stats {
+            Some(stats) => format!(
+                "{} · {} DOM · {} boxes · {} items · {} JS ops · {} err · {} ms",
+                info.engine_label, stats.dom_nodes, stats.layout_boxes, stats.display_items, chrome::format_ops(stats.js_ops), stats.js_errors, stats.load_ms
+            ),
+            None => info.engine_label.to_string(),
+        };
+        let native=info.stats.is_some();
+        self.ui.widget(cx,ids!(console_btn)).set_visible(cx,native);
+        self.ui.widget(cx,ids!(menu_console)).set_visible(cx,native);
+        if let Some(stats)=info.stats {self.ui.button(cx,ids!(console_btn)).set_text(cx,&format!("Console · {} err",stats.js_errors));}
+        self.ui.label(cx, ids!(status_left)).set_text(cx, &left);
+        self.ui.label(cx, ids!(status_right)).set_text(cx, &right);
+    }
+
+    fn toggle_console(&mut self,cx: &mut Cx) {
+        self.console_open = !self.console_open;
+        self.focus_console_after_draw = self.console_open;
+        self.ui.view(cx,ids!(console_panel)).set_visible(cx,self.console_open);
+        if self.console_open {
+            self.focus_omnibox_pending = false;
+            self.refresh_console(cx);
+            self.ui.text_input(cx,ids!(console_input)).set_key_focus(cx);
+        } else {self.with_webview(cx,|cx,w|w.focus(cx));}
+    }
+
+    fn refresh_console(&mut self,cx: &mut Cx) {
+        let old=self.console_revision;
+        let change=self.with_webview(cx,|_,w|{
+            let Some((id,version,entries))=w.console() else {
+                return old.is_some().then_some((None,Vec::new()));
+            };
+            (old!=Some((id,version))).then(||(Some((id,version)),entries.iter().cloned().collect::<Vec<_>>()))
+        }).flatten();
+        if let Some((revision,rows))=change {
+            self.console_revision=revision;
+            let errors=rows.iter().filter(|e|e.level==3).count();
+            self.ui.label(cx,ids!(console_summary)).set_text(cx,&format!("{} entries · {errors} errors",rows.len()));
+            if let Some(mut log)=self.ui.widget(cx,ids!(console_log)).borrow_mut::<chrome::ConsoleLogView>() {
+                log.set_rows(cx,rows);
+            }
+        }
     }
 
     fn refresh_ai_context(&mut self, info: &webview::ActiveInfo) {
@@ -384,6 +498,10 @@ impl App {
     }
 
     fn handle_shortcut(&mut self, cx: &mut Cx, ke: &KeyEvent) -> bool {
+        if console_shortcut(ke) {
+            if self.with_webview(cx,|_,w|w.active_info().stats.is_some())==Some(true) {self.toggle_console(cx);}
+            return true;
+        }
         // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs (Chrome), as do Cmd+Shift+] / [.
         if ke.modifiers.control && ke.key_code == KeyCode::Tab {
             let delta = if ke.modifiers.shift { -1 } else { 1 };
@@ -458,11 +576,23 @@ impl MatchEvent for App {
             self.ai_port = AiServicePort::open(cx, ai::manifest());
         }
         log!("browser: window up at {} ms after main", uptime_ms());
+        // Decided before the first tab, so a machine without a browser host
+        // starts on a page the native engine is made for.
+        let mut mode = engine_mode();
+        if mode == EngineMode::Auto && BrowserViews::availability().is_err() {
+            mode = EngineMode::Native;
+        }
+        self.with_webview(cx, |cx, wv| wv.set_engine_mode(cx, mode));
         let urls = initial_urls();
         if urls.is_empty() {
-            // Never boot empty: the first tab opens the web (Cmd+T tabs
-            // still get the themed New Tab page).
-            self.new_tab(cx, Some("https://www.google.com/".to_string()));
+            // Never boot empty: the first tab opens the web, or the native
+            // engine's own start page (Cmd+T tabs still get the themed New
+            // Tab page).
+            let start = match mode {
+                EngineMode::Native => theme::native_welcome_url(&palette()),
+                EngineMode::Auto | EngineMode::Cef => "https://www.google.com/".to_string(),
+            };
+            self.new_tab(cx, Some(start));
         } else {
             for url in urls {
                 self.new_tab(cx, Some(url));
@@ -497,9 +627,24 @@ impl MatchEvent for App {
                 TabStripAction::New => self.new_tab(cx, None),
                 TabStripAction::None => {}
             }
-            if let WebViewAction::TabsChanged = action.cast::<WebViewAction>() {
-                self.refresh_chrome(cx);
+            match action.cast::<WebViewAction>() {
+                WebViewAction::TabsChanged => self.refresh_chrome(cx),
+                WebViewAction::OpenUrl { source, url, new_tab, initiator } => {
+                    self.with_webview(cx, |cx, wv| wv.open_from_page(cx, source, &url, new_tab, initiator));
+                }
+                WebViewAction::None => {}
             }
+        }
+
+        if self.ui.button(cx,ids!(console_btn)).clicked(actions) || self.ui.button(cx,ids!(console_close)).clicked(actions)
+            || self.ui.button(cx,ids!(menu_console)).clicked(actions) {
+            self.set_menu_open(cx,false); self.toggle_console(cx);
+        }
+        if self.ui.button(cx,ids!(console_clear)).clicked(actions) {self.with_webview(cx,|cx,w|w.clear_console(cx));}
+        let input=self.ui.text_input(cx,ids!(console_input));
+        if let Some((text,_))=input.returned(actions) {
+            if !text.trim().is_empty() {self.with_webview(cx,|cx,w|w.eval_js(cx,text));}
+            input.set_text(cx,""); input.set_key_focus(cx);
         }
 
         // Toolbar.
@@ -541,16 +686,26 @@ impl MatchEvent for App {
             self.set_menu_open(cx, false);
             self.with_webview(cx, |cx, wv| wv.reload(cx));
         }
+        if self.ui.button(cx, ids!(menu_native_showcase)).clicked(actions) {
+            self.set_menu_open(cx, false);
+            self.new_tab(cx, Some(theme::native_welcome_url(&palette())));
+        }
         if self.ui.button(cx, ids!(menu_gpu)).clicked(actions) {
             self.set_menu_open(cx, false);
             self.new_tab(cx, Some("chrome://gpu".to_string()));
         }
         if self.ui.button(cx, ids!(menu_about)).clicked(actions) {
             self.set_menu_open(cx, false);
+            let native = self.with_webview(cx, |_cx, wv| wv.active_info().engine_label == "Native") == Some(true);
+            let engine = if native {
+                "pages parsed, styled, laid out and painted by the native Rust engine."
+            } else {
+                "pages rendered by Chromium in the browser host, shown as shared GPU textures."
+            };
             let html = format!(
                 "<!doctype html><title>About browser</title><body style=\"background:{bg};color:{fg};font:14px -apple-system,Helvetica,sans-serif;padding:32px\">\
                  <h2 style=\"font-weight:500\">browser</h2>\
-                 <p>Makepad chrome; pages rendered by Chromium in the browser host, shown as shared GPU textures.</p></body>",
+                 <p>Makepad chrome; {engine}</p></body>",
                 bg = palette().darker_background,
                 fg = palette().foreground,
             );
@@ -606,6 +761,7 @@ impl AppMain for App {
         #[cfg(feature = "tweaker")]
         makepad_widgets_tweaker::link(vm);
         crate::makepad_widgets::script_mod(vm);
+        makepad_web_renderer::script_mod(vm);
         let palette=Palette::for_vm(vm);
         PALETTE.with(|p|*p.borrow_mut()=Some(palette.clone()));
         palette.apply(vm);
@@ -676,6 +832,13 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if self.focus_console_after_draw && matches!(event, Event::Draw(_)) {
+            let input = self.ui.text_input(cx, ids!(console_input));
+            if input.area().is_valid(cx) {
+                input.set_key_focus(cx);
+                self.focus_console_after_draw = false;
+            }
+        }
     }
 }
 

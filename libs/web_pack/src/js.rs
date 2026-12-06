@@ -7,6 +7,9 @@
 //! worklet as an inline module and the app's start (`start_app`: fetch the
 //! wasm, brotli when the host or the browser can decode it, plain
 //! otherwise). Not minified: brotli takes the slack, and it stays readable.
+//! [`peer_host_js`] is the same runtime for a peer-shipped app: its start
+//! (`start_peer_app`) takes the wasm's bytes in hand and nothing in it
+//! evaluates strings or reaches the network.
 
 use std::path::Path;
 
@@ -29,6 +32,22 @@ pub const SECTIONS: [&str; 14] = makepad_web_manifest::JS_SECTIONS;
 pub const PLAYBACK_JS_STRIPPED: [&str; 13] = [
     "text-input", "clipboard", "file-dialog", "midi", "xr", "websocket", "live-reload", "storage", "crash-upload", "history", "geolocation", "legacy-http", "permissions",
 ];
+
+/// The sections a peer-shipped app's host strips ([`peer_host_js`]): it runs
+/// single-threaded in an opaque-origin sandboxed frame with `connect-src
+/// 'none'`, so threads, MIDI, XR, websockets, live reload, crash uploads,
+/// browser history, geolocation, the legacy XHR path and permission prompts
+/// go. Text input, the clipboard, file dialogs, storage and video playback
+/// stay.
+pub const PEER_HOST_STRIPPED: &[&str] = &[
+    "threads", "midi", "xr", "websocket", "live-reload",
+    "crash-upload", "history", "geolocation", "legacy-http", "permissions",
+];
+
+/// What a peer host strips whatever it is asked: the threads (one unshared
+/// memory) and the message bridge's Function-constructor path (`legacy-eval`
+/// in `wasm_bridge.js`; `start_peer_app` imports the bridge from a blob).
+const PEER_HOST_ALWAYS_STRIPPED: [&str; 2] = ["threads", "legacy-eval"];
 
 /// Removes the sections named in `strip` (`// @section <name>` through
 /// `// @end <name>`, both lines included). Unbalanced markers are an error:
@@ -149,6 +168,98 @@ pub fn one_wasm_js(source_root: &Path, stripped: &[&str], wasm_name: &str) -> Re
 
 const FETCH_START: &str = "// The wasm's bytes: __WASM__.wasm.br";
 const APP_START: &str = "export async function start_app";
+
+/// Single self-contained host runtime ES module for peer-shipped Makepad WASM apps.
+/// Exports `start_peer_app(wasmBytes, canvas, hostBridge, opts = {})` — zero fetch(),
+/// zero new Function(), zero /api/crash beacons.
+///
+/// The runtime without the sections in `stripped` (normally [`PEER_HOST_STRIPPED`])
+/// and without [`PEER_HOST_ALWAYS_STRIPPED`]; a `fetch(` the remaining runtime
+/// would call (the network backend's HTTP) is refused before it is tried.
+pub fn peer_host_js(source_root: &Path, stripped: &[&str]) -> Result<String, String> {
+    let mut stripped = stripped.to_vec();
+    for name in PEER_HOST_ALWAYS_STRIPPED {
+        if !stripped.contains(&name) {
+            stripped.push(name);
+        }
+    }
+    let mut js = String::from("// host.js: Makepad's web runtime for a peer-shipped app (packed by makepad-web-pack).\n");
+    js.push_str(&runtime_body(source_root, &stripped)?);
+    js.push_str(PEER_START_JS);
+    Ok(refuse_bare_calls(&js, "fetch(", "makepad_peer_no_network("))
+}
+
+/// Where `call` (`name(`) is called as a bare function: not a method
+/// (`.name(`) and not the tail of a longer name.
+fn bare_call_offsets(js: &str, call: &str) -> Vec<usize> {
+    js.match_indices(call)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let before = js[..at].chars().next_back();
+            !matches!(before, Some(c) if c.is_alphanumeric() || c == '_' || c == '$' || c == '.')
+        })
+        .collect()
+}
+
+/// `js` with every bare call of `call` turned into one of `with`.
+fn refuse_bare_calls(js: &str, call: &str, with: &str) -> String {
+    let mut out = String::with_capacity(js.len());
+    let mut from = 0;
+    for at in bare_call_offsets(js, call) {
+        out.push_str(&js[from..at]);
+        out.push_str(with);
+        from = at + call.len();
+    }
+    out.push_str(&js[from..]);
+    out
+}
+
+/// A peer-shipped app's start ([`peer_host_js`]).
+const PEER_START_JS: &str = r#"
+// ---- the peer-shipped app's start
+// A peer-shipped app has no network of its own (its frame's CSP says
+// connect-src 'none'): a request the runtime would make fails here, untried.
+function makepad_peer_no_network(resource) {
+    return Promise.reject(new TypeError("makepad: a peer-shipped app has no network (" + String(resource) + ")"));
+}
+
+// Starts a peer-shipped app. `wasmBytes`: the module (an ArrayBuffer or a typed
+// array, as it came over the data channel), compiled in place. `canvas`: its
+// drawable. `hostBridge`: the MessagePort to the page that hosts it, carrying
+// { channel, bytes } messages (Event::WebHostBytes / Cx::send_web_host_bytes),
+// or null. `opts.memory`: an imported memory, if the module takes one;
+// `opts.dispatch`: the host's dispatch object; `opts.resources`: the app's fonts
+// and icons in hand (a Map or object of dependency path -> Uint8Array), provided
+// before it starts; `opts.offlineResourcesOnly` (on unless false): nothing is
+// fetched, a resource left out fails at once; `opts.onPhase(name)`: startup steps
+// ("compiling", "starting", "resources"); `opts.onFirstFrame()`: the first frame
+// is up, so the page can fade its loader. The message bridge comes from a
+// blob: module, never the Function constructor, so the frame's CSP needs only
+// `script-src blob: 'wasm-unsafe-eval'` and `worker-src blob:` (the audio worklet).
+export async function start_peer_app(wasmBytes, canvas, hostBridge, opts = {}) {
+    opts = opts || {};
+    const on_phase = typeof opts.onPhase === "function" ? opts.onPhase : null;
+    on_phase?.("compiling");
+    const wasm = await WasmBridge.instantiate_wasm_bytes(wasmBytes, { _post_signal: _ => { } }, opts);
+    if (wasm._has_thread_support) throw new Error("a peer-shipped app runs on an unshared wasm memory");
+    makepad_crash_reporter.set_wasm(wasm);
+    // The panic hook first, as the host's constructor would: the app is made before it.
+    wasm.exports.wasm_init_panic_hook();
+    const wasm_app = wasm.exports.wasm_create_app();
+    const bridge = await WasmBridge.load_js_message_bridge(wasm, wasm_app);
+    on_phase?.("starting");
+    return new WasmWebGL(wasm, opts.dispatch || {}, canvas, {
+        wasm_app,
+        msg_class: bridge.msg_class,
+        msg_code: bridge.code,
+        host_bridge: hostBridge || null,
+        resources: opts.resources || null,
+        offlineResourcesOnly: opts.offlineResourcesOnly !== false,
+        onPhase: on_phase,
+        onFirstFrame: opts.onFirstFrame,
+    });
+}
+"#;
 
 /// Static export accesses in our generated glue. Computed accesses are rejected:
 /// adding a new callback must extend the package contract, never evade it.
@@ -353,6 +464,97 @@ mod tests {
         assert!(!js.contains("app.wasm.br"));
     }
 
+    /// A single-threaded module (one unshared memory) exporting `names`: the
+    /// memory and the function table with their own kinds, the rest as
+    /// functions `() -> ()` (`check_exports` reads only the export section).
+    fn single_thread_module(names: &std::collections::BTreeSet<String>) -> Vec<u8> {
+        fn leb(mut v: usize, out: &mut Vec<u8>) {
+            loop {
+                let b = (v & 127) as u8;
+                v >>= 7;
+                if v == 0 { out.push(b); return; }
+                out.push(b | 128);
+            }
+        }
+        fn section(id: u8, body: Vec<u8>, out: &mut Vec<u8>) {
+            out.push(id);
+            leb(body.len(), out);
+            out.extend(body);
+        }
+        let funcs: Vec<&String> = names.iter().filter(|n| *n != "memory" && *n != "__indirect_function_table").collect();
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(1, vec![1, 0x60, 0, 0], &mut wasm);
+        let mut func_section = Vec::new();
+        leb(funcs.len(), &mut func_section);
+        func_section.extend(std::iter::repeat(0).take(funcs.len()));
+        section(3, func_section, &mut wasm);
+        section(4, vec![1, 0x70, 0, 0], &mut wasm);
+        section(5, vec![1, 0, 1], &mut wasm);
+        let mut exports = Vec::new();
+        leb(funcs.len() + 2, &mut exports);
+        let mut export = |name: &str, kind: u8, index: usize| {
+            leb(name.len(), &mut exports);
+            exports.extend(name.as_bytes());
+            exports.push(kind);
+            leb(index, &mut exports);
+        };
+        export("memory", 2, 0);
+        export("__indirect_function_table", 1, 0);
+        for (i, name) in funcs.iter().enumerate() {
+            export(name, 0, i);
+        }
+        section(7, exports, &mut wasm);
+        let mut code = Vec::new();
+        leb(funcs.len(), &mut code);
+        for _ in &funcs {
+            code.extend([2, 0, 0x0b]);
+        }
+        section(10, code, &mut wasm);
+        wasm
+    }
+
+    #[test]
+    fn peer_host_js_has_no_eval_no_crash_beacon_no_fetch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let js = peer_host_js(&root, PEER_HOST_STRIPPED).unwrap();
+        for banned in [
+            "new Function(", "/api/crash", "/$report_error", "audio_worklet.js", "web_worker.js",
+            "sendBeacon", "XMLHttpRequest", "WebSocket(", "importScripts", "MAKEPAD_WEB_WORKER_SOURCE",
+        ] {
+            assert!(!js.contains(banned), "the peer host contains `{banned}`");
+        }
+        for call in ["fetch(", "eval(", "Function("] {
+            assert_eq!(bare_call_offsets(&js, call), Vec::<usize>::new(), "the peer host calls `{call}`");
+        }
+        // One module, one export: the start, which compiles bytes in hand and imports the bridge.
+        let exports: Vec<&str> = js.lines().filter(|l| l.starts_with("export ")).collect();
+        assert_eq!(exports, ["export async function start_peer_app(wasmBytes, canvas, hostBridge, opts = {}) {"]);
+        assert!(js.contains("WasmBridge.instantiate_wasm_bytes(") && js.contains("WasmBridge.load_js_message_bridge("));
+        assert!(js.contains("FromWasmHostBytes(") && js.contains("FromWasmPrepareVideoBytes("));
+        // A peer-shipped app's resources go in before init, and offline is its default.
+        assert!(js.contains("ToWasmProvideDependency(") && js.contains("ToWasmPeerResourceMode("));
+        assert!(js.contains("offlineResourcesOnly: opts.offlineResourcesOnly !== false"));
+        // The network backend's request is refused, not dropped: the call is still there.
+        assert!(js.contains("makepad_peer_no_network(entry.fetch_url"));
+        // Its glue accesses only static exports a single-threaded module has.
+        let names = export_references(&js).unwrap();
+        assert!(names.contains("wasm_get_js_message_bridge") && names.contains("wasm_create_app"));
+        check_exports(&js, &single_thread_module(&names)).unwrap();
+        let mut shared = single_thread_module(&names);
+        let memory = shared.windows(4).position(|w| w == [5, 3, 1, 0]).unwrap();
+        shared[memory + 3] = 2;
+        assert!(check_exports(&js, &shared).is_err(), "a shared memory is refused");
+        // The full runtime keeps its synchronous bridge.
+        let all = runtime_body(&root, &[]).unwrap();
+        assert!(all.contains("new Function(\"ToWasmMsg\", \"FromWasmMsg\", code)"));
+    }
+
+    #[test]
+    fn bare_calls_are_refused_and_methods_kept() {
+        let js = "fetch(a); x.fetch(b); prefetch(c); await fetch(d)";
+        assert_eq!(refuse_bare_calls(js, "fetch(", "no("), "no(a); x.fetch(b); prefetch(c); await no(d)");
+    }
+
     #[test]
     fn modules_become_one_scope() {
         let src = "import { A,\n  B } from \"./a.js\";\nexport class C {}\nexport function f() {}\nconst x = import(\"y\");\n";
@@ -366,6 +568,26 @@ mod tests {
         let stripped = runtime_js(&root, &SECTIONS, "app").unwrap();
         assert!(stripped.len() < all.len());
         assert!(stripped.contains("export async function start_app") && stripped.contains("\"app.wasm.br\""));
+    }
+
+    #[test]
+    fn playback_and_peer_stripped_runtimes_parse_cleanly() {
+        use std::{io::Write, process::{Command, Stdio}};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (case, source) in [
+            ("playback", runtime_js(&root, &PLAYBACK_JS_STRIPPED, "app")),
+            ("peer", peer_host_js(&root, PEER_HOST_STRIPPED)),
+            ("text-input", runtime_js(&root, &["text-input"], "app")),
+            ("clipboard", runtime_js(&root, &["clipboard"], "app")),
+        ] {
+            let source = source.unwrap();
+            let mut node = Command::new("node").args(["--input-type=module", "--check"])
+                .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            node.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+            let output = node.wait_with_output().unwrap();
+            assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+        }
     }
 
     /// A top-level function or constant a section defines is used only
