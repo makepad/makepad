@@ -644,6 +644,95 @@ pub struct TrustedModuleHandle {
 
 static TRUSTED_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Runs Relax's compile-time safe-Rust sandbox checks (expanded AST syntax refusal, resolved
+/// std-path allow-list, and const-body checks) on crate `krate` of an already-collected
+/// `Program`/`Tcx`. Returns one diagnostic per violation (empty means safe-sandbox compliant).
+pub fn verify_crate_sandbox(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, krate: u32) -> Vec<String> {
+    let mut errs = sandbox_syntax(prog, krate);
+    if !errs.is_empty() {
+        return errs;
+    }
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32)
+        .map(DefId)
+        .filter(|&d| prog.def(d).krate == krate)
+        .collect();
+    let mut bodies: Vec<crate::typeck::Body> = Vec::new();
+    for &d in &defs {
+        if !matches!(prog.def(d).kind, DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static | DefKind::AssocConst) {
+            continue;
+        }
+        if let Some(a) = owner_identity_args(prog, tcx, d) {
+            let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::typeck::checked_body(
+                    &crate::tcx::EvalCx::new(prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &crate::tcx::EvalState::new()),
+                    prog,
+                    tcx,
+                    d,
+                    &a,
+                )
+            }));
+            match b {
+                Ok(b) => {
+                    for e in &b.errors {
+                        if !errs.contains(e) {
+                            errs.push(e.clone());
+                        }
+                    }
+                    bodies.push(b);
+                }
+                Err(_) => errs.push(format!("internal compiler error type-checking {} -- Relax bug, report it", prog.def_path(d))),
+            }
+        }
+    }
+    if errs.is_empty() {
+        errs.extend(sandbox_paths(prog, tcx, &bodies.iter().collect::<Vec<_>>()));
+    }
+    if errs.is_empty() {
+        let anons = crate::borrowck::body::signature_anon_consts(prog, tcx, krate);
+        for (def, args) in bodies
+            .iter()
+            .filter(|b| matches!(prog.def(b.def).kind, DefKind::Const | DefKind::Static | DefKind::AssocConst))
+            .map(|b| (b.def, b.args.to_vec()))
+            .chain(anons.into_iter().map(|d| (d, Vec::new())))
+        {
+            for e in const_body_refusal(prog, tcx, def, &args) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Adds crate `name` (root file `path`, depending on the running program's crates `deps` besides
+/// std) to unit `up` in **safe-Rust sandbox mode**: Relax's compile-time refusal forbids `unsafe`,
+/// `extern`, raw pointers, `static mut`, `union`, `asm!`, forbidden attributes, and denied std
+/// paths (after macro expansion and name resolution). On any violation nothing stays reachable;
+/// on success the caller precompiles its roots at O3 (`jit::precompile_o3_from`).
+///
+/// # Safety
+/// `up` is a live unit; called off the owner thread.
+pub unsafe fn load_sandboxed_driver_crate(up: *mut Unit, name: &str, path: &str, deps: &[String]) -> Result<TrustedModuleHandle, String> {
+    let _kept = crate::zone_alloc::kept();
+    let r = crate::owner::call(crate::owner::Class::Program, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(u32, Vec<DefId>), Vec<String>> {
+            let (krate, _root_file, defs) = front(up, name, path, deps, true)?;
+            note_module_crate(krate);
+            let u = &*up;
+            Ok((krate, root_fns(u, &defs)))
+        }))
+    });
+    match r {
+        Ok(Ok((krate, root_defs))) => Ok(TrustedModuleHandle { handle: TRUSTED_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), krate, root_defs }),
+        Ok(Err(errs)) => Err(errs.join("\n")),
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".to_string());
+            Err(format!("internal compiler error loading {name}: {msg}{} -- Relax bug, report it", jit::take_ice_location()))
+        }
+    }
+}
+
 /// Adds crate `name` (root file `path`, depending on the running program's crates `deps` besides
 /// std) to unit `up` as trusted host code, the way `--allow-host-modules` loads a module: no
 /// sandbox, so `unsafe`, raw pointers and the host's functions are allowed. It is parsed,
