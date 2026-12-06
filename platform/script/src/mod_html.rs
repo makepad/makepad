@@ -580,12 +580,12 @@ pub fn define_html_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     );
 
     // html.attr(name) -> string or nil
-    native.add_type_method(
+    native.add_type_method_fn(
         heap,
         html_type.to_redux(),
         id!(attr),
         &[(id!(name), NIL)],
-        move |vm, args| {
+        |vm, args| {
             let sself = script_value!(vm, args.self);
             let name_val = script_value!(vm, args.name);
             let attr_name = if let Some(r) = vm.bx.heap.string_with(name_val, |_, s| s.to_string())

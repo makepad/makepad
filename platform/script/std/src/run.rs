@@ -1,6 +1,6 @@
 use relax_api::relax_api;
 use crate::{vm, ScriptStd, ScriptVmStdExt};
-use makepad_network::{FromUISender, ToUIReceiver};
+use crate::makepad_network_api::{FromUISender, ToUIReceiver};
 use makepad_script::*;
 use std::{
     collections::hash_map::HashMap,

@@ -1,7 +1,8 @@
 use relax_api::relax_api;
-use crate::makepad_network::{
-    http_server::{WebSocketOut, HttpServer, HttpServerRequest, HttpServerResponse as NetHttpServerResponse},
-    FromUIReceiver, FromUISender, NetworkResponse, SocketStream, ToUIReceiver, ToUISender,
+use crate::makepad_network_api::{
+    FromUIReceiver, FromUISender, HttpServerResponseBuffers, NetworkHttpServerEvent,
+    NetworkHttpServerHandle, NetworkResponse, NetworkServerWsHandle, NetworkSocketHandle,
+    ToUIReceiver, ToUISender,
 };
 use crate::net_types::{HttpMethod, HttpRequest, HttpServerHeaders, HttpServerResponse};
 use crate::{task, vm, ScriptStd, ScriptVmStdExt};
@@ -11,7 +12,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::rc::Rc;
-use std::sync::mpsc::channel;
 use std::time::Duration;
 
 #[relax_api(plain, run)]
@@ -25,7 +25,7 @@ pub struct ScriptWebSocket {
 pub struct ScriptServerWebSocket {
     pub web_socket_id: u64,
     #[allow(unused)]
-    pub response_sender: std::sync::mpsc::Sender<WebSocketOut>,
+    pub response_sender: NetworkServerWsHandle,
     pub events: WebSocketEvents,
 }
 
@@ -37,7 +37,8 @@ pub struct ScriptHttp {
 
 pub struct ScriptHttpServer {
     pub id: LiveId,
-    pub receiver: ToUIReceiver<HttpServerRequest>,
+    /// The running server, on the network runtime's side; dropping it stops the listener.
+    pub server: NetworkHttpServerHandle,
     pub events: HttpServerEvents,
     pub web_sockets: Vec<ScriptServerWebSocket>,
 }
@@ -158,7 +159,7 @@ fn is_would_block(err: &std::io::Error) -> bool {
 }
 
 fn socket_stream_thread(
-    mut socket: SocketStream,
+    mut socket: NetworkSocketHandle,
     default_host: String,
     in_recv: FromUIReceiver<SocketStreamIn>,
     out_send: ToUISender<SocketStreamOut>,
@@ -367,17 +368,15 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
     let mut i = 0;
     while i < script_std(host).data.http_servers.len() {
         loop {
-            let msg = script_std(host).data.http_servers[i]
-                .receiver
-                .try_recv();
-            let Ok(msg) = msg else {
+            let msg = script_std(host).data.http_servers[i].server.try_recv();
+            let Some(msg) = msg else {
                 break;
             };
             match msg {
-                HttpServerRequest::ConnectWebSocket {
+                NetworkHttpServerEvent::ConnectWebSocket {
                     web_socket_id,
                     headers,
-                    response_sender,
+                    sender: response_sender,
                 } => {
                     let handler = script_std(host).data.http_servers[i]
                         .events
@@ -407,7 +406,7 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                         }
                     }
                 }
-                HttpServerRequest::DisconnectWebSocket { web_socket_id } => {
+                NetworkHttpServerEvent::DisconnectWebSocket { web_socket_id } => {
                     let (handler, remove_index) = {
                         let server = &script_std(host).data.http_servers[i];
                         if let Some(index) = server
@@ -430,9 +429,8 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                         script_std(host).data.http_servers[i].web_sockets.remove(index);
                     }
                 }
-                HttpServerRequest::BinaryMessage {
+                NetworkHttpServerEvent::BinaryMessage {
                     web_socket_id,
-                    response_sender: _,
                     data,
                 } => {
                     let handler = {
@@ -452,9 +450,8 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                         });
                     }
                 }
-                HttpServerRequest::TextMessage {
+                NetworkHttpServerEvent::TextMessage {
                     web_socket_id,
-                    response_sender: _,
                     string,
                 } => {
                     let handler = {
@@ -474,9 +471,9 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                         });
                     }
                 }
-                HttpServerRequest::Get {
+                NetworkHttpServerEvent::Get {
                     headers,
-                    response_sender,
+                    reply: response_sender,
                 } => {
                     let handler = script_std(host).data.http_servers[i].events.on_get.clone();
                     if let Some(handler) = handler.as_object() {
@@ -487,11 +484,10 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                             let ret = vm.call(handler.into(), &[headers_val]);
                             if script_has_proto!(vm, ret, net.HttpServerResponse) {
                                 let response =
-                                    crate::net_values::http_server_response_buffers(vm, ret)
-                                        .into_response();
-                                let _ = response_sender.send(response);
+                                    crate::net_values::http_server_response_buffers(vm, ret);
+                                response_sender.send(response);
                             } else {
-                                let _ = response_sender.send(NetHttpServerResponse::new(
+                                response_sender.send(HttpServerResponseBuffers::new(
                                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
                                         .to_string(),
                                     "No body".to_string().into_bytes(),
@@ -500,10 +496,10 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                         });
                     }
                 }
-                HttpServerRequest::Post {
+                NetworkHttpServerEvent::Post {
                     headers,
                     body,
-                    response,
+                    reply: response,
                 } => {
                     let handler = script_std(host).data.http_servers[i].events.on_post.clone();
                     if let Some(handler) = handler.as_object() {
@@ -516,11 +512,10 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
 
                             if script_has_proto!(vm, ret, net.HttpServerResponse) {
                                 let response_obj =
-                                    crate::net_values::http_server_response_buffers(vm, ret)
-                                        .into_response();
-                                let _ = response.send(response_obj);
+                                    crate::net_values::http_server_response_buffers(vm, ret);
+                                response.send(response_obj);
                             } else {
-                                let _ = response.send(NetHttpServerResponse::new(
+                                response.send(HttpServerResponseBuffers::new(
                                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
                                         .to_string(),
                                     "No body".to_string().into_bytes(),
@@ -528,12 +523,6 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
                             }
                         });
                     }
-                }
-                HttpServerRequest::PostPending { body, .. } => {
-                    body.reject(NetHttpServerResponse::new(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-                        Vec::new(),
-                    ));
                 }
             }
         }
@@ -546,7 +535,7 @@ pub fn handle_script_http_servers(host: &mut ScriptHostContext) {
 #[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptNetworkEvent {
-    kind: crate::makepad_network::runtime_handle::NetworkResponseKind,
+    kind: crate::makepad_network_api::runtime_handle::NetworkResponseKind,
     handler: ScriptValue,
     index: usize,
     remove: bool,
@@ -558,10 +547,10 @@ impl ScriptNetworkEvent {
     #[relax_api(run)]
     pub fn begin(
         host: &mut ScriptHostContext,
-        kind: crate::makepad_network::runtime_handle::NetworkResponseKind,
+        kind: crate::makepad_network_api::runtime_handle::NetworkResponseKind,
         id: LiveId,
     ) -> Self {
-        use crate::makepad_network::runtime_handle::NetworkResponseKind as K;
+        use crate::makepad_network_api::runtime_handle::NetworkResponseKind as K;
         let websocket = matches!(
             kind,
             K::WsOpened | K::WsClosed | K::WsText | K::WsBinary | K::WsError
@@ -633,7 +622,7 @@ impl ScriptNetworkEvent {
 
     #[inline]
     pub fn call(&self, vm: &mut ScriptVm, value: ScriptValue) {
-        use crate::makepad_network::runtime_handle::NetworkResponseKind as K;
+        use crate::makepad_network_api::runtime_handle::NetworkResponseKind as K;
         if matches!(self.kind, K::WsOpened | K::WsClosed) {
             vm.call(self.handler, &[]);
         } else {
@@ -655,7 +644,7 @@ pub fn drain_network_runtime(std: &mut ScriptStd) -> Vec<NetworkResponse> {
 
 /// Authorize an HTTP URL before consulting any resource cache. Both script HTTP
 /// entry points start new requests on this runtime, which also enforces LAN policy.
-pub fn http_runtime(vm: &mut ScriptVm, url: &str) -> Result<crate::makepad_network::NetworkRuntimeHandle, ScriptValue> {
+pub fn http_runtime(vm: &mut ScriptVm, url: &str) -> Result<crate::makepad_network_api::NetworkRuntimeHandle, ScriptValue> {
     let std = vm.std_ref::<ScriptStd>();
     if !std.network_allowed() {
         return Err(script_err_io!(vm.trap(), "network access requires a host request"));
@@ -673,7 +662,7 @@ pub fn http_runtime(vm: &mut ScriptVm, url: &str) -> Result<crate::makepad_netwo
     {
         return Err(script_err_io!(vm.trap(), "network access requires an HTTP(S) URL"));
     }
-    crate::makepad_network::lan::check_url("http request", url)
+    runtime.check_url("http request", url)
         .map_err(|err| script_err_io!(vm.trap(), "http request failed: {err}"))?;
     Ok(runtime)
 }
@@ -708,36 +697,20 @@ pub fn script_mod(vm: &mut ScriptVm) {
             let options = HttpServerOptions::script_from_value(vm, options);
             let events = HttpServerEvents::script_from_value(vm, events);
 
-            let (server_tx, server_rx) = channel();
-            let ui_receiver = ToUIReceiver::default();
-            let ui_sender = ui_receiver.sender();
-
-            std::thread::spawn(move || {
-                while let Ok(msg) = server_rx.recv() {
-                    let _ = ui_sender.send(msg);
-                }
-            });
-
-            let server = HttpServer {
-                listen_address: options.listen.parse().unwrap(),
-                post_max_size: 1024 * 1024 * 10,
-                post_max_size_overrides: Vec::new(),
-                pre_admit_posts: false,
-                client_ip_resolver: None,
-                trusted_proxy: None,
-                allowed_methods: None,
-                request: server_tx,
-            };
-
             let std = vm.std_mut::<ScriptStd>();
-            if std.net.is_none() {
+            let Some(runtime) = std.net.as_ref() else {
                 return script_err_io!(vm.trap(), "script net runtime is not configured");
-            }
-            crate::makepad_network::start_http_server(server);
+            };
+            // The runtime owns the listener and the thread that wakes the UI
+            // for its requests; this side polls the handle from `pump`.
+            let server = match runtime.start_http_server(&options.listen, 1024 * 1024 * 10) {
+                Ok(server) => server,
+                Err(err) => return script_err_io!(vm.trap(), "http server failed: {err}"),
+            };
             let id = LiveId::unique();
             std.data.http_servers.push(ScriptHttpServer {
                 id,
-                receiver: ui_receiver,
+                server,
                 events,
                 web_sockets: Vec::new(),
             });
@@ -1063,9 +1036,9 @@ pub fn script_mod(vm: &mut ScriptVm) {
             }
             // Raw sockets obey the same gate as http_request/web_socket, so a sandboxed
             // VM without a net runtime can't open TCP connections.
-            if vm.std_mut::<ScriptStd>().net.is_none() {
+            let Some(runtime) = vm.std_mut::<ScriptStd>().net.clone() else {
                 return script_err_io!(vm.trap(), "script net runtime is not configured");
-            }
+            };
             let options = SocketStreamOptions::script_from_value(vm, options);
             if options.host.is_empty() || options.port.is_empty() {
                 return script_err_invalid_args!(
@@ -1074,7 +1047,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 );
             }
 
-            let socket = match SocketStream::connect(
+            let socket = match runtime.connect_socket(
                 &options.host,
                 &options.port,
                 options.use_tls,

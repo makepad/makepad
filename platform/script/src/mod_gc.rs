@@ -8,7 +8,7 @@ use crate::*;
 pub fn define_gc_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     let gc = heap.new_module(id!(gc));
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         gc,
         id_lut!(set_static),
@@ -26,7 +26,7 @@ pub fn define_gc_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
 
     // A collection costs in proportion to the heap. A guest under an entry policy only asks for
     // one; the host that pumps its VM collects at most once per turn (`take_gc_request`).
-    native.add_method(heap, gc, id_lut!(run), script_args!(), |vm, _args| {
+    native.add_method_fn(heap, gc, id_lut!(run), script_args!(), |vm, _args| {
         if vm.bx.has_entry_policy() {
             vm.bx.heap.gc_requested = true;
         } else {
@@ -35,7 +35,7 @@ pub fn define_gc_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         ScriptValue::NIL
     });
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         gc,
         id_lut!(run_status),
@@ -50,7 +50,7 @@ pub fn define_gc_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         gc,
         id_lut!(dump_tag),

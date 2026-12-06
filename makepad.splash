@@ -60,6 +60,7 @@ hub.set_run_items([
     RunStudioRelease{name: "makepad-example-aichat"}
     RunStudioRelease{name: "makepad-example-box3d"}
     RunStudioRelease{name: "makepad-example-browser"}
+    RunStudioRelease{name: "makepad-app-browser"}
     RunStudioRelease{name: "makepad-example-native-app-view"}
     RunStudioRelease{name: "makepad-example-charts"}
     RunStudioRelease{name: "makepad-example-windows-blur"}

@@ -23,6 +23,23 @@ pub struct ScriptParserDiagnostic {
     pub message: String,
 }
 
+/// A number literal wider or narrower than a `ScriptValue` carries inline
+/// (`0xffu8`, `-32768i16`, `0xffff_ffff_ffff_ffffu64`): `Opcode::PUSH_CONST`
+/// indexes it in `ScriptParser::const_scalars`, all of its bits intact.
+#[relax_api(plain, run)]
+#[repr(C, u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConstScalar {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U64(u64),
+    I64(i64),
+    /// An unsuffixed integer above 40 bits.
+    AbstractU64(u64),
+}
+
 /// Maximum retained diagnostics for one parser instance.
 ///
 /// The parser still marks `had_error` after this limit so callers cannot treat
@@ -953,9 +970,9 @@ pub struct ScriptParser {
     /// Open fn-body slot contexts, innermost last. Root script code never
     /// has a context (root statements are always dynamic).
     slot_ctxs: Vec<SlotCtx>,
-    /// Opcode and frame prefix lengths at the last closed top-level statement.
-    /// Its last opcode can still have its pop-to-me flag changed.
-    stable: (u32, u32),
+    /// Opcode, frame and constant prefix lengths at the last closed top-level
+    /// statement. Its last opcode can still have its pop-to-me flag changed.
+    stable: (u32, u32, u32),
     /// Slot-index -> name tables of finalized slot bodies, keyed by the
     /// body's SLOTS_FRAME opcode index. Consumers that walk the bytecode
     /// symbolically (the shader compiler) use this to translate PUSH_SLOT
@@ -966,6 +983,9 @@ pub struct ScriptParser {
     /// to the exit of the loop that holds it, else the body's end), and the body's end: what a
     /// line probe needs to list the locals in scope at an ip, not every slot of the frame.
     pub(crate) slot_frames: Vec<SlotFrame>,
+    /// The literals `Opcode::PUSH_CONST` pushes, by its argument. Append-only
+    /// while parsing, so moved code keeps its indices.
+    pub(crate) const_scalars: Vec<ConstScalar>,
 }
 
 #[relax_api(run)]
@@ -1003,8 +1023,9 @@ impl ScriptParser {
             pattern_frames: Vec::new(),
             nested_patterns: Default::default(),
             slot_ctxs: Default::default(),
-            stable: (0, 0),
+            stable: (0, 0, 0),
             slot_frames: Default::default(),
+            const_scalars: Default::default(),
             last_jump_target: u32::MAX,
             valueless_end: u32::MAX,
         }
@@ -1017,10 +1038,11 @@ impl ScriptParser {
 #[relax_api(handle, run)]
 #[derive(Default)]
 pub struct ParserCheckpoint {
-    floor: (u32, u32),
+    floor: (u32, u32, u32),
     code: Vec<ScriptValue>,
     map: Vec<Option<u32>>,
     frames: Vec<SlotFrame>,
+    consts: Vec<ConstScalar>,
     parse_errors_len: usize,
     diagnostics_len: usize,
     diagnostics_truncated: bool,
@@ -1046,6 +1068,10 @@ impl ScriptParser {
     /// Finalized slot names, binding ranges and body ends in opcode order.
     pub fn slot_frames(&self) -> &[SlotFrame] {
         &self.slot_frames
+    }
+    /// The literal `Opcode::PUSH_CONST` with argument `index` pushes.
+    pub fn const_scalar(&self, index: u32) -> Option<ConstScalar> {
+        self.const_scalars.get(index as usize).copied()
     }
 
     /// Controls whether parser errors are forwarded to Makepad's global log.
@@ -2182,6 +2208,13 @@ impl ScriptParser {
         debug_assert!(self.opcodes.len() < crate::value::ScriptIp::MAX_INDEX, "script body exceeds the opcodes ScriptIp can address");
         self.opcodes.push(code);
         self.source_map.push(Some(index));
+    }
+
+    /// Push a literal no inline `ScriptValue` holds exactly (see `ConstScalar`).
+    fn push_const_scalar(&mut self, c: ConstScalar, index: u32) {
+        let idx = self.const_scalars.len() as u32;
+        self.const_scalars.push(c);
+        self.push_code(ScriptValue::from_opcode_args(Opcode::PUSH_CONST, OpcodeArgs::from_u32(idx)), index);
     }
 
     fn push_code_none(&mut self, code: ScriptValue) {
@@ -4688,6 +4721,51 @@ impl ScriptParser {
                     self.state.push(State::EndExpr);
                     return 1;
                 }
+                let wide = match tok {
+                    ScriptToken::U8(v) => Some(ConstScalar::U8(v)),
+                    ScriptToken::I8(v) => Some(ConstScalar::I8(v)),
+                    ScriptToken::U16(v) => Some(ConstScalar::U16(v)),
+                    ScriptToken::I16(v) => Some(ConstScalar::I16(v)),
+                    ScriptToken::U64(v) => Some(ConstScalar::U64(v)),
+                    ScriptToken::I64(v) => Some(ConstScalar::I64(v)),
+                    ScriptToken::AbstractU64(v) => Some(ConstScalar::AbstractU64(v)),
+                    _ => None,
+                };
+                if let Some(c) = wide {
+                    self.push_const_scalar(c, self.index);
+                    self.state.push(State::EndExpr);
+                    return 1;
+                }
+                if let Some(kind) = tok.as_neg_min_int() {
+                    // `-128i8`: the minus right before the magnitude makes the
+                    // exact minimum (no NEG); `128i8` and `-(128i8)` overflow.
+                    if matches!(self.state.last(), Some(State::EmitUnary { what_op, .. }) if *what_op == id!(-)) {
+                        self.state.pop();
+                        match kind {
+                            MinIntKind::I32 => self.push_code(ScriptValue::from_i32(i32::MIN), self.index),
+                            MinIntKind::I8 => self.push_const_scalar(ConstScalar::I8(i8::MIN), self.index),
+                            MinIntKind::I16 => self.push_const_scalar(ConstScalar::I16(i16::MIN), self.index),
+                            MinIntKind::I64 => self.push_const_scalar(ConstScalar::I64(i64::MIN), self.index),
+                        }
+                    } else {
+                        error!(self, tokenizer, "Integer literal overflows {}", kind.type_name());
+                        self.push_code(NIL, self.index);
+                    }
+                    self.state.push(State::EndExpr);
+                    return 1;
+                }
+                if let Some(kind) = tok.as_invalid_number() {
+                    // A streamed source's provisional last token (`0x` before
+                    // `1f` arrives) is no error yet: the checkpoint discards it.
+                    let provisional = tokenizer.has_provisional_token()
+                        && self.index as usize + 1 == tokenizer.tokens.len();
+                    if !provisional {
+                        error!(self, tokenizer, "Invalid numeric literal: {}", kind.message());
+                    }
+                    self.push_code(NIL, self.index);
+                    self.state.push(State::EndExpr);
+                    return 1;
+                }
                 if id == id!(if) {
                     // do if as an expression; a statement's own expression
                     // (or the `else if` of one) is in statement position
@@ -6147,6 +6225,7 @@ impl ScriptParser {
         self.opcodes = std::mem::take(&mut from.opcodes);
         self.source_map = std::mem::take(&mut from.source_map);
         self.slot_frames = std::mem::take(&mut from.slot_frames);
+        self.const_scalars = std::mem::take(&mut from.const_scalars);
         self.carry_forward(from);
     }
 
@@ -6162,6 +6241,7 @@ impl ScriptParser {
             code: self.opcodes[floor.0 as usize..].to_vec(),
             map: self.source_map[floor.0 as usize..].to_vec(),
             frames: self.slot_frames[floor.1 as usize..].to_vec(),
+            consts: self.const_scalars[floor.2 as usize..].to_vec(),
             parse_errors_len: self.parse_errors.len(),
             diagnostics_len: self.diagnostics.len(),
             diagnostics_truncated: self.diagnostics_truncated,
@@ -6181,6 +6261,8 @@ impl ScriptParser {
         self.source_map.extend(cp.map);
         self.slot_frames.truncate(cp.floor.1 as usize);
         self.slot_frames.extend(cp.frames);
+        self.const_scalars.truncate(cp.floor.2 as usize);
+        self.const_scalars.extend(cp.consts);
         self.parse_errors.truncate(cp.parse_errors_len);
         self.parse_warnings.truncate(cp.parse_warnings_len);
         self.logged_ahead.clear();
@@ -6240,7 +6322,11 @@ impl ScriptParser {
                     && self.slot_ctxs.is_empty() && self.pattern_frames.is_empty()
                     && self.destruct_defaults.is_empty() && self.nested_patterns.is_empty()
                 {
-                    self.stable = (self.code_len().saturating_sub(1), self.slot_frames.len() as u32);
+                    self.stable = (
+                        self.code_len().saturating_sub(1),
+                        self.slot_frames.len() as u32,
+                        self.const_scalars.len() as u32,
+                    );
                 }
                 if self.index as usize >= run_ahead_from || matches!(token.token, ScriptToken::StringUnfinished) {
                     checkpoint = self.streaming_checkpoint(tokenizer);
@@ -6331,16 +6417,18 @@ mod tests {
             index: u32,
             state: Vec<State>,
             had_error: bool,
-            floor: (u32, u32),
+            floor: (u32, u32, u32),
             code: Vec<ScriptValue>,
             map: Vec<Option<u32>>,
             frames: Vec<SlotFrame>,
+            consts: Vec<ConstScalar>,
         }
 
         #[derive(Debug, PartialEq)]
         struct Outcome {
             code: Vec<ScriptValue>,
             frames: Vec<SlotFrame>,
+            consts: Vec<ConstScalar>,
             had_error: bool,
             parse_errors: Vec<String>,
             diagnostics: Vec<ScriptParserDiagnostic>,
@@ -6379,10 +6467,11 @@ mod tests {
             let saved = cp.rest.expect("checkpoint for a nonempty source");
             let checkpoint = Saved {
                 index: saved.index, state: saved.state, had_error: saved.had_error,
-                floor: cp.floor, code: cp.code, map: cp.map, frames: cp.frames,
+                floor: cp.floor, code: cp.code, map: cp.map, frames: cp.frames, consts: cp.consts,
             };
             let code = parser.opcodes.clone();
             let frames = parser.slot_frames.clone();
+            let consts = parser.const_scalars.clone();
             let had_error = parser.had_error;
             {
                 let mut bodies = vm.bx.code.bodies.borrow_mut();
@@ -6401,7 +6490,7 @@ mod tests {
             let bodies = vm.bx.code.bodies.borrow();
             let parser = &bodies[body_id as usize].parser;
             Outcome {
-                code, frames, had_error, result: (value, text), errors, checkpoint,
+                code, frames, consts, had_error, result: (value, text), errors, checkpoint,
                 parse_errors: parser.parse_errors.clone(), diagnostics: parser.diagnostics.clone(),
                 diagnostics_truncated: parser.diagnostics_truncated,
                 parse_warnings: parser.parse_warnings.clone(), warnings: parser.warnings.clone(),
@@ -6447,6 +6536,8 @@ mod tests {
             ("let catch = 1\ntry { 2 }\ncatch", None),
             ("try { 2 } catch e { 3 }", None),
             ("let catch = 41\ntry { 2 } catch catch + 1", None),
+            ("0x1f", Some(31.0)),
+            ("let m = 0xffff_ffff_ffff_ffffu64; let b = 0xffu8; -128i8 == -128", None),
         ] {
             let whole = run(source, None);
             if let Some(n) = number {

@@ -158,6 +158,22 @@ fn suffix<'a>(literal: &str, units: &'a UnitTable) -> Option<&'a UnitEntry> {
         .max_by_key(|u| u.suffix.len())
 }
 
+/// Whether `raw` (a literal without its unit) writes a number at all: a
+/// decimal (`0`, `0.0`, `1_000`) or a radix integer (`0x0`, `0b0`), with an
+/// optional type suffix (`0u32`, `0i64`, `0.0f`).
+fn is_zero_literal(raw: &str) -> bool {
+    let raw = raw.replace('_', "");
+    let digits = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64", "u", "i", "f", "h"]
+        .iter()
+        .find_map(|ty| raw.strip_suffix(ty))
+        .unwrap_or(&raw);
+    let radix = |prefix: [&str; 2], base: u32| {
+        prefix.iter().find_map(|p| digits.strip_prefix(p))
+            .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_digit(base)))
+    };
+    digits.parse::<f64>().is_ok() || radix(["0x", "0X"], 16) || radix(["0b", "0B"], 2) || radix(["0o", "0O"], 8)
+}
+
 fn identifier_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
@@ -325,9 +341,9 @@ impl Fold<'_> {
         let measure = Measure::of(unit);
         self.check_measure(measure, &node.span)?;
         let raw = literal[..literal.len() - unit.len()].trim_end();
-        // The tokenizer emits zero for unfinished decimals such as '1e'. A preview must
-        // distinguish those from an actual zero. Numeric type suffixes also denote numbers.
-        if value == 0.0 && raw.trim_end_matches(['f', 'u', 'i', 'h']).replace('_', "").parse::<f64>().is_err() {
+        // A zero must be a whole literal: `0`, `0.0`, `0u32`, `0x0`, `0i64`. Numeric type
+        // suffixes and radix prefixes also denote numbers.
+        if value == 0.0 && !is_zero_literal(raw) {
             return Err(self.fault(node.span.clone(), "isn't a complete number"));
         }
         let edit = match unit {

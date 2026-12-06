@@ -286,13 +286,15 @@ fn derive_script_impl_inner(
                 // `#[live(Flow::right_wrap())] flow` would otherwise stop
                 // wrapping after a reload.
                 if let Some(args) = declared_default(field) {
-                    tb.add("vm.script_derive_apply_slot_or_default(apply, scope, __slots[")
+                    tb.add("if vm.script_derive_apply_slot_needs_default(apply, scope, __slots[")
                         .unsuf_usize(slot)
                         .add("], &mut self.")
                         .ident(&field.name)
-                        .add(", || ");
+                        .add(") { self.")
+                        .ident(&field.name)
+                        .add(" = ");
                     add_declared_default(tb, field, args);
-                    tb.add(");");
+                    tb.add("; }");
                 } else {
                     tb.add("vm.script_derive_apply_slot(apply, scope, __slots[")
                         .unsuf_usize(slot)
@@ -513,41 +515,45 @@ fn derive_script_impl_inner(
 
         tb.add("    fn script_proto_props(vm: &mut ScriptVm, obj:ScriptObject, props:&mut ScriptTypeProps) {");
 
-        for (_, field) in fields.iter().enumerate() {
-            // Process deref field - mark rust_instance_start before adding parent fields
-            // This marks where the actual Rust instance data begins (excluding config fields above)
-            if field.attrs.iter().find(|a| a.name == "deref").is_some() {
+        let mut batch: Vec<&StructField> = Vec::new();
+        fn flush_proto_fields(tb: &mut TokenBuilder, batch: &mut Vec<&StructField>) {
+            if batch.is_empty() {
+                return;
+            }
+            tb.add("vm.script_derive_proto_fields(props, &[");
+            for field in batch.drain(..) {
+                tb.add("(")
+                    .string(script_name(&field.name))
+                    .add(", <")
+                    .stream(Some(field.ty.clone()))
+                    .add(" as ScriptNew>::script_proto, <")
+                    .stream(Some(field.ty.clone()))
+                    .add(" as ScriptNew>::script_type_id_static),");
+            }
+            tb.add("]);");
+        }
+        for field in &fields {
+            let deref = field.attrs.iter().any(|a| a.name == "deref");
+            let splat = field.attrs.iter().any(|a| matches!(a.name.as_str(), "walk" | "layout" | "script_splat"));
+            if deref || splat {
+                flush_proto_fields(tb, &mut batch);
+            }
+            if deref {
                 tb.add("props.mark_rust_instance_start();");
                 tb.add("<")
                     .stream(Some(field.ty.clone()))
                     .add(" as ScriptNew>::script_proto_props(vm, obj, props);");
             }
-
-            // Process walk and layout fields - cascade their props like deref but without marking rust_instance_start
-            if field
-                .attrs
-                .iter()
-                .find(|a| a.name == "walk" || a.name == "layout" || a.name == "script_splat")
-                .is_some()
-            {
+            if splat {
                 tb.add("<")
                     .stream(Some(field.ty.clone()))
                     .add(" as ScriptNew>::script_proto_props(vm, obj, props);");
             }
-
-            // Process live and apply_default fields after deref (or when no deref exists)
-            if let Some(_attr) = field
-                .attrs
-                .iter()
-                .find(|a| a.name == "live" || a.name == "apply_default")
-            {
-                tb.add("vm.script_derive_proto_field::<")
-                    .stream(Some(field.ty.clone()))
-                    .add(">(props,")
-                    .string(script_name(&field.name))
-                    .add(");");
+            if field.attrs.iter().any(|a| a.name == "live" || a.name == "apply_default") {
+                batch.push(field);
             }
         }
+        flush_proto_fields(tb, &mut batch);
 
         tb.add("    }");
         tb.add("}");
@@ -757,7 +763,7 @@ fn derive_script_impl_inner(
                             .stream(Some(arg.clone()))
                             .add(" as ScriptNew>::script_proto(vm);");
                     }
-                    tb.add("vm.add_method(enum_object, ")
+                    tb.add("vm.add_method_fn(enum_object, ")
                         .live_id_lut(&item.name)
                         .add(", &[], |vm, args|{");
                     // A non-generic helper builds the tuple and checks its

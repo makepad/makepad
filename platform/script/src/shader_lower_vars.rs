@@ -104,6 +104,38 @@ pub(crate) fn swizzle_lanes(name: LiveId) -> Option<([u8; 4], u8)> {
     Some((lanes, b.len() as u8))
 }
 
+/// A scalar number type an abstract int literal can be stored into.
+fn is_scalar_number_pod(pods: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
+    [
+        pods.pod_i8, pods.pod_u8, pods.pod_i16, pods.pod_u16, pods.pod_i32, pods.pod_u32, pods.pod_i64, pods.pod_u64,
+        pods.pod_f16, pods.pod_bf16, pods.pod_f32,
+    ]
+    .contains(&t)
+}
+
+/// The exact literal of an 8, 16 or 64-bit integer or bf16 scalar pod, with
+/// its pod and IR types.
+fn scalar_pod_lit(vm: &ScriptVm, value: ScriptValue) -> Option<(ScriptPodType, IrLit, TyId)> {
+    let heap = &vm.bx.heap;
+    let pods = &vm.bx.code.builtins.pod;
+    let ty = heap.pods.get_checked(value.as_pod()?)?.ty;
+    if ty == pods.pod_u64 {
+        return Some((ty, IrLit::U64(heap.pod_scalar_u64(value)?), TY_U64));
+    }
+    if ty == pods.pod_i64 {
+        return Some((ty, IrLit::I64(heap.pod_scalar_i64(value)?), TY_I64));
+    }
+    let n = heap.pod_scalar_number(value)?;
+    Some(match ty {
+        t if t == pods.pod_u8 => (t, IrLit::U8(n as u8), TY_U8),
+        t if t == pods.pod_i8 => (t, IrLit::I8(n as i8), TY_I8),
+        t if t == pods.pod_u16 => (t, IrLit::U16(n as u16), TY_U16),
+        t if t == pods.pod_i16 => (t, IrLit::I16(n as i16), TY_I16),
+        t if t == pods.pod_bf16 => (t, IrLit::BF16(n as f32), TY_BF16),
+        _ => return None,
+    })
+}
+
 impl IrFnCompiler {
     /// `instance.field` of a struct or a vector (a swizzle).
     pub(crate) fn field_expr(&mut self, vm: &ScriptVm, output: &mut ShaderOutput, instance: ExprId, pod_ty: ScriptPodType, field_id: LiveId, ret_ty: ScriptPodType) -> ExprId {
@@ -137,7 +169,7 @@ impl IrFnCompiler {
         let b = &vm.bx.code.builtins.pod;
         match index_ty {
             ShaderType::AbstractInt => {}
-            ShaderType::Pod(t) if *t == b.pod_i32 || *t == b.pod_u32 => {}
+            ShaderType::Pod(t) if [b.pod_i32, b.pod_u32, b.pod_i64, b.pod_u64].contains(t) => {}
             _ => {
                 let got = match index_ty {
                     ShaderType::Pod(t) => format_pod_type_name(&vm.bx.heap, *t),
@@ -306,7 +338,7 @@ impl IrFnCompiler {
                     );
                     return self.void_nop(vm);
                 };
-                let val_ty = if matches!(value_ty, ShaderType::AbstractInt) && (ret_ty == pods.pod_u32 || ret_ty == pods.pod_f32 || ret_ty == pods.pod_f16) {
+                let val_ty = if matches!(value_ty, ShaderType::AbstractInt) && is_scalar_number_pod(&pods, ret_ty) {
                     ret_ty
                 } else {
                     value_ty.make_concrete(&pods).unwrap_or(pods.pod_void)
@@ -447,7 +479,7 @@ impl IrFnCompiler {
         };
         self.check_index_type(vm, &index_ty);
         self.check_writable(output, instance);
-        let val_ty = if matches!(value_ty, ShaderType::AbstractInt) && (ret_ty == pods.pod_u32 || ret_ty == pods.pod_f32 || ret_ty == pods.pod_f16) {
+        let val_ty = if matches!(value_ty, ShaderType::AbstractInt) && is_scalar_number_pod(&pods, ret_ty) {
             ret_ty
         } else {
             value_ty.make_concrete(&pods).unwrap_or(pods.pod_void)
@@ -644,7 +676,13 @@ impl IrFnCompiler {
 
     fn handle_scope_object_field(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, obj: ScriptObject, field_id: LiveId, field_e: ExprId) {
         let value = vm.bx.heap.value(obj, field_id.into(), NoTrap);
-        if obj == vm.bx.heap.module(id!(shader)) && matches!(field_id, id!(row_major) | id!(column_major) | id!(matrix_a) | id!(matrix_b) | id!(matrix_accumulator)) {
+        if obj == vm.bx.heap.module(id!(shader)) && matches!(
+            field_id,
+            id!(row_major) | id!(column_major) | id!(col_major)
+                | id!(row_major_swizzle32) | id!(column_major_swizzle32)
+                | id!(matrix_a) | id!(matrix_b) | id!(matrix_accumulator)
+                | id!(scale_ue8m0) | id!(scale_ue4m3)
+        ) {
             if let Some(v) = value.as_number() {
                 let e = self.expr(ExprKind::Lit(IrLit::U32(v as u32)), TY_U32);
                 return self.push(ShaderType::Pod(vm.bx.code.builtins.pod.pod_u32), e);
@@ -804,6 +842,12 @@ impl IrFnCompiler {
             if let Some(b) = value.as_bool() {
                 let e = self.expr(ExprKind::Lit(IrLit::Bool(b)), TY_BOOL);
                 return self.push(ShaderType::Pod(vm.bx.code.builtins.pod.pod_bool), e);
+            }
+            // A scalar pod field (`mask: 0xffff_ffff_ffff_ffffu64`) keeps
+            // its type and every bit.
+            if let Some((pod_ty, lit, ty)) = scalar_pod_lit(vm, value) {
+                let e = self.expr(ExprKind::Lit(lit), ty);
+                return self.push(ShaderType::Pod(pod_ty), e);
             }
         }
         if let Some((io_type, pod_ty)) = Self::infer_unmarked(vm, value) {

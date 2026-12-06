@@ -76,11 +76,8 @@ impl LiteralSite {
 }
 
 impl LiteralSite {
-    #[inline(always)]
     pub fn file(&self) -> &str { self.view().file }
-    #[inline(always)]
     pub fn line(&self) -> u32 { self.view().line }
-    #[inline(always)]
     pub fn col(&self) -> u32 { self.view().col }
 }
 
@@ -121,15 +118,10 @@ impl LiteralReach {
 }
 
 impl LiteralReach {
-    #[inline(always)]
     pub fn places(&self) -> usize { self.view(0).places }
-    #[inline(always)]
     pub fn set_places(&mut self, places: usize) { self.edit(REACH_SET_PLACES, places, ""); }
-    #[inline(always)]
     pub fn add_reload(&mut self, reason: &str) { self.edit(REACH_ADD_RELOAD, 0, reason); }
-    #[inline(always)]
     pub fn reload_count(&self) -> usize { self.view(0).reload_count }
-    #[inline(always)]
     pub fn reload_reason(&self, index: usize) -> &str { self.view(index).reason }
 
     pub fn add(&mut self, other: LiteralReach) {
@@ -142,7 +134,6 @@ impl LiteralReach {
     }
 
     /// Whether the editor must reload to show the value everywhere.
-    #[inline(always)]
     pub fn needs_reload(&self) -> bool {
         self.reload_count() > 0
     }
@@ -176,7 +167,7 @@ impl LiteralOrigin {
     /// substitution) are left out, so their literals stay folded rather
     /// than be named by a place they are not at. Empty when the copy's
     /// first row is not in `code`.
-    #[inline(always)]
+    #[inline(never)]
     pub fn of_copy(code: &str, copy: &str, file: &str, line: u32, col: u32) -> Vec<LiteralOrigin> {
         let mut out = Vec::new();
         Self::of_copy_into(code, copy, file, line, col, &mut ScriptOriginsOut::new(&mut out));
@@ -285,7 +276,7 @@ pub struct LiteralReq<'a> {
 }
 
 impl<'a> LiteralReq<'a> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn new() -> Self {
         Self {
             edited: std::ptr::null(),
@@ -367,13 +358,11 @@ pub fn literal(op: u32, req: &mut LiteralReq) -> bool {
 }
 
 /// Whether edit mode is on (one atomic load: what hot paths check).
-#[inline(always)]
 pub fn edit_mode() -> bool {
     literal(LIT_EDIT_MODE, &mut LiteralReq::new())
 }
 
 /// The edit-mode state compilers read (None: off).
-#[inline(always)]
 pub(crate) fn live() -> Option<Arc<LiveLiterals>> {
     let ptr = live_into();
     if ptr.is_null() { None } else { Some(unsafe { Arc::from_raw(ptr) }) }
@@ -406,7 +395,7 @@ pub fn set_edited(edited: Vec<String>) -> bool {
     set_edited_from(&values)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn set_edited_from(values: &LiveLiterals) -> bool {
     let mut req = LiteralReq::new();
     req.edited = values;
@@ -419,7 +408,7 @@ pub fn set_source(module: &str, origins: Vec<LiteralOrigin>) -> bool {
     set_source_from(module, &origins)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn set_source_from(module: &str, origins: &[LiteralOrigin]) -> bool {
     let mut req = LiteralReq::new();
     req.module = module;
@@ -486,7 +475,7 @@ pub(crate) fn end_domain(heap: std::ops::Range<usize>) {
 /// Register a sink for as long as it lives. Generic over the sink's own type: the boxes below are
 /// made, read and freed by the code that instantiates this for its sink, so they never cross
 /// the boundary as anything but the record's pointers.
-#[inline(always)]
+#[inline]
 pub fn add_sink<S: LiteralSink + ?Sized + 'static>(sink: Weak<S>) {
     unsafe extern "C-unwind" fn alive<S: LiteralSink + ?Sized + 'static>(data: *mut u8) -> bool {
         (&*(data as *const Weak<S>)).strong_count() > 0
@@ -511,7 +500,7 @@ pub fn add_sink<S: LiteralSink + ?Sized + 'static>(sink: Weak<S>) {
     });
 }
 
-#[inline(always)]
+#[inline(never)]
 pub fn register_sink(sink: LiteralSinkRegistration) {
     let sink = std::mem::ManuallyDrop::new(sink);
     let mut req = LiteralReq::new();
@@ -520,7 +509,7 @@ pub fn register_sink(sink: LiteralSinkRegistration) {
 }
 
 /// Patch every live sink (dropped ones are forgotten).
-#[inline(always)]
+#[inline(never)]
 pub fn patch_sinks(site: &LiteralSite, value: LiteralValue) -> LiteralReach {
     let mut reach = LiteralReach::default();
     let mut req = LiteralReq::new();
@@ -571,7 +560,7 @@ impl LoadTrace {
             for &(id, body, at) in &self.name_reads { if id == key { visit(ctx, body, at); } }
         }
     }
-    #[inline(always)]
+    #[inline(never)]
     pub fn read_sites(&self, key: crate::makepad_live_id::LiveId, site: Option<crate::value::ScriptIp>) -> Vec<(u16, u32)> {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, body: u16, at: u32) { (&mut *(ctx as *mut Vec<(u16, u32)>)).push((body, at)); }
         let mut out = Vec::new();
@@ -638,14 +627,14 @@ impl NameReads {
 impl crate::vm::ScriptVm<'_> {
     /// Start tracing a load (edit mode): the literals it runs, the names
     /// and record fields it reads.
-    #[inline(always)]
+    #[inline(never)]
     pub fn begin_literal_trace(&mut self) {
         let mut trace = LoadTrace::default();
         self.literal_trace(false, &mut trace);
     }
 
     /// The trace of the load since [`Self::begin_literal_trace`].
-    #[inline(always)]
+    #[inline(never)]
     pub fn end_literal_trace(&mut self) -> Option<LoadTrace> {
         let mut trace = LoadTrace::default();
         self.literal_trace(true, &mut trace).then_some(trace)
@@ -772,7 +761,7 @@ enum Piece<'a> {
 /// `None`). Every site is `old`'s, the text the running program was loaded
 /// from, so a literal that grows does not move the others. Strings and
 /// comments are text (a number in them is not a literal).
-#[inline(always)]
+#[inline(never)]
 pub fn literal_edits(old: &str, new: &str) -> Option<Vec<LiteralEdit>> {
     let mut out = Vec::new();
     literal_edits_into(old, new, &mut ScriptLiteralEditsOut::new(&mut out)).then_some(out)
@@ -895,11 +884,21 @@ fn pieces(src: &str) -> Vec<Piece<'_>> {
         }
         // A number: digits, a fraction, an exponent, a unit suffix.
         if c.is_ascii_digit() && (i == 0 || !(ident(b[i - 1]) || b[i - 1] == b'.')) {
+            // `0x0f0f_0f0fu32`, `0b1010`, `0o755`: a radix integer is no
+            // tweakable decimal; skip it whole (never `0` then `x0f..`).
+            if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')) {
+                i += 2;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                continue;
+            }
             let mut j = i;
             while j < b.len() && b[j].is_ascii_digit() {
                 j += 1;
             }
-            if j < b.len() && b[j] == b'.' && b.get(j + 1).is_none_or(|d| d.is_ascii_digit() || !ident(*d)) {
+            // `0.5` and `6.` keep the dot; `0.abs()` and `1..2` do not.
+            if j < b.len() && b[j] == b'.' && b.get(j + 1).is_none_or(|d| d.is_ascii_digit() || (!ident(*d) && *d != b'.')) {
                 j += 1;
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
@@ -989,7 +988,7 @@ pub struct ScriptOriginsOut<'a> {
     _out: std::marker::PhantomData<&'a mut Vec<LiteralOrigin>>,
 }
 impl<'a> ScriptOriginsOut<'a> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn new(out: &'a mut Vec<LiteralOrigin>) -> Self {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, value: *const LiteralOrigin) {
             (&mut *(ctx as *mut Vec<LiteralOrigin>)).push((&*value).clone());
@@ -1010,7 +1009,7 @@ pub struct ScriptLiteralEditsOut<'a> {
     _out: std::marker::PhantomData<&'a mut Vec<LiteralEdit>>,
 }
 impl<'a> ScriptLiteralEditsOut<'a> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn new(out: &'a mut Vec<LiteralEdit>) -> Self {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, value: *const LiteralEdit) {
             (&mut *(ctx as *mut Vec<LiteralEdit>)).push((&*value).clone());

@@ -80,6 +80,7 @@ pub fn compile_draw_shader_ir_with(vm: &mut ScriptVm, io_self: ScriptObject, opt
             let base = match target {
                 ComputeTarget::Msl => output.io.iter().filter_map(|io| if matches!(io.kind, crate::shader_output::ShaderIoKind::UniformBuffer) { io.buffer_index } else { None }).max().unwrap_or(2) as u32 + 2,
                 ComputeTarget::Hlsl => output.io.iter().filter(|io| matches!(io.kind, crate::shader_output::ShaderIoKind::Texture(_))).count() as u32 * 2 + 1,
+                ComputeTarget::Ptx => unreachable!("draw_storage_layout rejects PTX"),
                 ComputeTarget::Spirv => 0,
             };
             for b in &mut layout.buffers { b.index += base; }

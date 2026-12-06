@@ -6,7 +6,7 @@
 //! and field names scripts see (`net.HttpRequest{...}`, `res.status_code`).
 use relax_api::relax_api;
 
-use crate::makepad_network as network;
+use crate::makepad_network_api as network;
 use makepad_script::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;

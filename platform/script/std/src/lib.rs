@@ -3,7 +3,7 @@
 extern crate makepad_thread_local;
 
 use relax_api::relax_api;
-pub use makepad_network;
+pub use makepad_network_api;
 pub use makepad_script;
 
 pub mod data;
@@ -45,7 +45,7 @@ pub fn pump(host: &mut ScriptHostContext) {
     crate::task::handle_script_tasks(host);
 }
 
-pub fn pump_network_runtime(host: &mut ScriptHostContext) -> Vec<makepad_network::NetworkResponse> {
+pub fn pump_network_runtime(host: &mut ScriptHostContext) -> Vec<makepad_network_api::NetworkResponse> {
     let responses = crate::net::drain_network_runtime(host.std_mut::<ScriptStd>().unwrap());
     if !responses.is_empty() {
         for response in &responses {

@@ -47,8 +47,12 @@ fn ai_kernel_corpus() {
             for target in [ComputeTarget::Msl, ComputeTarget::Hlsl] {
                 let text = compile_compute_kernel(&mut vm, field.value.as_object().unwrap(), target);
                 assert!(vm.take_errors().is_empty(), "{name} {target:?}");
-                if !k.layout.cooperative_matrices.is_empty() {
+                if !k.layout.cooperative_matrices.is_empty() && target == ComputeTarget::Hlsl {
                     assert!(text.unwrap_err().contains("cooperative matrices"), "{name}");
+                    continue;
+                }
+                if target == ComputeTarget::Msl && k.layout.cooperative_matrices.iter().any(|m| !m.scalar.is_float()) {
+                    assert!(text.unwrap_err().contains("Metal simdgroup_matrix"), "{name}");
                     continue;
                 }
                 if let Err(e) = &text {
@@ -406,5 +410,81 @@ fn params_past_the_push_constants() {
     validate_text(&hlsl, "params-block");
     for target in [ComputeTarget::Spirv, ComputeTarget::Msl, ComputeTarget::Hlsl] {
         assert!(kernel_target(&body(256), target).unwrap_err().contains("over the 4096"), "{target:?}");
+    }
+}
+
+/// The SPIR-V module's instructions as (opcode, operands).
+fn spirv_instructions(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let len = (words[at] >> 16) as usize;
+        assert!(len > 0);
+        out.push((words[at] & 0xffff, words[at + 1..at + len].to_vec()));
+        at += len;
+    }
+    out
+}
+
+#[test]
+fn workgroup_barrier_emits_shared_only_fences() {
+    const BODY: &str = "workgroup_size: 64\n\
+        x: shader.buffer(f32)\n\
+        y: shader.buffer_rw(f32)\n\
+        tile: shader.workgroup(f32, 64)\n\
+        main: fn() {\n\
+            let t = local_id().x\n\
+            self.tile[t] = self.x[global_id().x]\n\
+            workgroup_barrier()\n\
+            self.y[global_id().x] = self.tile[63 - t]\n\
+        }";
+    let k = kernel(BODY).unwrap();
+    validate(&k);
+    let ins = spirv_instructions(k.code.as_spirv().unwrap());
+    // OpControlBarrier (224): AcquireRelease | WorkgroupMemory (0x108), never UniformMemory (0x40).
+    let barriers: Vec<_> = ins.iter().filter(|(op, _)| *op == 224).collect();
+    assert_eq!(barriers.len(), 1, "one OpControlBarrier");
+    let sem = barriers[0].1[2];
+    let value = ins.iter().find(|(op, a)| *op == 43 && a[1] == sem).map(|(_, a)| a[2]).expect("semantics constant");
+    assert_eq!(value, 0x108, "workgroup_barrier semantics");
+    let msl = kernel_target(BODY, ComputeTarget::Msl).unwrap();
+    validate_text(&msl, "workgroup_barrier");
+    let text = msl.code.as_text().unwrap();
+    assert!(text.contains("threadgroup_barrier(mem_flags::mem_threadgroup)") && !text.contains("mem_device"), "{text}");
+    let hlsl = kernel_target(BODY, ComputeTarget::Hlsl).unwrap();
+    validate_text(&hlsl, "workgroup_barrier");
+    let text = hlsl.code.as_text().unwrap();
+    assert!(text.contains("GroupMemoryBarrierWithGroupSync()") && !text.contains("AllMemoryBarrierWithGroupSync"), "{text}");
+    let ptx = kernel_target(BODY, ComputeTarget::Ptx).unwrap();
+    assert!(ptx.code.as_text().unwrap().contains("bar.sync"), "PTX workgroup_barrier");
+}
+
+#[test]
+fn const_if_pruning_eliminates_dead_branches_and_helpers() {
+    let source = include_str!("../../../libs/ai/vulkan/kernels/llm.splash");
+    let host = Box::leak(Box::new(ScriptVmHost::new(0i32, ())));
+    let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+    vm.capture_errors();
+    let code = format!("use mod.pod.*\nuse mod.math.*\nuse mod.shader\n{source}");
+    let root = vm.with_instruction_limit(50_000_000, |vm| vm.eval(ScriptMod::new("", "", "llm", 0, 0, &code, &[])));
+    assert!(vm.take_errors().is_empty());
+    let root = root.as_object().unwrap();
+    for (name, op) in [("glu_v4", 2u32), ("unary_v4", 10)] {
+        let base = vm.bx.heap.value(root, LiveId::from_str(name).into(), NoTrap).as_object().unwrap();
+        let obj = vm.bx.heap.new_with_proto(base.into());
+        vm.bx.heap.set_value(obj, makepad_live_id::id!(op).into(), (op as f64).into(), NoTrap);
+        let spirv = compile_compute_kernel(&mut vm, obj, ComputeTarget::Spirv).unwrap();
+        assert!(vm.take_errors().is_empty(), "{name}");
+        validate(&spirv);
+        for target in [ComputeTarget::Msl, ComputeTarget::Hlsl] {
+            let k = compile_compute_kernel(&mut vm, obj, target).unwrap_or_else(|e| panic!("{name} {target:?}: {e}"));
+            assert!(vm.take_errors().is_empty(), "{name} {target:?}");
+            validate_text(&k, &format!("{name}-op{op}"));
+            // (HLSL's prelude defines `_mp_atanh`; the dead GeGLU arm would add a `tanh(` call.)
+            let text = k.code.as_text().unwrap().replace("atanh", "");
+            for dead in ["_mp_erf", "tanh", "if (false)", "if (true)"] {
+                assert!(!text.contains(dead), "{name} {target:?} keeps `{dead}`:\n{text}");
+            }
+        }
     }
 }

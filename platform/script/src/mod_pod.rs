@@ -66,6 +66,13 @@ pub struct ScriptPodBuiltins {
     pub pod_snorm16x2: ScriptPodType,
     pub pod_unorm8x4: ScriptPodType,
     pub pod_snorm8x4: ScriptPodType,
+    pub pod_bf16: ScriptPodType,
+    pub pod_i8: ScriptPodType,
+    pub pod_u8: ScriptPodType,
+    pub pod_i16: ScriptPodType,
+    pub pod_u16: ScriptPodType,
+    pub pod_i64: ScriptPodType,
+    pub pod_u64: ScriptPodType,
 }
 
 impl ScriptPodBuiltins {
@@ -295,9 +302,31 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
         ScriptValue::NIL,
     );
 
+    let pod_bf16 = heap.pod_def_atom(
+        pod, id_lut!(bf16), None, ScriptPodTy::BF16, id_lut!(pod_bf16), ScriptValue::NIL,
+    );
+    let pod_i8 = heap.pod_def_atom(
+        pod, id_lut!(i8), None, ScriptPodTy::I8, id_lut!(pod_i8), ScriptValue::NIL,
+    );
+    let pod_u8 = heap.pod_def_atom(
+        pod, id_lut!(u8), None, ScriptPodTy::U8, id_lut!(pod_u8), ScriptValue::NIL,
+    );
+    let pod_i16 = heap.pod_def_atom(
+        pod, id_lut!(i16), None, ScriptPodTy::I16, id_lut!(pod_i16), ScriptValue::NIL,
+    );
+    let pod_u16 = heap.pod_def_atom(
+        pod, id_lut!(u16), None, ScriptPodTy::U16, id_lut!(pod_u16), ScriptValue::NIL,
+    );
+    let pod_i64 = heap.pod_def_atom(
+        pod, id_lut!(i64), None, ScriptPodTy::I64, id_lut!(pod_i64), ScriptValue::NIL,
+    );
+    let pod_u64 = heap.pod_def_atom(
+        pod, id_lut!(u64), None, ScriptPodTy::U64, id_lut!(pod_u64), ScriptValue::NIL,
+    );
+
     // Add mix method for all pod types (f32, vec2f, vec3f, vec4f, etc.)
     // self.mix(other, alpha) -> mix(self, other, alpha)
-    native.add_type_method(
+    native.add_type_method_fn(
         heap,
         ScriptValueType::REDUX_POD,
         id!(mix),
@@ -351,7 +380,7 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
     // BOTH pod reduxes: runtime vec values dispatch as REDUX_POD_TYPE (13),
     // heap pods as REDUX_POD (12).
     for redux in [ScriptValueType::REDUX_POD, ScriptValueType::REDUX_POD_TYPE] {
-        native.add_type_method(heap, redux, id!(length), script_args!(), |vm, args| {
+        native.add_type_method_fn(heap, redux, id!(length), script_args!(), |vm, args| {
             let trap = vm.bx.threads.cur_ref().trap.pass();
             let sself = vm.bx.heap.value(args, id!(self).into(), trap);
             let ip = vm.bx.threads.cur_ref().trap.ip;
@@ -359,7 +388,7 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
             ScriptValue::from_f64(nv.length())
         });
         for method in [id!(normalized), id!(normalize)] {
-            native.add_type_method(heap, redux, method, script_args!(), |vm, args| {
+            native.add_type_method_fn(heap, redux, method, script_args!(), |vm, args| {
                 let trap = vm.bx.threads.cur_ref().trap.pass();
                 let sself = vm.bx.heap.value(args, id!(self).into(), trap);
                 let ip = vm.bx.threads.cur_ref().trap.ip;
@@ -367,7 +396,7 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
                 nv.normalize().to_script_value_heap(&mut vm.bx.heap, &vm.bx.code)
             });
         }
-        native.add_type_method(
+        native.add_type_method_fn(
             heap,
             redux,
             id!(dot),
@@ -382,7 +411,7 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
                 ScriptValue::from_f64(a.dot(b))
             },
         );
-        native.add_type_method(
+        native.add_type_method_fn(
             heap,
             redux,
             id!(cross),
@@ -442,6 +471,13 @@ pub fn define_pod_module(heap: &mut ScriptHeap, native: &mut ScriptNative) -> Sc
         pod_snorm16x2,
         pod_unorm8x4,
         pod_snorm8x4,
+        pod_bf16,
+        pod_i8,
+        pod_u8,
+        pod_i16,
+        pod_u16,
+        pod_i64,
+        pod_u64,
     };
     ps
 }

@@ -12,6 +12,10 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     if metal {
         out.push_str("#include <metal_stdlib>\nusing namespace metal;\n");
         if layout.precise_math { out.push_str("#pragma clang fp contract(off)\n"); }
+        let mut declared = vec![false; m.structs.len()];
+        for binding in &layout.buffers {
+            metal_buffer_struct(&cx, m.globals[binding.global as usize].ty, &mut declared, &mut out);
+        }
     }
     let mut fields = String::from("    uint _mp_iter;\n");
     let mut resources = Vec::new();
@@ -48,6 +52,16 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
                 writeln!(fill, "    threadgroup {} {name}[{len}];\n    _mp.{name} = {name};", cx.ty_name(*elem)).ok();
             } else {
                 writeln!(out, "groupshared {} {name}[{len}];", cx.ty_name(*elem)).ok();
+                if matches!(m.scalar_of(*elem), Some(IrScalar::U32 | IrScalar::I32)) {
+                    let ty = cx.scalar_name(m.scalar_of(*elem).unwrap());
+                    let (size, align) = crate::shader_ir::ir_layout(m, *elem);
+                    let stride = round_up(size, align);
+                    let place = if m.lanes(*elem) == 1 { format!("{name}[off / {stride}u]") }
+                        else { format!("{name}[off / {stride}u][(off % {stride}u) / 4u]") };
+                    for (prefix, intrinsic) in [("", "Add"), ("min_", "Min"), ("max_", "Max")] {
+                        writeln!(out, "{ty} _mp_atomic_{prefix}{name}(uint off, {ty} value) {{ {ty} old; Interlocked{intrinsic}({place}, value, old); return old; }}").ok();
+                    }
+                }
             }
         }
     }
@@ -108,11 +122,24 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
         }
     }
     if metal {
+        let scratch_bytes = coopmat_scratch_bytes(m, ComputeTarget::Msl, 0)?;
+        if scratch_bytes > 0 {
+            fields.push_str("    threadgroup float *_mp_cm_scratch;\n");
+            writeln!(fill, "    threadgroup float _mp_cm_scratch_buf[{}];", scratch_bytes / 4).unwrap();
+            fill.push_str("    _mp._mp_cm_scratch = _mp_cm_scratch_buf;\n");
+        }
+        metal_coopmat_helpers(m, entry, layout, &mut out);
         writeln!(out, "struct Mp {{\n{fields}}};").ok();
         out.push_str(crate::shader_ir_metal::METAL_HELPERS);
+        metal_ml_helpers(m, entry, &mut out);
         out.push_str("inline uint _mp_pack_half2(float2 x) { return as_type<uint>(half2(x)); }\n");
     } else {
         out.push_str(crate::shader_ir_hlsl::HLSL_HELPERS);
+        if m.reachable(entry).into_iter().any(|fi| {
+            m.functions[fi as usize].exprs.iter().any(|e| matches!(e.kind, ExprKind::Builtin(Builtin::Erf, _)))
+        }) {
+            emit_erf_helper(false, &mut out);
+        }
         out.push_str("uint _mp_pack_half2(float2 x) { return f32tof16(x.x) | (f32tof16(x.y) << 16u); }\n");
     }
     out.push_str("uint _mp_extract_bits(uint x, uint off, uint count) { if (off >= 32u || count == 0u) return 0u; uint n = min(count, 32u - off); return (x >> off) & (0xffffffffu >> (32u - n)); }\n");
@@ -130,6 +157,376 @@ pub fn compute_text(m: &IrModule, entry: FuncId, layout: &ComputeLayout) -> Resu
     cx.stmts(&m.functions[entry as usize], &m.functions[entry as usize].body, 1, &mut out);
     out.push_str("}\n");
     Ok(out)
+}
+
+fn metal_buffer_struct(cx: &TextCx, mut ty: TyId, declared: &mut [bool], out: &mut String) {
+    while let IrTy::Array(elem, _) = *cx.m.get(ty) { ty = elem; }
+    let IrTy::Struct(id) = *cx.m.get(ty) else { return };
+    if std::mem::replace(&mut declared[id as usize], true) { return; }
+    let fields = &cx.m.structs[id as usize].fields;
+    for field in fields { metal_buffer_struct(cx, field.ty, declared, out); }
+    writeln!(out, "struct {} {{", cx.struct_name(id)).unwrap();
+    for (i, field) in fields.iter().enumerate() {
+        writeln!(out, "    {};", cx.decl(field.ty, &cx.field_name(ty, i as u32))).unwrap();
+    }
+    out.push_str("};\n");
+}
+
+pub(crate) fn metal_cm_shape(cm: CooperativeMatrix) -> String {
+    let tag = match cm.scalar { CooperativeScalar::F16 => "f16", CooperativeScalar::BF16 => "bf16",
+        CooperativeScalar::F32 => "f32", _ => unreachable!("Metal matrix scalar validated by layout") };
+    format!("{tag}_{}x{}", cm.rows, cm.cols)
+}
+
+fn metal_cm_scalar(cm: CooperativeMatrix) -> &'static str {
+    match cm.scalar { CooperativeScalar::F16 => "half", CooperativeScalar::BF16 => "bfloat",
+        CooperativeScalar::F32 => "float", _ => unreachable!() }
+}
+
+fn metal_coopmat_helpers(m: &IrModule, entry: FuncId, layout: &ComputeLayout, out: &mut String) {
+    use std::collections::HashSet;
+    if layout.cooperative_matrices.is_empty() { return }
+    let mut emitted = HashSet::new();
+    for &cm in &layout.cooperative_matrices {
+        let shape = metal_cm_shape(cm);
+        if !emitted.insert(shape.clone()) { continue }
+        let scalar = metal_cm_scalar(cm);
+        let (r, c) = (cm.rows / 8, cm.cols / 8);
+        let ty = format!("_mp_cm_{shape}");
+        writeln!(out, "struct {ty} {{ simdgroup_matrix<{scalar}, 8, 8> t[{r}][{c}]; }};").unwrap();
+        writeln!(out, "inline {ty} _mp_cm_fill_{shape}({scalar} x) {{
+    {ty} v;
+    for (uint r = 0; r < {r}; ++r)
+        for (uint c = 0; c < {c}; ++c)
+            v.t[r][c] = make_filled_simdgroup_matrix<{scalar}, 8, 8>(x);
+    return v;
+}}").unwrap();
+        for space in ["device", "threadgroup"] {
+            writeln!(out, "inline {ty} _mp_cm_load_{shape}(const {space} {scalar} *p, ulong stride, bool trans) {{
+    {ty} v;
+    for (uint r = 0; r < {r}; ++r)
+        for (uint c = 0; c < {c}; ++c) {{
+            ulong offset = trans ? c * 8 * stride + r * 8 : r * 8 * stride + c * 8;
+            simdgroup_load(v.t[r][c], p + offset, stride, ulong2(0), trans);
+        }}
+    return v;
+}}
+inline void _mp_cm_store_{shape}({ty} v, {space} {scalar} *p, ulong stride, bool trans) {{
+    for (uint r = 0; r < {r}; ++r)
+        for (uint c = 0; c < {c}; ++c) {{
+            ulong offset = trans ? c * 8 * stride + r * 8 : r * 8 * stride + c * 8;
+            simdgroup_store(v.t[r][c], p + offset, stride, ulong2(0), trans);
+        }}
+}}").unwrap();
+        }
+    }
+
+    for fi in m.reachable(entry) {
+        let f = &m.functions[fi as usize];
+        for e in &f.exprs {
+            let matrix = |ty| match *m.get(ty) { IrTy::CooperativeMatrix(cm) => Some(cm), _ => None };
+            match &e.kind {
+                ExprKind::Builtin(Builtin::CooperativeMulAdd, args) => {
+                    let a = matrix(f.ty_of(args[0])).unwrap();
+                    let b = matrix(f.ty_of(args[1])).unwrap();
+                    let c = matrix(e.ty).unwrap();
+                    let (aa, bb, cc) = (metal_cm_shape(a), metal_cm_shape(b), metal_cm_shape(c));
+                    let name = format!("_mp_cm_mma_{aa}_{bb}_{cc}");
+                    if !emitted.insert(name.clone()) { continue }
+                    let (nr, nk, nc) = (a.rows / 8, a.cols / 8, b.cols / 8);
+                    writeln!(out, "inline _mp_cm_{cc} {name}(_mp_cm_{aa} a, _mp_cm_{bb} b, _mp_cm_{cc} c) {{
+    for (uint r = 0; r < {nr}; ++r)
+        for (uint col = 0; col < {nc}; ++col)
+            for (uint k = 0; k < {nk}; ++k)
+                simdgroup_multiply_accumulate(c.t[r][col], a.t[r][k], b.t[k][col], c.t[r][col]);
+    return c;
+}}").unwrap();
+                }
+                ExprKind::Convert(src) if matrix(e.ty).is_some() =>
+                    metal_cm_convert_helper(matrix(f.ty_of(*src)).unwrap(), matrix(e.ty).unwrap(), &mut emitted, out),
+                ExprKind::Builtin(Builtin::CooperativeRepackCToA, args) =>
+                    metal_cm_convert_helper(matrix(f.ty_of(args[0])).unwrap(), matrix(e.ty).unwrap(), &mut emitted, out),
+                ExprKind::Builtin(op, args) if matches!(op, Builtin::CooperativeScale | Builtin::CooperativeGet |
+                    Builtin::CooperativeSet | Builtin::CooperativeRowScale | Builtin::CooperativeRowMax | Builtin::CooperativeRowSum) =>
+                    metal_cm_element_helper(*op, matrix(f.ty_of(args[0])).unwrap(), &mut emitted, out),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn metal_cm_convert_helper(src: CooperativeMatrix, dst: CooperativeMatrix, emitted: &mut std::collections::HashSet<String>, out: &mut String) {
+    let (a, b) = (metal_cm_shape(src), metal_cm_shape(dst));
+    let name = format!("_mp_cm_convert_{a}_{b}");
+    if !emitted.insert(name.clone()) { return }
+    let (at, bt, cols, len) = (metal_cm_scalar(src), metal_cm_scalar(dst), src.cols, src.rows * src.cols / 32);
+    writeln!(out, "inline _mp_cm_{b} {name}(_mp_cm_{a} m, threadgroup float *buf, uint lane) {{
+    threadgroup {at} *src = reinterpret_cast<threadgroup {at} *>(buf);
+    threadgroup {bt} *dst = reinterpret_cast<threadgroup {bt} *>(buf);
+    _mp_cm_store_{a}(m, src, {cols}, false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    {at} vals[{len}];
+    for (uint i = 0; i < {len}; ++i) vals[i] = src[lane + 32*i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0; i < {len}; ++i) dst[lane + 32*i] = {bt}(vals[i]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _mp_cm_{b} result = _mp_cm_load_{b}(dst, {cols}, false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}}").unwrap();
+}
+
+fn metal_cm_element_helper(op: Builtin, cm: CooperativeMatrix, emitted: &mut std::collections::HashSet<String>, out: &mut String) {
+    use Builtin::*;
+    let shape = metal_cm_shape(cm);
+    let scalar = metal_cm_scalar(cm);
+    let ty = format!("_mp_cm_{shape}");
+    let name = format!("_mp_cm_{op:?}_{shape}");
+    if !emitted.insert(name.clone()) { return }
+    let (ret, params) = match op {
+        CooperativeGet => (scalar, ", uint i".to_owned()),
+        CooperativeSet => (ty.as_str(), format!(", uint i, {scalar} v")),
+        CooperativeScale => (ty.as_str(), format!(", {scalar} v")),
+        CooperativeRowScale => (ty.as_str(), ", float2 v".into()),
+        CooperativeRowMax => ("float2", ", float2 v".into()),
+        CooperativeRowSum => ("float2", String::new()),
+        _ => unreachable!(),
+    };
+    let (rows, cols) = (cm.rows, cm.cols);
+    writeln!(out, "inline {ret} {name}({ty} m, threadgroup float *buf, uint lane{params}) {{
+    threadgroup {scalar} *p = reinterpret_cast<threadgroup {scalar} *>(buf);
+    _mp_cm_store_{shape}(m, p, {cols}, false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+    match op {
+        CooperativeScale => writeln!(out, "    for (uint k = lane; k < {}; k += 32) p[k] = {scalar}(float(p[k]) * float(v));", rows * cols).unwrap(),
+        CooperativeGet | CooperativeSet => {
+            let (r,c) = metal_cm_coords(cm, "lane", "i");
+            writeln!(out, "    uint at = ({r}) * {cols} + ({c});").unwrap();
+            if op == CooperativeGet {
+                writeln!(out, "    {scalar} result = p[at];\n    simdgroup_barrier(mem_flags::mem_threadgroup);\n    return result;\n}}").unwrap();
+                return
+            }
+            out.push_str("    p[at] = v;\n");
+        }
+        _ => {
+            if op == CooperativeRowSum { out.push_str("    float2 v = float2(0);\n"); }
+            writeln!(out, "    for (uint c = (lane & 3)*2; c < {cols}; c += 8) {{
+        uint at = (lane >> 2)*{cols} + c;
+        uint low = at + 8*{cols};").unwrap();
+            out.push_str(match op {
+                CooperativeRowMax => "        v = max(v, max(float2(p[at], p[low]), float2(p[at+1], p[low+1])));\n",
+                CooperativeRowSum => "        v += float2(p[at], p[low]) + float2(p[at+1], p[low+1]);\n",
+                _ => "        p[at] *= v.x; p[at+1] *= v.x; p[low] *= v.y; p[low+1] *= v.y;\n",
+            });
+            out.push_str("    }\n");
+            if op != CooperativeRowScale {
+                for delta in [1,2] {
+                    let shuffle = format!("simd_shuffle_xor(v, ushort({delta}))");
+                    if op == CooperativeRowMax { writeln!(out, "    v = max(v, {shuffle});").unwrap(); }
+                    else { writeln!(out, "    v += {shuffle};").unwrap(); }
+                }
+                out.push_str("    simdgroup_barrier(mem_flags::mem_threadgroup);\n    return v;\n}\n");
+                return
+            }
+        }
+    }
+    writeln!(out, "    simdgroup_barrier(mem_flags::mem_threadgroup);
+    m = _mp_cm_load_{shape}(p, {cols}, false);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    return m;
+}}").unwrap();
+}
+
+pub(crate) fn metal_cm_coords(cm: CooperativeMatrix, lane: &str, idx: &str) -> (String, String) {
+    let cb = cm.cols / 8;
+    if cm.rows == 8 {
+        (format!("(({lane}) >> 2)"), format!("((({idx}) >> 1)*8 + (({lane}) & 3)*2 + (({idx}) & 1))"))
+    } else {
+        (format!("((({idx}) >> 2)/{cb}u*16 + (({lane}) >> 2) + ((({idx}) & 2) << 2))"),
+         format!("((({idx}) >> 2)%{cb}u*8 + (({lane}) & 3)*2 + (({idx}) & 1))"))
+    }
+}
+
+/// Emit only helpers referenced by this kernel and its callees. In particular,
+/// kernels that do not use bfloat do not depend on the Metal 3.1 type.
+fn metal_ml_helpers(m: &IrModule, entry: FuncId, out: &mut String) {
+    use Builtin::*;
+    let mut ops = Vec::new();
+    let mut wide_reductions = Vec::new();
+    let mut uses_tg_f32_atomic_add = false;
+    for fi in m.reachable(entry) {
+        let f = &m.functions[fi as usize];
+        for expr in &f.exprs {
+            let ExprKind::Builtin(op, ref args) = expr.kind else { continue };
+            if op == AtomicAdd && expr.ty == TY_F32 && !uses_tg_f32_atomic_add {
+                let mut place = args[0];
+                while let ExprKind::Index(base, _) | ExprKind::Swizzle(base, _, 1) | ExprKind::Field(base, _) = f.exprs[place as usize].kind {
+                    place = base;
+                }
+                uses_tg_f32_atomic_add = matches!(f.exprs[place as usize].kind, ExprKind::Global(g)
+                    if m.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Workgroup));
+            }
+            if !ops.contains(&op) { ops.push(op); }
+            if matches!(op, SubgroupAdd | SubgroupMin | SubgroupMax)
+                && matches!(m.scalar_of(expr.ty), Some(IrScalar::I64 | IrScalar::U64))
+                && !wide_reductions.contains(&op) {
+                wide_reductions.push(op);
+            }
+        }
+    }
+    let uses = |op| ops.contains(&op);
+    if uses_tg_f32_atomic_add {
+        out.push_str(r#"inline float _mp_atomic_add_f32_tg(volatile threadgroup atomic_uint *p, float v) {
+    uint expected = atomic_load_explicit(p, memory_order_relaxed);
+    uint desired;
+    do {
+        desired = as_type<uint>(as_type<float>(expected) + v);
+    } while (!atomic_compare_exchange_weak_explicit(p, &expected, desired, memory_order_relaxed, memory_order_relaxed));
+    return as_type<float>(expected);
+}
+"#);
+    }
+    // MSL SIMD intrinsics accept at most 32 bits per component. Broadcast
+    // both halves of each participating invocation in the same lane order.
+    for op in wide_reductions {
+        let (name, update) = match op {
+            SubgroupAdd => ("sum", "r += v"),
+            SubgroupMin => ("min", "r = min(r, v)"),
+            SubgroupMax => ("max", "r = max(r, v)"),
+            _ => unreachable!(),
+        };
+        let init = if op == SubgroupAdd { "T(0)" } else { "x" };
+        writeln!(out, "template<typename T> inline T _mp_wide_{name}(T x) {{").ok();
+        writeln!(out, "    T r = {init};").ok();
+        out.push_str("    ulong mask = static_cast<uint64_t>(simd_ballot(true));\n    while (mask) {\n        T v = as_type<T>(simd_shuffle(as_type<uint2>(x), ushort(ctz(mask))));\n");
+        writeln!(out, "        {update};").ok();
+        out.push_str("        mask &= mask - 1ul;\n    }\n    return r;\n}\n");
+    }
+    if uses(BytePerm) {
+        out.push_str(r#"inline uint _mp_byte_perm(uint a, uint b, uint sel) {
+    uint dst = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint nib = (sel >> (4u * i)) & 15u;
+        uint byte = (((nib & 4u) ? b : a) >> (8u * (nib & 3u))) & 255u;
+        if (nib & 8u) byte = (byte & 128u) ? 255u : 0u;
+        dst |= byte << (8u * i);
+    }
+    return dst;
+}
+"#);
+    }
+    if uses(Dot4I8) || uses(Dot4U8I8) {
+        out.push_str(r#"inline int _mp_dot4_i8(uint a, uint b) {
+    int4 p = int4(as_type<char4>(a)) * int4(as_type<char4>(b));
+    return p.x + p.y + p.z + p.w;
+}
+inline int _mp_dot4_u8_i8(uint a, uint b) {
+    int4 p = int4(as_type<uchar4>(a)) * int4(as_type<char4>(b));
+    return p.x + p.y + p.z + p.w;
+}
+"#);
+    }
+    if uses(Erf) { emit_erf_helper(true, out); }
+    if uses(F32ToBf16Rn) || uses(F32ToBf16Trunc) || uses(PackBf16x2) {
+        out.push_str(r#"inline ushort _mp_bf16_bits(float x, bool rn) {
+    uint b = as_type<uint>(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return ushort((b >> 16u) | 0x40u);
+    if (rn) b += 0x7fffu + ((b >> 16u) & 1u);
+    return ushort(b >> 16u);
+}
+"#);
+    }
+    if uses(PackBf16x2) {
+        out.push_str("inline uint _mp_pack_bf16(float2 v) { return uint(_mp_bf16_bits(v.x, true)) | (uint(_mp_bf16_bits(v.y, true)) << 16u); }\n");
+    }
+    if uses(UnpackBf16x2) {
+        out.push_str("inline float2 _mp_unpack_bf16(uint u) { return as_type<float2>(uint2(u << 16u, u & 0xffff0000u)); }\n");
+    }
+    if uses(PackF4E2M1x2) {
+        out.push_str(r#"inline uint _mp_pack_fp4_lane(float x) {
+    uint b = as_type<uint>(x), a = b & 0x7fffffffu;
+    uint mag = uint(a > 0x3e800000u) + uint(a >= 0x3f400000u)
+             + uint(a > 0x3fa00000u) + uint(a >= 0x3fe00000u)
+             + uint(a > 0x40200000u) + uint(a >= 0x40600000u) + uint(a > 0x40a00000u);
+    return ((b >> 28u) & 8u) | mag;
+}
+inline uint _mp_pack_fp4(float2 v) { return _mp_pack_fp4_lane(v.x) | (_mp_pack_fp4_lane(v.y) << 4u); }
+"#);
+    }
+    if uses(UnpackF4E2M1x2) {
+        out.push_str(r#"inline float _mp_unpack_fp4_lane(uint nib) {
+    uint mag = nib & 7u;
+    uint b = mag == 0u ? 0u : (mag == 1u ? 0x3f000000u : ((mag + 252u) << 22u));
+    return as_type<float>(((nib & 8u) << 28u) | b);
+}
+inline float2 _mp_unpack_fp4(uint u) { return float2(_mp_unpack_fp4_lane(u), _mp_unpack_fp4_lane(u >> 4u)); }
+"#);
+    }
+    if uses(PackF8E4M3x2) {
+        out.push_str(r#"inline uint _mp_pack_fp8_lane(float x) {
+    uint b = as_type<uint>(x), a = b & 0x7fffffffu, sign = (b >> 24u) & 128u;
+    if (a > 0x7f800000u) return sign | 127u;
+    if (a >= 0x43e00000u) return sign | 126u;
+    if (a <= 0x3a800000u) return sign;
+    if (a < 0x3c800000u) {
+        uint significand = (a & 0x7fffffu) | 0x800000u;
+        uint shift = 141u - (a >> 23u);
+        uint bias = ((1u << (shift - 1u)) - 1u) + ((significand >> shift) & 1u);
+        return sign | ((significand + bias) >> shift);
+    }
+    uint rounded = a + 0x7ffffu + ((a >> 20u) & 1u);
+    return sign | ((rounded >> 20u) - 960u);
+}
+inline uint _mp_pack_fp8(float2 v) { return _mp_pack_fp8_lane(v.x) | (_mp_pack_fp8_lane(v.y) << 8u); }
+"#);
+    }
+    if uses(UnpackF8E4M3x2) {
+        out.push_str(r#"inline float _mp_unpack_fp8_lane(uint code) {
+    uint mag = code & 127u;
+    uint b = mag < 8u ? as_type<uint>(float(mag) * 0x1p-9f)
+             : (mag == 127u ? 0x7fc00000u : ((mag + 960u) << 20u));
+    return as_type<float>(((code & 128u) << 24u) | b);
+}
+inline float2 _mp_unpack_fp8(uint u) { return float2(_mp_unpack_fp8_lane(u), _mp_unpack_fp8_lane(u >> 8u)); }
+"#);
+    }
+    if uses(AtomicCas) {
+        out.push_str(r#"template<typename P, typename T>
+inline T _mp_atomic_cas(P p, T expected, T desired) {
+    T cur = expected;
+    while (!atomic_compare_exchange_weak_explicit(p, &cur, desired, memory_order_relaxed, memory_order_relaxed)
+           && cur == expected) {}
+    return cur;
+}
+"#);
+    }
+    if uses(AsyncCopy8) || uses(AsyncCopy16) {
+        out.push_str(r#"template<uint bytes>
+inline void _mp_async_copy(threadgroup uchar* dst, ulong dst_off, const device uchar* src, ulong src_off, uint live) {
+    for (uint i = 0u; i < bytes; ++i) dst[dst_off + i] = i < live ? src[src_off + i] : 0;
+}
+"#);
+    }
+}
+
+fn emit_erf_helper(metal: bool, out: &mut String) {
+    let (sig, to_u32, to_f32, fma, exp) = if metal {
+        ("inline float _mp_erf(float x)", "as_type<uint>", "as_type<float>", "fma", "precise::exp")
+    } else {
+        ("float _mp_erf(float x)", "asuint", "asfloat", "mad", "exp")
+    };
+    writeln!(out, "{sig} {{\n    uint bits = {to_u32}(x);\n    uint mag = bits & 0x7fffffffu;\n    if (mag > 0x7f800000u) return x;\n    float a = {to_f32}(mag);\n    float y = 1.0f;").ok();
+    for (condition, var, coeff, result) in [
+        ("if (a < 1.0f)", format!("{fma}(a, a, -0.5f)"), ERF_SMALL, format!("{fma}(a, p, a)")),
+        ("else if (a < 4.0f)", "1.0f / (1.0f + a) - 0.35f".into(), ERF_TAIL, format!("{fma}(-{exp}(-a * a), p, 1.0f)")),
+    ] {
+        writeln!(out, "    {condition} {{\n        float t = {var};\n        float p = {:?}f;", coeff[6]).ok();
+        for c in coeff[..6].iter().rev() {
+            writeln!(out, "        p = {fma}(p, t, {c:?}f);").ok();
+        }
+        writeln!(out, "        y = {result};\n    }}").ok();
+    }
+    writeln!(out, "    return {to_f32}({to_u32}(y) | (bits & 0x80000000u));\n}}").ok();
 }
 
 /// Raw-buffer helpers also serve draw shaders; half stores preserve the

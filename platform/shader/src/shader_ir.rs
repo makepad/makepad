@@ -25,29 +25,76 @@ pub type LocalId = u32;
 pub const NO_EXPR: ExprId = u32::MAX;
 
 #[relax_api(plain)]
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum IrScalar {
-    Bool,
-    F32,
-    F16,
-    I32,
-    U32,
+    Bool = 0,
+    F32 = 1,
+    F16 = 2,
+    I32 = 3,
+    U32 = 4,
+    BF16 = 5,
+    I8 = 6,
+    U8 = 7,
+    I16 = 8,
+    U16 = 9,
+    I64 = 10,
+    U64 = 11,
 }
 
 impl IrScalar {
     pub fn is_float(self) -> bool {
-        matches!(self, IrScalar::F32 | IrScalar::F16)
+        matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
     pub fn is_int(self) -> bool {
-        matches!(self, IrScalar::I32 | IrScalar::U32)
+        matches!(self, Self::I8 | Self::U8 | Self::I16 | Self::U16 | Self::I32 | Self::U32 | Self::I64 | Self::U64)
+    }
+    pub fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
     }
     pub fn width(self) -> u32 {
-        if self == IrScalar::F16 {
-            2
-        } else {
-            4
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::I64 | Self::U64 => 8,
+            Self::Bool | Self::F32 | Self::I32 | Self::U32 => 4,
         }
     }
+    pub const fn ty_id(self) -> TyId {
+        match self {
+            Self::Bool => TY_BOOL,
+            Self::F32 => TY_F32,
+            Self::F16 => TY_F16,
+            Self::I32 => TY_I32,
+            Self::U32 => TY_U32,
+            Self::BF16 => TY_BF16,
+            Self::I8 => TY_I8,
+            Self::U8 => TY_U8,
+            Self::I16 => TY_I16,
+            Self::U16 => TY_U16,
+            Self::I64 => TY_I64,
+            Self::U64 => TY_U64,
+        }
+    }
+}
+
+// Ascending coefficients. On [0,1), erf(a) = a + a*P(a² - 0.5).
+// On [1,4), erf(a) = 1 - exp(-a²)*Q(1/(1+a) - 0.35).
+pub(crate) const ERF_SMALL: [f32; 7] = [
+    -0.034531262, -0.2810722, 0.07940999, -0.018283356, 0.0034802167, -0.0005654102, 0.00007875875,
+];
+pub(crate) const ERF_TAIL: [f32; 7] = [
+    0.2715529, 0.97758424, 0.4823566, -0.4109098, -0.22188841, 0.5433298, -0.18135148,
+];
+
+/// Round an f32 to the nearest even bfloat16 encoding, preserving signed zero
+/// and quieting NaNs even when all payload bits are below the retained half.
+pub fn bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if value.is_nan() {
+        return (bits >> 16) as u16 | 0x40;
+    }
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
@@ -72,29 +119,54 @@ pub enum IrTy {
 }
 
 #[relax_api(plain)]
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum CooperativeScalar {
-    F16,
-    F32,
-    I8,
-    U8,
-    I32,
-    U32,
+    F16 = 0,
+    F32 = 1,
+    I8 = 2,
+    U8 = 3,
+    I32 = 4,
+    U32 = 5,
+    BF16 = 6,
+    TF32 = 7,
+    F8E4M3 = 8,
+    F8E5M2 = 9,
+    F4E2M1 = 10,
 }
 
 impl CooperativeScalar {
-    pub fn width(self) -> u32 {
+    /// Element bit width (4 for F4E2M1; avoids zero byte-width bugs).
+    pub const fn bits(self) -> u32 {
         match self {
-            Self::I8 | Self::U8 => 1,
-            Self::F16 => 2,
-            _ => 4,
+            Self::F4E2M1 => 4,
+            Self::I8 | Self::U8 | Self::F8E4M3 | Self::F8E5M2 => 8,
+            Self::F16 | Self::BF16 => 16,
+            Self::F32 | Self::TF32 | Self::I32 | Self::U32 => 32,
         }
     }
-    pub fn is_float(self) -> bool {
-        matches!(self, Self::F16 | Self::F32)
+    /// Byte width for byte-addressable scalars; returns 1 for F4E2M1 (callers handling FP4 MUST use `bits()`).
+    pub const fn width(self) -> u32 {
+        (self.bits() + 7) / 8
     }
-    pub fn is_signed(self) -> bool {
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::TF32 | Self::F8E4M3 | Self::F8E5M2 | Self::F4E2M1)
+    }
+    pub const fn is_signed(self) -> bool {
         matches!(self, Self::I8 | Self::I32)
+    }
+    /// Splash IR scalar used by `coopmat_get`/`coopmat_set` and host scalar conversions.
+    pub const fn ir_scalar(self) -> Option<IrScalar> {
+        match self {
+            Self::F16 => Some(IrScalar::F16),
+            Self::BF16 => Some(IrScalar::BF16),
+            Self::F32 | Self::TF32 => Some(IrScalar::F32),
+            Self::I8 => Some(IrScalar::I8),
+            Self::U8 => Some(IrScalar::U8),
+            Self::I32 => Some(IrScalar::I32),
+            Self::U32 => Some(IrScalar::U32),
+            Self::F8E4M3 | Self::F8E5M2 | Self::F4E2M1 => None,
+        }
     }
 }
 
@@ -210,6 +282,13 @@ pub enum IrLit {
     U32(u32),
     AbstractInt(i64),
     AbstractFloat(f64),
+    BF16(f32),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I64(i64),
+    U64(u64),
 }
 
 #[relax_api(plain)]
@@ -343,6 +422,8 @@ pub enum Builtin {
     SubgroupId,
     /// `barrier()`: a workgroup execution and workgroup-memory barrier.
     Barrier,
+    /// `workgroup_barrier()`: workgroup execution + shared-memory-only fence (no device/L1 flush).
+    WorkgroupBarrier,
     /// `subgroup_add/min/max(x)`: the reduction over the subgroup.
     SubgroupAdd,
     SubgroupMin,
@@ -371,6 +452,47 @@ pub enum Builtin {
     CooperativeStore,
     CooperativeMulAdd,
     CooperativeScale,
+    Erf,
+    IsNan,
+    IsInf,
+    PopCount,
+    Clz,
+    BitReverse,
+    BytePerm,
+    MulHi,
+    Dot4I8,
+    Dot4U8I8,
+    F32ToBf16Rn,
+    F32ToBf16Trunc,
+    PackBf16x2,
+    UnpackBf16x2,
+    UnpackF8E4M3x2,
+    PackF8E4M3x2,
+    UnpackF4E2M1x2,
+    PackF4E2M1x2,
+    SubgroupShuffleDown,
+    SubgroupShuffleUp,
+    SubgroupBallot,
+    SubgroupAny,
+    SubgroupAll,
+    SubgroupBarrier,
+    AtomicCas,
+    AtomicExch,
+    AsyncCopy16,
+    AsyncCopy8,
+    AsyncCommit,
+    AsyncWait,
+    AsyncWaitAll,
+    CooperativeLen,
+    CooperativeGet,
+    CooperativeSet,
+    CooperativeRowOf,
+    CooperativeColOf,
+    CooperativeRowMax,
+    CooperativeRowSum,
+    CooperativeRowScale,
+    CooperativeRepackCToA,
+    CooperativeMulAddScaled,
 }
 
 impl Builtin {
@@ -385,11 +507,44 @@ impl Builtin {
             | Smoothstep | Sqrt | Step | Tan | Tanh | Trunc | Dpdx | Dpdy | Unpack2f16 | Unpack4u8
             | Unpack2x16Float | Unpack2x16Unorm | Unpack2x16Snorm | Unpack4x8Unorm | Unpack4x8Snorm
             | GlobalId | LocalId | GroupId | GroupCount | LocalIndex | SubgroupSize | SubgroupLane
-            | SubgroupId | PackHalf2 | ExtractBits | Dot4U8 => true,
-            Barrier | SubgroupAdd | SubgroupMin | SubgroupMax | SubgroupShuffle | SubgroupShuffleXor
+            | SubgroupId | PackHalf2 | ExtractBits | Dot4U8
+            | Erf | IsNan | IsInf | PopCount | Clz | BitReverse | BytePerm | MulHi | Dot4I8 | Dot4U8I8
+            | F32ToBf16Rn | F32ToBf16Trunc | PackBf16x2 | UnpackBf16x2 | UnpackF8E4M3x2
+            | PackF8E4M3x2 | UnpackF4E2M1x2 | PackF4E2M1x2 => true,
+            Barrier | WorkgroupBarrier | SubgroupAdd | SubgroupMin | SubgroupMax | SubgroupShuffle | SubgroupShuffleXor
             | SubgroupFirst | AtomicAdd | AtomicMin | AtomicMax | StorageTextureWrite | CooperativeLoad
-            | CooperativeStore | CooperativeMulAdd | CooperativeScale => false,
+            | CooperativeStore | CooperativeMulAdd | CooperativeScale | SubgroupShuffleDown | SubgroupShuffleUp
+            | SubgroupBallot | SubgroupAny | SubgroupAll | SubgroupBarrier | AtomicCas | AtomicExch
+            | AsyncCopy16 | AsyncCopy8 | AsyncCommit | AsyncWait | AsyncWaitAll
+            | CooperativeLen | CooperativeGet | CooperativeSet
+            | CooperativeRowOf | CooperativeColOf | CooperativeRowMax
+            | CooperativeRowSum | CooperativeRowScale | CooperativeRepackCToA
+            | CooperativeMulAddScaled => false,
         }
+    }
+
+    /// Arguments whose address is consumed by the operation.
+    pub fn place_arg(self, i: usize) -> bool {
+        use Builtin::*;
+        match self {
+            AtomicAdd | AtomicCas | AtomicExch | AtomicMin | AtomicMax | CooperativeLoad
+            | CooperativeStore | StorageTextureWrite => i == 0,
+            AsyncCopy16 | AsyncCopy8 => i < 2,
+            _ => false,
+        }
+    }
+
+    pub fn is_ml_compute(self) -> bool {
+        use Builtin::*;
+        matches!(self, Erf | IsNan | IsInf | PopCount | Clz | BitReverse | BytePerm | MulHi
+            | Dot4I8 | Dot4U8I8 | F32ToBf16Rn | F32ToBf16Trunc | PackBf16x2 | UnpackBf16x2
+            | UnpackF8E4M3x2 | PackF8E4M3x2 | UnpackF4E2M1x2 | PackF4E2M1x2 | SubgroupShuffleDown
+            | SubgroupShuffleUp | SubgroupBallot | SubgroupAny | SubgroupAll | SubgroupBarrier
+            | AtomicCas | AtomicExch | AsyncCopy16 | AsyncCopy8 | AsyncCommit | AsyncWait | AsyncWaitAll
+            | CooperativeLen | CooperativeGet | CooperativeSet
+            | CooperativeRowOf | CooperativeColOf | CooperativeRowMax
+            | CooperativeRowSum | CooperativeRowScale | CooperativeRepackCToA
+            | CooperativeMulAddScaled)
     }
 
     pub fn from_name(name: LiveId) -> Option<Builtin> {
@@ -451,6 +606,7 @@ impl Builtin {
             id!(subgroup_lane) => Builtin::SubgroupLane,
             id!(subgroup_id) => Builtin::SubgroupId,
             id!(barrier) => Builtin::Barrier,
+            id!(workgroup_barrier) => Builtin::WorkgroupBarrier,
             id!(subgroup_add) => Builtin::SubgroupAdd,
             id!(subgroup_min) => Builtin::SubgroupMin,
             id!(subgroup_max) => Builtin::SubgroupMax,
@@ -466,7 +622,48 @@ impl Builtin {
             id!(coopmat_load) => Builtin::CooperativeLoad,
             id!(coopmat_store) => Builtin::CooperativeStore,
             id!(coopmat_mul_add) => Builtin::CooperativeMulAdd,
+            id!(coopmat_len) => Builtin::CooperativeLen,
+            id!(coopmat_get) => Builtin::CooperativeGet,
+            id!(coopmat_set) => Builtin::CooperativeSet,
+            id!(coopmat_row_of) => Builtin::CooperativeRowOf,
+            id!(coopmat_col_of) => Builtin::CooperativeColOf,
+            id!(coopmat_row_max) => Builtin::CooperativeRowMax,
+            id!(coopmat_row_sum) => Builtin::CooperativeRowSum,
+            id!(coopmat_row_scale) => Builtin::CooperativeRowScale,
+            id!(coopmat_repack_c_to_a) => Builtin::CooperativeRepackCToA,
+            id!(coopmat_mul_add_scaled) => Builtin::CooperativeMulAddScaled,
             id!(coopmat_scale) => Builtin::CooperativeScale,
+            id!(erf) => Builtin::Erf,
+            id!(isnan) => Builtin::IsNan,
+            id!(isinf) => Builtin::IsInf,
+            id!(popcount) => Builtin::PopCount,
+            id!(clz) => Builtin::Clz,
+            id!(bitreverse) => Builtin::BitReverse,
+            id!(byte_perm) => Builtin::BytePerm,
+            id!(mul_hi) => Builtin::MulHi,
+            id!(dot4_i8) => Builtin::Dot4I8,
+            id!(dot4_u8_i8) => Builtin::Dot4U8I8,
+            id!(f32_to_bf16_rn) => Builtin::F32ToBf16Rn,
+            id!(f32_to_bf16_trunc) => Builtin::F32ToBf16Trunc,
+            id!(pack_bf16x2) => Builtin::PackBf16x2,
+            id!(unpack_bf16x2) => Builtin::UnpackBf16x2,
+            id!(unpack_f8e4m3x2) => Builtin::UnpackF8E4M3x2,
+            id!(pack_f8e4m3x2) => Builtin::PackF8E4M3x2,
+            id!(unpack_f4e2m1x2) => Builtin::UnpackF4E2M1x2,
+            id!(pack_f4e2m1x2) => Builtin::PackF4E2M1x2,
+            id!(subgroup_shuffle_down) => Builtin::SubgroupShuffleDown,
+            id!(subgroup_shuffle_up) => Builtin::SubgroupShuffleUp,
+            id!(subgroup_ballot) => Builtin::SubgroupBallot,
+            id!(subgroup_any) => Builtin::SubgroupAny,
+            id!(subgroup_all) => Builtin::SubgroupAll,
+            id!(subgroup_barrier) => Builtin::SubgroupBarrier,
+            id!(atomic_cas) => Builtin::AtomicCas,
+            id!(atomic_exch) => Builtin::AtomicExch,
+            id!(async_copy_16) => Builtin::AsyncCopy16,
+            id!(async_copy_8) => Builtin::AsyncCopy8,
+            id!(async_commit) => Builtin::AsyncCommit,
+            id!(async_wait) => Builtin::AsyncWait,
+            id!(async_wait_all) => Builtin::AsyncWaitAll,
             _ => return None,
         })
     }
@@ -743,11 +940,17 @@ impl IrFunction {
     /// A divisor no value of which makes the division undefined: a float, or a nonzero literal.
     fn defined_divisor(&self, b: ExprId) -> bool {
         let ex = &self.exprs[b as usize];
-        matches!(ex.ty, TY_F32 | TY_F16 | TY_AFLOAT) || match ex.kind {
+        matches!(ex.ty, TY_F32 | TY_F16 | TY_BF16 | TY_AFLOAT) || match ex.kind {
             ExprKind::Lit(IrLit::I32(v)) => v != 0,
             ExprKind::Lit(IrLit::U32(v)) => v != 0,
+            ExprKind::Lit(IrLit::I8(v)) => v != 0,
+            ExprKind::Lit(IrLit::U8(v)) => v != 0,
+            ExprKind::Lit(IrLit::I16(v)) => v != 0,
+            ExprKind::Lit(IrLit::U16(v)) => v != 0,
+            ExprKind::Lit(IrLit::I64(v)) => v != 0,
+            ExprKind::Lit(IrLit::U64(v)) => v != 0,
             ExprKind::Lit(IrLit::AbstractInt(v)) => v != 0,
-            ExprKind::Lit(IrLit::F32(_) | IrLit::F16(_) | IrLit::AbstractFloat(_)) => true,
+            ExprKind::Lit(IrLit::F32(_) | IrLit::F16(_) | IrLit::BF16(_) | IrLit::AbstractFloat(_)) => true,
             _ => false,
         }
     }
@@ -769,6 +972,7 @@ pub struct IrModule {
     pub functions: Vec<IrFunction>,
     /// A compute kernel's workgroup size (x, y, z).
     pub workgroup: [u32; 3],
+    pub min_blocks_per_sm: u32,
     /// `precise_math: true`: float arithmetic keeps its written order and
     /// rounding (no fma contraction, no reassociation, IEEE division and
     /// sqrt where the backend offers them), so a kernel can match a CPU
@@ -784,6 +988,13 @@ pub const TY_I32: TyId = 4;
 pub const TY_U32: TyId = 5;
 pub const TY_AINT: TyId = 6;
 pub const TY_AFLOAT: TyId = 7;
+pub const TY_BF16: TyId = 8;
+pub const TY_I8: TyId = 9;
+pub const TY_U8: TyId = 10;
+pub const TY_I16: TyId = 11;
+pub const TY_U16: TyId = 12;
+pub const TY_I64: TyId = 13;
+pub const TY_U64: TyId = 14;
 
 impl Default for IrModule {
     fn default() -> IrModule {
@@ -801,6 +1012,7 @@ impl IrModule {
             globals: Vec::new(),
             functions: Vec::new(),
             workgroup: [1, 1, 1],
+            min_blocks_per_sm: 0,
             precise: false,
         };
         m.ty(IrTy::Void);
@@ -811,6 +1023,13 @@ impl IrModule {
         m.ty(IrTy::Scalar(IrScalar::U32));
         m.ty(IrTy::AbstractInt);
         m.ty(IrTy::AbstractFloat);
+        m.ty(IrTy::Scalar(IrScalar::BF16));
+        m.ty(IrTy::Scalar(IrScalar::I8));
+        m.ty(IrTy::Scalar(IrScalar::U8));
+        m.ty(IrTy::Scalar(IrScalar::I16));
+        m.ty(IrTy::Scalar(IrScalar::U16));
+        m.ty(IrTy::Scalar(IrScalar::I64));
+        m.ty(IrTy::Scalar(IrScalar::U64));
         m
     }
 
@@ -829,13 +1048,7 @@ impl IrModule {
     }
 
     pub fn scalar_ty(&mut self, s: IrScalar) -> TyId {
-        match s {
-            IrScalar::Bool => TY_BOOL,
-            IrScalar::F32 => TY_F32,
-            IrScalar::F16 => TY_F16,
-            IrScalar::I32 => TY_I32,
-            IrScalar::U32 => TY_U32,
-        }
+        s.ty_id()
     }
 
     pub fn vec_ty(&mut self, n: u8, s: IrScalar) -> TyId {
@@ -894,6 +1107,13 @@ impl IrModule {
             ShaderTypeKind::Void => TY_VOID,
             ShaderTypeKind::F32 => TY_F32,
             ShaderTypeKind::F16 => TY_F16,
+            ShaderTypeKind::BF16 => TY_BF16,
+            ShaderTypeKind::I8 => TY_I8,
+            ShaderTypeKind::U8 => TY_U8,
+            ShaderTypeKind::I16 => TY_I16,
+            ShaderTypeKind::U16 => TY_U16,
+            ShaderTypeKind::I64 => TY_I64,
+            ShaderTypeKind::U64 => TY_U64,
             ShaderTypeKind::U32 | ShaderTypeKind::AtomicU32 => TY_U32,
             ShaderTypeKind::I32 | ShaderTypeKind::AtomicI32 => TY_I32,
             ShaderTypeKind::Bool => TY_BOOL,

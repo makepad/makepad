@@ -115,20 +115,20 @@ pub const TIMED_MIN: usize = 256;
 
 /// Elapsed time of a run (wasm32 has no clock in std: 0 there, and the
 /// host times its calls itself).
-struct Clock {
+pub(crate) struct Clock {
     #[cfg(not(target_arch = "wasm32"))]
     t0: std::time::Instant,
 }
 
 impl Clock {
-    fn now() -> Clock {
+    pub(crate) fn now() -> Clock {
         Clock {
             #[cfg(not(target_arch = "wasm32"))]
             t0: std::time::Instant::now(),
         }
     }
 
-    fn nanos(&self) -> u64 {
+    pub(crate) fn nanos(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         return self.t0.elapsed().as_nanos() as u64;
         #[cfg(target_arch = "wasm32")]

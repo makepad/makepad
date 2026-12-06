@@ -838,6 +838,19 @@ impl ScriptHeap {
                 out.append_char(')');
                 return;
             }
+            // Scalar pods (`0xffu8`, `u64::MAX`) print as their number.
+            if let Some(u) = self.pod_scalar_u64(v) {
+                write!(out, "{u}").ok();
+                return;
+            }
+            if let Some(i) = self.pod_scalar_i64(v) {
+                write!(out, "{i}").ok();
+                return;
+            }
+            if let Some(n) = self.pod_scalar_number(v) {
+                write!(out, "{n}").ok();
+                return;
+            }
         }
         if let Some(array) = v.as_array() {
             if depth == MAX_ARRAY_TEXT_DEPTH || path[..depth].contains(&array) {

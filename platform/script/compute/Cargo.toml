@@ -18,6 +18,8 @@ name = "web_wasm"
 harness = false
 
 [features]
+default = ["native-jit"]
+native-jit = ["dep:relax-backend", "dep:relax-session"]
 host-shims = []
 # `module::register_shared_std`: the shared stdlib registered in a Splash VM
 # (effect and Motion documents, runtime-compiled shaders). Off by default,
@@ -33,8 +35,8 @@ makepad-script = { path = "..", optional = true }
 # emitters, executable memory): native kernels and audio programs, on the hosts it emits for
 # (a wasm build runs kernels as generated wasm and links neither).
 [target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
-relax-backend = { workspace = true }
-relax-session = { workspace = true }
+relax-backend = { workspace = true, optional = true }
+relax-session = { workspace = true, optional = true }
 
 [dev-dependencies]
 makepad-web-test = { path = "../../../libs/web_test" }

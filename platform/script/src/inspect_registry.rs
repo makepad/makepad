@@ -71,7 +71,14 @@ pub(crate) fn vm_ids() -> Vec<(u32, &'static str, u64)> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
 }
 
 fn note_diag(e: &Entry, kind: &'static str, at: Option<(&str, u32)>, text: &str) {

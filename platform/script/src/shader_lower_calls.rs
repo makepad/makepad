@@ -219,7 +219,9 @@ impl IrFnCompiler {
                             }
                         }
                     }
-                    ScriptPodTy::F32 | ScriptPodTy::F16 | ScriptPodTy::U32 | ScriptPodTy::I32 | ScriptPodTy::Bool => {
+                    ScriptPodTy::F32 | ScriptPodTy::F16 | ScriptPodTy::U32 | ScriptPodTy::I32 | ScriptPodTy::Bool
+                    | ScriptPodTy::BF16 | ScriptPodTy::I8 | ScriptPodTy::U8 | ScriptPodTy::I16 | ScriptPodTy::U16
+                    | ScriptPodTy::I64 | ScriptPodTy::U64 => {
                         // A scalar constructor is a conversion.
                         if let Some(arg) = args.first() {
                             let e = arg.e;
@@ -533,7 +535,11 @@ impl IrFnCompiler {
     }
 
     fn handle_builtin_call(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, name: LiveId, args: Vec<(ShaderType, ExprId)>) {
-        if matches!(name, id!(coopmat_fill) | id!(coopmat_load) | id!(coopmat_store) | id!(coopmat_mul_add) | id!(coopmat_scale) | id!(coopmat_convert)) {
+        if matches!(name, id!(coopmat_fill) | id!(coopmat_load) | id!(coopmat_store) | id!(coopmat_mul_add) | id!(coopmat_scale) | id!(coopmat_convert)
+            | id!(coopmat_len) | id!(coopmat_get) | id!(coopmat_set)
+            | id!(coopmat_row_of) | id!(coopmat_col_of) | id!(coopmat_row_max)
+            | id!(coopmat_row_sum) | id!(coopmat_row_scale) | id!(coopmat_repack_c_to_a)
+            | id!(coopmat_mul_add_scaled)) {
             match self.lower_cooperative_call(vm, output, name, &args) {
                 Ok((ty, e)) => self.push(ty, e),
                 Err(message) => {
@@ -586,8 +592,21 @@ impl IrFnCompiler {
             _ => None,
         });
         let mut exprs = Vec::new();
-        for (ty, e) in &args {
+        for (i, (ty, e)) in args.iter().enumerate() {
+            let wants_u32 = match name {
+                id!(subgroup_shuffle) | id!(subgroup_shuffle_xor) | id!(subgroup_shuffle_up) | id!(subgroup_shuffle_down) => i == 1,
+                id!(extract_bits) => i == 1 || i == 2,
+                id!(async_copy_16) | id!(async_copy_8) => i == 2,
+                id!(async_wait) | id!(clz) | id!(popcount) | id!(bitreverse) | id!(byte_perm)
+                | id!(dot4_u8) | id!(dot4_i8) | id!(dot4_u8_i8)
+                | id!(unpack_bf16x2) | id!(unpack_f8e4m3x2) | id!(unpack_f4e2m1x2) => true,
+                _ => false,
+            };
             match ty {
+                ShaderType::AbstractInt if wants_u32 => {
+                    concrete.push(builtins.pod_u32);
+                    self.concretize(*e, IrScalar::U32);
+                }
                 ShaderType::AbstractInt if !has_float && int_peer.is_some() => {
                     let pt = int_peer.unwrap();
                     concrete.push(pt);
@@ -636,19 +655,33 @@ impl IrFnCompiler {
         let Some(op) = Builtin::from_name(name) else {
             return self.push(ShaderType::Pod(ret), NO_EXPR);
         };
-        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax) && !exprs.is_empty() {
-            let mut place = exprs[0];
-            if place == NO_EXPR { return self.void_nop(vm); }
+        let place_space = |id: ExprId| {
+            let mut place = id;
             loop {
-                match self.f.exprs[place as usize].kind {
-                    ExprKind::Index(base, _) | ExprKind::Swizzle(base, _, _) => place = base,
-                    ExprKind::Global(g) if output.compiled.ir.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Storage(true)) => break,
-                    _ => {
-                        output.push_error("atomic_add, atomic_min and atomic_max require an element of a writable device buffer".into());
-                        return self.void_nop(vm);
-                    }
+                match self.f.exprs.get(place as usize)?.kind {
+                    ExprKind::Index(base, _) | ExprKind::Field(base, _) | ExprKind::Swizzle(base, _, 1) => place = base,
+                    ExprKind::Global(g) => return Some(output.compiled.ir.globals[g as usize].kind),
+                    _ => return None,
                 }
             }
+        };
+        match (op, exprs.as_slice()) {
+            (Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax | Builtin::AtomicCas | Builtin::AtomicExch, [p, ..])
+                if !matches!(place_space(*p), Some(IrGlobalKind::Io(IrIo::Storage(true) | IrIo::Workgroup))) => {
+                output.push_error(format!("{name} requires an element of a writable device buffer or workgroup array"));
+                return self.void_nop(vm);
+            }
+            (Builtin::AsyncCopy16 | Builtin::AsyncCopy8, [dst, src, _])
+                if place_space(*dst) != Some(IrGlobalKind::Io(IrIo::Workgroup))
+                    || !matches!(place_space(*src), Some(IrGlobalKind::Io(IrIo::Storage(_)))) => {
+                output.push_error(format!("{name} requires a workgroup destination and a storage source"));
+                return self.void_nop(vm);
+            }
+            (Builtin::AsyncWait, [n]) if !matches!(self.lit_of(*n), Some(IrLit::U32(0..=63))) => {
+                output.push_error("async_wait requires a constant u32 in 0..=63".into());
+                return self.void_nop(vm);
+            }
+            _ => {}
         }
         let rt = Self::ir_ty(vm, output, ret);
         let e = self.expr(ExprKind::Builtin(op, exprs), rt);
@@ -1228,7 +1261,7 @@ fn finish_function(f: &mut IrFunction) {
 
 /// The builtins only a compute kernel has.
 fn is_compute_builtin(op: Builtin) -> bool {
-    matches!(
+    op.is_ml_compute() || matches!(
         op,
         Builtin::GlobalId
             | Builtin::LocalId
@@ -1239,6 +1272,7 @@ fn is_compute_builtin(op: Builtin) -> bool {
             | Builtin::SubgroupLane
             | Builtin::SubgroupId
             | Builtin::Barrier
+            | Builtin::WorkgroupBarrier
             | Builtin::SubgroupAdd
             | Builtin::SubgroupMin
             | Builtin::SubgroupMax

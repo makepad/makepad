@@ -35,7 +35,7 @@ pub struct ScriptTextOut<'a> {
 }
 
 impl<'a> ScriptTextOut<'a> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn new(out: &'a mut String) -> Self {
         unsafe extern "C-unwind" fn write(ctx: *mut u8, ptr: *const u8, len: usize) {
             let out = &mut *(ctx as *mut String);
@@ -51,7 +51,7 @@ impl<'a> ScriptTextOut<'a> {
     }
 
     /// A writer that drops what it is given, for a request that writes no text.
-    #[inline(always)]
+    #[inline(never)]
     pub fn discard() -> ScriptTextOut<'static> {
         unsafe extern "C-unwind" fn nowhere(_ctx: *mut u8, _ptr: *const u8, _len: usize) {}
         ScriptTextOut { ctx: std::ptr::null_mut(), write: nowhere, _out: std::marker::PhantomData }
@@ -75,7 +75,7 @@ pub struct ScriptLineCol {
 
 #[relax_api(run)]
 impl ScriptVm<'_> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_type_getter_native(&mut self, ty: ScriptTypeRedux, f: crate::native::NativeGetterFn) {
         let mut req = ScriptRegReq::new(REG_TYPE_GETTER);
         req.type_redux = ty;
@@ -83,7 +83,8 @@ impl ScriptVm<'_> {
         self.bx.vm_register(&req);
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub fn push_captured_error(&mut self, message: &str) {
         let mut req = ScriptErrorsReq::new(ERR_PUSH_CAPTURED);
         req.text = message;
@@ -94,7 +95,8 @@ impl ScriptVm<'_> {
     /// script errors` lists it per site with its count; it never enters the error capture, so it
     /// never refuses an evaluation. The text says what was wrong and what to write; the script
     /// location is added.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub fn push_diagnostic(&mut self, message: &str) {
         let mut req = ScriptErrorsReq::new(ERR_PUSH_DIAGNOSTIC);
         req.text = message;
@@ -103,20 +105,22 @@ impl ScriptVm<'_> {
     /// An ERROR raised by host code at the current script ip: a value it cannot read at all
     /// (`size: [1, 2, 3]` for a vec3). Like [`Self::push_diagnostic`], and the active capture gets
     /// it (once), so a host that refuses an evaluation on captured errors refuses this one.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub fn push_diagnostic_error(&mut self, message: &str) {
         let mut req = ScriptErrorsReq::new(ERR_PUSH_DIAGNOSTIC_ERROR);
         req.text = message;
         self.bx.vm_errors(&mut req);
     }
     /// Captures a message only if the active capture does not already contain it.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub fn push_captured_error_once(&mut self, message: &str) {
         let mut req = ScriptErrorsReq::new(ERR_PUSH_CAPTURED_ONCE);
         req.text = message;
         self.bx.vm_errors(&mut req);
     }
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_object_op_hook(&mut self, hook: Option<ScriptObjectOpHook>) {
         unsafe extern "C-unwind" fn call(data: *const (), heap: *mut ScriptHeap, op: *const ScriptBinOp, a: ScriptValue, b: ScriptValue, ip: ScriptIp, out: *mut ScriptValue) -> bool {
             let hook: ScriptObjectOpHook = std::mem::transmute(data);
@@ -127,7 +131,7 @@ impl ScriptVm<'_> {
         req.object_op_hook = hook.as_ref().map_or(std::ptr::null(), |hook| hook as *const ScriptObjectOpHookAbi);
         self.bx.vm_register(&req);
     }
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_let_hook(&mut self, hook: Option<ScriptLetHook>) {
         unsafe extern "C-unwind" fn call(data: *const (), heap: *const ScriptHeap, ip: ScriptIp, id: crate::makepad_live_id::LiveId, value: ScriptValue) {
             let hook: ScriptLetHook = std::mem::transmute(data);
@@ -140,21 +144,16 @@ impl ScriptVm<'_> {
     }
 
     /// Whether a let hook is set.
-    #[inline(always)]
     pub fn has_let_hook(&self) -> bool {
         self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_HAS_LET_HOOK)) != 0
     }
-    #[inline(always)]
     pub fn set_keep_numbers(&mut self, keep: bool) { self.bx.vm_ctl(&mut ScriptCtlReq::with(CTL_SET_KEEP_NUMBERS, keep as u64)); }
-    #[inline(always)]
     pub fn keep_numbers(&self) -> bool { self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_KEEP_NUMBERS)) != 0 }
 
     /// Number suffixes for code parsed from now on; parsed bodies keep their values.
-    #[inline(always)]
     pub fn set_unit_table(&mut self, units: &UnitTable) { self.bx.set_unit_table(units); }
 
     /// A copy of the table used for new code.
-    #[inline(always)]
     pub fn unit_table(&self) -> UnitTable { self.bx.unit_table() }
 
     #[inline(always)]
@@ -183,18 +182,18 @@ impl ScriptVm<'_> {
 
     /// Captures errors into a fresh list until [`Self::capture_errors_restore`], keeping the
     /// capture that was active (none or a list) to put back.
-    #[inline(always)]
+    #[inline(never)]
     pub fn capture_errors_nested(&mut self) {
         self.bx.vm_errors(&mut ScriptErrorsReq::new(ERR_CAPTURE_NESTED));
     }
 
     /// Ends a [`Self::capture_errors_nested`]: its errors are dropped, the previous capture is back.
-    #[inline(always)]
+    #[inline(never)]
     pub fn capture_errors_restore(&mut self) {
         self.bx.vm_errors(&mut ScriptErrorsReq::new(ERR_CAPTURE_RESTORE));
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn register_crate_manifest(&mut self, name: &str, dir: &str) {
         let mut req = ScriptRegReq::new(REG_CRATE_MANIFEST);
         req.text = name;
@@ -451,14 +450,12 @@ impl ScriptVm<'_> {
     /// On `None`, return nil from the native: the interpreter runs the script callback
     /// and re-enters the native at the same instruction. The four kept values remain
     /// rooted in both cases.
-    #[inline(always)]
     pub fn call_back(&mut self, f: ScriptValue, args: &[ScriptValue], keep: [ScriptValue; 4]) -> Option<ScriptValue> {
         let mut ret = NIL;
         self.request_call_back(f, args, &keep, &mut ret).then_some(ret)
     }
 
     /// Take the callback result on re-entry, before doing the native's initial work.
-    #[inline(always)]
     pub fn take_call_back(&mut self) -> Option<([ScriptValue; 4], ScriptValue)> {
         let mut keep = [NIL; 4];
         let mut ret = NIL;
@@ -491,7 +488,7 @@ impl ScriptVm<'_> {
     }
 
     /// Thread `index`'s root footprint and paused state (a leak hunt's reading).
-    #[inline(always)]
+    #[inline(never)]
     pub fn thread_footprint(&self, index: usize) -> Option<([usize; 5], bool)> {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, bytes: *const u8, _len: usize) {
             *(ctx as *mut [usize; 5]) = std::ptr::read_unaligned(bytes as *const [usize; 5]);
@@ -507,38 +504,38 @@ impl ScriptVm<'_> {
 
     /// Collects the errors raised from now on (take_errors / take_error_records) instead of
     /// logging them.
-    #[inline(always)]
+    #[inline(never)]
     pub fn capture_errors(&mut self) {
         self.bx.vm_errors(&mut ScriptErrorsReq::new(ERR_CAPTURE));
     }
 
     /// Were errors captured since capture_errors (and not taken yet)?
-    #[inline(always)]
+    #[inline(never)]
     pub fn has_captured_errors(&self) -> bool {
         self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_HAS_CAPTURED_ERRORS)) != 0
     }
 
     /// Logs errors again (drops anything captured).
-    #[inline(always)]
+    #[inline(never)]
     pub fn stop_capturing_errors(&mut self) {
         self.bx.vm_ctl(&mut ScriptCtlReq::new(CTL_STOP_CAPTURING));
     }
 
     /// Sets whether errors are silenced; returns the previous setting.
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_silence_errors(&mut self, silence: bool) -> bool {
         self.bx.vm_ctl(&mut ScriptCtlReq::with(CTL_SET_SILENCE_ERRORS, silence as u64)) != 0
     }
 
     /// The run budget (soft/hard deadlines) script runs are held to, if any.
-    #[inline(always)]
+    #[inline(never)]
     pub fn run_budget(&self) -> Option<ScriptRunBudget> {
         let mut req = ScriptCtlReq::new(STAT_RUN_BUDGET);
         if self.bx.vm_stat(&mut req) != 0 { Some(req.budget) } else { None }
     }
 
     /// Sets the run budget; returns the previous one.
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_run_budget(&mut self, budget: Option<ScriptRunBudget>) -> Option<ScriptRunBudget> {
         let previous = self.run_budget();
         let mut req = ScriptCtlReq::new(CTL_SET_RUN_BUDGET);
@@ -560,7 +557,7 @@ impl ScriptVm<'_> {
 
     /// Where instruction `ip` came from in the source: the file into `file`, line/column into
     /// `at`; false when unknown.
-    #[inline(always)]
+    #[inline(never)]
     pub fn ip_to_loc_into(&self, ip: ScriptIp, file: &mut ScriptTextOut, at: &mut ScriptLineCol) -> bool {
         let mut sink = ScriptQuerySink::new();
         sink.text0(file);
@@ -570,7 +567,7 @@ impl ScriptVm<'_> {
     }
 
     /// Where instruction `ip` came from in the source.
-    #[inline(always)]
+    #[inline(never)]
     pub fn ip_to_loc(&self, ip: ScriptIp) -> Option<ScriptLoc> {
         let (mut file, mut at) = (String::new(), ScriptLineCol::default());
         self.ip_to_loc_into(ip, &mut ScriptTextOut::new(&mut file), &mut at)
@@ -581,7 +578,7 @@ impl ScriptVm<'_> {
     /// `source` false gives the fn from its `fn` keyword (or a closure) through its closing
     /// brace (ScriptCode::fn_text), true the source lines from its header line
     /// (ScriptCode::fn_source_text). False when there is none.
-    #[inline(always)]
+    #[inline(never)]
     pub fn fn_text_into(&self, ip: ScriptIp, source: bool, file: &mut ScriptTextOut, at: &mut ScriptLineCol, text: &mut ScriptTextOut) -> bool {
         let mut sink = ScriptQuerySink::new();
         sink.text0(file);
@@ -596,7 +593,7 @@ impl ScriptVm<'_> {
 
     /// The script fn `f` as a [`ScriptFnImage`] another VM can adopt
     /// ([`ScriptVm::adopt_fn`]); None when `f` is no script fn.
-    #[inline(always)]
+    #[inline(never)]
     pub fn fn_image(&self, f: ScriptObject) -> Option<ScriptFnImage> {
         let image = self.fn_image_of(f);
         (!image.is_empty()).then_some(image)
@@ -627,7 +624,7 @@ impl ScriptVm<'_> {
 
     /// The whole source text of the body holding `ip` and the file line its first line is
     /// (so `ip_to_loc(ip).line - that` is the 0-based line in the text).
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_text(&self, ip: ScriptIp) -> Option<(u32, String)> {
         let mut text = String::new();
         let mut sink = ScriptQuerySink::new();
@@ -638,18 +635,18 @@ impl ScriptVm<'_> {
     }
 
     /// See [`Self::fn_text_into`] (`source` false).
-    #[inline(always)]
+    #[inline(never)]
     pub fn fn_text(&self, ip: ScriptIp) -> Option<(ScriptLoc, String)> {
         self.fn_text_with(ip, false)
     }
 
     /// See [`Self::fn_text_into`] (`source` true).
-    #[inline(always)]
+    #[inline(never)]
     pub fn fn_source_text(&self, ip: ScriptIp) -> Option<(ScriptLoc, String)> {
         self.fn_text_with(ip, true)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn fn_text_with(&self, ip: ScriptIp, source: bool) -> Option<(ScriptLoc, String)> {
         let (mut file, mut at, mut text) = (String::new(), ScriptLineCol::default(), String::new());
         let ok = self.fn_text_into(ip, source, &mut ScriptTextOut::new(&mut file), &mut at, &mut ScriptTextOut::new(&mut text));
@@ -657,13 +654,13 @@ impl ScriptVm<'_> {
     }
 
     /// The number of script bodies (modules, evals) loaded.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_count(&self) -> usize {
         self.bx.body_count()
     }
 
     /// The body whose script module has `module_path`.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_by_module_path(&self, module_path: &str) -> Option<u16> {
         let answer = self.bx.code_ref().query(QUERY_BODY_BY_MODULE_PATH, &mut ScriptQuerySink::new(), |req| req.text = module_path);
         answer.found.then_some(answer.index as u16)
@@ -671,7 +668,7 @@ impl ScriptVm<'_> {
 
     /// The objects every loaded body holds alive: its scope, its `me` and
     /// the scope it ended in. A leak hunt counts what these reach.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_root_ids(&self) -> Vec<ScriptObject> {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, bytes: *const u8, _len: usize) {
             (&mut *(ctx as *mut Vec<ScriptObject>)).push(std::ptr::read_unaligned(bytes as *const ScriptObject));
@@ -684,14 +681,14 @@ impl ScriptVm<'_> {
     }
 
     /// The scope body `body` ended in once it ran (else its own scope).
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_end_scope(&self, body: u16) -> Option<ScriptObject> {
         let answer = self.bx.code_ref().query(QUERY_BODY_END_SCOPE, &mut ScriptQuerySink::new(), |req| req.index = body as usize);
         if answer.found { answer.value.as_object() } else { None }
     }
 
     /// The first module body from `file`, optionally at a particular source column.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_by_file(&self, file: &str, column: Option<usize>) -> Option<u16> {
         let answer = self.bx.code_ref().query(QUERY_BODY_BY_FILE, &mut ScriptQuerySink::new(), |req| {
             req.text = file;
@@ -702,7 +699,7 @@ impl ScriptVm<'_> {
     }
 
     /// Retains a body's initial scope, preserving whether it is a GC root.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_initial_scope(&self, body: u16) -> Option<ScriptObjectRef> {
         let answer = self.bx.code_ref().query(QUERY_BODY_INITIAL_SCOPE, &mut ScriptQuerySink::new(), |req| req.index = body as usize);
         let obj = if answer.found { answer.value.as_object()? } else { return None };
@@ -715,7 +712,7 @@ impl ScriptVm<'_> {
     }
 
     /// Replaces a body's initial scope with a previously retained scope.
-    #[inline(always)]
+    #[inline(never)]
     pub fn set_body_initial_scope(&mut self, body: u16, scope: ScriptObjectRef) {
         let mut req = ScriptBodyReq::new(BODY_SET_SCOPE, body);
         req.scope = scope.as_object();
@@ -724,7 +721,7 @@ impl ScriptVm<'_> {
     }
 
     /// Body `body`'s scope objects (scope, me, end scope): what keeps it alive.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_scopes(&self, body: u16) -> Option<[Option<ScriptObject>; 3]> {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, bytes: *const u8, _len: usize) {
             (&mut *(ctx as *mut Vec<ScriptObject>)).push(std::ptr::read_unaligned(bytes as *const ScriptObject));
@@ -740,7 +737,7 @@ impl ScriptVm<'_> {
     }
 
     /// The value of the global `key` the VM injects into every scope.
-    #[inline(always)]
+    #[inline(never)]
     pub fn injected_global(&self, key: crate::makepad_live_id::LiveId) -> Option<ScriptValue> {
         let answer = self.bx.query(QUERY_INJECTED_GLOBAL, &mut ScriptQuerySink::new(), |req| req.id = key);
         answer.found.then_some(answer.value)
@@ -762,7 +759,7 @@ impl ScriptVm<'_> {
 
     /// Body `body`'s script module: its cargo manifest dir and module path. False when the body
     /// is no `script_mod!` module.
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_module_into(&self, body: u16, manifest: &mut ScriptTextOut, module_path: &mut ScriptTextOut) -> bool {
         let mut sink = ScriptQuerySink::new();
         sink.text0(manifest);
@@ -771,7 +768,7 @@ impl ScriptVm<'_> {
     }
 
     /// [`Self::body_module_into`] as strings: (cargo manifest dir, module path).
-    #[inline(always)]
+    #[inline(never)]
     pub fn body_module(&self, body: u16) -> Option<(String, String)> {
         let (mut manifest, mut module_path) = (String::new(), String::new());
         if self.body_module_into(body, &mut ScriptTextOut::new(&mut manifest), &mut ScriptTextOut::new(&mut module_path)) {
@@ -782,7 +779,7 @@ impl ScriptVm<'_> {
     }
 
     /// The manifest dir registered for crate `name` (a script module of it was loaded).
-    #[inline(always)]
+    #[inline(never)]
     pub fn crate_manifest_into(&self, name: &str, out: &mut ScriptTextOut) -> bool {
         let mut sink = ScriptQuerySink::new();
         sink.text0(out);
@@ -790,14 +787,14 @@ impl ScriptVm<'_> {
     }
 
     /// [`Self::crate_manifest_into`] as a string.
-    #[inline(always)]
+    #[inline(never)]
     pub fn crate_manifest(&self, name: &str) -> Option<String> {
         let mut out = String::new();
         self.crate_manifest_into(name, &mut ScriptTextOut::new(&mut out)).then_some(out)
     }
 
     /// Every registered crate manifest as `name\tdir\n` lines.
-    #[inline(always)]
+    #[inline(never)]
     pub fn crate_manifests_into(&self, out: &mut ScriptTextOut) {
         let mut sink = ScriptQuerySink::new();
         sink.text0(out);
@@ -805,7 +802,7 @@ impl ScriptVm<'_> {
     }
 
     /// [`Self::crate_manifests_into`] as a map (crate name -> manifest dir).
-    #[inline(always)]
+    #[inline(never)]
     pub fn crate_manifests(&self) -> std::collections::HashMap<String, String> {
         let mut text = String::new();
         self.crate_manifests_into(&mut ScriptTextOut::new(&mut text));
@@ -815,7 +812,7 @@ impl ScriptVm<'_> {
     // ---- strings
 
     /// `value` as text (strings as they are, numbers formatted, ...).
-    #[inline(always)]
+    #[inline(never)]
     pub fn cast_to_string(&self, value: ScriptValue) -> String {
         let mut out = String::new();
         self.heap().cast_to_text(value, &mut ScriptTextOut::new(&mut out));
@@ -824,7 +821,7 @@ impl ScriptVm<'_> {
 
     /// [`Self::cast_to_string`] for text a native keeps: charged against the heap's allocation
     /// budget first (None: over budget).
-    #[inline(always)]
+    #[inline(never)]
     pub fn cast_to_owned_string(&mut self, value: ScriptValue, operation: &'static str) -> Option<String> {
         if !self.heap_mut().charge_owned_string(value, operation) {
             return None;
@@ -862,7 +859,6 @@ pub struct ScriptModOverridesReq<'a> {
 }
 
 impl<'a> ScriptModOverridesReq<'a> {
-    #[inline(always)]
     pub fn new(op: u32) -> Self {
         unsafe extern "C-unwind" fn nowhere(_ctx: *mut u8, _key: *const ScriptModKey, _text: *const u8, _len: usize) {}
         Self { op, key: std::ptr::null(), other: std::ptr::null(), text: "", ctx: std::ptr::null_mut(), push: nowhere }
@@ -898,24 +894,19 @@ impl ScriptModOverrides {
 }
 
 impl ScriptModOverrides {
-    #[inline(always)]
     pub fn len(&self) -> usize { self.edit(&ScriptModOverridesReq::new(OVR_LEN)) as usize }
-    #[inline(always)]
     pub fn is_empty(&self) -> bool { self.len() == 0 }
-    #[inline(always)]
     pub fn remove(&self, key: &ScriptModKey) -> bool {
         let mut req = ScriptModOverridesReq::new(OVR_REMOVE);
         req.key = key;
         self.edit(&req) != 0
     }
-    #[inline(always)]
     pub fn insert(&self, key: &ScriptModKey, code: &str) {
         let mut req = ScriptModOverridesReq::new(OVR_INSERT);
         req.key = key;
         req.text = code;
         self.edit(&req);
     }
-    #[inline(always)]
     pub fn replace_from(&self, other: &Self) {
         let mut req = ScriptModOverridesReq::new(OVR_REPLACE_FROM);
         req.other = other;
@@ -992,7 +983,7 @@ impl ScriptVm<'_> {
     /// (`ScriptCode::fn_tokens_placed`). None when there is none. Not an op: the owned String
     /// and Vec come across as words (`fn_tokens_placed_raw`) and are rebuilt by whichever side
     /// compiles this fn.
-    #[inline(always)]
+    #[inline(never)]
     pub fn fn_tokens_placed(&self, ip: ScriptIp) -> Option<ScriptFnTokens> {
         let mut raw = ScriptFnTokensRaw { file: [0; 3], tokens: [0; 3], closure: false };
         if !self.fn_tokens_placed_raw(ip, &mut raw) { return None; }

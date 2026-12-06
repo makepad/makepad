@@ -469,6 +469,13 @@ pub enum ScriptPodTy {
     /// Physical vertex/instance fetch format. Logical shader type is
     /// `vec2f`/`vec4f`; fetch converts and normalizes where the name says.
     Packed(ScriptPodPacked),
+    BF16,
+    I8,
+    U8,
+    I16,
+    U16,
+    I64,
+    U64,
 }
 
 /// Compact GPU fetch formats used in `#[repr(C)]` vertex/instance structs.
@@ -542,6 +549,13 @@ pub enum ScriptPodScalar {
     Bool,
     AtomicU32,
     AtomicI32,
+    BF16,
+    I8,
+    U8,
+    I16,
+    U16,
+    I64,
+    U64,
 }
 
 impl ScriptPodTy {
@@ -556,6 +570,13 @@ impl ScriptPodTy {
             ScriptPodScalar::Bool => Self::Bool,
             ScriptPodScalar::AtomicU32 => Self::AtomicU32,
             ScriptPodScalar::AtomicI32 => Self::AtomicI32,
+            ScriptPodScalar::BF16 => Self::BF16,
+            ScriptPodScalar::I8 => Self::I8,
+            ScriptPodScalar::U8 => Self::U8,
+            ScriptPodScalar::I16 => Self::I16,
+            ScriptPodScalar::U16 => Self::U16,
+            ScriptPodScalar::I64 => Self::I64,
+            ScriptPodScalar::U64 => Self::U64,
         }
     }
 }
@@ -578,14 +599,15 @@ impl ScriptPodTy {
     }
     pub fn is_number(&self) -> bool {
         match self {
-            Self::F32 | Self::F16 | Self::U32 | Self::I32 => true,
+            Self::F32 | Self::F16 | Self::BF16 | Self::U8 | Self::I8 | Self::U16
+            | Self::I16 | Self::U32 | Self::I32 | Self::U64 | Self::I64 => true,
             _ => false,
         }
     }
 
     pub fn is_float_type(&self) -> bool {
         match self {
-            Self::F32 | Self::F16 => true,
+            Self::F32 | Self::F16 | Self::BF16 => true,
             Self::Vec(v) => matches!(v.elem_ty(), ScriptPodTy::F32 | ScriptPodTy::F16),
             Self::Mat(_) => true, // Matrices are float-based
             Self::Packed(_) => true,
@@ -769,7 +791,9 @@ impl ScriptPodTy {
         match self {
             Self::Void | Self::ArrayBuilder | Self::UndefinedStruct => 0,
             Self::F32 => 4,
-            Self::F16 => 2,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::I8 | Self::U8 => 1,
+            Self::I64 | Self::U64 => 8,
             Self::U32 => 4,
             Self::I32 => 4,
             Self::Bool => 4,
@@ -789,7 +813,9 @@ impl ScriptPodTy {
         match self {
             Self::Void | Self::ArrayBuilder | Self::UndefinedStruct => 0,
             Self::F32 => 4,
-            Self::F16 => 2,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::I8 | Self::U8 => 1,
+            Self::I64 | Self::U64 => 8,
             Self::U32 => 4,
             Self::I32 => 4,
             Self::Bool => 4,
@@ -893,7 +919,7 @@ impl ScriptPodData {
 
 #[relax_api(plain, run)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScriptPodTyTag { Void, ArrayBuilder, UndefinedStruct, F32, F16, U32, I32, Bool, AtomicU32, AtomicI32, Vec, Mat, Struct, Enum, FixedArray, VariableArray, Packed }
+pub enum ScriptPodTyTag { Void, ArrayBuilder, UndefinedStruct, F32, F16, U32, I32, Bool, AtomicU32, AtomicI32, Vec, Mat, Struct, Enum, FixedArray, VariableArray, Packed, BF16, I8, U8, I16, U16, I64, U64 }
 impl ScriptPodTy {
     fn kind_impl(&self) -> ScriptPodTyTag {
         match self {
@@ -914,6 +940,13 @@ impl ScriptPodTy {
             Self::FixedArray { .. } => ScriptPodTyTag::FixedArray,
             Self::VariableArray { .. } => ScriptPodTyTag::VariableArray,
             Self::Packed(_) => ScriptPodTyTag::Packed,
+            Self::BF16 => ScriptPodTyTag::BF16,
+            Self::I8 => ScriptPodTyTag::I8,
+            Self::U8 => ScriptPodTyTag::U8,
+            Self::I16 => ScriptPodTyTag::I16,
+            Self::U16 => ScriptPodTyTag::U16,
+            Self::I64 => ScriptPodTyTag::I64,
+            Self::U64 => ScriptPodTyTag::U64,
         }
     }
 }
@@ -956,6 +989,13 @@ impl std::fmt::Debug for ScriptPodTy {
         match self.kind() {
             Void => f.write_str("Void"), ArrayBuilder => f.write_str("ArrayBuilder"), UndefinedStruct => f.write_str("UndefinedStruct"),
             F32 => f.write_str("F32"), F16 => f.write_str("F16"), U32 => f.write_str("U32"), I32 => f.write_str("I32"),
+            BF16 => f.write_str("BF16"),
+            I8 => f.write_str("I8"),
+            U8 => f.write_str("U8"),
+            I16 => f.write_str("I16"),
+            U16 => f.write_str("U16"),
+            I64 => f.write_str("I64"),
+            U64 => f.write_str("U64"),
             Bool => f.write_str("Bool"), AtomicU32 => f.write_str("AtomicU32"), AtomicI32 => f.write_str("AtomicI32"),
             Vec => f.debug_tuple("Vec").field(&self.as_vec().unwrap()).finish(),
             Mat => f.debug_tuple("Mat").field(&self.as_mat().unwrap()).finish(),

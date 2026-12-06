@@ -102,7 +102,7 @@ impl JsonParser {
                         self.root = v;
                         self.state.push(State::RootMaybeObject);
                     }
-                    ScriptToken::U40(v) => {
+                    ScriptToken::U40(v) | ScriptToken::AbstractU64(v) => {
                         let n = self.signed(v as f64);
                         self.root = n.into();
                         self.state.push(State::RootMaybeObject);
@@ -261,7 +261,7 @@ impl JsonParser {
                     ScriptToken::String(v) => {
                         heap.set_value_def(obj, key, v);
                     }
-                    ScriptToken::U40(v) => {
+                    ScriptToken::U40(v) | ScriptToken::AbstractU64(v) => {
                         let n = self.signed(v as f64);
                         heap.set_value_def(obj, key, n.into());
                     }
@@ -339,7 +339,7 @@ impl JsonParser {
                     ScriptToken::String(v) => {
                         heap.array_push_unchecked(arr, v);
                     }
-                    ScriptToken::U40(v) => {
+                    ScriptToken::U40(v) | ScriptToken::AbstractU64(v) => {
                         let n = self.signed(v as f64);
                         heap.array_push_unchecked(arr, n.into());
                     }

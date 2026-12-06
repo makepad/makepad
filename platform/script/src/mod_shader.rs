@@ -71,7 +71,7 @@ pub fn fragment_depth_mode(io_type: ShaderIoType) -> Option<u8> {
 pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     let shader = heap.new_module(id!(shader));
 
-    native.add_method(heap, shader, id_lut!(texture_2d_rw), script_args!(format = NIL), |vm, args| {
+    native.add_method_fn(heap, shader, id_lut!(texture_2d_rw), script_args!(format = NIL), |vm, args| {
         let format = script_value!(vm, args.format);
         let formats = [id!(r16f), id!(r8unorm), id!(r32f), id!(r32uint), id!(rgba8unorm), id!(rgba16f)];
         let Some(index) = formats.iter().position(|f| Some(*f) == format.as_id()) else {
@@ -86,12 +86,22 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     // u32/vec4u arrays. Offsets and strides use the array's element units.
     heap.set_value(shader, id!(i8).into(), 0u32.into(), NoTrap);
     heap.set_value(shader, id!(u8).into(), 1u32.into(), NoTrap);
+    heap.set_value(shader, id!(bf16).into(), 2u32.into(), NoTrap);
+    heap.set_value(shader, id!(tf32).into(), 3u32.into(), NoTrap);
+    heap.set_value(shader, id!(f8e4m3).into(), 4u32.into(), NoTrap);
+    heap.set_value(shader, id!(f8e5m2).into(), 5u32.into(), NoTrap);
+    heap.set_value(shader, id!(f4e2m1).into(), 6u32.into(), NoTrap);
+    heap.set_value(shader, id!(scale_ue8m0).into(), 0u32.into(), NoTrap);
+    heap.set_value(shader, id!(scale_ue4m3).into(), 1u32.into(), NoTrap);
+    heap.set_value(shader, id!(col_major).into(), 1u32.into(), NoTrap);
     heap.set_value(shader, id!(matrix_a).into(), 0u32.into(), NoTrap);
     heap.set_value(shader, id!(matrix_b).into(), 1u32.into(), NoTrap);
     heap.set_value(shader, id!(matrix_accumulator).into(), 2u32.into(), NoTrap);
     heap.set_value(shader, id!(row_major).into(), 0u32.into(), NoTrap);
     heap.set_value(shader, id!(column_major).into(), 1u32.into(), NoTrap);
-    native.add_method(heap, shader, id_lut!(coopmat),
+    heap.set_value(shader, id!(row_major_swizzle32).into(), 2u32.into(), NoTrap);
+    heap.set_value(shader, id!(column_major_swizzle32).into(), 3u32.into(), NoTrap);
+    native.add_method_fn(heap, shader, id_lut!(coopmat),
         script_args!(component = NIL, rows = NIL, cols = NIL, usage = NIL), |vm, args| {
             let component = script_value!(vm, args.component);
             let rows = script_value!(vm, args.rows);
@@ -105,7 +115,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
             obj.into()
         });
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(depth_clip),
@@ -117,7 +127,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(instance),
@@ -130,7 +140,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(uniform),
@@ -143,7 +153,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(uniform_buffer),
@@ -158,7 +168,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
 
     // Compute kernels: a device buffer of `value` elements, read-only or
     // read-write, and a workgroup-shared array of `len` elements.
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(buffer),
@@ -171,7 +181,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(buffer_rw),
@@ -184,7 +194,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(workgroup),
@@ -199,7 +209,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(vertex_buffer),
@@ -214,7 +224,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(varying),
@@ -227,7 +237,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(vertex_position),
@@ -240,7 +250,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_1d),
@@ -253,7 +263,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_1d_array),
@@ -266,7 +276,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_2d),
@@ -279,7 +289,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_2d_array),
@@ -292,7 +302,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_3d),
@@ -305,7 +315,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_3d_array),
@@ -318,7 +328,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_cube),
@@ -331,7 +341,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_cube_array),
@@ -344,7 +354,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_depth),
@@ -357,7 +367,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_depth_array),
@@ -370,7 +380,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(texture_video),
@@ -383,7 +393,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(fragment_output),
@@ -406,7 +416,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     // that way from the rasterised depth (conservative depth: early depth
     // tests stay on; a march from the front faces of its bounds writes
     // `@greater`).
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(fragment_depth),
@@ -430,7 +440,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     // centre at .5), z its window-space depth (0..1, what `depth_of` gives) and w the
     // reciprocal of its clip w, the same on every backend and per eye in XR. It costs no
     // varying.
-    native.add_method(heap, shader, id_lut!(fragment_position), script_args!(), |vm, _args| {
+    native.add_method_fn(heap, shader, id_lut!(fragment_position), script_args!(), |vm, _args| {
         let vec4_ty = vm.bx.heap.pod_type_ref(vm.bx.code.builtins.pod.pod_vec4f).object;
         let obj = vm.bx.heap.new_with_proto(vec4_ty.into());
         vm.bx.heap.set_shader_io(obj, SHADER_IO_FRAGMENT_POSITION);
@@ -447,7 +457,7 @@ pub fn define_shader_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
 fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNative, shader: ScriptObject) {
     use crate::shader_backend::*;
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw),
@@ -465,7 +475,7 @@ fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNativ
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw_contains),
@@ -489,7 +499,7 @@ fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNativ
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw_errors),
@@ -514,7 +524,7 @@ fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNativ
     // backend with the table on or off and return the emitted source (the
     // scope-uniform declaration plus every function body), so a test can
     // assert exactly what the literal became.
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw_source),
@@ -599,7 +609,7 @@ fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNativ
 
     // Test seam: the constant table a draw shader compiles to (Metal, table
     // on), one line per entry: `name|doc|value|file:line:col`.
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw_const_table),
@@ -645,7 +655,7 @@ fn define_shader_compile_natives(heap: &mut ScriptHeap, native: &mut ScriptNativ
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         shader,
         id_lut!(test_compile_draw_rust_contains),

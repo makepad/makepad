@@ -58,7 +58,7 @@ fn an_element_kernel_compiles_for_every_target_with_its_buffers_by_name() {
         assert!(k.layout.slots.iter().any(|s| s.name == id!(dispatch_range)), "{target:?}: the runtime's dispatch range");
         match &k.code {
             KernelCode::Spirv(words) => spirv(words),
-            KernelCode::Msl(text) | KernelCode::Hlsl(text) => assert!(text.contains("kernel_main")),
+            KernelCode::Msl(text) | KernelCode::Hlsl(text) | KernelCode::Ptx(text) => assert!(text.contains("kernel_main")),
         }
     }
 }

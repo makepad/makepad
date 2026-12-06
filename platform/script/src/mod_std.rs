@@ -7,7 +7,7 @@ use crate::*;
 pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     let std = heap.new_module(id!(std));
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(assert),
@@ -33,7 +33,7 @@ pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     let range = heap.new_with_proto(id!(range).into());
     heap.set_value_def(std, id!(Range).into(), range.into());
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         range,
         id_lut!(step),
@@ -49,7 +49,7 @@ pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(log),
@@ -61,7 +61,7 @@ pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(print),
@@ -89,7 +89,7 @@ pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
         },
     );
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(println),
@@ -137,7 +137,7 @@ pub fn define_std_module(heap: &mut ScriptHeap, native: &mut ScriptNative) {
     //   return vm.thread.last_err
     //});
 
-    native.add_method(
+    native.add_method_fn(
         heap,
         std,
         id_lut!(set_type_default),

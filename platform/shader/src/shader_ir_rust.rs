@@ -106,7 +106,13 @@ const LANE: [&str; 4] = ["x", "y", "z", "w"];
 impl<'a> RustPrinter<'a> {
     fn scalar(&self, s: IrScalar) -> &'static str {
         match s {
-            IrScalar::F32 | IrScalar::F16 => "f32",
+            IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => "f32",
+            IrScalar::I8 => "i8",
+            IrScalar::U8 => "u8",
+            IrScalar::I16 => "i16",
+            IrScalar::U16 => "u16",
+            IrScalar::I64 => "i64",
+            IrScalar::U64 => "u64",
             IrScalar::I32 => "i32",
             IrScalar::U32 => "u32",
             IrScalar::Bool => "bool",
@@ -121,12 +127,13 @@ impl<'a> RustPrinter<'a> {
             IrTy::AbstractFloat => "f32".to_string(),
             IrTy::Vec(n, s) => {
                 let name = match s {
-                    IrScalar::F32 | IrScalar::F16 => format!("Vec{}f", n),
+                    IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => format!("Vec{}f", n),
                     IrScalar::I32 => format!("Vec{}i", n),
                     IrScalar::U32 => format!("Vec{}u", n),
                     IrScalar::Bool => format!("Vec{}b", n),
+                    _ => format!("Vec{n}{}", self.scalar(s)),
                 };
-                if !matches!(s, IrScalar::F32 | IrScalar::F16) && !self.types.contains_key(&name) {
+                if !matches!(s, IrScalar::F32 | IrScalar::F16 | IrScalar::BF16) && !self.types.contains_key(&name) {
                     let st = self.scalar(s);
                     let mut def = format!("#[derive(Clone, Copy, Default, PartialEq)]\n#[repr(C)]\npub struct {} {{", name);
                     for k in 0..n as usize {
@@ -202,7 +209,7 @@ impl<'a> RustPrinter<'a> {
     fn zero(&mut self, t: TyId) -> String {
         match self.m.get(t).clone() {
             IrTy::Scalar(IrScalar::Bool) => "false".to_string(),
-            IrTy::Scalar(IrScalar::F32 | IrScalar::F16) | IrTy::AbstractFloat => "0.0f32".to_string(),
+            IrTy::Scalar(IrScalar::F32 | IrScalar::F16 | IrScalar::BF16) | IrTy::AbstractFloat => "0.0f32".to_string(),
             IrTy::Scalar(IrScalar::I32) | IrTy::AbstractInt => "0i32".to_string(),
             IrTy::Scalar(IrScalar::U32) => "0u32".to_string(),
             IrTy::Mat(4, 4) => "Mat4f { v: [0.0; 16] }".to_string(),
@@ -503,11 +510,18 @@ impl<'a> RustPrinter<'a> {
         match l {
             IrLit::Bool(b) => format!("{}", b),
             IrLit::F32(v) | IrLit::F16(v) => f32_lit(v),
+            IrLit::I8(v) => format!("({v}i8)"),
+            IrLit::U8(v) => format!("({v}u8)"),
+            IrLit::I16(v) => format!("({v}i16)"),
+            IrLit::U16(v) => format!("({v}u16)"),
+            IrLit::I64(v) => format!("({v}i64)"),
+            IrLit::U64(v) => format!("({v}u64)"),
+            IrLit::BF16(v) => f32_lit(f32::from_bits(u32::from(bf16_bits(v)) << 16)),
             IrLit::I32(v) => format!("({}i32)", v),
             IrLit::U32(v) => format!("{}u32", v),
             IrLit::AbstractInt(v) => match self.m.scalar_of(ty) {
                 Some(IrScalar::U32) => format!("{}u32", v),
-                Some(IrScalar::F32 | IrScalar::F16) => f32_lit(v as f32),
+                Some(IrScalar::F32 | IrScalar::F16 | IrScalar::BF16) => f32_lit(v as f32),
                 _ => format!("({}i32)", v),
             },
             IrLit::AbstractFloat(v) => f32_lit(v as f32),
@@ -567,7 +581,7 @@ impl<'a> RustPrinter<'a> {
         match (from, to) {
             (IrScalar::Bool, _) => {
                 let (one, zero) = match to {
-                    IrScalar::F32 | IrScalar::F16 => ("1.0f32", "0.0f32"),
+                    IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => ("1.0f32", "0.0f32"),
                     IrScalar::I32 => ("1i32", "0i32"),
                     _ => ("1u32", "0u32"),
                 };
@@ -575,7 +589,7 @@ impl<'a> RustPrinter<'a> {
             }
             (_, IrScalar::Bool) => {
                 let zero = match from {
-                    IrScalar::F32 | IrScalar::F16 => "0.0f32",
+                    IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => "0.0f32",
                     IrScalar::I32 => "0i32",
                     _ => "0u32",
                 };
@@ -590,7 +604,7 @@ impl<'a> RustPrinter<'a> {
             _ if from == to => s.to_string(),
             (true, IrScalar::U32) => format!("({}).to_bits()", s),
             (true, IrScalar::I32) => format!("(({}).to_bits() as i32)", s),
-            (false, IrScalar::F32 | IrScalar::F16) => format!("f32::from_bits(({}) as u32)", s),
+            (false, IrScalar::F32 | IrScalar::F16 | IrScalar::BF16) => format!("f32::from_bits(({}) as u32)", s),
             (false, IrScalar::I32) => format!("(({}) as i32)", s),
             (false, IrScalar::U32) => format!("(({}) as u32)", s),
             _ => s.to_string(),
@@ -655,9 +669,10 @@ impl<'a> RustPrinter<'a> {
                 while lanes.len() < (n as usize) {
                     lanes.push(match s {
                         IrScalar::Bool => "false".to_string(),
-                        IrScalar::F32 | IrScalar::F16 => "0.0f32".to_string(),
+                        IrScalar::F32 | IrScalar::F16 | IrScalar::BF16 => "0.0f32".to_string(),
                         IrScalar::I32 => "0i32".to_string(),
                         IrScalar::U32 => "0u32".to_string(),
+                        _ => format!("0{}", self.scalar(s)),
                     });
                 }
                 let v = self.vec_parts(ty, &lanes);

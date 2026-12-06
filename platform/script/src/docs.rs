@@ -65,7 +65,7 @@ pub struct ScriptFieldDocsOut<'a> {
 }
 
 impl<'a> ScriptFieldDocsOut<'a> {
-    #[inline(always)]
+    #[inline(never)]
     pub fn new(out: &'a mut Vec<(LiveId, String)>) -> Self {
         unsafe extern "C-unwind" fn push(ctx: *mut u8, id: LiveId, ptr: *const u8, len: usize) {
             let out = &mut *(ctx as *mut Vec<(LiveId, String)>);
@@ -116,14 +116,14 @@ pub struct ScriptChainLevel {
 }
 
 impl Clone for ScriptChainLevel {
-    #[inline(always)]
+    #[inline(never)]
     fn clone(&self) -> Self {
         Self { object: self.object, made_at: self.made_at, loc: self.loc.clone(), doc: self.doc.clone(), field_docs: self.field_docs.clone(), own_keys: self.own_keys.clone() }
     }
 }
 
 impl std::fmt::Debug for ScriptChainLevel {
-    #[inline(always)]
+    #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("ScriptChainLevel")
             .field("object", &self.object).field("made_at", &self.made_at)
@@ -135,27 +135,20 @@ impl std::fmt::Debug for ScriptChainLevel {
 /// Built by the caller's side (construction_chain is an inline shell): every accessor is inline
 /// too, so a ScriptChainLevel never reaches the VM's own code (loader-core.md section 8).
 impl ScriptChainLevel {
-    #[inline(always)]
+    #[inline(never)]
     pub fn field_docs(&self) -> Vec<(LiveId, String)> {
         let mut out = Vec::new();
         self.field_docs_into(&mut ScriptFieldDocsOut::new(&mut out));
         out
     }
-    #[inline(always)]
     pub fn field_docs_into(&self, out: &mut ScriptFieldDocsOut) {
         for (id, text) in &self.field_docs { out.push(*id, text); }
     }
-    #[inline(always)]
     pub fn field_doc(&self, key: LiveId) -> Option<&str> { self.field_docs.iter().find_map(|(id, text)| (*id == key).then_some(text.as_str())) }
-    #[inline(always)]
     pub fn object(&self) -> ScriptObject { self.object }
-    #[inline(always)]
     pub fn made_at(&self) -> ScriptIp { self.made_at }
-    #[inline(always)]
     pub fn loc(&self) -> Option<&ScriptLoc> { self.loc.as_ref() }
-    #[inline(always)]
     pub fn doc(&self) -> Option<&str> { self.doc.as_deref() }
-    #[inline(always)]
     pub fn own_keys(&self) -> &[LiveId] { &self.own_keys }
 }
 
@@ -166,14 +159,8 @@ fn is_field_op(id: LiveId) -> bool {
 /// Tokens a doc annotation can NAME (the `/**glow tint*/ #8f0` form).
 fn is_value_token(tok: &ScriptToken) -> bool {
     match tok {
-        ScriptToken::F32(_)
-        | ScriptToken::F64(_)
-        | ScriptToken::F16(_)
-        | ScriptToken::U32(_)
-        | ScriptToken::I32(_)
-        | ScriptToken::U40(_)
-        | ScriptToken::Color(_)
-        | ScriptToken::String(_) => true,
+        _ if tok.is_number() => true,
+        ScriptToken::Color(_) | ScriptToken::String(_) => true,
         ScriptToken::Identifier(id) => *id == id!(true) || *id == id!(false),
         _ => false,
     }
@@ -546,7 +533,7 @@ impl<'a> ScriptVm<'a> {
     /// Built on the caller's side (an inline shell over the VM's bound accessors and
     /// [`Self::site_docs_into`]): a ScriptChainLevel never passes through the VM's own code
     /// (loader-core.md section 8).
-    #[inline(always)]
+    #[inline(never)]
     pub fn construction_chain(&self, value: ScriptValue) -> Vec<ScriptChainLevel> {
         let mut out = Vec::new();
         let mut cur = value;
@@ -579,7 +566,7 @@ impl<'a> ScriptVm<'a> {
 
     /// The doc annotations of the object literal built at `made_at`: its own (into `doc`,
     /// `has_doc` set) and its fields' (into `fields`).
-    #[inline(always)]
+    #[inline(never)]
     pub fn site_docs_into(&self, made_at: ScriptIp, doc: &mut crate::vm_api::ScriptTextOut, has_doc: &mut bool, fields: &mut ScriptFieldDocsOut) {
         let mut sink = ScriptQuerySink::new();
         sink.text0(doc);
@@ -617,12 +604,8 @@ impl ScriptDocHint {
 }
 
 impl ScriptDocHint {
-    #[inline(always)]
     pub fn name(&self) -> &str { self.view().name }
-    #[inline(always)]
     pub fn min(&self) -> Option<f64> { let v = self.view(); (v.has & 1 != 0).then_some(v.min) }
-    #[inline(always)]
     pub fn max(&self) -> Option<f64> { let v = self.view(); (v.has & 2 != 0).then_some(v.max) }
-    #[inline(always)]
     pub fn step(&self) -> Option<f64> { let v = self.view(); (v.has & 4 != 0).then_some(v.step) }
 }

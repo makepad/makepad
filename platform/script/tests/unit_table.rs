@@ -89,9 +89,18 @@ fn registered_units_across_tokenizer_syntax_and_vm() {
         assert_eq!(lexed[0].token.number_f64(), Some(value), "{source}: type suffix value");
         same_tokens(&lexed, &tokens(source, &standard, &mut heap), "typed suffix preserves spans and pos");
     }
-    for source in ["1ux", "2ix", "3fx", "4hx", "1_000ux", "1em", "0x1f"] {
+    for source in ["1ux", "2ix", "3fx", "4hx", "1_000ux", "0x1f"] {
         same_tokens(&tokens(source, &t, &mut heap), &tokens(source, &standard, &mut heap), source);
     }
+    // `e` then a letter is no exponent: a registered `em` is that unit, else `1` and `em`.
+    let em = tokens("1em", &t, &mut heap);
+    assert_eq!((em.len(), em[0].token.number_f64(), em[0].span()), (1, Some(16.0), 0..3), "1em: a registered em unit");
+    assert_eq!(t.entry(em[0].unit.expect("1em: unit index")).suffix, "em", "1em: names the em unit");
+    let plain_em = tokens("1em", &standard, &mut heap);
+    assert_eq!(plain_em.len(), 2, "1em without an em unit: a number and an identifier");
+    assert_eq!(plain_em[0].token.as_u40(), Some(1), "1em without an em unit keeps the integer");
+    assert_eq!(plain_em[1].token.as_identifier(), Some(LiveId::from_str("em")), "1em without an em unit: identifier em");
+    assert_eq!(tokens("0x1f", &t, &mut heap)[0].token.as_u40(), Some(0x1f), "0x1f: f is a hex digit, not a suffix");
     let unknown = tokens("1ux", &t, &mut heap);
     assert!(matches!(unknown[0].token, ScriptToken::U32(1)), "unknown u-prefix falls back to U32");
     assert_eq!(unknown[1].token.as_identifier(), Some(LiveId::from_str("x")), "unknown u-prefix keeps the remaining identifier");

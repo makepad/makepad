@@ -1,10 +1,30 @@
 export function init_env(env) {
     let _wasm = null;
 
-    env.js_console_log = (u8_ptr, len) => _wasm._bridge.js_console_log(u8_ptr, len);
-    env.js_console_error = (u8_ptr, len) => _wasm._bridge.js_console_error(u8_ptr, len);
-    env.js_time_now = () => _wasm._bridge.js_time_now();
-    env.js_monotonic_now = () => _wasm._bridge.js_monotonic_now();
+    const read_prebridge_str = (u8_ptr, len) => {
+        const mem = _wasm && (_wasm._memory || (_wasm.exports && _wasm.exports.memory));
+        if (!mem) return "";
+        const bytes = new Uint8Array(mem.buffer, u8_ptr >>> 0, len >>> 0);
+        const shared = typeof SharedArrayBuffer !== "undefined" && mem.buffer instanceof SharedArrayBuffer;
+        return new TextDecoder("utf-8").decode(shared ? bytes.slice() : bytes);
+    };
+    env.js_console_log = (u8_ptr, len) => {
+        if (_wasm && _wasm._bridge) return _wasm._bridge.js_console_log(u8_ptr, len);
+        console.log(read_prebridge_str(u8_ptr, len));
+    };
+    env.js_console_error = (u8_ptr, len) => {
+        if (_wasm && _wasm._bridge) return _wasm._bridge.js_console_error(u8_ptr, len);
+        console.error(read_prebridge_str(u8_ptr, len));
+    };
+    env.js_time_now = () => (_wasm && _wasm._bridge ? _wasm._bridge.js_time_now() : Date.now() / 1000.0);
+    // Fills [ptr, ptr + len) of the wasm memory with cryptographically random bytes. Needs
+    // no bridge: an app may ask before its host is built (`wasm_create_app`).
+    env.js_crypto_random = (ptr, len) => {
+        WasmBridge.fill_crypto_random(_wasm._memory || _wasm.exports.memory, ptr, len);
+    };
+    env.js_monotonic_now = () => (_wasm && _wasm._bridge ? _wasm._bridge.js_monotonic_now() : performance.now() / 1000.0);
+    env.js_web_glyph_measure = (...args) => _wasm?._bridge?.js_web_glyph_measure?.(...args) ?? 0;
+    env.js_web_glyph_rasterize = (...args) => _wasm?._bridge?.js_web_glyph_rasterize?.(...args) ?? 0;
     env.js_wake_ui = () => {
         if (_wasm && _wasm._bridge && _wasm._bridge.js_wake_ui) {
             _wasm._bridge.js_wake_ui();
@@ -168,13 +188,58 @@ export class WasmBridge {
         this.wasm_init_panic_hook();
     }
 
+    // The synchronous bridge: built with the Function constructor, which a page whose CSP
+    // lacks 'unsafe-eval' refuses. A runtime without the `legacy-eval` section (a
+    // peer-shipped host, `makepad_web_pack::js::peer_host_js`) is handed its bridge by
+    // `load_js_message_bridge` instead and never comes here.
     create_js_message_bridge(wasm_app) {
         let msg = new FromWasmMsg(this, this.wasm_get_js_message_bridge(wasm_app));
         let code = msg.read_str();
         msg.free();
-        // this class can also be loaded from file.
-        this.msg_class = new Function("ToWasmMsg", "FromWasmMsg", code)(ToWasmMsg, FromWasmMsg);
+        let factory = null;
+        // @section legacy-eval
+        factory = new Function("ToWasmMsg", "FromWasmMsg", code);
+        // @end legacy-eval
+        if (factory === null) {
+            throw new Error("makepad: this runtime takes its message bridge from WasmBridge.load_js_message_bridge");
+        }
+        this.use_js_message_bridge(factory(ToWasmMsg, FromWasmMsg), code);
+    }
+
+    // A bridge `load_js_message_bridge` resolved: `msg_class` and the code it came from.
+    use_js_message_bridge(msg_class, code) {
+        this.msg_class = msg_class;
         this.stub_missing_handlers(code);
+    }
+
+    // The message bridge without the Function constructor: the app's generated code becomes
+    // a module (`export default (ToWasmMsg, FromWasmMsg) => { ... }`) imported from a blob:
+    // URL, which a CSP allows with `script-src blob:` and no 'unsafe-eval'. The URL is
+    // revoked as soon as the import settles. `wasm_app` is the app `wasm_create_app` made;
+    // the result goes to the browser host's constructor as `options.msg_class` and
+    // `options.msg_code`.
+    static async load_js_message_bridge(wasm, wasm_app) {
+        const exports = wasm.exports;
+        const ptr = exports.wasm_get_js_message_bridge(wasm_app);
+        // Read after the call: it may have grown the memory.
+        const u32 = new Uint32Array((wasm._memory || exports.memory).buffer);
+        let offset = (ptr >> 2) + 2;
+        const len = u32[offset++];
+        const chars = [];
+        for (let i = 0; i < len; i++) {
+            chars.push(String.fromCharCode(u32[offset++]));
+        }
+        exports.wasm_msg_free(ptr);
+        const code = chars.join("");
+        const source = "export default (ToWasmMsg, FromWasmMsg) => {\n" + code + "\n}";
+        const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+        let factory;
+        try {
+            factory = (await import(url)).default;
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+        return { msg_class: factory(ToWasmMsg, FromWasmMsg), code };
     }
 
     // A runtime may be built without the handlers of features its app does
@@ -322,6 +387,30 @@ export class WasmBridge {
 
     js_time_now() {
         return Date.now() / 1000.0;
+    }
+
+    js_crypto_random(ptr, len) {
+        WasmBridge.fill_crypto_random(this.memory, ptr, len);
+    }
+
+    // getRandomValues fills at most 65536 bytes a call and refuses views of a shared
+    // memory: those are filled through a copy.
+    static fill_crypto_random(memory, ptr, len) {
+        ptr >>>= 0;
+        len >>>= 0;
+        if (len === 0) return;
+        const out = new Uint8Array(memory.buffer, ptr, len);
+        const shared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
+        for (let at = 0; at < len; at += 65536) {
+            const chunk = out.subarray(at, Math.min(len, at + 65536));
+            if (shared) {
+                const copy = new Uint8Array(chunk.length);
+                crypto.getRandomValues(copy);
+                chunk.set(copy);
+            } else {
+                crypto.getRandomValues(chunk);
+            }
+        }
     }
 
     // A phone-class browser: the tab is killed near 1 GiB total on iOS and
@@ -836,6 +925,28 @@ export class WasmBridge {
                 return error
             }
         })
+    }
+
+    // A module from bytes in hand (a peer-shipped app's, sent over a data channel): compiled
+    // straight from the buffer, nothing fetched. `bytes` is an ArrayBuffer or a typed array;
+    // `options.memory` an imported memory, if the module takes one. Throws when it does not
+    // instantiate.
+    static async instantiate_wasm_bytes(bytes, env, options) {
+        if (bytes instanceof ArrayBuffer) {
+            bytes = new Uint8Array(bytes);
+        } else if (ArrayBuffer.isView(bytes) && !(bytes instanceof Uint8Array)) {
+            bytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        }
+        if (!(bytes instanceof Uint8Array)) {
+            throw new TypeError("instantiate_wasm_bytes: the wasm must be an ArrayBuffer or a typed array");
+        }
+        const limits = this.parse_wasm_memory_limits(bytes);
+        const module = await WebAssembly.compile(bytes);
+        const wasm = await this.instantiate_wasm(module, options ? options.memory : undefined, env || { _post_signal: _ => { } }, limits);
+        if (!(wasm instanceof WebAssembly.Instance) && !(wasm && wasm.exports)) {
+            throw wasm instanceof Error ? wasm : new Error("makepad: the wasm module did not instantiate");
+        }
+        return wasm;
     }
 
     static fetch_and_instantiate_wasm(wasm_url, memory, split_config) {
