@@ -8,7 +8,7 @@ use crate::constants::{linear_slop, overlap_slop};
 use crate::core::NULL_INDEX;
 use crate::dynamic_tree::{
     dynamic_tree_create, dynamic_tree_create_proxy, dynamic_tree_destroy_proxy, dynamic_tree_get_height,
-    dynamic_tree_get_root_bounds, dynamic_tree_query, dynamic_tree_query_closest, TREE_STACK_SIZE,
+    dynamic_tree_get_root_bounds, dynamic_tree_query, dynamic_tree_query_closest, dynamic_tree_rebuild, TREE_STACK_SIZE,
 };
 use crate::id_pool::{alloc_id, create_id_pool, free_id, IdPool};
 use crate::math_functions::*;
@@ -33,6 +33,40 @@ pub enum BoxSetError {
     InvalidBounds { child: i32 },
     OverlappingInteriors { child_a: i32, child_b: i32 },
 }
+
+/// Per-face burial classification for an axis-aligned SetBox within its BoxSetData.
+/// Packed 2 bits per face (6 faces = 12 bits) in a u16:
+///   face_idx = axis * 2 + is_positive   (0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceBurial {
+    /// No neighbor touches this face plane within seam tolerance. Never buried.
+    Exposed = 0,
+    /// One or more neighbors completely cover the entire face rectangle. Always buried.
+    FullyBuried = 1,
+    /// Neighbor(s) partially overlap the face rectangle. Must run exact point test.
+    Partial = 2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BoxSetBuildOptions {
+    /// Compute f64 volume/centroid/inertia moments. Callers supplying external mass
+    /// pass false; compute_box_set_mass then reports no mass for the set.
+    pub compute_mass: bool,
+    /// Rebuild the tree in bulk after insertion, for a balanced tree.
+    pub balance_tree: bool,
+}
+
+impl Default for BoxSetBuildOptions {
+    fn default() -> Self {
+        Self { compute_mass: true, balance_tree: true }
+    }
+}
+
+// Every face of a slot the tree does not index takes the exact point test.
+const ALL_FACES_PARTIAL: u16 = 0xAAA;
+// The area shortcut compares this many clipped neighbour rectangles pairwise.
+const MAX_BURIAL_RECTS: usize = 8;
 
 #[derive(Clone, Debug)]
 struct Slot {
@@ -64,6 +98,15 @@ fn valid_bounds(bounds: AABB) -> bool {
 }
 
 impl Moments {
+    // A set built without mass keeps this marker through edits and snapshots.
+    fn untracked() -> Self {
+        Self { volume: -1.0, ..Self::default() }
+    }
+
+    fn tracked(&self) -> bool {
+        self.volume >= 0.0
+    }
+
     // Merge (or subtract) a box using the parallel-axis theorem in the
     // combined centre's frame. A subtraction that loses f32 precision
     // returns false so the caller can re-sum the surviving boxes.
@@ -107,6 +150,9 @@ pub struct BoxSetData {
     slots: Vec<Slot>,
     ids: IdPool,
     moments: Moments,
+    // Indexed by slot, two bits per face. Derived from the boxes: a snapshot
+    // does not carry it, and reading one computes it again.
+    face_burial: Vec<u16>,
     pub(crate) revision: u64,
 }
 
@@ -160,8 +206,12 @@ impl BoxSetData {
             };
             slots.push(Slot { value, proxy, serial });
         }
-        let set = Self { tree, ids, slots, moments, revision };
-        (r.ok && r.remaining() == 0 && set.snapshot_links_valid()).then_some(set)
+        let mut set = Self { tree, ids, slots, moments, face_burial: Vec::new(), revision };
+        if !(r.ok && r.remaining() == 0 && set.snapshot_links_valid()) {
+            return None;
+        }
+        set.recompute_face_burial_all();
+        Some(set)
     }
 
     // Check the two free lists and the tree-to-slot links before the first
@@ -274,7 +324,9 @@ impl BoxSetData {
         // Keep malformed input addressable so an importer can obtain its
         // slot from box_set_validate without putting a NaN in the tree.
         let proxy = if valid_bounds(value.bounds) {
-            self.moments.accumulate(value.bounds, 1.0);
+            if self.moments.tracked() {
+                self.moments.accumulate(value.bounds, 1.0);
+            }
             dynamic_tree_create_proxy(&mut self.tree, value.bounds, DEFAULT_MASK_BITS, child as u64)
         } else {
             NULL_INDEX
@@ -302,7 +354,9 @@ impl BoxSetData {
         }
         if proxy != NULL_INDEX {
             dynamic_tree_destroy_proxy(&mut self.tree, proxy);
-            if self.tree.root == NULL_INDEX {
+            if !self.moments.tracked() {
+                // No moments to maintain.
+            } else if self.tree.root == NULL_INDEX {
                 self.moments = Moments::default();
             } else if !self.moments.accumulate(value.bounds, -1.0) {
                 let mut moments = Moments::default();
@@ -320,16 +374,187 @@ impl BoxSetData {
     pub(crate) fn edit(&mut self, remove: &[i32], add: &[SetBox], added: &mut Vec<i32>) {
         added.clear();
         let mut changed = false;
+        // A face's class depends only on the boxes within seam tolerance of it,
+        // so an edit can change it only for boxes beside a removed or added one.
+        let mut touched = Vec::new();
         for &child in remove {
-            changed |= self.remove(child);
+            if let Some(old) = self.slots.get(child as usize).and_then(|slot| slot.value) {
+                if valid_bounds(old.bounds) {
+                    touched.push(old.bounds);
+                }
+            }
+            if self.remove(child) {
+                changed = true;
+                self.face_burial[child as usize] = 0;
+            }
         }
         for &value in add {
             b3_validate!(valid_bounds(value.bounds));
             b3_validate!(self.overlapping_interior(value.bounds, NULL_INDEX).is_none());
             added.push(self.insert(value));
+            if valid_bounds(value.bounds) {
+                touched.push(value.bounds);
+            }
         }
         if changed || !add.is_empty() {
             self.revision = self.revision.wrapping_add(1);
+            self.recompute_face_burial_local(&touched, added);
+        }
+    }
+
+    fn recompute_face_burial_all(&mut self) {
+        self.face_burial.clear();
+        self.face_burial.resize(self.slots.len(), 0);
+        for slot in 0..self.slots.len() {
+            self.face_burial[slot] = self.classify_slot(slot as i32);
+        }
+    }
+
+    fn recompute_face_burial_local(&mut self, touched: &[AABB], added: &[i32]) {
+        self.face_burial.resize(self.slots.len(), 0);
+        let mut affected = added.to_vec();
+        for &bounds in touched {
+            let reach = coords(max(abs(bounds.lower_bound), abs(bounds.upper_bound)));
+            let margin = 4.0 * seam_tolerance() + 8.0 * f32::EPSILON * reach[0].max(reach[1]).max(reach[2]);
+            self.query(aabb_inflate(bounds, margin), &mut |slot, _| {
+                affected.push(slot);
+                true
+            });
+        }
+        affected.sort_unstable();
+        affected.dedup();
+        for slot in affected {
+            self.face_burial[slot as usize] = self.classify_slot(slot);
+        }
+    }
+
+    fn classify_slot(&self, slot: i32) -> u16 {
+        let entry = &self.slots[slot as usize];
+        let Some(value) = entry.value else { return 0 };
+        if entry.proxy == NULL_INDEX {
+            return ALL_FACES_PARTIAL;
+        }
+        let mut mask = 0;
+        for face in 0..6 {
+            mask |= (self.classify_face(slot, value.bounds, face / 2, face % 2 == 1) as u16) << (2 * face);
+        }
+        mask
+    }
+
+    // Exposed and FullyBuried must agree with buried_face at every point of the
+    // face, since exterior_normal then skips it. Anything else is Partial.
+    fn classify_face(&self, slot: i32, bounds: AABB, axis: usize, positive: bool) -> FaceBurial {
+        let tol = seam_tolerance();
+        let lo = coords(bounds.lower_bound);
+        let hi = coords(bounds.upper_bound);
+        let face = if positive { hi[axis] } else { lo[axis] };
+        let u = (axis + 1) % 3;
+        let v = (axis + 2) % 3;
+        // Search wider than the tolerance and beyond the rounding of a
+        // coordinate, then apply buried_face's own comparisons to each box found.
+        let reach = |x: f32| 2.0 * tol + 4.0 * f32::EPSILON * x.abs();
+        let mut query_lo = [0.0; 3];
+        let mut query_hi = [0.0; 3];
+        query_lo[axis] = face - reach(face);
+        query_hi[axis] = face + reach(face);
+        for k in [u, v] {
+            query_lo[k] = lo[k] - reach(lo[k]);
+            query_hi[k] = hi[k] + reach(hi[k]);
+        }
+        let query = AABB {
+            lower_bound: vec3(query_lo[0], query_lo[1], query_lo[2]),
+            upper_bound: vec3(query_hi[0], query_hi[1], query_hi[2]),
+        };
+        let mut near = false;
+        let mut covered = false;
+        let mut count = 0;
+        let mut rects = [[0.0f32; 4]; MAX_BURIAL_RECTS];
+        self.query(query, &mut |other, child| {
+            let nlo = coords(child.bounds.lower_bound);
+            let nhi = coords(child.bounds.upper_bound);
+            let opposed = if positive { nlo[axis] } else { nhi[axis] };
+            if other == slot || (opposed - face).abs() > tol {
+                return true;
+            }
+            // buried_face samples lie on the closed face, so a neighbour whose
+            // tolerance band misses the face covers none of them.
+            if !(nlo[u] - tol <= hi[u] && nhi[u] + tol >= lo[u] && nlo[v] - tol <= hi[v] && nhi[v] + tol >= lo[v]) {
+                return true;
+            }
+            near = true;
+            if nlo[u] <= lo[u] - tol && nhi[u] >= hi[u] + tol && nlo[v] <= lo[v] - tol && nhi[v] >= hi[v] + tol {
+                covered = true;
+                return false;
+            }
+            let rect = [nlo[u].max(lo[u]), nhi[u].min(hi[u]), nlo[v].max(lo[v]), nhi[v].min(hi[v])];
+            if rect[0] < rect[1] && rect[2] < rect[3] {
+                if count < MAX_BURIAL_RECTS {
+                    rects[count] = rect;
+                }
+                count += 1;
+            }
+            true
+        });
+        if !near {
+            return FaceBurial::Exposed;
+        }
+        // The shortcuts below leave half a tolerance for the rounding of
+        // buried_face's sample and query arithmetic. Far from the origin a
+        // coordinate's spacing uses that up, so those faces keep the point test.
+        let far = lo.into_iter().chain(hi).fold(0.0f32, |far, x| far.max(x.abs()));
+        if far * 4.0 * f32::EPSILON > tol {
+            return FaceBurial::Partial;
+        }
+        if covered {
+            return FaceBurial::FullyBuried;
+        }
+        if count == 0 || count > MAX_BURIAL_RECTS {
+            return FaceBurial::Partial;
+        }
+        let rects = &rects[..count];
+        // Two thin neighbours can both lie within tolerance of the plane, one
+        // behind the other. Their rectangles overlap, and areas then count twice.
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                if a[0].max(b[0]) < a[1].min(b[1]) && a[2].max(b[2]) < a[3].min(b[3]) {
+                    return FaceBurial::Partial;
+                }
+            }
+        }
+        // Disjoint rectangles inside the face cover what their areas add up to.
+        // A sample no neighbour reaches within half a tolerance leaves a gap of
+        // at least a quarter of (tol x tol) or of the face; allow half of that.
+        let width = hi[u] as f64 - lo[u] as f64;
+        let height = hi[v] as f64 - lo[v] as f64;
+        let allowed = 0.125 * width.min(tol as f64) * height.min(tol as f64);
+        let area: f64 = rects.iter().map(|r| (r[1] as f64 - r[0] as f64) * (r[3] as f64 - r[2] as f64)).sum();
+        if area >= width * height - allowed {
+            FaceBurial::FullyBuried
+        } else {
+            FaceBurial::Partial
+        }
+    }
+
+    #[inline]
+    pub(crate) fn face_burial(&self, slot: i32, axis: usize, positive: bool) -> FaceBurial {
+        match (self.face_burial[slot as usize] >> (2 * (axis * 2 + usize::from(positive)))) & 3 {
+            0 => FaceBurial::Exposed,
+            1 => FaceBurial::FullyBuried,
+            _ => FaceBurial::Partial,
+        }
+    }
+
+    /// Fast burial check at point `p` on face `(axis, positive)` of `slot`.
+    /// O(1) for Exposed and FullyBuried; falls back to the tree query only for Partial.
+    #[inline]
+    pub(crate) fn is_face_point_buried(&self, slot: i32, axis: usize, positive: bool, point: Vec3) -> bool {
+        match self.face_burial(slot, axis, positive) {
+            FaceBurial::Exposed => false,
+            FaceBurial::FullyBuried => true,
+            FaceBurial::Partial => {
+                let bounds = self.slots[slot as usize].value.as_ref().unwrap().bounds;
+                buried_face(self, slot, bounds, point, axis, positive)
+            }
         }
     }
 
@@ -376,16 +601,28 @@ impl BoxSetData {
 /// Build in input order. Importers can inspect errors with box_set_validate
 /// before attaching the set to a shape.
 pub fn create_box_set(boxes: &[SetBox]) -> Arc<BoxSetData> {
+    create_box_set_with_options(boxes, BoxSetBuildOptions::default())
+}
+
+/// [`create_box_set`] with the mass moments or the bulk tree build left out.
+pub fn create_box_set_with_options(boxes: &[SetBox], opts: BoxSetBuildOptions) -> Arc<BoxSetData> {
     let mut set = BoxSetData {
         tree: dynamic_tree_create(boxes.len() as i32),
         slots: Vec::with_capacity(boxes.len()),
         ids: create_id_pool(),
-        moments: Moments::default(),
+        moments: if opts.compute_mass { Moments::default() } else { Moments::untracked() },
+        face_burial: Vec::new(),
         revision: 0,
     };
     for &value in boxes {
         set.insert(value);
     }
+    // One-by-one insertion of sorted boxes leaves a deep tree. The bulk build
+    // walks the old tree with a fixed stack, so a tree too deep for it stays.
+    if opts.balance_tree && set.indexed_box_count() > 4 && set.fits_tree_stack() {
+        dynamic_tree_rebuild(&mut set.tree, true);
+    }
+    set.recompute_face_burial_all();
     Arc::new(set)
 }
 
@@ -446,7 +683,7 @@ pub fn compute_box_set_extent(set: &BoxSetData, local_center: Vec3) -> ShapeExte
 
 pub fn compute_box_set_mass(set: &BoxSetData, density: f32) -> MassData {
     let m = &set.moments;
-    if set.tree.root == NULL_INDEX {
+    if set.tree.root == NULL_INDEX || !m.tracked() {
         return MassData::default();
     }
     let [xx, yy, zz] = m.second.map(|v| v * density as f64);
@@ -634,9 +871,10 @@ pub(crate) fn exterior_normal(set: &BoxSetData, slot: i32, bounds: AABB, point: 
     if set.indexed_box_count() <= 1 {
         return normal;
     }
+    debug_assert!(box_set_get(set, slot).is_some_and(|child| child.bounds == bounds));
     let mut n = coords(normal);
     for (axis, component) in n.iter_mut().enumerate() {
-        if *component != 0.0 && buried_face(set, slot, bounds, point, axis, *component > 0.0) {
+        if *component != 0.0 && set.is_face_point_buried(slot, axis, *component > 0.0, point) {
             *component = 0.0;
         }
     }
@@ -1068,6 +1306,177 @@ mod tests {
         let mut bad = RecBuffer::new();
         set.write_snapshot(&mut bad);
         assert!(BoxSetData::read_snapshot(&mut RecCursor::new(&bad.data)).is_none(), "a cyclic node free list must fail to load");
+    }
+
+    // buried_face's definition over every box, with no tree and no search box.
+    fn brute_force_buried(set: &BoxSetData, slot: i32, point: Vec3, axis: usize, positive: bool) -> bool {
+        let (slop, tol) = (linear_slop(), seam_tolerance());
+        let bounds = box_set_get(set, slot).unwrap().bounds;
+        let (lo, hi) = (coords(bounds.lower_bound), coords(bounds.upper_bound));
+        let face = if positive { hi[axis] } else { lo[axis] };
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let q = coords(clamp(point, bounds.lower_bound, bounds.upper_bound));
+        let samples = [(q[u], q[v]), ((q[u] - slop).max(lo[u]), q[v]), ((q[u] + slop).min(hi[u]), q[v]),
+            (q[u], (q[v] - slop).max(lo[v])), (q[u], (q[v] + slop).min(hi[v]))];
+        samples.into_iter().all(|(x, y)| {
+            set.boxes().any(|(other, child)| {
+                let (nlo, nhi) = (coords(child.bounds.lower_bound), coords(child.bounds.upper_bound));
+                let opposed = if positive { nlo[axis] } else { nhi[axis] };
+                other != slot && (opposed - face).abs() <= tol
+                    && x >= nlo[u] - tol && x <= nhi[u] + tol && y >= nlo[v] - tol && y <= nhi[v] + tol
+            })
+        })
+    }
+
+    #[test]
+    fn test_face_burial_mask_matches_bvh_query() {
+        let mut seed = 0x2545_f491u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        let tol = seam_tolerance();
+        let cell = 0.25;
+        let boxed = |lo: [f32; 3], hi: [f32; 3]| SetBox {
+            bounds: AABB { lower_bound: vec3(lo[0], lo[1], lo[2]), upper_bound: vec3(hi[0], hi[1], hi[2]) },
+            material: 0,
+            user_data: 0,
+        };
+        let voxel = |x: i32, y: i32, z: i32, top: f32| {
+            let lo = [x, y, z].map(|i| i as f32 * cell);
+            boxed(lo, [lo[0] + cell, lo[1] + cell + top, lo[2] + cell])
+        };
+        let mut samples = 0;
+        let mut resolved = 0;
+        let mut classes = [0; 3];
+        let mut edited_sets = 0;
+        for shape in 0..24 {
+            // An L, a T, a hollow shell and stepped terraces, on a 12 x 4 x 12 grid.
+            let solid = |x: i32, y: i32, z: i32| match shape % 4 {
+                0 => x < 5 || z < 5,
+                1 => z < 4 || (4..8).contains(&x),
+                2 => x == 0 || x == 11 || y == 0 || y == 3 || z == 0 || z == 11,
+                _ => y <= x / 3,
+            };
+            let mut cells = Vec::new();
+            let mut boxes = Vec::new();
+            for x in 0..12 {
+                for y in 0..4 {
+                    for z in 0..12 {
+                        if solid(x, y, z) && next() < 0.99 {
+                            cells.push((x, y, z));
+                        }
+                    }
+                }
+            }
+            for &(x, y, z) in &cells {
+                // Some top faces of the uppermost layer rise by less than, or a few
+                // times, the seam tolerance, so tops meet their neighbours' sides.
+                let top = if y == 3 && next() < 0.2 { [0.5, 3.0][(next() < 0.5) as usize] * tol } else { 0.0 };
+                boxes.push(voxel(x, y, z, top));
+            }
+            // A plate lying against one side and a sliver behind it: two
+            // neighbours inside the tolerance of the same plane.
+            boxes.push(boxed([-0.4 * tol, 0.0, 0.0], [0.0, 1.0, 2.0]));
+            boxes.push(boxed([-0.8 * tol, 0.0, 0.0], [-0.4 * tol, 0.6, 2.0]));
+            // A beam along one side, which many voxels face at once.
+            boxes.push(boxed([0.0, 0.0, 3.0], [2.0, 1.0, 3.0 + cell]));
+            let mut set = create_box_set(&boxes);
+            for round in 0..3 {
+                if round > 0 {
+                    // Carve a few voxels and put some of them back.
+                    let mut remove = Vec::new();
+                    let mut add = Vec::new();
+                    for (slot, &(x, y, z)) in cells.iter().enumerate() {
+                        let live = box_set_get(&set, slot as i32).is_some();
+                        if live && next() < 0.03 {
+                            remove.push(slot as i32);
+                        } else if !live && next() < 0.5 {
+                            add.push(voxel(x, y, z, 0.0));
+                        }
+                    }
+                    let mut added = Vec::new();
+                    let edited = Arc::make_mut(&mut set);
+                    edited.edit(&remove, &[], &mut added);
+                    // Reinsertion takes freed slots in the pool's order; keep the cell table in step.
+                    for value in add {
+                        edited.edit(&[], &[value], &mut added);
+                        let origin = coords(value.bounds.lower_bound).map(|c| (c / cell).round() as i32);
+                        let slot = added[0] as usize;
+                        if slot < cells.len() {
+                            cells[slot] = (origin[0], origin[1], origin[2]);
+                        }
+                    }
+                    let mut whole = (*set).clone();
+                    whole.recompute_face_burial_all();
+                    assert_eq!(set.face_burial, whole.face_burial, "shape {shape} round {round}: an edit must leave the masks a full pass computes");
+                    edited_sets += 1;
+                }
+                assert!(box_set_validate(&set).is_ok(), "shape {shape} round {round}: the fixture boxes must stay disjoint");
+                let live: Vec<_> = set.boxes().map(|(slot, child)| (slot, child.bounds)).collect();
+                for _ in 0..140 {
+                    let (slot, bounds) = live[(next() * live.len() as f32) as usize % live.len()];
+                    let axis = (next() * 3.0) as usize % 3;
+                    let positive = next() < 0.5;
+                    // Interior points, and points on the face's edges and corners.
+                    let pick = |lo: f32, hi: f32, r: f32, snap: f32| {
+                        if snap < 0.15 { lo } else if snap < 0.3 { hi } else { lo + r * (hi - lo) }
+                    };
+                    let (lo, hi) = (bounds.lower_bound, bounds.upper_bound);
+                    let point = vec3(
+                        pick(lo.x, hi.x, next(), next()),
+                        pick(lo.y, hi.y, next(), next()),
+                        pick(lo.z, hi.z, next(), next()),
+                    );
+                    let class = set.face_burial(slot, axis, positive);
+                    let expected = brute_force_buried(&set, slot, point, axis, positive);
+                    assert_eq!(
+                        set.is_face_point_buried(slot, axis, positive, point),
+                        expected,
+                        "shape {shape} round {round}: slot {slot} axis {axis} positive {positive} at {point:?}, classed {class:?}"
+                    );
+                    assert_eq!(buried_face(&set, slot, bounds, point, axis, positive), expected,
+                        "the tree query must agree with the scan over every box");
+                    samples += 1;
+                    resolved += usize::from(class != FaceBurial::Partial);
+                    classes[class as usize] += 1;
+                }
+            }
+        }
+        assert_eq!(samples, 10_080, "the fixture must take its ten thousand samples");
+        assert!(edited_sets == 48, "every shape must be checked after two rounds of edits");
+        assert!(classes.iter().all(|&n| n > 300), "all three classes must be sampled: {classes:?}");
+        assert!(10 * resolved > 9 * samples, "over 90% of queries must resolve without the tree: {resolved} of {samples}");
+    }
+
+    #[test]
+    fn build_options_skip_mass_and_keep_queries() {
+        let mut boxes = Vec::new();
+        for x in 0..64 {
+            let x = x as f32;
+            boxes.push(SetBox { bounds: AABB { lower_bound: vec3(x, 0.0, 0.0), upper_bound: vec3(x + 1.0, 1.0, 1.0) }, material: 0, user_data: 0 });
+        }
+        let full = create_box_set(&boxes);
+        let bare = create_box_set_with_options(&boxes, BoxSetBuildOptions { compute_mass: false, balance_tree: false });
+        assert_eq!(compute_box_set_mass(&full, 1.0).mass, 64.0, "the default build must still integrate the mass");
+        assert_eq!(compute_box_set_mass(&bare, 1.0).mass, 0.0, "a set built without mass must report none");
+        assert!(dynamic_tree_get_height(&full.tree) <= 7, "the bulk build of 64 boxes must be about log2 deep, got {}",
+            dynamic_tree_get_height(&full.tree));
+        assert_eq!(full.face_burial, bare.face_burial, "the masks must not depend on the tree's shape");
+        let ray = RayCastInput { origin: vec3(40.5, 3.0, 0.5), translation: vec3(0.0, -4.0, 0.0), max_fraction: 1.0 };
+        assert_eq!(ray_cast_box_set(&full, &ray).child_index, 40, "a query must find the same box in the rebuilt tree");
+        assert_eq!(ray_cast_box_set(&bare, &ray).child_index, 40, "a query must find the same box in the inserted tree");
+        let mut edited = bare;
+        let mut added = Vec::new();
+        Arc::make_mut(&mut edited).edit(&[3, 9], &boxes[3..4], &mut added);
+        assert_eq!(compute_box_set_mass(&edited, 1.0).mass, 0.0, "edits must not start a mass the set never had");
+        let mut wire = RecBuffer::new();
+        edited.write_snapshot(&mut wire);
+        let restored = BoxSetData::read_snapshot(&mut RecCursor::new(&wire.data)).expect("the edited set must decode");
+        assert_eq!(restored.face_burial, edited.face_burial, "a snapshot read must compute the masks the edits left");
+        assert_eq!(compute_box_set_mass(&restored, 1.0).mass, 0.0, "a snapshot must keep the set without mass");
     }
 
     #[test]

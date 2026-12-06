@@ -513,8 +513,11 @@ impl Out {
                 self.node(of);
             }
             SdfNode::Clay { island, of } => {
-                self.u8(23);
-                self.u64(island.content_hash);
+                // A spray-only island has exactly the geometry of its base.
+                if !island.bricks.is_empty() {
+                    self.u8(23);
+                    self.u64(island.content_hash);
+                }
                 self.node(of);
             }
             SdfNode::Texture { tex, of } => {
@@ -538,6 +541,15 @@ impl Out {
     }
 }
 
+fn uses_clay(strokes: &crate::strokes::Strokes) -> bool {
+    use crate::strokes::StrokeOp;
+    strokes.applied().any(|(_, s)| {
+        matches!(s.op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten | StrokeOp::Spraypaint { .. } | StrokeOp::Grab | StrokeOp::SurfaceFollow)
+            || s.color_slot().is_some()
+            || s.finish.is_some()
+    })
+}
+
 impl SdfShape {
     /// The canonical encoding (each kernel by its key).
     pub fn encode(&self) -> Vec<u8> {
@@ -558,13 +570,13 @@ impl SdfShape {
         self.root.field()
     }
 
-    /// Apply the model-frame log under the placement's stretch. Legacy Raise, Lower and Crease
-    /// logs retain their analytic tubes, including their GPU lowering and slicing bounds.
-    /// The first grid brush switches the whole log to ordered clay replay.
+    /// Apply the model-frame log under the placement's stretch. Uncolored legacy Raise, Lower
+    /// and Crease keep their analytic tubes until a grid brush, spray or colored stroke needs
+    /// ordered clay replay.
     pub fn sculpted(self, strokes: Arc<crate::strokes::Strokes>) -> SdfShape {
-        use crate::strokes::StrokeOp;
-        if strokes.applied().any(|(_, s)| matches!(s.op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten)) {
-            return self.clay_sculpted(strokes, crate::clay::DEFAULT_PITCH_MM);
+        if uses_clay(&strokes) {
+            let pitch = strokes.clay_pitch();
+            return self.clay_sculpted(strokes, pitch);
         }
         self.map_sculpt(|root| {
             let of = match root {
@@ -576,7 +588,24 @@ impl SdfShape {
         })
     }
 
-    /// Replace the shape strokes on the base, in the model frame before placement stretch.
+    /// The shape with `island` as its clay, over the base under any sculpt it has: what
+    /// [`Self::clay_sculpted`] makes of a log, for an island baked of that log elsewhere (over
+    /// this base, at the log's pitch). An island that holds nothing leaves the base.
+    pub fn with_clay(self, island: Arc<crate::clay::ClayIsland>) -> SdfShape {
+        self.map_sculpt(|root| {
+            let of = match root {
+                SdfNode::Clay { of, .. } | SdfNode::Sculpt { of, .. } => of,
+                root => Box::new(root),
+            };
+            if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() {
+                return (*of, None);
+            }
+            let bounds = island.bounds;
+            (SdfNode::Clay { island, of }, bounds)
+        })
+    }
+
+    /// Replace the shape and spray strokes on the base, in the model frame before placement stretch.
     pub fn clay_sculpted(self, strokes: Arc<crate::strokes::Strokes>, pitch: f32) -> SdfShape {
         self.map_sculpt(|root| {
             let of = match root {
@@ -584,7 +613,7 @@ impl SdfShape {
                 root => Box::new(root),
             };
             let island = crate::clay::ClayIsland::from_strokes(pitch, &strokes, &|p| distance(&of, v3(p)));
-            if island.bricks.is_empty() {
+            if island.bricks.is_empty() && island.colors.is_empty() && island.finishes.is_empty() {
                 return (*of, None);
             }
             let bounds = island.bounds;
@@ -1201,6 +1230,78 @@ pub fn distance(n: &SdfNode, p: Vec3d) -> f64 {
 mod tests {
     use super::*;
     use crate::bounds::node_bounds;
+    use crate::strokes::{StrokeOp, Strokes, Swatch};
+
+    fn sculpt_box() -> SdfShape {
+        SdfShape { root: SdfNode::Box { size: [20.; 3], radius: 0. }, min: [-10.; 3], max: [10.; 3], materials: vec![] }
+    }
+
+    #[test]
+    fn sculpted_keeps_legacy_analytic_tubes_for_uncolored_raise_lower_crease() {
+        let mut log = Strokes::new();
+        for op in [StrokeOp::Raise, StrokeOp::Lower, StrokeOp::Crease] {
+            log.push(op, 1., 1., &[[0., 0., 10.]]);
+        }
+        let shape = sculpt_box().sculpted(Arc::new(log));
+        assert!(matches!(shape.sculpt_root(), SdfNode::Sculpt { strokes, .. } if strokes.len() == 3));
+    }
+
+    #[test]
+    fn sculpted_materializes_clay_for_colored_raise_lower_crease() {
+        let top = [0., 0., 10.];
+        for op in [StrokeOp::Raise, StrokeOp::Lower, StrokeOp::Crease] {
+            let mut log = Strokes::new();
+            let slot = log.slot_for(Swatch { rgb: [1., 0., 0.], filament: None });
+            log.push_colored(op, 0.8, 0.5, Some(slot), &[top]);
+            let shape = sculpt_box().sculpted(Arc::new(log));
+            let SdfNode::Clay { island, .. } = shape.sculpt_root() else { panic!("{op:?} needs ordered clay") };
+            assert!(!island.bricks.is_empty() && !island.colors.is_empty(), "{op:?} must leave geometry and colour");
+            let rgba = island.sample_color(top);
+            assert!(rgba[..3] == [255, 0, 0] && rgba[3] > 200, "{op:?} coverage at contact: {rgba:?}");
+        }
+    }
+
+    #[test]
+    fn sculpted_retains_spray_only_clay_island_without_sdf_bricks() {
+        let base = sculpt_box();
+        let spray = |log: &mut Strokes, point: P3| {
+            let slot = log.slot_for(Swatch { rgb: [0., 0., 1.], filament: None });
+            log.begin_anchored(StrokeOp::Spraypaint { slot }, 1., 1., Some((point.map(|v| v as f32), [0., 0., 1.])), 0);
+            log.extend(&[point]);
+        };
+        let top = [0., 0., 10.];
+        let mut log = Strokes::new();
+        spray(&mut log, top);
+        let sprayed = base.clone().sculpted(Arc::new(log));
+        let SdfNode::Clay { island, .. } = sprayed.sculpt_root() else { panic!("the colour island must survive") };
+        assert!(island.bricks.is_empty() && !island.colors.is_empty());
+        assert!(island.sample_color(top)[3] > 180);
+        assert_eq!(island.sample_color([0., 0., -10.])[3], 0);
+        assert_eq!(sprayed.key(), base.key());
+        for point in lattice(&(base.min, base.max), 5) {
+            assert_eq!(distance(&sprayed.root, point).to_bits(), distance(&base.root, point).to_bits());
+        }
+
+        let mut log = Strokes::new();
+        log.push(StrokeOp::Raise, 0.8, 1., &[top]);
+        let legacy = base.sculpted(Arc::new(log.clone()));
+        spray(&mut log, [2., 0., 10.]);
+        let migrated = legacy.clone().sculpted(Arc::new(log.clone()));
+        assert!(matches!(migrated.sculpt_root(), SdfNode::Clay { island, of } if !island.bricks.is_empty() && matches!(**of, SdfNode::Box { .. })));
+        assert_ne!(migrated.key(), legacy.key());
+        assert_eq!(legacy.sculpt_preview(Arc::new(log.clone()), 1).key(), migrated.key());
+
+        let second = [-2., 0., 10.];
+        spray(&mut log, second);
+        let log = Arc::new(log);
+        let preview = migrated.clone().sculpt_preview(log.clone(), 2);
+        let replay = migrated.clone().sculpted(log);
+        assert_eq!(replay.key(), migrated.key());
+        assert_eq!(preview.key(), replay.key());
+        let (SdfNode::Clay { island: live, .. }, SdfNode::Clay { island: cold, .. }) = (preview.sculpt_root(), replay.sculpt_root()) else { panic!("both keep clay") };
+        assert!(cold.sample_color(second)[3] > 180);
+        assert_eq!(live.colors.signature(), cold.colors.signature());
+    }
 
     fn ball(r: f64, at: P3) -> SdfNode {
         SdfNode::Transform { at, rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Sphere { radius: r }) }

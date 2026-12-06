@@ -2097,10 +2097,16 @@ pub fn prepare_contacts_convex(block: SolverBlock, shared: &SolverShared) {
                 constraint.tangent2.y.set(lane, tangent2.y);
                 constraint.tangent2.z.set(lane, tangent2.z);
 
-                constraint.friction.set(lane, contact.friction);
-                constraint.restitution.set(lane, contact.restitution);
+                // A single-manifold set contact takes its patch's mixed material, like
+                // prepare_contacts_mesh does per manifold.
+                let (friction, restitution, rolling_resistance) = match &contact.set_contact {
+                    Some(set) => set.material_coefficients(0),
+                    None => (contact.friction, contact.restitution, contact.rolling_resistance),
+                };
+                constraint.friction.set(lane, friction);
+                constraint.restitution.set(lane, restitution);
                 let mut warm_room = warm_allowance(constraint.yield_caps.get(lane));
-                constraint.rolling_resistance.set(lane, contact.rolling_resistance);
+                constraint.rolling_resistance.set(lane, rolling_resistance);
 
                 constraint.tangent_velocity1.set(lane, dot(contact.tangent_velocity, tangent1));
                 constraint.tangent_velocity2.set(lane, dot(contact.tangent_velocity, tangent2));

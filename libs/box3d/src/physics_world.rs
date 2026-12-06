@@ -83,10 +83,6 @@ pub struct TaskContext {
     /// Used to put islands to sleep.
     pub awake_island_bit_set: BitSet,
 
-    /// Per worker split island candidate.
-    pub split_sleep_time: f32,
-    pub split_island_id: i32,
-
     /// Profiling
     pub sat_call_count: i32,
     pub sat_cache_hit_count: i32,
@@ -105,18 +101,23 @@ pub struct TaskContext {
     /// witness this step.
     pub feature_separated_skip_count: i32,
 
+    /// PORT EXTENSION: ticks this worker spent reducing box set contact clusters
+    /// in the collide pass this step (feeds `Profile::contact_reduce`).
+    pub(crate) contact_reduce_ticks: u64,
+
     pub points: Vec<DebugPoint>,
     pub lines: Vec<DebugLine>,
 
     pub manifold_counts: [i32; CONTACT_MANIFOLD_COUNT_BUCKETS],
 
-    /// Deferred (color_index, local_index, manifold_count) multi-manifold contact spec
-    /// updates recorded during the parallel collide pass. C writes the specs
-    /// inline from workers (each touching contact owns exactly one spec slot);
-    /// the port defers them so workers never alias the constraint graph.
-    /// Applied serially after the parallel-for in worker order; slot-disjoint,
-    /// so the values are order independent.
-    pub mesh_spec_updates: Vec<(i32, i32, i32)>,
+    /// Deferred (contact_id, manifold_count) multi-manifold contact spec updates
+    /// recorded during the parallel collide pass. C writes the specs inline from
+    /// workers (each touching contact owns exactly one spec slot); the port defers
+    /// them so workers never alias the constraint graph. An update can also move
+    /// its contact between the scalar and the 4-wide array of its color, which
+    /// swap-removes, so the entry names the contact and not its slot. collide()
+    /// merges all workers' entries and applies them sorted by contact id.
+    pub mesh_spec_updates: Vec<(i32, i32)>,
 
     /// Scratch local manifold for the convex collide path. C builds the local
     /// manifold in a caller-provided stack buffer; the port reuses this
@@ -234,7 +235,14 @@ pub struct World {
     /// Id that is incremented every time step.
     pub step_index: u64,
 
-    /// Identify islands for splitting.
+    /// Awake islands picked at the end of a step for splitting at the start of the
+    /// next one. Only the first `split_island_count` entries are live. An entry can
+    /// go stale between steps (the island slept, merged or was destroyed), so the
+    /// split re-checks each one.
+    pub(crate) split_island_ids: [i32; crate::solver::MAX_ISLAND_SPLITS_PER_STEP],
+    pub(crate) split_island_count: usize,
+    /// Superseded by `split_island_ids` and always NULL_INDEX. It stays only because
+    /// island.rs still reads it.
     pub split_island_id: i32,
 
     pub gravity: Vec3,
@@ -304,6 +312,13 @@ pub struct World {
     pub(crate) may_yield: bool,
     /// PORT EXTENSION: adaptive broad-phase maintenance (see WorldDef).
     pub enable_broad_phase_hybrid: bool,
+    /// PORT EXTENSION: solve single-manifold box set contacts with the 4-wide solver.
+    /// Off keeps every set contact on the scalar solver. A contact picks its solver when
+    /// it starts touching or its manifold count changes, so set this before the first step.
+    /// On by default: the two solvers run the same algorithm and differ only by rounding
+    /// (the hull path already uses the wide solver). That rounding moves the travel gate of
+    /// test_box_set's seam_two_body_curb_slide by about 3 mm, inside its linear_slop margin.
+    pub enable_wide_set_contacts: bool,
     pub in_use: bool,
 
     /// Some while a recording session is active (C: world->recording). Hooks in
@@ -354,9 +369,9 @@ use crate::constants::{
 };
 use crate::constraint_graph::{add_contact_to_graph, remove_contact_from_graph, OVERFLOW_INDEX};
 use crate::contact::{
-    contact_requires_scalar_solver, update_contact, CONTACT_ENABLE_CONTACT_EVENTS, CONTACT_TOUCHING_FLAG, RELATIVE_TRANSFORM_VALID,
+    contact_can_be_multi_manifold, contact_uses_wide_solver, contact_wants_wide_solver, update_contact, CONTACT_ENABLE_CONTACT_EVENTS, CONTACT_TOUCHING_FLAG, RELATIVE_TRANSFORM_VALID,
     CONTACT_RECYCLE_FLAG, SIM_DISJOINT, SIM_FIELD_CONTACT, SIM_MESH_CONTACT, SIM_STARTED_TOUCHING, SIM_STOPPED_TOUCHING,
-    SIM_TOUCHING_FLAG,
+    SIM_TOUCHING_FLAG, SIM_WIDE_SOLVER,
 };
 use crate::core::{get_byte_count, NULL_INDEX, SECRET_COOKIE};
 use crate::ctz::ctz64;
@@ -411,7 +426,6 @@ fn create_worker_contexts(world: &mut World) {
         world.task_contexts[i].joint_state_bit_set = create_bit_set(1024);
         world.task_contexts[i].enlarged_sim_bit_set = create_bit_set(256);
         world.task_contexts[i].awake_island_bit_set = create_bit_set(256);
-        world.task_contexts[i].split_island_id = NULL_INDEX;
 
         world.sensor_task_contexts[i].event_bits = create_bit_set(128);
     }
@@ -509,6 +523,8 @@ pub fn create_world(def: &WorldDef) -> World {
 
     world.step_index = 0;
     world.split_island_id = NULL_INDEX;
+    world.split_island_ids = [NULL_INDEX; crate::solver::MAX_ISLAND_SPLITS_PER_STEP];
+    world.split_island_count = 0;
     world.active_task_count = 0;
     world.task_count = 0;
     world.gravity = def.gravity;
@@ -532,6 +548,7 @@ pub fn create_world(def: &WorldDef) -> World {
     world.enable_speculative = true;
     world.enable_feature_recycling = def.enable_feature_recycling;
     world.enable_broad_phase_hybrid = def.enable_broad_phase_hybrid;
+    world.enable_wide_set_contacts = true;
     world.user_data = def.user_data;
 
     // C: worker count clamped to [1, B3_MAX_WORKERS]; the built-in scheduler
@@ -700,7 +717,7 @@ fn collide_task(ctx: &CollideCtx, start_index: i32, end_index: i32, worker_index
         let is_static_a = type_a == BodyType::Static;
         let is_static_b = type_b == BodyType::Static;
         let was_touching = (contact_flags & SIM_TOUCHING_FLAG) != 0;
-        let multi_manifold = contact_requires_scalar_solver(contact_flags);
+        let multi_manifold = contact_can_be_multi_manifold(contact_flags);
 
         if was_touching {
             b3_assert!(set_index_a == AWAKE_SET || set_index_a == STATIC_SET);
@@ -844,11 +861,22 @@ fn collide_task(ctx: &CollideCtx, start_index: i32, end_index: i32, worker_index
         // inline (slot-disjoint per contact); the port defers to keep workers
         // from aliasing the graph.
         let contact_flags = contact.flags;
-        if touching && was_touching && contact_requires_scalar_solver(contact_flags) {
+        // Only a change is recorded: a new manifold count for the spec, or a move between
+        // the scalar and the 4-wide array. The graph is read-only during this pass.
+        if touching && was_touching && contact_can_be_multi_manifold(contact_flags) {
             let (color_index, local_index) = (contact.color_index, contact.local_index);
             b3_assert!(color_index != NULL_INDEX);
             b3_assert!(0 <= color_index && color_index < GRAPH_COLOR_COUNT as i32);
-            task_context.mesh_spec_updates.push((color_index, local_index, manifold_count));
+            let is_wide = (contact_flags & SIM_WIDE_SOLVER) != 0;
+            let want_wide =
+                contact_wants_wide_solver(world.enable_wide_set_contacts, contact_flags, manifold_count, color_index);
+            let changed = want_wide != is_wide
+                || (!is_wide
+                    && world.constraint_graph.colors[color_index as usize].contacts[local_index as usize].manifold_count
+                        != manifold_count);
+            if changed {
+                task_context.mesh_spec_updates.push((contact_index, manifold_count));
+            }
         }
 
         // State changes that affect island connectivity. Also affects contact events.
@@ -875,6 +903,64 @@ fn collide_task(ctx: &CollideCtx, start_index: i32, end_index: i32, worker_index
 }
 
 // Narrow-phase collision
+/// Store a touching contact's new manifold count in the constraint graph, moving the
+/// contact between `contacts` (scalar) and `convex_contacts` (4-wide) of its color when
+/// the count crossed one. The color and its body set do not change.
+fn apply_contact_spec_update(world: &mut World, contact_id: i32, manifold_count: i32) {
+    let (flags, color_index, local_index) = {
+        let contact = &world.contacts[contact_id as usize];
+        (contact.flags, contact.color_index, contact.local_index)
+    };
+    if color_index == NULL_INDEX {
+        // The contact state loop adds or removes this contact.
+        return;
+    }
+    let want_wide = contact_wants_wide_solver(world.enable_wide_set_contacts, flags, manifold_count, color_index);
+    let is_wide = (flags & SIM_WIDE_SOLVER) != 0;
+    let color = &mut world.constraint_graph.colors[color_index as usize];
+    if want_wide == is_wide {
+        if !is_wide {
+            b3_assert!(color.contacts[local_index as usize].contact_id == contact_id);
+            color.contacts[local_index as usize].manifold_count = manifold_count;
+        }
+        return;
+    }
+
+    let new_local_index;
+    let moved_contact_id;
+    if want_wide {
+        b3_assert!(color.contacts[local_index as usize].contact_id == contact_id);
+        let moved_index = crate::container::array_remove_swap(&mut color.contacts, local_index);
+        moved_contact_id =
+            if moved_index != NULL_INDEX { color.contacts[local_index as usize].contact_id } else { NULL_INDEX };
+        new_local_index = color.convex_contacts.len() as i32;
+        color.convex_contacts.push(contact_id);
+    } else {
+        b3_assert!(color.convex_contacts[local_index as usize] == contact_id);
+        let moved_index = crate::container::array_remove_swap(&mut color.convex_contacts, local_index);
+        moved_contact_id =
+            if moved_index != NULL_INDEX { color.convex_contacts[local_index as usize] } else { NULL_INDEX };
+        new_local_index = color.contacts.len() as i32;
+        color.contacts.push(crate::contact::ContactSpec { contact_id, manifold_start: 0, manifold_count });
+    }
+
+    if moved_contact_id != NULL_INDEX {
+        // Fix index on swapped contact
+        let moved_contact = &mut world.contacts[moved_contact_id as usize];
+        b3_assert!(moved_contact.color_index == color_index);
+        b3_assert!(((moved_contact.flags & SIM_WIDE_SOLVER) != 0) == is_wide);
+        moved_contact.local_index = local_index;
+    }
+
+    let contact = &mut world.contacts[contact_id as usize];
+    contact.local_index = new_local_index;
+    if want_wide {
+        contact.flags |= SIM_WIDE_SOLVER;
+    } else {
+        contact.flags &= !SIM_WIDE_SOLVER;
+    }
+}
+
 fn collide(world: &mut World, context: &mut StepContext) {
     b3_assert!(world.worker_count > 0);
 
@@ -924,6 +1010,7 @@ fn collide(world: &mut World, context: &mut StepContext) {
         task_context.recycled_contact_count = 0;
         task_context.feature_recycled_contact_count = 0;
         task_context.feature_separated_skip_count = 0;
+        task_context.contact_reduce_ticks = 0;
         task_context.manifold_counts = [0; CONTACT_MANIFOLD_COUNT_BUCKETS];
         task_context.mesh_spec_updates.clear();
     }
@@ -979,15 +1066,29 @@ fn collide(world: &mut World, context: &mut StepContext) {
         world.pre_solve_fcn = pre_solve;
     }
 
-    // Apply the deferred multi-manifold contact spec updates (slot-disjoint, so worker
-    // order does not matter; iterate in worker order like the C merges).
+    // The slowest worker's reduce time: the workers run side by side, so the max (not
+    // the sum) stays comparable with the wall time of `profile.collide`.
+    let max_reduce_ticks = world.task_contexts[..world.worker_count as usize]
+        .iter()
+        .map(|t| t.contact_reduce_ticks)
+        .max()
+        .unwrap_or(0);
+    world.profile.contact_reduce = max_reduce_ticks as f32 / 1.0e6;
+
+    // Apply the deferred multi-manifold contact spec updates. A contact whose manifold
+    // count crossed one moves between the scalar and the 4-wide array of its color.
+    // The moves swap-remove and push, so they run in contact id order: the arrays then
+    // come out the same for every worker count.
+    let mut spec_updates = std::mem::take(&mut world.solver_scratch.spec_updates);
+    spec_updates.clear();
     for i in 0..world.worker_count as usize {
-        for k in 0..world.task_contexts[i].mesh_spec_updates.len() {
-            let (color_index, local_index, manifold_count) = world.task_contexts[i].mesh_spec_updates[k];
-            world.constraint_graph.colors[color_index as usize].contacts[local_index as usize].manifold_count =
-                manifold_count;
-        }
+        spec_updates.extend_from_slice(&world.task_contexts[i].mesh_spec_updates);
     }
+    spec_updates.sort_unstable_by_key(|&(contact_id, _)| contact_id);
+    for &(contact_id, manifold_count) in &spec_updates {
+        apply_contact_spec_update(world, contact_id, manifold_count);
+    }
+    world.solver_scratch.spec_updates = spec_updates;
 
     // C releases the arena allocation here; the port clears but keeps capacity.
     context.awake_contact_indices.clear();
@@ -1104,8 +1205,9 @@ fn collide(world: &mut World, context: &mut StepContext) {
 
                 add_non_touching_contact(world, contact_id);
 
-                let multi_manifold = contact_requires_scalar_solver(world.contacts[contact_id as usize].flags);
-                remove_contact_from_graph(world, body_id_a, body_id_b, color_index, local_index, multi_manifold);
+                let contact_flags = world.contacts[contact_id as usize].flags;
+                remove_contact_from_graph(world, body_id_a, body_id_b, color_index, local_index, contact_flags);
+                world.contacts[contact_id as usize].flags &= !SIM_WIDE_SOLVER;
             }
 
             // Clear the smallest set bit
@@ -3079,7 +3181,12 @@ pub fn validate_contacts(world: &World) {
                     b3_assert!(contact.body_sim_index_b == body_b.local_index);
                 }
 
-                if contact_requires_scalar_solver(contact.flags) || contact.color_index == OVERFLOW_INDEX {
+                let is_wide = (contact.flags & SIM_WIDE_SOLVER) != 0;
+                let can_be_wide = contact_uses_wide_solver(contact.flags, contact.manifold_count(), contact.color_index);
+                b3_assert!(!is_wide || can_be_wide);
+                // A set contact that touched while the switch was off stays scalar.
+                b3_assert!(is_wide == can_be_wide || (contact.flags & crate::contact::SIM_SET_CONTACT) != 0);
+                if (contact.flags & SIM_WIDE_SOLVER) == 0 {
                     let color = &world.constraint_graph.colors[contact.color_index as usize];
                     let contact_id = color.contacts[contact.local_index as usize].contact_id;
                     b3_assert!(contact_id == contact_index);

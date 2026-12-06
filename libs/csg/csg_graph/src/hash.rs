@@ -154,12 +154,6 @@ impl Hasher {
                 self.u(points.len() as u64);
                 points.iter().for_each(|p| self.p2(*p));
             }
-            Seg::Cubic { c1, c2, to } => {
-                self.u(11);
-                self.p2(*c1);
-                self.p2(*c2);
-                self.p2(*to);
-            }
             Seg::Fillet(r) => {
                 self.u(9);
                 self.f(*r);

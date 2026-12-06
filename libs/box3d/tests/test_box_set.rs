@@ -1886,14 +1886,18 @@ fn seam_two_body_curb_slide() {
     let set_delta = travel - set_flat;
     // The travel gate (lane ruling, 2026-11-24). Loss side, the property the seam
     // work exists for: the set may lose no more travel to the curb than the hull does
-    // at any of the five start shifts. Free side: a set that drops contacts slides too
+    // at any of the five start shifts, give or take one linear_slop (architect ruling,
+    // 2026-12-02: the 4-wide set contact solver differs from the scalar one only by
+    // rounding, about 3 mm over ~9 m of travel; a real seam snag loses tens of mm and
+    // also trips the loss-count and tilt invariants below). Free side: a set that drops contacts slides too
     // freely, so what it gains over the hull's range on the curb may not exceed what it
     // gains over the hull on flat ground with no curb (a measured bound, no constant).
     // A two-sided band of the hull's start spread alone could not hold: on flat ground
     // the set already travels further than the hull by more than that spread.
     let flat_gain = (set_flat - hull_flat).abs();
     let curb_gain = (set_delta - high_delta).max(0.0);
-    let loss_side = set_delta >= low_delta;
+    let loss_margin = f64::from(linear_slop());
+    let loss_side = set_delta >= low_delta - loss_margin;
     let free_side = curb_gain <= flat_gain;
     let min_allowed = (hull_min - linear_slop()).max(-speculative_distance());
     eprintln!("curb hull_curb_m={unshifted:.9} hull_flat_m={hull_flat:.9} hull_delta_m={:.9} \
@@ -1908,7 +1912,8 @@ fn seam_two_body_curb_slide() {
     assert_eq!(tilted, 0, "every slider/base curb manifold must have |normal.z| >= 0.9");
     assert_eq!((first.len(), repeat.len()), (1, 1), "the repeated hull control must reproduce its single loss tick");
     assert_eq!(losses.len(), first.len(), "the set's loss count must lie in the curb control envelope");
-    assert!(loss_side, "set curb-minus-flat travel {set_delta} lost more than the hull's range {low_delta}..{high_delta}");
+    assert!(loss_side, "set curb-minus-flat travel {set_delta} lost more than the hull's range {low_delta}..{high_delta} \
+        minus one linear_slop {loss_margin}");
     assert!(free_side, "set curb-minus-flat travel {set_delta} exceeds the hull's range top {high_delta} by {curb_gain} m, \
         more than the set's flat-ground gain over the hull {flat_gain} m");
 }
@@ -2445,4 +2450,181 @@ fn a_long_set_resting_tilted_on_a_mesh_rests_on_its_lowest_corners_and_sleeps() 
         "the near end must be supported at its lowest corners (x = {outer}), got {near_end_points:?}"
     );
     destroy_world(world);
+}
+
+fn world_image(world: &physics_world::World) -> (Vec<u8>, Vec<u8>) {
+    let mut buf = recording::RecBuffer::new();
+    let mut registry = recording::Recording::new();
+    world_snapshot::serialize_world(world, &mut buf, &mut registry);
+    recording::write_registry(&mut registry);
+    (buf.data, registry.buffer.data)
+}
+
+fn restored_world(def: &WorldDef, image: &(Vec<u8>, Vec<u8>)) -> physics_world::World {
+    let reader = recording_replay::load_registry(&image.1).expect("the set registry must load");
+    let mut world = create_world(def);
+    assert!(world_snapshot::deserialize_into_shell(&image.0, &mut world, &reader), "the snapshot must restore");
+    world
+}
+
+// A block of cubic voxels centred on the origin, minus the cells `skip` names.
+fn voxel_chunk(n: [i32; 3], cell: f32, material: impl Fn(i32, i32, i32) -> u32, skip: impl Fn(i32, i32, i32) -> bool) -> Vec<SetBox> {
+    let at = |i: i32, count: i32| cell * (i as f32 - 0.5 * count as f32);
+    let mut boxes = Vec::new();
+    for x in 0..n[0] {
+        for y in 0..n[1] {
+            for z in 0..n[2] {
+                if !skip(x, y, z) {
+                    let lo = vec3(at(x, n[0]), at(y, n[1]), at(z, n[2]));
+                    let hi = vec3(at(x + 1, n[0]), at(y + 1, n[1]), at(z + 1, n[2]));
+                    boxes.push(child(lo, hi, material(x, y, z)));
+                }
+            }
+        }
+    }
+    boxes
+}
+
+#[test]
+fn test_box_set_recycling_engaged_at_rest() {
+    let mut world = create_world(&default_world_def());
+    let def = default_shape_def();
+    let fixed = create_body(&mut world, &default_body_def());
+    let floor = [child(vec3(-4.0, -1.0, -4.0), vec3(0.0, 0.0, 4.0), 0), child(vec3(0.0, -1.0, -4.0), vec3(4.0, 0.0, 4.0), 0)];
+    create_box_set_shape(&mut world, fixed, &def, &create_box_set(&floor));
+    let chunk = create_box_set(&voxel_chunk([4, 2, 2], 0.25, |_, _, _| 0, |_, _, _| false));
+    assert_eq!(chunk.boxes().count(), 16, "each chunk must have sixteen voxels");
+    // The upper chunk overhangs by half a voxel, so its corners rest inside the lower one's faces.
+    let bodies = [(0.1, 0.25), (0.225, 0.75)].map(|(x, y)| {
+        let body_def = BodyDef { body_type: BodyType::Dynamic, position: pos(x, y, 0.0), enable_sleep: false, ..default_body_def() };
+        let body = create_body(&mut world, &body_def);
+        create_box_set_shape(&mut world, body, &def, &chunk);
+        body
+    });
+    for _ in 0..60 {
+        world_step(&mut world, 1.0 / 60.0, 4);
+    }
+    let start = bodies.map(|body| body_get_position(&world, body).y as f32);
+    let mut recycled = 0;
+    let mut drift = 0.0f32;
+    for _ in 0..60 {
+        world_step(&mut world, 1.0 / 60.0, 4);
+        recycled += physics_world::world_get_counters(&world).recycled_contact_count;
+        for (body, y) in bodies.into_iter().zip(start) {
+            drift = drift.max((body_get_position(&world, body).y as f32 - y).abs());
+        }
+    }
+    // Two contacts over sixty ticks.
+    assert!(recycled > 40, "resting set contacts must reuse their manifolds, {recycled} of 120 did");
+    assert!(drift < 1.0e-3, "the resting stack must not creep, it moved {drift} m");
+    destroy_world(world);
+}
+
+#[test]
+fn test_box_set_cluster_cap_preserves_wedge_support() {
+    // A floor and two walls of three materials, and a notched block of three
+    // more pressed into the corner: uncapped, its one contact has nine patches.
+    let corner = [
+        child(vec3(-0.5, -0.5, -0.5), vec3(3.0, 0.0, 3.0), 0),
+        child(vec3(-0.5, 0.0, -0.5), vec3(0.0, 2.0, 3.0), 1),
+        child(vec3(0.0, 0.0, -0.5), vec3(3.0, 2.0, 0.0), 2),
+    ];
+    let block = voxel_chunk([3, 3, 3], 0.2, |x, y, z| ((x + y + z) % 3) as u32, |x, y, _| x == 2 && y == 2);
+    let base = default_shape_def();
+    let def = ShapeDef { materials: vec![base.base_material; 3], ..default_shape_def() };
+    let wd = WorldDef { gravity: vec3(-6.0, -10.0, -6.0), ..default_world_def() };
+    let build = || {
+        let mut world = create_world(&wd);
+        let fixed = create_body(&mut world, &default_body_def());
+        create_box_set_shape(&mut world, fixed, &def, &create_box_set(&corner));
+        let body_def = BodyDef { body_type: BodyType::Dynamic, position: pos(0.36, 0.36, 0.36), enable_sleep: false, ..default_body_def() };
+        let body = create_body(&mut world, &body_def);
+        let shape = create_box_set_shape(&mut world, body, &def, &create_box_set(&block));
+        (world, body, shape)
+    };
+    let step = |world: &mut physics_world::World, body, shape, most: &mut usize| {
+        world_step(world, 1.0 / 60.0, 4);
+        for contact in shape_get_contact_data(world, shape, 4) {
+            assert!(contact.manifolds.len() <= set_contact::MAX_SET_MANIFOLDS, "a set contact must keep at most four manifolds");
+            *most = (*most).max(contact.manifolds.len());
+        }
+        let p = body_get_position(world, body);
+        let least = (p.x as f32).min(p.y as f32).min(p.z as f32);
+        assert!(least > 0.3 - 0.02, "the block must not sink into the corner: its centre is {least} m from a face 0.3 m away");
+    };
+    let run = |snapshot_at: Option<usize>| {
+        let (mut world, body, shape) = build();
+        let mut most = 0;
+        for tick in 0..90 {
+            if snapshot_at == Some(tick) {
+                let image = world_image(&world);
+                let restored = restored_world(&wd, &image);
+                assert!(world_image(&restored) == image, "restoring must reproduce the snapshot");
+                destroy_world(std::mem::replace(&mut world, restored));
+            }
+            step(&mut world, body, shape, &mut most);
+        }
+        let p = body_get_position(&world, body);
+        let image = world_image(&world);
+        destroy_world(world);
+        (most, [p.x as f32, p.y as f32, p.z as f32], image)
+    };
+    let first = run(None);
+    assert_eq!(first.0, set_contact::MAX_SET_MANIFOLDS, "the wedge must reach the cap");
+    assert!(first.1.iter().all(|&c| c < 0.3 + 0.02), "the block must come to rest against all three faces: {:?}", first.1);
+    assert!(first == run(None), "two runs must agree bit for bit");
+    assert!(first == run(Some(40)), "a run continued from a snapshot must agree bit for bit");
+}
+
+#[test]
+fn test_box_set_snapshot_determinism() {
+    let ground = [
+        child(vec3(-4.0, -1.0, -4.0), vec3(4.0, 0.0, 4.0), 0),
+        child(vec3(-4.0, 0.0, -4.0), vec3(-1.5, 0.3, 4.0), 0),
+    ];
+    let lower = create_box_set(&voxel_chunk([4, 2, 4], 0.25, |_, _, _| 0, |x, y, z| y == 1 && x == 1 && z == 1));
+    let upper = create_box_set(&voxel_chunk([4, 2, 2], 0.25, |_, _, _| 0, |x, y, _| y == 0 && x == 3));
+    for workers in [1, 4] {
+        let wd = WorldDef { worker_count: workers, ..default_world_def() };
+        let mut original = create_world(&wd);
+        let def = default_shape_def();
+        let fixed = create_body(&mut original, &default_body_def());
+        create_box_set_shape(&mut original, fixed, &def, &create_box_set(&ground));
+        let resting = BodyDef { body_type: BodyType::Dynamic, position: pos(0.0, 0.25, 0.0), ..default_body_def() };
+        let body = create_body(&mut original, &resting);
+        create_box_set_shape(&mut original, body, &def, &lower);
+        // The falling chunk lands tilted and turning, on the lower chunk and the step beside it.
+        let falling = BodyDef {
+            body_type: BodyType::Dynamic,
+            position: pos(-0.6, 1.0, 0.1),
+            rotation: make_quat_from_axis_angle(normalize(vec3(0.3, 0.2, 1.0)), 0.5),
+            linear_velocity: vec3(0.0, -3.0, 0.0),
+            angular_velocity: vec3(1.0, 0.5, -2.0),
+            ..default_body_def()
+        };
+        let body = create_body(&mut original, &falling);
+        let shape = create_box_set_shape(&mut original, body, &def, &upper);
+        let loaded = |world: &physics_world::World| {
+            shape_get_contact_data(world, shape, 4).iter().flat_map(|c| c.manifolds.iter()).any(|m| {
+                m.points[..m.point_count as usize].iter().any(|p| p.normal_impulse > 0.0)
+            })
+        };
+        let mut ticks = 0;
+        while !loaded(&original) {
+            world_step(&mut original, 1.0 / 60.0, 4);
+            ticks += 1;
+            assert!(ticks < 60, "the falling chunk must land");
+        }
+        // Mid-collision: the chunks carry load, and their pair lists date from earlier ticks.
+        let seed = world_image(&original);
+        let mut restored = restored_world(&wd, &seed);
+        assert!(world_image(&restored) == seed, "restoring must reproduce every byte at {workers} workers");
+        for tick in 0..60 {
+            world_step(&mut original, 1.0 / 60.0, 4);
+            world_step(&mut restored, 1.0 / 60.0, 4);
+            assert!(world_image(&original) == world_image(&restored), "continuation diverged at tick {tick} with {workers} workers");
+        }
+        destroy_world(restored);
+        destroy_world(original);
+    }
 }

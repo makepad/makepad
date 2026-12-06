@@ -244,17 +244,15 @@ fn surface_cell(lo: Vec3d, hi: Vec3d, v: [f64; 8], edges: [u32; 12], points: &[V
             cycle.push(at as u8);
             at = next[at] as usize;
         }
-        let pns: Vec<(Vec3d, Vec3d)> = cycle
-            .iter()
-            .map(|k| {
-                let c = edges[*k as usize] as usize;
-                (points[c], normals[c])
-            })
-            .collect();
-        // The fan's point: the cycle's QEF point, kept inside the cell.
+        let samples: Vec<_> = cycle.iter().map(|k| {
+            let i = edges[*k as usize] as usize;
+            let (p, n) = (points[i], normals[i]);
+            HermiteSample { pos: [p.x, p.y, p.z], normal: [n.x, n.y, n.z] }
+        }).collect();
+        // Keep adjacent cells' fans apart even when the surface runs through a grid vertex.
         let eps = (hi.x - lo.x) * 1e-3;
-        let q = qef_vertex(&pns);
-        let q = Vec3d::new(q.x.clamp(lo.x + eps, hi.x - eps), q.y.clamp(lo.y + eps, hi.y - eps), q.z.clamp(lo.z + eps, hi.z - eps));
+        let [x, y, z] = solve_cell_qef(&samples, [lo.x + eps, lo.y + eps, lo.z + eps], [hi.x - eps, hi.y - eps, hi.z - eps]);
+        let q = Vec3d::new(x, y, z);
         polygons.push((cycle, q));
     }
     SurfaceCell { polygons }
@@ -468,39 +466,87 @@ pub fn mesh_surface(field: Arc<dyn Sdf3 + Send + Sync>, min: Vec3d, max: Vec3d, 
     mesh
 }
 
-/// The vertex minimising the squared distances to the crossings' tangent
-/// planes, regularised towards their mean.
-fn qef_vertex(pns: &[(Vec3d, Vec3d)]) -> Vec3d {
-    let n = pns.len() as f64;
-    let c = pns.iter().fold(Vec3d::ZERO, |a, (p, _)| a + *p) * (1.0 / n);
-    let mut ata = [[0.0f64; 3]; 3];
-    let mut atb = [0.0f64; 3];
-    for (p, nrm) in pns {
-        let b = (*p - c).dot(*nrm);
-        let nv = [nrm.x, nrm.y, nrm.z];
-        for r in 0..3 {
-            for k in 0..3 {
-                ata[r][k] += nv[r] * nv[k];
+/// A surface crossing in millimetres and its unit outward normal.
+#[derive(Clone, Copy, Debug)]
+pub struct HermiteSample {
+    pub pos: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// Minimise the sum of squared tangent-plane residuals in mass-point coordinates,
+/// retaining the mass point along unconstrained directions. Clamp the result to the cell.
+/// Empty input selects the cell centre.
+pub fn solve_cell_qef(samples: &[HermiteSample], cell_min: [f64; 3], cell_max: [f64; 3]) -> [f64; 3] {
+    if samples.is_empty() {
+        return std::array::from_fn(|i| cell_min[i] + 0.5 * (cell_max[i] - cell_min[i]));
+    }
+    let origin = samples[0].pos;
+    let mass: [f64; 3] =
+        std::array::from_fn(|i| origin[i] + samples.iter().map(|s| s.pos[i] - origin[i]).sum::<f64>() / samples.len() as f64);
+    let mut gram = [[0.0; 3]; 3];
+    let mut rhs = [0.0; 3];
+    for s in samples {
+        let residual: f64 = (0..3).map(|i| s.normal[i] * (s.pos[i] - mass[i])).sum();
+        for i in 0..3 {
+            rhs[i] += s.normal[i] * residual;
+            for j in 0..3 {
+                gram[i][j] += s.normal[i] * s.normal[j];
             }
-            atb[r] += nv[r] * b;
         }
     }
-    for (k, row) in ata.iter_mut().enumerate() {
-        row[k] += 0.1;
+
+    // Diagonalise the symmetric Gram matrix with Jacobi rotations. Each column
+    // of axes tracks an eigenvector, including the free direction along a crease.
+    let mut axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let trace = gram[0][0] + gram[1][1] + gram[2][2];
+    for _ in 0..12 {
+        let mut rotated = false;
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let off = gram[i][j];
+            if off.abs() <= f64::EPSILON * trace {
+                continue;
+            }
+            rotated = true;
+            let tau = (gram[j][j] - gram[i][i]) / (2.0 * off);
+            let t = tau.signum() / (tau.abs() + tau.hypot(1.0));
+            let c = 1.0 / t.hypot(1.0);
+            let s = t * c;
+            gram[i][i] -= t * off;
+            gram[j][j] += t * off;
+            gram[i][j] = 0.0;
+            gram[j][i] = 0.0;
+            let k = 3 - i - j;
+            let (a, b) = (gram[k][i], gram[k][j]);
+            gram[k][i] = c * a - s * b;
+            gram[i][k] = gram[k][i];
+            gram[k][j] = s * a + c * b;
+            gram[j][k] = gram[k][j];
+            for axis in &mut axes {
+                let (a, b) = (axis[i], axis[j]);
+                axis[i] = c * a - s * b;
+                axis[j] = s * a + c * b;
+            }
+        }
+        if !rotated {
+            break;
+        }
     }
-    let det = |m: &[[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    let d = det(&ata);
-    if d.abs() < 1e-15 {
-        return c;
-    }
-    let x: [f64; 3] = std::array::from_fn(|col| {
-        let mut m = ata;
+
+    let mut point = mass;
+    let cutoff = trace * 1e-8;
+    for i in 0..3 {
+        let eigen = gram[i][i];
+        if eigen <= 0.0 {
+            continue;
+        }
+        // Taper the inverse continuously to zero below the rank threshold.
+        let inverse = if eigen >= cutoff { 1.0 / eigen } else { (eigen / cutoff) / cutoff };
+        let offset = (0..3).map(|r| axes[r][i] * rhs[r]).sum::<f64>() * inverse;
         for r in 0..3 {
-            m[r][col] = atb[r];
+            point[r] += axes[r][i] * offset;
         }
-        det(&m) / d
-    });
-    c + Vec3d::new(x[0], x[1], x[2])
+    }
+    std::array::from_fn(|i| point[i].clamp(cell_min[i], cell_max[i]))
 }
 
 #[cfg(test)]
@@ -508,6 +554,40 @@ mod tests {
     use super::*;
     use crate::shape::{SdfNode, SdfOp};
     use std::collections::HashMap;
+
+    #[test]
+    fn qef_recovers_sharp_box_corner_and_edge_exact() {
+        let planes = [
+            HermiteSample { pos: [0.2, 0.7, 0.3], normal: [1., 0., 0.] },
+            HermiteSample { pos: [0.8, 0.4, 0.7], normal: [0., 1., 0.] },
+            HermiteSample { pos: [0.6, 0.8, 0.9], normal: [0., 0., 1.] },
+        ];
+        for (count, expect) in [(3, [0.2, 0.4, 0.9]), (2, [0.2, 0.4, 0.5])] {
+            let p = solve_cell_qef(&planes[..count], [0.; 3], [1.; 3]);
+            assert!((0..3).all(|i| (p[i] - expect[i]).abs() < 1e-6), "{count} planes: {p:?}");
+        }
+        // A rotated crease exercises the off-diagonal Gram matrix. Only its
+        // free Z coordinate should follow the mass point.
+        let u = std::f64::consts::FRAC_1_SQRT_2;
+        let oblique = [
+            HermiteSample { pos: [0.1, 0.5, 0.8], normal: [u, u, 0.] },
+            HermiteSample { pos: [0.6, 0.8, 0.4], normal: [-u, u, 0.] },
+            HermiteSample { pos: [0.4, 0.2, 0.6], normal: [u, u, 0.] },
+        ];
+        let p = solve_cell_qef(&oblique, [0.; 3], [1.; 3]);
+        assert!((0..3).all(|i| (p[i] - [0.2, 0.4, 0.6][i]).abs() < 1e-6), "rotated crease: {p:?}");
+        let mut outside = planes;
+        outside[0].pos[0] = -0.5;
+        assert_eq!(solve_cell_qef(&outside, [0.; 3], [1.; 3])[0], 0.);
+        for tilt in [-1e-9, 0., 1e-9] {
+            let samples = [
+                HermiteSample { pos: [0.1, 0.2, 0.5], normal: [0., 0., 1.] },
+                HermiteSample { pos: [0.9, 0.8, 0.500001], normal: [tilt, 0., 1.] },
+            ];
+            let p = solve_cell_qef(&samples, [0.; 3], [1.; 3]);
+            assert!((0..3).all(|i| (p[i] - [0.5, 0.5, 0.5000005][i]).abs() < 1e-6), "near-planar fan: {p:?}");
+        }
+    }
 
     struct Node(SdfNode, f64);
     impl Sdf3 for Node {

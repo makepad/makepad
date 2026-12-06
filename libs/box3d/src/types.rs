@@ -474,6 +474,10 @@ pub struct Profile {
     pub bullets: f32,
     pub sleep_islands: f32,
     pub sensors: f32,
+    /// PORT EXTENSION: milliseconds the box set narrow phase spent reducing contact
+    /// clusters (cluster point reduction and the cluster cap), the slowest worker's
+    /// share. Part of `collide`, so `collide - contact_reduce` is the rest of it.
+    pub contact_reduce: f32,
 }
 
 /// Counters that give details of the simulation size.

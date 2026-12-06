@@ -264,6 +264,35 @@ pub struct BrepFailure {
     pub message: String,
 }
 
+/// The application protocol a STEP exchange is written as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepSchema {
+    /// ISO 10303-242: exact bodies, assemblies, colours and layers.
+    #[default]
+    Ap242,
+    /// ISO 10303-214 (`AUTOMOTIVE_DESIGN`): the same content for older readers.
+    Ap214,
+    /// ISO 10303-203 edition 2: bodies and assemblies, without colours and layers.
+    Ap203Ed2,
+}
+
+/// One placed exact body to write into a STEP assembly.
+#[derive(Clone, Debug)]
+pub struct StepExportPart {
+    pub name: String,
+    /// The body's recipe; its last step's body is the part.
+    pub steps: Vec<BrepStep>,
+    /// The part's placement in the assembly (mm), column-major 4×4: `transform[0..3]` are the
+    /// images of the X, Y and Z axes and `transform[3]` is the origin, each with its
+    /// homogeneous entry last. A scale along the body's own axes is written into the body;
+    /// the rest must be a rotation and a translation.
+    pub transform: [[f64; 4]; 4],
+    /// Linear RGB 0..1 and opacity (1: opaque); none for no colour.
+    pub color: Option<[f32; 4]>,
+    /// The presentation layer the part is on; empty for none.
+    pub layer: String,
+}
+
 /// What runs [`Op::Brep`] nodes: a host that wants exact bodies gives the evaluator one, so
 /// this graph (and whoever links it without bodies) never links the kernel.
 pub trait BrepEngine: Send + Sync {
@@ -296,6 +325,18 @@ pub trait BrepEngine: Send + Sync {
     /// What building step `key` noted, kept past its body (a mesh made from it may still show);
     /// `None` for a step built without a note. Answered at once, building nothing.
     fn note(&self, key: Key) -> Option<StepNote>;
+    /// The STEP text (ISO 10303-21) of `parts` as one assembly named after `file_name`, each
+    /// part its own product placed by its transform. `cancelled` is polled. An engine that
+    /// writes no exchanges refuses.
+    fn export_step(
+        &self,
+        _parts: &[StepExportPart],
+        _file_name: &str,
+        _schema: StepSchema,
+        _cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<String, BrepFailure> {
+        Err(BrepFailure { step: None, lost: None, message: "STEP export is not supported by this B-rep engine".into() })
+    }
 }
 
 /// One operation. Positions of generators are their own frame (centred on the

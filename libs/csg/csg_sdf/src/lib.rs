@@ -9,6 +9,8 @@ mod bounded;
 pub mod bounds;
 pub mod chunks;
 pub mod clay;
+pub mod clay_regen;
+pub mod clay_weld;
 mod extent;
 pub mod lipschitz;
 mod combinators;

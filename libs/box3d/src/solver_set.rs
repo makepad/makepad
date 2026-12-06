@@ -5,7 +5,7 @@ use crate::bitset::clear_bit;
 use crate::body::{BodySim, BodyState, HAD_TIME_OF_IMPACT, IDENTITY_BODY_STATE, IS_FAST, IS_SPEED_CAPPED};
 use crate::constants::GRAPH_COLOR_COUNT;
 use crate::constraint_graph::OVERFLOW_INDEX;
-use crate::contact::{contact_requires_scalar_solver, CONTACT_TOUCHING_FLAG, SIM_TOUCHING_FLAG};
+use crate::contact::{CONTACT_TOUCHING_FLAG, SIM_TOUCHING_FLAG, SIM_WIDE_SOLVER};
 use crate::container::array_remove_swap;
 use crate::core::NULL_INDEX;
 use crate::id_pool::{alloc_id, free_id};
@@ -404,7 +404,7 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
             let sleep_contact_index = world.solver_sets[sleep_set_id as usize].contact_indices.len() as i32;
             world.solver_sets[sleep_set_id as usize].contact_indices.push(contact_id);
 
-            if contact_requires_scalar_solver(flags) || color_index == OVERFLOW_INDEX {
+            if (flags & SIM_WIDE_SOLVER) == 0 {
                 let moved_local_index = array_remove_swap(
                     &mut world.constraint_graph.colors[color_index as usize].contacts,
                     local_index,
@@ -436,6 +436,7 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
             {
                 let contact = &mut world.contacts[contact_id as usize];
                 contact.set_index = sleep_set_id;
+                contact.flags &= !SIM_WIDE_SOLVER;
                 contact.color_index = NULL_INDEX;
                 contact.local_index = sleep_contact_index;
             }
@@ -523,9 +524,8 @@ pub fn try_sleep_island(world: &mut World, island_id: i32) {
         island.local_index = 0;
     }
 
-    if world.split_island_id == island_id {
-        world.split_island_id = NULL_INDEX;
-    }
+    // A pending entry in world.split_island_ids for this island is now stale. The split
+    // re-checks the island's set before using it.
 
     crate::physics_world::validate_solver_sets(world);
 }

@@ -14,7 +14,7 @@
 //!   steps, contacts and events in the retention window, sim states).
 //! - [`layouts`]: the `Body`, `Rigid`, `Contact` and `Event` records
 //!   kernels read and write.
-//! - [`bridge`]: bodies published as instance records through
+//! - `bridge` (with the `kernels` feature): bodies published as instance records through
 //!   `makepad-render-kernels` rings, the kernel query module, and the
 //!   `Sim{}` kernel sources.
 //!
@@ -23,6 +23,7 @@
 //! the machine and build that renders. Nothing here is compared across
 //! machines. Gameplay physics stays in Sandbox's own sim.
 
+#[cfg(feature = "kernels")]
 pub mod bridge;
 pub mod desc;
 pub mod layouts;
@@ -30,6 +31,7 @@ pub mod stepper;
 pub mod time;
 mod world;
 
+#[cfg(feature = "kernels")]
 pub use bridge::{body_ring, publish_bodies, sim_sources, SimSources, PHYSICS_MODULE};
 pub use desc::*;
 pub use layouts::*;
@@ -38,6 +40,7 @@ pub use time::{DtError, SimTime, StepDt, TICKS_PER_SECOND};
 
 /// The kernel module list a host passes to its kernel compiler so kernels
 /// reach the physics queries as `physics.*`.
+#[cfg(feature = "kernels")]
 pub fn modules() -> [makepad_render_kernels::compute::module::Module<'static>; 1] {
     [makepad_render_kernels::compute::module::Module { path: "physics", source: PHYSICS_MODULE }]
 }

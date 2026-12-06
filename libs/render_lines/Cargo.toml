@@ -10,7 +10,7 @@ repository = "https://github.com/makepad/makepad/"
 [dependencies]
 makepad-draw = { path = "../../draw", version = "2.0.0" }
 # The record layouts kernels write lines and sprites in.
-makepad-script-compute = { path = "../../platform/script/compute" }
+makepad-script-compute = { path = "../../platform/script/compute", default-features = false }
 
 [dev-dependencies]
 makepad-widgets = { path = "../../widgets", default-features = false }

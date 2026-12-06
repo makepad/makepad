@@ -89,6 +89,53 @@ impl DragQr {
         let gap = (g[0][0] - g[1][1]).hypot(2.0 * g[0][1]);
         [0.5 * (trace + gap), 0.5 * (trace - gap)].iter().filter(|&&ev| ev > 1e-14).count()
     }
+
+    /// The left null vectors of J, one per dependent row: with `Jᵀ P = Q [R11 R12; 0 0]`, column k
+    /// past the rank gives y with `R11 w = -R12⁽ᵏ⁾` on the independent rows and 1 on its own row,
+    /// so `Jᵀ y = 0`. Each is in the original row order.
+    pub(super) fn dependencies(&self, m: usize) -> Vec<Vec<f64>> {
+        let rank = self.rank();
+        (rank..self.order.len()).map(|j| {
+            let mut y = vec![0.0; m];
+            for k in (0..rank).rev() {
+                let sum = (k + 1..rank).map(|l| self.columns[l][k] * y[self.order[l]]).sum::<f64>();
+                y[self.order[k]] = (-self.columns[j][k] - sum) / self.columns[k][k];
+            }
+            y[self.order[j]] = 1.0;
+            y
+        }).collect()
+    }
+
+    /// How a point (its x unknown's index) can move to first order: the eigenvalues of the 2×2
+    /// Gram matrix of its rows of Z count the directions, and its eigenvectors are their axes.
+    pub(super) fn point_freedom(&self, point: usize) -> (u8, [P2; 2]) {
+        const FREE: f64 = 1e-8;
+        let (mut a, mut b, mut c) = (0.0, 0.0, 0.0);
+        for v in &self.z {
+            a += v[point] * v[point];
+            b += v[point] * v[point + 1];
+            c += v[point + 1] * v[point + 1];
+        }
+        let gap = (0.5 * (a - c)).hypot(b);
+        let (l1, l2) = (0.5 * (a + c) + gap, 0.5 * (a + c) - gap);
+        if !(l1 > FREE) {
+            return (0, [[0.0; 2]; 2]);
+        }
+        // (l1 - c, b) and (b, l1 - a) are both eigenvectors of l1: take the longer.
+        let e = if (l1 - c).abs() >= (l1 - a).abs() { [l1 - c, b] } else { [b, l1 - a] };
+        let length = e[0].hypot(e[1]);
+        let e1 = if length > 0.0 { [e[0] / length, e[1] / length] } else { [1.0, 0.0] };
+        if l2 > FREE {
+            (2, [e1, [-e1[1], e1[0]]])
+        } else {
+            (1, [e1, [0.0; 2]])
+        }
+    }
+
+    /// Some free direction moves this unknown.
+    pub(super) fn unknown_free(&self, j: usize) -> bool {
+        self.z.iter().map(|v| v[j] * v[j]).sum::<f64>() > 1e-8
+    }
 }
 
 fn norm(v: &[f64]) -> f64 {

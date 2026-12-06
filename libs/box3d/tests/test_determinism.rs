@@ -745,12 +745,11 @@ fn determinism_across_worker_counts() {
 }
 
 // PORT EXTENSION — not in upstream C. The adaptive broad-phase hybrid
-// (WorldDef.enable_broad_phase_hybrid) re-baselines the hash (contact creation
-// order changes), but must still be fully deterministic: the parallel BVTT
-// batch is canonically sorted, so its result is independent of worker count
-// and work distribution. This asserts the ON-path hash is identical across
-// worker counts (and, in debug builds, exercises the batch-vs-per-mover
-// SET-equality assertion inside update_broad_phase_pairs at every count).
+// (WorldDef.enable_broad_phase_hybrid) re-baselines the hash (a refitted tree
+// reports a mover's pairs in another order, so contact creation order changes),
+// but must still be fully deterministic: pairs are found per mover on the same
+// tree at every worker count. This asserts the ON-path hash is identical
+// across worker counts.
 #[test]
 fn determinism_broad_phase_hybrid_across_worker_counts() {
     let mut def1 = default_world_def();
@@ -801,4 +800,288 @@ fn determinism_test() {
     ensure!(sleep_step1 == sleep_step2);
     ensure!(hash1 == hash2);
     ensure!(hash1 != 0);
+}
+
+// ---------------------------------------------------------------------------
+// PORT EXTENSION — not in upstream C: box set contacts on the 4-wide solver,
+// the refit-only broad-phase hybrid and several island splits a step.
+// ---------------------------------------------------------------------------
+
+use makepad_box3d::contact::{SIM_SET_CONTACT, SIM_WIDE_SOLVER};
+use makepad_box3d::hull::make_box_hull;
+use makepad_box3d::math_functions::{make_quat_from_axis_angle, pos, Quat};
+use makepad_box3d::shape::{create_box_set_shape, create_hull_shape, shape_get_contact_data};
+use makepad_box3d::{create_box_set, SetBox, AABB};
+
+fn set_box(lower: Vec3, upper: Vec3, material: u32) -> SetBox {
+    SetBox { bounds: AABB { lower_bound: lower, upper_bound: upper }, material, user_data: 0 }
+}
+
+/// Every body's pose and velocity, bit for bit.
+fn body_state_bits(world: &World, bodies: &[BodyId], out: &mut Vec<u32>) {
+    for &body in bodies {
+        let xf = body_get_transform(world, body);
+        let (v, w) = (body_get_linear_velocity(world, body), body_get_angular_velocity(world, body));
+        out.extend([xf.p.x as f32, xf.p.y as f32, xf.p.z as f32].map(f32::to_bits));
+        out.extend([xf.q.v.x, xf.q.v.y, xf.q.v.z, xf.q.s, v.x, v.y, v.z, w.x, w.y, w.z].map(f32::to_bits));
+    }
+}
+
+const BODIES: usize = 24;
+
+struct RockingRun {
+    /// Body zero's manifold count at each change, zeros dropped.
+    phases: Vec<usize>,
+    /// Ticks on which some contact sat in the 4-wide array.
+    wide_ticks: usize,
+    /// Per tick and body: position, velocity, normal load and friction impulse.
+    samples: Vec<[f32; 11]>,
+    /// Body state bits and the graph's contact arrays, per tick.
+    bits: Vec<u32>,
+}
+
+/// Bodies on two box set feet with their own materials. Tilted by `tilt` radians, each
+/// lands on one foot (one manifold: the right foot for a negative tilt), settles on both
+/// (two), then on tick 90 is tipped onto its left foot (one) and settles again. `wide`
+/// off keeps every set contact on the scalar solver.
+fn run_rocking_feet(workers: u32, wide: bool, tilt: f32, ticks: usize) -> RockingRun {
+    let mut world = create_world(&WorldDef { worker_count: workers, ..default_world_def() });
+    world.enable_wide_set_contacts = wide;
+    let ground = create_body(&mut world, &BodyDef { position: pos(0.0, -0.5, 0.0), ..default_body_def() });
+    create_hull_shape(&mut world, ground, &default_shape_def(), &make_box_hull(100.0, 0.5, 10.0));
+
+    let left = SurfaceMaterial { friction: 0.2, restitution: 0.0, ..default_surface_material() };
+    let right = SurfaceMaterial { friction: 0.8, restitution: 0.4, ..default_surface_material() };
+    let feet = create_box_set(&[
+        set_box(vec3(-1.0, 0.0, -0.5), vec3(-0.5, 0.5, 0.5), 0),
+        set_box(vec3(0.5, 0.0, -0.5), vec3(1.0, 0.5, 0.5), 1),
+    ]);
+    let def = ShapeDef { density: 2.0, base_material: left, materials: vec![left, right], ..default_shape_def() };
+    let mut bodies = Vec::new();
+    let mut shapes = Vec::new();
+    for i in 0..BODIES {
+        let body = create_body(&mut world, &BodyDef {
+            body_type: BodyType::Dynamic,
+            position: pos(4.0 * i as f32 - 2.0 * BODIES as f32, 0.9, 0.0),
+            rotation: make_quat_from_axis_angle(vec3(0.0, 0.0, 1.0), tilt),
+            linear_velocity: vec3(0.5, 0.0, 0.0),
+            enable_sleep: false,
+            ..default_body_def()
+        });
+        shapes.push(create_box_set_shape(&mut world, body, &def, &feet));
+        bodies.push(body);
+    }
+
+    let mut run = RockingRun { phases: Vec::new(), wide_ticks: 0, samples: Vec::new(), bits: Vec::new() };
+    for tick in 0..ticks {
+        if tick == 90 {
+            for &body in &bodies {
+                body_set_angular_velocity(&mut world, body, vec3(0.0, 0.0, 2.5));
+            }
+        }
+        world_step(&mut world, 1.0 / 60.0, 4);
+
+        let mut any_wide = false;
+        for (i, &shape) in shapes.iter().enumerate() {
+            let data = shape_get_contact_data(&world, shape, 1);
+            let (mut load, mut friction, mut count) = (0.0f32, 0.0f32, 0);
+            if let Some(c) = data.first() {
+                count = c.manifolds.len();
+                let flags = world.contacts[(c.contact_id.index1 - 1) as usize].flags;
+                assert!(flags & SIM_SET_CONTACT != 0);
+                let is_wide = flags & SIM_WIDE_SOLVER != 0;
+                assert_eq!(is_wide, wide && count == 1, "tick {tick} body {i}: {count} manifolds, 4-wide {is_wide}");
+                any_wide |= is_wide;
+                for m in c.manifolds {
+                    load += m.points[..m.point_count as usize].iter().map(|p| p.total_normal_impulse).sum::<f32>();
+                    friction += (m.friction_impulse.x * m.friction_impulse.x
+                        + m.friction_impulse.y * m.friction_impulse.y
+                        + m.friction_impulse.z * m.friction_impulse.z).sqrt();
+                }
+            }
+            if i == 0 && count > 0 && run.phases.last() != Some(&count) {
+                run.phases.push(count);
+            }
+            let p = body_get_position(&world, bodies[i]);
+            let (v, w) = (body_get_linear_velocity(&world, bodies[i]), body_get_angular_velocity(&world, bodies[i]));
+            // Positions relative to the start column, so every body compares at the same scale.
+            let x = p.x as f32 - (4.0 * i as f32 - 2.0 * BODIES as f32);
+            run.samples.push([x, p.y as f32, p.z as f32, v.x, v.y, v.z, w.x, w.y, w.z, load, friction]);
+        }
+        run.wide_ticks += usize::from(any_wide);
+
+        body_state_bits(&world, &bodies, &mut run.bits);
+        for color in &world.constraint_graph.colors {
+            run.bits.push(color.convex_contacts.len() as u32);
+            run.bits.extend(color.convex_contacts.iter().map(|&id| id as u32));
+            run.bits.push(color.contacts.len() as u32);
+            run.bits.extend(color.contacts.iter().flat_map(|spec| [spec.contact_id as u32, spec.manifold_count as u32]));
+        }
+    }
+    destroy_world(world);
+    run
+}
+
+#[test]
+fn test_set_contact_wide_simd_matches_scalar_and_promotes_demotes() {
+    let wide = run_rocking_feet(1, true, -0.35, 150);
+    assert_eq!(wide.phases, [1, 2, 1, 2], "a body must land on one foot, settle on two, tip onto one and settle again");
+    assert!(wide.wide_ticks > 0, "single-manifold set contacts must reach the 4-wide solver");
+
+    // The scalar solver is the reference: same manifolds, same per-patch materials. The
+    // two differ by rounding only, which a body tipping over one foot's edge amplifies
+    // about fivefold a tick, so compare each foot's landing: the impact step and the one
+    // after carry that patch's friction and restitution.
+    for tilt in [-0.35, 0.35] {
+        let ticks = 26;
+        let wide = run_rocking_feet(1, true, tilt, ticks);
+        let scalar = run_rocking_feet(1, false, tilt, ticks);
+        assert!(wide.wide_ticks > 0 && scalar.wide_ticks == 0, "tilt {tilt}: only the reference stays scalar");
+        assert_eq!(scalar.phases, [1], "tilt {tilt}: the reference must land on one foot");
+        assert_eq!(wide.phases, [1], "tilt {tilt}: the bodies must land on one foot");
+        let landing = wide.samples.iter().position(|sample| sample[9] > 0.0).expect("the bodies must land") / BODIES;
+        let compared = (landing + 2) * BODIES;
+        assert!(compared <= wide.samples.len(), "tilt {tilt}: the landing must be inside the run");
+        let mut worst = (0.0f32, 0, 0);
+        for (n, (a, b)) in wide.samples[..compared].iter().zip(&scalar.samples).enumerate() {
+            for k in 0..a.len() {
+                let diff = (a[k] - b[k]).abs();
+                if diff > worst.0 {
+                    worst = (diff, n, k);
+                }
+            }
+        }
+        println!("tilt {tilt}: 4-wide vs scalar worst difference {} at sample {} field {}", worst.0, worst.1, worst.2);
+        assert!(worst.0 < 1e-5, "tilt {tilt}: 4-wide and scalar set contacts differ by {} (sample {}, field {})",
+            worst.0, worst.1, worst.2);
+    }
+    // The two feet bounce and grip differently, so a solver that ignored the patch would show.
+    let (right, left) = (run_rocking_feet(1, true, -0.35, 26), run_rocking_feet(1, true, 0.35, 26));
+    let (bounce_right, bounce_left) = (right.samples.last().unwrap()[4], left.samples.last().unwrap()[4]);
+    assert!((bounce_right - bounce_left).abs() > 0.1, "the feet's restitutions must act: {bounce_right} against {bounce_left}");
+
+    for workers in [2, 4] {
+        let other = run_rocking_feet(workers, true, -0.35, 150);
+        assert!(other.bits == wide.bits, "{workers} workers changed the body states or the graph's contact order");
+    }
+}
+
+/// 200 two-box bodies thrown at each other over a slab. Returns per tick the body state
+/// bits and the contacts in id order, and the first tick's shape pairs sorted.
+fn run_moving_sets(workers: u32, hybrid: bool, ticks: usize) -> (Vec<u32>, Vec<(i32, i32, i32)>) {
+    let mut world = create_world(&WorldDef { worker_count: workers, enable_broad_phase_hybrid: hybrid, ..default_world_def() });
+    let ground = create_body(&mut world, &default_body_def());
+    create_box_set_shape(&mut world, ground, &default_shape_def(), &create_box_set(&[
+        set_box(vec3(-30.0, -1.0, -30.0), vec3(30.0, 0.0, 30.0), 0),
+    ]));
+    let piece = create_box_set(&[
+        set_box(vec3(-0.4, -0.2, -0.2), vec3(0.0, 0.2, 0.2), 0),
+        set_box(vec3(0.0, -0.2, -0.2), vec3(0.4, 0.6, 0.2), 0),
+    ]);
+    let mut bodies = Vec::new();
+    for i in 0..200 {
+        let (x, z) = ((i % 20) as f32 - 9.5, (i / 20) as f32 - 4.5);
+        let body = create_body(&mut world, &BodyDef {
+            body_type: BodyType::Dynamic,
+            position: pos(x, 0.25 + 0.5 * ((i * 7) % 5) as f32, z),
+            linear_velocity: vec3(-0.6 * x, 0.0, -0.6 * z),
+            angular_velocity: vec3(0.0, 0.3 * ((i % 3) as f32 - 1.0), 1.0),
+            ..default_body_def()
+        });
+        create_box_set_shape(&mut world, body, &default_shape_def(), &piece);
+        bodies.push(body);
+    }
+    let mut bits = Vec::new();
+    let mut first_pairs = Vec::new();
+    for tick in 0..ticks {
+        world_step(&mut world, 1.0 / 60.0, 4);
+        body_state_bits(&world, &bodies, &mut bits);
+        let before = bits.len();
+        for c in world.contacts.iter().filter(|c| c.set_index != makepad_box3d::core::NULL_INDEX) {
+            bits.extend([c.contact_id as u32, c.shape_id_a as u32, c.shape_id_b as u32, c.manifold_count() as u32]);
+            if tick == 0 {
+                first_pairs.push((c.shape_id_a, c.shape_id_b, c.child_index));
+            }
+        }
+        assert!(bits.len() > before, "tick {tick} must hold contacts");
+    }
+    destroy_world(world);
+    first_pairs.sort_unstable();
+    (bits, first_pairs)
+}
+
+#[test]
+fn test_hybrid_broadphase_parallel_determinism() {
+    let ticks = 40;
+    let (bits1, pairs1) = run_moving_sets(1, true, ticks);
+    for workers in [2, 4] {
+        let (bits, pairs) = run_moving_sets(workers, true, ticks);
+        assert!(pairs == pairs1, "{workers} workers found another pair set");
+        assert!(bits == bits1, "{workers} workers changed the contact order or the body states");
+    }
+    // Refit or rebuild, the tree holds the same proxies: the first step finds the same pairs.
+    let (_, exact_pairs) = run_moving_sets(1, false, 1);
+    assert!(pairs1 == exact_pairs, "the hybrid's first step must find the exact broad phase's pair set");
+}
+
+/// 16 two-cube stacks. On tick 10 every top cube is set down beside its stack, so 16
+/// islands lose their only contact at once. Returns the awake island count after each of
+/// the next three steps, the step the world fell asleep on, and the final state bits.
+fn run_detaching_stacks(workers: u32) -> (Vec<usize>, usize, Vec<u32>) {
+    let mut world = create_world(&WorldDef { worker_count: workers, ..default_world_def() });
+    let ground = create_body(&mut world, &BodyDef { position: pos(0.0, -0.5, 0.0), ..default_body_def() });
+    create_hull_shape(&mut world, ground, &default_shape_def(), &make_box_hull(60.0, 0.5, 10.0));
+    let cube = make_box_hull(0.25, 0.25, 0.25);
+    let column = |i: usize| 3.0 * i as f32 - 24.0;
+    let mut bodies = Vec::new();
+    let mut tops = Vec::new();
+    for i in 0..16 {
+        for level in 0..2 {
+            let body = create_body(&mut world, &BodyDef {
+                body_type: BodyType::Dynamic,
+                position: pos(column(i), 0.25 + 0.5 * level as f32, 0.0),
+                ..default_body_def()
+            });
+            create_hull_shape(&mut world, body, &default_shape_def(), &cube);
+            bodies.push(body);
+            if level == 1 {
+                tops.push(body);
+            }
+        }
+    }
+    let islands = |world: &World| world.solver_sets[AWAKE_SET as usize].island_sims.len();
+    for _ in 0..10 {
+        world_step(&mut world, 1.0 / 60.0, 4);
+    }
+    assert_eq!(islands(&world), 16, "each stack must be one island before it detaches");
+    for (i, &top) in tops.iter().enumerate() {
+        body_set_transform(&mut world, top, pos(column(i) + 1.2, 0.25, 0.0), Quat::IDENTITY);
+    }
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        world_step(&mut world, 1.0 / 60.0, 4);
+        counts.push(islands(&world));
+    }
+    let mut sleep_step = 0;
+    while world_get_awake_body_count(&world) > 0 {
+        world_step(&mut world, 1.0 / 60.0, 4);
+        sleep_step += 1;
+        assert!(sleep_step < 600, "the detached cubes must fall asleep");
+    }
+    let mut bits = Vec::new();
+    body_state_bits(&world, &bodies, &mut bits);
+    destroy_world(world);
+    (counts, sleep_step, bits)
+}
+
+#[test]
+fn test_multi_island_split_per_step() {
+    let (counts, sleep_step, bits) = run_detaching_stacks(1);
+    println!("islands after the detach: {counts:?}, asleep after {sleep_step} more steps");
+    // The first step removes the contacts; each later step splits MAX_ISLAND_SPLITS_PER_STEP islands.
+    assert_eq!(counts, [16, 24, 32], "all 16 islands must split within two steps of losing their contact");
+    for workers in [2, 4] {
+        assert!(run_detaching_stacks(workers) == (counts.clone(), sleep_step, bits.clone()),
+            "{workers} workers changed the split order or the sleep step");
+    }
 }

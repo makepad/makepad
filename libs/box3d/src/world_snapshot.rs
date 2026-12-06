@@ -64,7 +64,9 @@ pub const SNAP_MAGIC: u32 = 0x33534E42;
 // 4: graph contact manifold counts are signed 32-bit integers.
 // 5: box set geometry registry references and set contact caches.
 // 6: surface materials, contacts and set contact patches carry a yield force.
-pub const SNAP_VERSION: u32 = 6;
+// 7: the world config carries the list of islands to split, and a touching
+// contact's flags say which solver array of its color holds it.
+pub const SNAP_VERSION: u32 = 7;
 
 pub const SNAP_FLAG_VALIDATION: u32 = 0x1;
 pub const SNAP_FLAG_DOUBLE_PRECISION: u32 = 0x2;
@@ -1894,7 +1896,10 @@ fn ser_world_config(buf: &mut RecBuffer, world: &World) {
     buf.w_f32(world.contact_damping_ratio);
     buf.w_f32(world.contact_recycle_distance);
     buf.w_u64(world.step_index);
-    buf.w_i32(world.split_island_id);
+    buf.w_i32(world.split_island_count as i32);
+    for &island_id in &world.split_island_ids {
+        buf.w_i32(island_id);
+    }
     buf.w_f32(world.inv_h);
     buf.w_f32(world.inv_dt);
     buf.w_i32(world.end_event_array_index);
@@ -1921,7 +1926,11 @@ fn des_world_config(r: &mut RecCursor, world: &mut World) {
     world.contact_damping_ratio = r.r_f32();
     world.contact_recycle_distance = r.r_f32();
     world.step_index = r.r_u64();
-    world.split_island_id = r.r_i32();
+    world.split_island_id = NULL_INDEX;
+    world.split_island_count = (r.r_i32().max(0) as usize).min(world.split_island_ids.len());
+    for island_id in &mut world.split_island_ids {
+        *island_id = r.r_i32();
+    }
     world.inv_h = r.r_f32();
     world.inv_dt = r.r_f32();
     world.end_event_array_index = r.r_i32();
@@ -2271,6 +2280,13 @@ pub fn deserialize_into_shell(data: &[u8], world: &mut World, rdr: &RecReader) -
         for t in 0..BODY_TYPE_COUNT {
             let mut tree = std::mem::take(&mut world.broad_phase.trees[t]);
             des_tree(&mut r, &mut tree);
+            let proxy_count = tree.proxy_count;
+            if r.ok && t != BodyType::Static as usize && proxy_count > 0 && proxy_count <= tree.nodes.len() as i32 {
+                crate::dynamic_tree::dynamic_tree_ensure_rebuild_capacity(&mut tree, proxy_count);
+                if t == BodyType::Dynamic as usize && world.enable_broad_phase_hybrid {
+                    crate::dynamic_tree::dynamic_tree_ensure_refit_capacity(&mut tree, proxy_count);
+                }
+            }
             world.broad_phase.trees[t] = tree;
         }
         for t in 0..BODY_TYPE_COUNT {

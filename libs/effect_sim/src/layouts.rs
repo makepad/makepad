@@ -8,8 +8,8 @@
 //! zero is its default: a zero `rot` is the identity, a zero `density`,
 //! `friction`, `color` or `scale` is the default value, and so on.
 
-use makepad_render_kernels::compute::boundary::{register_layout, LayoutFieldView, LayoutView};
-use makepad_render_kernels::compute::kernel::FieldTy;
+use makepad_script_compute::boundary::{register_layout, LayoutFieldView, LayoutView};
+use makepad_script_compute::kernel::FieldTy;
 use FieldTy::*;
 
 const fn field(name: &'static str, ty: FieldTy, offset: u32) -> LayoutFieldView<'static> {

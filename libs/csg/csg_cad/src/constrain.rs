@@ -35,6 +35,13 @@ use crate::region::P2;
 use std::f64::consts::PI;
 
 mod drag;
+mod profile;
+mod sparse;
+
+pub use profile::{ProfileError, ProfileOptions};
+
+/// A constraint's index in [`System::constraints`].
+pub type ConstraintId = usize;
 
 #[cfg(test)]
 pub(crate) mod work {
@@ -153,6 +160,20 @@ pub enum Constraint {
     /// Angle from the first line's direction to the second's, radians,
     /// counter-clockwise.
     Angle(LineId, LineId, f64),
+    /// The point's x stays at this value.
+    FixX(PointId, f64),
+    /// The point's y stays at this value.
+    FixY(PointId, f64),
+    /// The second line's two ends lie on the first line (extended).
+    Collinear(LineId, LineId),
+    /// The circles share their centre.
+    Concentric(CircleId, CircleId),
+    Diameter(CircleId, f64),
+    /// The arc's sweep from its start to its end, radians, counter-clockwise.
+    ArcAngle(ArcId, f64),
+    /// Two arcs that share this point meet smoothly there: their centres and the point are
+    /// in one line.
+    TangentArcs(ArcId, ArcId, PointId),
 }
 
 impl Constraint {
@@ -161,7 +182,7 @@ impl Constraint {
         use Constraint::*;
         match *self {
             Distance(_, _, v) | DistanceX(_, _, v) | DistanceY(_, _, v) | PointLineDistance(_, _, v) | Length(_, v)
-            | Radius(_, v) | Angle(_, _, v) => Some(v),
+            | Radius(_, v) | Angle(_, _, v) | Diameter(_, v) | ArcAngle(_, v) => Some(v),
             _ => None,
         }
     }
@@ -171,13 +192,67 @@ impl Constraint {
         use Constraint::*;
         match self {
             Distance(_, _, v) | DistanceX(_, _, v) | DistanceY(_, _, v) | PointLineDistance(_, _, v) | Length(_, v)
-            | Radius(_, v) | Angle(_, _, v) => {
+            | Radius(_, v) | Angle(_, _, v) | Diameter(_, v) | ArcAngle(_, v) => {
                 *v = value;
                 true
             }
             _ => false,
         }
     }
+}
+
+/// A solved sketch's constraint health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintStatus {
+    /// Converged, with freedom left and no redundant constraints.
+    UnderConstrained { dof: usize },
+    /// Converged, no freedom left and no redundant constraints.
+    WellConstrained,
+    /// Converged, with redundant constraints that agree with the rest.
+    OverConstrainedRedundant { dof: usize, redundant: usize },
+    /// Not converged, or constraints that contradict each other.
+    OverConstrainedConflicting { conflicting_groups: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Linearly dependent Jacobian rows whose residuals agree.
+    Redundant,
+    /// Linearly dependent Jacobian rows with contradictory targets.
+    Conflicting,
+    /// Failing constraints whose rows are independent at a generic pose, so the sketch is not
+    /// over-constrained: the solve stalled before a stationary point, or at a fold where the
+    /// rows line up only there (two 10 long links asked to span 100).
+    GeometricallyImpossible,
+}
+
+/// A dependent or conflicting set of constraints, from the left null space of the Jacobian.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictGroup {
+    pub kind: ConflictKind,
+    /// The constraints that take part, ascending: relaxing one of them resolves the dependency.
+    pub constraints: Vec<ConstraintId>,
+    /// How far the group's targets disagree: |yᵀr| / |y| for its dependency y (sketch units).
+    pub inconsistency: f64,
+}
+
+/// The directions a point can still move in, to first order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointFreedom {
+    pub point: PointId,
+    /// 0: locked, 1: moves along `axes[0]`, 2: free in the plane.
+    pub dof: u8,
+    /// Unit directions of motion, the larger first; zero where `dof` does not reach.
+    pub axes: [P2; 2],
+}
+
+/// The freedom of a circle's centre and radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CircleFreedom {
+    pub circle: CircleId,
+    pub center_dof: u8,
+    pub center_axes: [P2; 2],
+    pub radius_free: bool,
 }
 
 /// How a solve went.
@@ -196,6 +271,15 @@ pub struct Report {
     pub redundant: Vec<usize>,
     /// Constraints that still fail (only when not converged).
     pub failing: Vec<usize>,
+    pub status: ConstraintStatus,
+    /// The dependent sets among the constraints, redundant or conflicting.
+    pub conflicts: Vec<ConflictGroup>,
+    /// Per point, in point order.
+    pub point_freedoms: Vec<PointFreedom>,
+    /// Per circle, in circle order (an arc's circle included).
+    pub circle_freedoms: Vec<CircleFreedom>,
+    /// The measured value of each driven dimension, in constraint order.
+    pub driven_values: Vec<(ConstraintId, f64)>,
 }
 
 impl Report {
@@ -286,6 +370,7 @@ struct Layout {
     circles: Vec<Circle>,
     arcs: Vec<Arc>,
     constraints: Vec<Constraint>,
+    driven: Vec<bool>,
 }
 
 impl Layout {
@@ -293,12 +378,14 @@ impl Layout {
         Layout {
             unknowns: s.x.len(), points: s.points.clone(), lines: s.lines.clone(),
             circles: s.circles.clone(), arcs: s.arcs.clone(), constraints: s.constraints.clone(),
+            driven: (0..s.constraints.len()).map(|i| s.is_driven(i)).collect(),
         }
     }
 
     fn matches(&self, s: &System) -> bool {
         self.unknowns == s.x.len() && self.points == s.points && self.lines == s.lines
             && self.circles == s.circles && self.arcs == s.arcs && self.constraints == s.constraints
+            && self.driven.iter().enumerate().all(|(i, &driven)| driven == s.is_driven(i))
     }
 }
 
@@ -355,19 +442,25 @@ impl Drag {
     /// scale before any move), so it agrees with that move's [`DragReport`].
     pub fn report(&self, s: &System) -> Report {
         let tol = self.opts.tolerance * self.last_scale;
-        let (r, jac, rows) = self.evaluate_for_report(s);
-        s.report_from(r, jac, rows, self.last_rounds, tol)
+        let branches = self.report_branches(s);
+        let (r, jac, rows) = self.evaluate_with(s, &branches);
+        s.report_from(r, jac, rows, self.last_rounds, tol, self.last_scale, &branches)
+    }
+
+    /// If the constraints changed, their current branches replace the stale row mapping.
+    fn report_branches(&self, s: &System) -> std::borrow::Cow<'_, [f64]> {
+        if self.layout.constraints == s.constraints {
+            std::borrow::Cow::Borrowed(&self.branches)
+        } else {
+            std::borrow::Cow::Owned(s.branches())
+        }
     }
 
     fn evaluate_for_report(&self, s: &System) -> (Vec<f64>, Jac, Vec<usize>) {
-        // If the constraints changed, their current branches replace the stale row mapping.
-        let current_branches;
-        let branches = if self.layout.constraints == s.constraints {
-            &self.branches
-        } else {
-            current_branches = s.branches();
-            &current_branches
-        };
+        self.evaluate_with(s, &self.report_branches(s))
+    }
+
+    fn evaluate_with(&self, s: &System, branches: &[f64]) -> (Vec<f64>, Jac, Vec<usize>) {
         let (r, jac, rows) = s.evaluate(&s.x, self.last_scale, branches);
         #[cfg(test)]
         work::add(|w| w.evaluate -= r.len() as u64 * s.x.len() as u64);
@@ -393,6 +486,25 @@ pub struct System {
     pub circles: Vec<Circle>,
     pub arcs: Vec<Arc>,
     pub constraints: Vec<Constraint>,
+    /// Per constraint: driven (measured, not enforced). A missing entry is false, as are the
+    /// construction flags below.
+    driven: Vec<bool>,
+    line_construction: Vec<bool>,
+    circle_construction: Vec<bool>,
+    arc_construction: Vec<bool>,
+}
+
+fn flag(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
+}
+
+fn set_flag(flags: &mut Vec<bool>, i: usize, len: usize, value: bool) {
+    if i < len {
+        if flags.len() <= i {
+            flags.resize(i + 1, false);
+        }
+        flags[i] = value;
+    }
 }
 
 impl System {
@@ -430,8 +542,113 @@ impl System {
     }
 
     pub fn constrain(&mut self, c: Constraint) -> usize {
+        // A flag left behind by a constraint removed directly from the list is not inherited.
+        self.driven.truncate(self.constraints.len());
         self.constraints.push(c);
         self.constraints.len() - 1
+    }
+
+    /// Adds a driven (reference) dimension: it is measured, not enforced. It takes no freedom,
+    /// and each solve reports its value in [`Report::driven_values`].
+    pub fn constrain_driven(&mut self, c: Constraint) -> ConstraintId {
+        let id = self.constrain(c);
+        self.set_driven(id, true);
+        id
+    }
+
+    pub fn set_driven(&mut self, id: ConstraintId, driven: bool) {
+        set_flag(&mut self.driven, id, self.constraints.len(), driven);
+    }
+
+    pub fn is_driven(&self, id: ConstraintId) -> bool {
+        flag(&self.driven, id)
+    }
+
+    /// Removes a constraint; the ids after it move down by one. False if there is none.
+    pub fn remove_constraint(&mut self, id: ConstraintId) -> bool {
+        if id >= self.constraints.len() {
+            return false;
+        }
+        self.constraints.remove(id);
+        if id < self.driven.len() {
+            self.driven.remove(id);
+        }
+        true
+    }
+
+    /// Construction geometry takes part in the constraints and is left out of the profile.
+    pub fn set_line_construction(&mut self, id: LineId, construction: bool) {
+        set_flag(&mut self.line_construction, id.0, self.lines.len(), construction);
+    }
+
+    pub fn set_circle_construction(&mut self, id: CircleId, construction: bool) {
+        set_flag(&mut self.circle_construction, id.0, self.circles.len(), construction);
+    }
+
+    pub fn set_arc_construction(&mut self, id: ArcId, construction: bool) {
+        set_flag(&mut self.arc_construction, id.0, self.arcs.len(), construction);
+    }
+
+    pub fn is_line_construction(&self, id: LineId) -> bool {
+        flag(&self.line_construction, id.0)
+    }
+
+    pub fn is_circle_construction(&self, id: CircleId) -> bool {
+        flag(&self.circle_construction, id.0)
+    }
+
+    pub fn is_arc_construction(&self, id: ArcId) -> bool {
+        flag(&self.arc_construction, id.0)
+    }
+
+    /// The current value of a dimension (`Distance`, `DistanceX`, `DistanceY`,
+    /// `PointLineDistance`, `Length`, `Radius`, `Diameter`, `Angle`, `ArcAngle`) in the geometry
+    /// as it is; `None` for a geometric constraint. An angle is in (-π, π], an arc's sweep in [0, 2π).
+    pub fn measure_constraint(&self, c: &Constraint) -> Option<f64> {
+        use Constraint::*;
+        let delta = |p: PointId, q: PointId| {
+            let (a, b) = (self.at(p), self.at(q));
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let cross = |u: P2, v: P2| u[0] * v[1] - u[1] * v[0];
+        let dot = |u: P2, v: P2| u[0] * v[0] + u[1] * v[1];
+        let along = |l: LineId| delta(self.lines[l.0].a, self.lines[l.0].b);
+        Some(match *c {
+            Distance(p, q, _) => {
+                let d = delta(p, q);
+                d[0].hypot(d[1])
+            }
+            DistanceX(p, q, _) => delta(p, q)[0],
+            DistanceY(p, q, _) => delta(p, q)[1],
+            PointLineDistance(p, l, _) => {
+                let u = along(l);
+                (cross(u, delta(self.lines[l.0].a, p)) / u[0].hypot(u[1])).abs()
+            }
+            Length(l, _) => {
+                let u = along(l);
+                u[0].hypot(u[1])
+            }
+            Radius(c, _) => self.radius(c),
+            Diameter(c, _) => 2.0 * self.radius(c),
+            Angle(l1, l2, _) => {
+                let (u, v) = (along(l1), along(l2));
+                cross(u, v).atan2(dot(u, v))
+            }
+            ArcAngle(a, _) => {
+                let Arc { circle, start, end } = self.arcs[a.0];
+                let center = self.circles[circle.0].center;
+                let (u, v) = (delta(center, start), delta(center, end));
+                cross(u, v).atan2(dot(u, v)).rem_euclid(2.0 * PI)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The closed profiles as a [`crate::Sketch`]: loops of the lines and arcs, with exact
+    /// [`crate::Seg::ArcRadius`] arcs, and the circles. Construction geometry is left out. Outer
+    /// loops run counter-clockwise, holes clockwise.
+    pub fn to_sketch(&self, opts: ProfileOptions) -> Result<crate::Sketch, ProfileError> {
+        profile::extract_sketch(self, opts)
     }
 
     pub fn at(&self, p: PointId) -> P2 {
@@ -514,15 +731,21 @@ impl System {
             parents[x + 1] = x;
         }
         let mut fixed = vec![false; self.x.len()];
-        for c in &self.constraints {
+        for (ci, c) in self.constraints.iter().enumerate() {
             if let Constraint::Fix(q, _) = *c {
-                let x = self.points[q.0];
-                fixed[x..x + 2].fill(q != p);
+                if !self.is_driven(ci) {
+                    let x = self.points[q.0];
+                    fixed[x..x + 2].fill(q != p);
+                }
             }
         }
         let scale = self.scale();
         let mut locals = Vec::with_capacity(self.constraints.len());
         for (ci, c) in self.constraints.iter().enumerate() {
+            if self.is_driven(ci) {
+                locals.push(Vec::new());
+                continue;
+            }
             let mut ctx = Ctx { x: &self.x, sys: self, locals: Vec::new() };
             let _ = ctx.residuals(c, scale, branches[ci]);
             let mut free = ctx.locals.iter().copied().filter(|&g| !fixed[g]);
@@ -562,9 +785,13 @@ impl System {
             lines: self.lines.clone(),
             circles: self.circles.iter().map(|c| Circle { r: inverse[c.r], ..*c }).collect(),
             arcs: self.arcs.clone(),
-            constraints: self.constraints.iter().zip(locals).filter_map(|(&c, vars)| {
-                vars.iter().all(|&g| inverse[g] != usize::MAX).then_some(c)
+            constraints: self.constraints.iter().enumerate().zip(locals).filter_map(|((ci, &c), vars)| {
+                (!self.is_driven(ci) && vars.iter().all(|&g| inverse[g] != usize::MAX)).then_some(c)
             }).collect(),
+            driven: Vec::new(),
+            line_construction: self.line_construction.clone(),
+            circle_construction: self.circle_construction.clone(),
+            arc_construction: self.arc_construction.clone(),
         };
         (sub, map)
     }
@@ -579,7 +806,8 @@ impl System {
     /// Branch signs per constraint, from the current geometry.
     fn branches(&self) -> Vec<f64> {
         let sign = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
-        self.constraints.iter().map(|c| match *c {
+        self.constraints.iter().enumerate().map(|(ci, c)| match *c {
+            _ if self.is_driven(ci) => 0.0,
             Constraint::Tangent(l, c) => {
                 let (a, b, ctr) = (self.at(self.lines[l.0].a), self.at(self.lines[l.0].b), self.at(self.circles[c.0].center));
                 sign((b[0] - a[0]) * (ctr[1] - a[1]) - (b[1] - a[1]) * (ctr[0] - a[0]))
@@ -604,10 +832,31 @@ impl System {
         let tol = opts.tolerance * scale;
         let branches = self.branches();
         let (r, jac, rows, iterations) = self.iterate_weighted(w, scale, &branches, tol, opts.max_iterations);
-        self.report_from(r, jac, rows, iterations, tol)
+        self.report_from(r, jac, rows, iterations, tol, scale, &branches)
     }
 
-    fn report_from(&self, r: Vec<f64>, jac: Jac, rows: Vec<usize>, iterations: usize, tol: f64) -> Report {
+    /// The Jacobian's QR at a generic pose near the current one: every unknown moves by
+    /// 1e-5 · scale times its own fixed factor in ±[0.25, 1], far above the rank cut and far
+    /// below the sketch. A dependency that holds only at a fold of the current pose is gone here.
+    fn generic_qr(&self, scale: f64, branches: &[f64]) -> DragQr {
+        let h = 1e-5 * scale;
+        let x: Vec<f64> = self.x.iter().enumerate().map(|(j, &v)| {
+            // SplitMix64 of the unknown's index.
+            let mut z = (j as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let factor = 0.25 + 0.75 * ((z >> 11) as f64 / (1u64 << 53) as f64);
+            v + if z & 1 == 0 { h * factor } else { -h * factor }
+        }).collect();
+        let (_, jac, _) = self.evaluate(&x, scale, branches);
+        DragQr::new(&jac, x.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report_from(
+        &self, r: Vec<f64>, jac: Jac, rows: Vec<usize>, iterations: usize, tol: f64, scale: f64, branches: &[f64],
+    ) -> Report {
         let n = self.x.len();
         let (residual, converged, failing) = residual_status(&r, &rows, tol);
         #[cfg(test)]
@@ -622,7 +871,68 @@ impl System {
         redundant.dedup();
         #[cfg(test)]
         assert_eq!(redundant, redundant_constraints(&jac.dense(), &rows, n), "the QR's redundant constraints must match the row-order sweep");
-        Report { converged, iterations, residual, dof, determined, redundant, failing }
+        let conflicts = conflict_groups(&qr, &jac, &r, &rows, &failing, converged, || self.generic_qr(scale, branches));
+        let conflicting_groups = conflicts.iter().filter(|g| g.kind != ConflictKind::Redundant).count();
+        let status = if !converged || conflicting_groups > 0 {
+            ConstraintStatus::OverConstrainedConflicting { conflicting_groups }
+        } else if !redundant.is_empty() {
+            ConstraintStatus::OverConstrainedRedundant { dof, redundant: redundant.len() }
+        } else if dof == 0 {
+            ConstraintStatus::WellConstrained
+        } else {
+            ConstraintStatus::UnderConstrained { dof }
+        };
+        let point_freedoms = self.points.iter().enumerate().map(|(i, &x)| {
+            let (dof, axes) = qr.point_freedom(x);
+            PointFreedom { point: PointId(i), dof, axes }
+        }).collect();
+        let circle_freedoms = self.circles.iter().enumerate().map(|(i, c)| {
+            let (center_dof, center_axes) = qr.point_freedom(self.points[c.center.0]);
+            CircleFreedom { circle: CircleId(i), center_dof, center_axes, radius_free: qr.unknown_free(c.r) }
+        }).collect();
+        let driven_values = self.constraints.iter().enumerate()
+            .filter(|&(ci, _)| self.is_driven(ci))
+            .filter_map(|(ci, c)| self.measure_constraint(c).map(|v| (ci, v)))
+            .collect();
+        Report {
+            converged, iterations, residual, dof, determined, redundant, failing,
+            status, conflicts, point_freedoms, circle_freedoms, driven_values,
+        }
+    }
+
+    /// Moves every unknown that exactly one driving `Fix`, `FixX` or `FixY` holds to its target
+    /// and returns which unknowns those are. An unknown held twice is left to the iteration.
+    fn pin_fixed(&mut self) -> Vec<bool> {
+        let n = self.x.len();
+        let mut pins: Vec<(usize, usize, f64)> = Vec::new();
+        for (ci, c) in self.constraints.iter().enumerate() {
+            if self.is_driven(ci) {
+                continue;
+            }
+            match *c {
+                Constraint::Fix(p, at) => {
+                    let i = self.points[p.0];
+                    pins.extend([(ci, i, at[0]), (ci, i + 1, at[1])]);
+                }
+                Constraint::FixX(p, x) => pins.push((ci, self.points[p.0], x)),
+                Constraint::FixY(p, y) => pins.push((ci, self.points[p.0] + 1, y)),
+                _ => {}
+            }
+        }
+        let mut holds = vec![0u8; n];
+        for &(_, var, target) in &pins {
+            holds[var] = holds[var].saturating_add(if target.is_finite() { 1 } else { 2 });
+        }
+        let mut fixed = vec![false; n];
+        for group in pins.chunk_by(|a, b| a.0 == b.0) {
+            if group.iter().all(|&(_, var, _)| holds[var] == 1) {
+                for &(_, var, target) in group {
+                    fixed[var] = true;
+                    self.x[var] = target;
+                }
+            }
+        }
+        fixed
     }
 
     /// The weighted, damped min-norm Newton iteration of [`Self::solve_weighted`] without its
@@ -631,43 +941,55 @@ impl System {
         &mut self, w: &[f64], scale: f64, branches: &[f64], tol: f64, max_iterations: usize,
     ) -> (Vec<f64>, Jac, Vec<usize>, usize) {
         let n = self.x.len();
-        let winv: Vec<f64> = w.iter().map(|w| 1.0 / w).collect();
+        if max_iterations == 0 {
+            // Nothing may move, pinned unknowns included: the pose is read as drawn.
+            let (r, jac, rows) = self.evaluate(&self.x, scale, branches);
+            return (r, jac, rows, 0);
+        }
+        // Pinned unknowns sit at their targets and are held: the rows on them see constants, so
+        // groups that share only a pinned point solve apart and never move it.
+        let fixed = self.pin_fixed();
+        let winv: Vec<f64> = w.iter().zip(&fixed).map(|(w, &fixed)| if fixed { 0.0 } else { 1.0 / w }).collect();
         let (mut r, mut jac, mut rows) = self.evaluate(&self.x, scale, branches);
+        // The rows' unknowns do not change with the pose, so one split serves every iteration.
+        let mut components = sparse::split_components(n, &jac, &fixed);
+        components.retain(|c| c.vars.iter().any(|&var| !fixed[var]));
+        let mut cache = sparse::RcmCache::default();
+        let mut y = vec![0.0; r.len()];
+        let (mut rhs, mut part) = (Vec::new(), Vec::new());
         let mut lambda = 1e-9;
         let mut iterations = 0;
-        while iterations < max_iterations && max_abs(&r) > tol {
+        while !components.is_empty() && iterations < max_iterations && max_abs(&r) > tol {
             iterations += 1;
-            let m = r.len();
-            let dense = jac.dense();
-            // A = J W⁻¹ Jᵀ
-            let mut a = vec![0.0; m * m];
-            let mut max_diag: f64 = 0.0;
-            for i in 0..m {
-                for j in 0..=i {
-                    let mut s = 0.0;
-                    for k in 0..n {
-                        s += dense[i * n + k] * winv[k] * dense[j * n + k];
-                    }
-                    a[i * m + j] = s;
-                    a[j * m + i] = s;
-                }
-                max_diag = max_diag.max(a[i * m + i]);
-            }
+            // A = J W⁻¹ Jᵀ, one block per component.
+            let blocks: Vec<sparse::SymCsc> = components.iter().map(|c| {
+                let slices: Vec<sparse::RowSlice> = c.rows.iter().map(|&i| jac.row(i)).collect();
+                sparse::form_normal_matrix(c.rows.len(), n, &slices, &winv)
+            }).collect();
+            let max_diag = blocks.iter().fold(0.0, |m: f64, a| m.max(a.max_diag()));
             let cost = dot(&r, &r);
             let mut accepted = false;
             while lambda < 1e12 {
-                let mut damped = a.clone();
-                for i in 0..m {
-                    damped[i * m + i] += lambda * max_diag.max(1e-30) + 1e-14 * max_diag;
-                }
-                if let Some(y) = cholesky_solve(&mut damped, &r, m) {
+                let shift = lambda * max_diag.max(1e-30) + 1e-14 * max_diag;
+                let solved = components.iter().zip(&blocks).all(|(c, a)| {
+                    rhs.clear();
+                    rhs.extend(c.rows.iter().map(|&i| r[i]));
+                    part.clear();
+                    part.resize(rhs.len(), 0.0);
+                    let ok = sparse::solve_spd_shifted(a, shift, &rhs, &mut part, &mut cache);
+                    for (&i, &v) in c.rows.iter().zip(&part) {
+                        y[i] = v;
+                    }
+                    ok
+                });
+                if solved {
                     let mut trial = self.x.clone();
-                    for k in 0..n {
-                        let mut s = 0.0;
-                        for i in 0..m {
-                            s += dense[i * n + k] * y[i];
+                    for c in &components {
+                        for &i in &c.rows {
+                            for &(var, value) in jac.row(i) {
+                                trial[var] -= winv[var] * value * y[i];
+                            }
                         }
-                        trial[k] -= winv[k] * s;
                     }
                     let (tr, tj, trows) = self.evaluate(&trial, scale, branches);
                     if dot(&tr, &tr) < cost {
@@ -703,6 +1025,9 @@ impl System {
         jac.start.push(0);
         let mut locals = Vec::with_capacity(8);
         for (ci, c) in self.constraints.iter().enumerate() {
+            if self.is_driven(ci) {
+                continue;
+            }
             locals.clear();
             let mut ctx = Ctx { x, sys: self, locals };
             let out = ctx.residuals(c, scale, branches[ci]);
@@ -730,6 +1055,9 @@ impl System {
         let n = x.len();
         let (mut r, mut jac, mut rows) = (Vec::new(), Vec::new(), Vec::new());
         for (ci, c) in self.constraints.iter().enumerate() {
+            if self.is_driven(ci) {
+                continue;
+            }
             let mut ctx = Ctx { x, sys: self, locals: Vec::new() };
             let out = ctx.residuals(c, scale, branches[ci]);
             for d in out.iter() {
@@ -765,6 +1093,7 @@ impl Jac {
         &self.pairs[self.start[i]..self.start[i + 1]]
     }
 
+    #[cfg(test)]
     fn dense(&self) -> Vec<f64> {
         let mut dense = vec![0.0; self.rows() * self.n];
         for i in 0..self.rows() {
@@ -1039,6 +1368,48 @@ impl<'a> Ctx<'a> {
                 e.v = (e.v + PI).rem_euclid(2.0 * PI) - PI;
                 vec![e * scale]
             }
+            FixX(p, x) => {
+                // Only the x unknown enters, so a pinned x leaves the point's y to its own rows.
+                let i = self.sys.points[p.0];
+                vec![self.var(i) - x]
+            }
+            FixY(p, y) => {
+                let i = self.sys.points[p.0];
+                vec![self.var(i + 1) - y]
+            }
+            Collinear(l1, l2) => {
+                let (a, b) = self.line(l1);
+                let (c, d) = self.line(l2);
+                let u = sub(b, a);
+                vec![cross(u, sub(c, a)) / len(u), cross(u, sub(d, a)) / len(u)]
+            }
+            Concentric(c1, c2) => {
+                // The radii do not enter.
+                let p = self.pt(self.sys.circles[c1.0].center);
+                let q = self.pt(self.sys.circles[c2.0].center);
+                vec![p.0 - q.0, p.1 - q.1]
+            }
+            Diameter(c, v) => {
+                let (_, r) = self.circle(c);
+                vec![r * 2.0 - v]
+            }
+            ArcAngle(a, v) => {
+                let Arc { circle, start, end } = self.sys.arcs[a.0];
+                let ctr = self.pt(self.sys.circles[circle.0].center);
+                let (u, w) = (sub(self.pt(start), ctr), sub(self.pt(end), ctr));
+                let phi = cross(u, w).atan2(dotd(u, w));
+                // Wrapped like `Angle`, so a sweep past half a turn has the same root.
+                let mut e = phi - v;
+                e.v = (e.v + PI).rem_euclid(2.0 * PI) - PI;
+                vec![e * scale]
+            }
+            TangentArcs(a1, a2, p) => {
+                let c1 = self.pt(self.sys.circles[self.sys.arcs[a1.0].circle.0].center);
+                let c2 = self.pt(self.sys.circles[self.sys.arcs[a2.0].circle.0].center);
+                let q = self.pt(p);
+                let (u, w) = (sub(q, c1), sub(q, c2));
+                vec![cross(u, w) / (len(u) * len(w)) * scale]
+            }
         }
     }
 }
@@ -1049,6 +1420,170 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 fn max_abs(a: &[f64]) -> f64 {
     a.iter().fold(0.0, |m, v| m.max(v.abs()))
+}
+
+/// The dependent sets among the rows, and the failing constraints no dependency explains.
+///
+/// 1. Each dependent row of the QR gives one left null vector y of J. Its support is a set of
+///    constraints one of which the others imply: redundant if their residuals agree along y,
+///    else conflicting.
+/// 2. On a solve that did not converge, a conflicting set is checked against the QR at a generic
+///    pose (`generic`, built only then). No more rank there: the dependency is structural and
+///    stays conflicting. Full row rank there: it exists only at the fold the solve stalled on,
+///    so the set is geometrically impossible. In between, a set is impossible when its y leaves
+///    the generic left null space, by angle or by its share of yᵀr.
+/// 3. The failing constraints that no conflicting or impossible set holds are joined where their
+///    gradients touch, and each joined set is reported once as geometrically impossible, with
+///    the constraints whose gradients touch it. A residual a stalled iteration leaves behind is
+///    not failing here: the step test compares sums of squares, so beside a conflict of size
+///    |r| it cannot settle a row below about 1e-8 |r|.
+fn conflict_groups(
+    qr: &DragQr, jac: &Jac, r: &[f64], rows: &[usize], failing: &[usize], converged: bool,
+    generic: impl FnOnce() -> DragQr,
+) -> Vec<ConflictGroup> {
+    let m = jac.rows();
+    let mut groups = Vec::new();
+    let mut circuits = Vec::new();
+    for y in qr.dependencies(m) {
+        let cut = 1e-7 * max_abs(&y);
+        let mut constraints: Vec<usize> = (0..m).filter(|&i| y[i].abs() > cut).map(|i| rows[i]).collect();
+        constraints.sort_unstable();
+        constraints.dedup();
+        let inconsistency = dot(&y, r).abs() / dot(&y, &y).sqrt();
+        let kind = if inconsistency <= 1e-5 { ConflictKind::Redundant } else { ConflictKind::Conflicting };
+        if kind == ConflictKind::Conflicting {
+            circuits.push((groups.len(), y));
+        }
+        groups.push(ConflictGroup { kind, constraints, inconsistency });
+    }
+    if !converged && !circuits.is_empty() {
+        let generic = generic();
+        let generic_rank = generic.rank();
+        if generic_rank > qr.rank() && generic_rank == m {
+            for (group, _) in &circuits {
+                groups[*group].kind = ConflictKind::GeometricallyImpossible;
+            }
+        } else if generic_rank > qr.rank() {
+            // An orthonormal basis of the generic left null space, by two Gram-Schmidt passes.
+            let mut basis: Vec<Vec<f64>> = Vec::new();
+            for mut u in generic.dependencies(m) {
+                let length = dot(&u, &u).sqrt();
+                u.iter_mut().for_each(|v| *v /= length);
+                for _ in 0..2 {
+                    for b in &basis {
+                        let along = dot(b, &u);
+                        u.iter_mut().zip(b).for_each(|(v, b)| *v -= along * b);
+                    }
+                }
+                let length = dot(&u, &u).sqrt();
+                if length > 1e-12 {
+                    u.iter_mut().for_each(|v| *v /= length);
+                    basis.push(u);
+                }
+            }
+            for (group, y) in &circuits {
+                let mut out = y.clone();
+                for b in &basis {
+                    let along = dot(b, &out);
+                    out.iter_mut().zip(b).for_each(|(v, b)| *v -= along * b);
+                }
+                let angle = (dot(&out, &out) / dot(y, y)).sqrt();
+                let share = dot(&out, r).abs() / dot(y, r).abs();
+                if angle > 0.1 || share > 0.1 {
+                    groups[*group].kind = ConflictKind::GeometricallyImpossible;
+                }
+            }
+        }
+    }
+
+    let stall_noise = 1e-6 * max_abs(r);
+    let open: Vec<usize> = failing.iter().copied().filter(|&f| {
+        (0..m).any(|i| rows[i] == f && r[i].abs() > stall_noise)
+            && !groups.iter().any(|g| g.kind != ConflictKind::Redundant && g.constraints.contains(&f))
+    }).collect();
+    if open.is_empty() {
+        return groups;
+    }
+    const NONE: usize = usize::MAX;
+    let mut slot = vec![NONE; rows.iter().max().map_or(0, |&c| c + 1)];
+    for (k, &f) in open.iter().enumerate() {
+        slot[f] = k;
+    }
+    let mut own: Vec<Vec<usize>> = vec![Vec::new(); open.len()];
+    let mut by_var: Vec<Vec<usize>> = vec![Vec::new(); jac.n];
+    for i in 0..m {
+        if slot[rows[i]] != NONE {
+            own[slot[rows[i]]].push(i);
+        }
+        for &(var, _) in jac.row(i) {
+            by_var[var].push(i);
+        }
+    }
+    // Two rows touch if their gradients have an inner product above rounding noise.
+    let touch = |i: usize, o: usize| {
+        let (a, b) = (jac.row(i), jac.row(o));
+        let (mut ia, mut ib, mut sum) = (0, 0, 0.0);
+        while ia < a.len() && ib < b.len() {
+            match a[ia].0.cmp(&b[ib].0) {
+                std::cmp::Ordering::Less => ia += 1,
+                std::cmp::Ordering::Greater => ib += 1,
+                std::cmp::Ordering::Equal => {
+                    sum += a[ia].1 * b[ib].1;
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+        }
+        let a2: f64 = a.iter().map(|&(_, v)| v * v).sum();
+        let b2: f64 = b.iter().map(|&(_, v)| v * v).sum();
+        sum.abs() > 1e-12 * (a2 * b2).sqrt()
+    };
+    // Each open constraint's neighbours: itself and the constraints with a row touching its own.
+    let near: Vec<Vec<usize>> = own.iter().map(|own| {
+        let mut near_rows: Vec<usize> = own.iter()
+            .flat_map(|&o| jac.row(o).iter().flat_map(|&(var, _)| by_var[var].iter().copied()).map(move |i| (i, o)))
+            .filter(|&(i, o)| i == o || touch(i, o))
+            .map(|(i, _)| i)
+            .collect();
+        near_rows.extend(own);
+        let mut near: Vec<usize> = near_rows.into_iter().map(|i| rows[i]).collect();
+        near.sort_unstable();
+        near.dedup();
+        near
+    }).collect();
+    fn root(parent: &mut [usize], mut k: usize) -> usize {
+        while parent[k] != k {
+            parent[k] = parent[parent[k]];
+            k = parent[k];
+        }
+        k
+    }
+    let mut parent: Vec<usize> = (0..open.len()).collect();
+    for (k, near) in near.iter().enumerate() {
+        for &c in near {
+            if slot[c] != NONE {
+                let (a, b) = (root(&mut parent, k), root(&mut parent, slot[c]));
+                // The lower index leads, so groups come out in the order of their first constraint.
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    for lead in 0..open.len() {
+        if root(&mut parent, lead) != lead {
+            continue;
+        }
+        let (mut constraints, mut inconsistency) = (Vec::new(), 0.0f64);
+        for k in lead..open.len() {
+            if root(&mut parent, k) == lead {
+                constraints.extend(&near[k]);
+                inconsistency = own[k].iter().fold(inconsistency, |worst, &i| worst.max(r[i].abs()));
+            }
+        }
+        constraints.sort_unstable();
+        constraints.dedup();
+        groups.push(ConflictGroup { kind: ConflictKind::GeometricallyImpossible, constraints, inconsistency });
+    }
+    groups
 }
 
 fn residual_status(r: &[f64], rows: &[usize], tol: f64) -> (f64, bool, Vec<usize>) {
@@ -1218,7 +1753,9 @@ impl DragQr {
     }
 }
 
-/// Solves `A y = b` for a symmetric positive definite `A` (overwritten).
+/// Solves `A y = b` for a symmetric positive definite `A` (overwritten): the dense reference for
+/// the sparse solve.
+#[cfg(test)]
 fn cholesky_solve(a: &mut [f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
     for j in 0..m {
         let mut d = a[j * m + j];
@@ -1277,7 +1814,8 @@ fn redundant_constraints(jac: &[f64], rows: &[usize], n: usize) -> Vec<usize> {
             }
         }
         let norm = dot(&v, &v).sqrt();
-        if norm <= 1e-8 * norm0 {
+        // The QR's own cut: a solve stalled beside a fold leaves rows between 1e-9 and 1e-8.
+        if norm <= RANK_CUT * norm0 {
             if out.last() != Some(&c) {
                 out.push(c);
             }
@@ -2561,5 +3099,538 @@ mod tests {
             assert!(keeps_side(&s, end, press_bend, tol), "{name}: the elbow flipped after the cap");
             assert_eq!(r.side_enforced, whole.side_enforced, "{name}: the cap must not change the press's side class");
         }
+    }
+
+    /// The iteration as it was before the sparse solve: one dense Cholesky of the whole
+    /// `J Jᵀ + λI`, no component split and no pinning. Returns the last residual.
+    fn solve_dense_reference(s: &mut System, opts: &Options) -> f64 {
+        let n = s.x.len();
+        let scale = s.scale();
+        let tol = opts.tolerance * scale;
+        let branches = s.branches();
+        let (mut r, mut jac, _) = s.evaluate(&s.x, scale, &branches);
+        let mut lambda = 1e-9;
+        let mut row = vec![0.0; n];
+        for _ in 0..opts.max_iterations {
+            if max_abs(&r) <= tol {
+                break;
+            }
+            let m = r.len();
+            let mut a = vec![0.0; m * m];
+            let mut max_diag: f64 = 0.0;
+            for i in 0..m {
+                for &(var, value) in jac.row(i) {
+                    row[var] = value;
+                }
+                for j in 0..=i {
+                    let sum = jac.row(j).iter().map(|&(var, value)| value * row[var]).sum::<f64>();
+                    a[i * m + j] = sum;
+                    a[j * m + i] = sum;
+                }
+                for &(var, _) in jac.row(i) {
+                    row[var] = 0.0;
+                }
+                max_diag = max_diag.max(a[i * m + i]);
+            }
+            let cost = dot(&r, &r);
+            let mut accepted = false;
+            while lambda < 1e12 {
+                let mut damped = a.clone();
+                for i in 0..m {
+                    damped[i * m + i] += lambda * max_diag.max(1e-30) + 1e-14 * max_diag;
+                }
+                if let Some(y) = cholesky_solve(&mut damped, &r, m) {
+                    let mut trial = s.x.clone();
+                    for i in 0..m {
+                        for &(var, value) in jac.row(i) {
+                            trial[var] -= value * y[i];
+                        }
+                    }
+                    let (tr, tj, _) = s.evaluate(&trial, scale, &branches);
+                    if dot(&tr, &tr) < cost {
+                        s.x = trial;
+                        r = tr;
+                        jac = tj;
+                        lambda = (lambda * 0.1).max(1e-12);
+                        accepted = true;
+                        break;
+                    }
+                }
+                lambda *= 10.0;
+            }
+            if !accepted {
+                break;
+            }
+        }
+        max_abs(&r)
+    }
+
+    #[test]
+    fn sparse_matches_dense_on_200_entity_truss() {
+        // A 20 x 10 grid of joints, each held by two members to joints before it: 200 points,
+        // 400 unknowns, 400 rows, rigid. Drawn off its true shape by up to 0.16.
+        let (nx, ny, pitch) = (20, 10, 10.0);
+        let mut s = System::new();
+        let mut grid = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let k = j * nx + i;
+                let wobble = |salt: usize| (((k * 37 + salt * 11) % 17) as f64 - 8.0) * 0.02;
+                grid.push(s.point([i as f64 * pitch + wobble(1), j as f64 * pitch + wobble(2)]));
+            }
+        }
+        let at = |i: usize, j: usize| grid[j * nx + i];
+        s.constrain(Constraint::Fix(at(0, 0), [0.0, 0.0]));
+        for i in 1..nx {
+            s.constrain(Constraint::Distance(at(i - 1, 0), at(i, 0), pitch));
+            s.constrain(Constraint::HorizontalPoints(at(0, 0), at(i, 0)));
+        }
+        for j in 1..ny {
+            s.constrain(Constraint::Distance(at(0, j - 1), at(0, j), pitch));
+            s.constrain(Constraint::Distance(at(1, j - 1), at(0, j), pitch * 2f64.sqrt()));
+            for i in 1..nx {
+                s.constrain(Constraint::Distance(at(i - 1, j), at(i, j), pitch));
+                s.constrain(Constraint::Distance(at(i, j - 1), at(i, j), pitch));
+            }
+        }
+
+        // One coupled component, large enough for the sparse factorisation.
+        let scale = s.scale();
+        let branches = s.branches();
+        let fixed = s.clone().pin_fixed();
+        let (r, jac, _) = s.evaluate(&s.x, scale, &branches);
+        let components: Vec<_> = sparse::split_components(s.x.len(), &jac, &fixed).into_iter()
+            .filter(|c| c.vars.iter().any(|&var| !fixed[var])).collect();
+        assert_eq!(components.len(), 1, "the truss is one coupled component");
+        let m = components[0].rows.len();
+        assert_eq!((m, components[0].vars.len()), (398, 398), "every row and unknown off the fixed joint is in it");
+
+        // The sparse factorisation solves the damped normal equations it was given.
+        let winv: Vec<f64> = fixed.iter().map(|&fixed| if fixed { 0.0 } else { 1.0 }).collect();
+        let slices: Vec<sparse::RowSlice> = components[0].rows.iter().map(|&i| jac.row(i)).collect();
+        let a = sparse::form_normal_matrix(m, s.x.len(), &slices, &winv);
+        let mut order = sparse::rcm_order(&a);
+        order.sort_unstable();
+        assert!(order.iter().copied().eq(0..m), "the ordering must be a permutation of the rows");
+        let rhs: Vec<f64> = components[0].rows.iter().map(|&i| r[i]).collect();
+        let shift = 1e-9 * a.max_diag();
+        let mut y = vec![0.0; m];
+        assert!(sparse::solve_spd_shifted(&a, shift, &rhs, &mut y, &mut sparse::RcmCache::default()), "the damped truss matrix must factor");
+        let mut back = vec![0.0; m];
+        for col in 0..m {
+            for p in a.col_ptr[col]..a.col_ptr[col + 1] {
+                let (row, value) = (a.row_idx[p], a.values[p]);
+                back[row] += value * y[col];
+                if row != col {
+                    back[col] += value * y[row];
+                }
+            }
+            back[col] += shift * y[col];
+        }
+        let worst = back.iter().zip(&rhs).fold(0.0, |w: f64, (b, r)| w.max((b - r).abs()));
+        assert!(worst <= 1e-9 * max_abs(&rhs), "the sparse solve leaves (A + λI)y - r at {worst:e}");
+
+        // The whole solve ends where the dense iteration ends.
+        let opts = Options { tolerance: 1e-13, max_iterations: 100 };
+        let mut dense = s.clone();
+        let dense_residual = solve_dense_reference(&mut dense, &opts);
+        let report = s.solve(&opts);
+        assert!(report.residual < 1e-10, "the sparse solve left a residual of {:e}", report.residual);
+        assert!(dense_residual < 1e-10, "the dense reference left a residual of {dense_residual:e}");
+        assert_eq!(report.dof, 0, "the truss is rigid");
+        let apart = s.x.iter().zip(&dense.x).fold(0.0, |w: f64, (a, b)| w.max((a - b).abs()));
+        assert!(apart < 1e-9, "the sparse and dense solutions are {apart:e} apart");
+        assert!(close(s.at(at(nx - 1, ny - 1)), [190.0, 90.0]), "the far corner is at {:?}", s.at(at(nx - 1, ny - 1)));
+    }
+
+    #[test]
+    fn components_split_at_fixed_points() {
+        // Two rectangles that share only their fixed corner at the origin.
+        let build = |second_width: f64| {
+            let mut s = System::new();
+            let origin = s.point([0.3, -0.2]);
+            s.constrain(Constraint::Fix(origin, [0.0, 0.0]));
+            let mut corners = Vec::new();
+            for (sign, width) in [(1.0, 40.0), (-1.0, second_width)] {
+                let p = [origin, s.point([sign * 37.0, 1.2]), s.point([sign * 41.0, sign * 18.0]), s.point([-1.0, sign * 23.0])];
+                let l = [s.line(p[0], p[1]), s.line(p[1], p[2]), s.line(p[2], p[3]), s.line(p[3], p[0])];
+                for c in [Constraint::Horizontal(l[0]), Constraint::Vertical(l[1]), Constraint::Horizontal(l[2]),
+                          Constraint::Vertical(l[3]), Constraint::Length(l[0], width), Constraint::Length(l[1], 20.0)] {
+                    s.constrain(c);
+                }
+                corners.push(p);
+            }
+            (s, origin, corners)
+        };
+        let (mut s, origin, corners) = build(25.0);
+        let fixed = s.clone().pin_fixed();
+        assert_eq!(fixed.iter().filter(|&&f| f).count(), 2, "only the origin's two unknowns are pinned");
+        let (_, jac, _) = s.evaluate(&s.x, s.scale(), &s.branches());
+        let components = sparse::split_components(s.x.len(), &jac, &fixed);
+        let coupled: Vec<_> = components.iter().filter(|c| c.vars.iter().any(|&var| !fixed[var])).collect();
+        assert_eq!(coupled.len(), 2, "the fixed origin must separate the two rectangles");
+        for c in &coupled {
+            assert_eq!((c.vars.len(), c.rows.len()), (6, 6), "each rectangle has three free corners and six rows");
+            assert!(c.vars.iter().all(|&var| !fixed[var]), "a component must not hold the pinned origin");
+        }
+        assert!(coupled[0].vars.iter().all(|var| !coupled[1].vars.contains(var)), "the rectangles share no unknown");
+        assert_eq!(components.len(), 4, "the origin's two Fix rows stand alone");
+
+        let r = s.solve(&Options::default());
+        assert!(r.well_constrained(), "{r:?}");
+        assert_eq!(s.at(origin), [0.0, 0.0], "the shared fixed point sits exactly at its target");
+        assert!(close(s.at(corners[0][2]), [40.0, 20.0]) && close(s.at(corners[1][2]), [-25.0, -20.0]),
+            "{:?} {:?}", s.at(corners[0][2]), s.at(corners[1][2]));
+        // Another width on the second rectangle leaves the first where it was.
+        let (mut other, _, other_corners) = build(33.0);
+        assert!(other.solve(&Options::default()).well_constrained());
+        for (&p, &q) in corners[0].iter().zip(&other_corners[0]) {
+            assert!(distance(s.at(p), other.at(q)) < 1e-9, "the first rectangle moved with the second's width");
+        }
+    }
+
+    #[test]
+    fn conflict_sets_distinguish_redundant_conflicting_impossible() {
+        let opts = Options::default();
+        // Both opposite sides of a rectangle given the same length: the second is implied.
+        let mut s = System::new();
+        let (p, l) = rect(&mut s);
+        s.constrain(Constraint::Fix(p[0], [0.0, 0.0]));
+        let first = s.constrain(Constraint::Length(l[0], 40.0));
+        s.constrain(Constraint::Length(l[1], 20.0));
+        let second = s.constrain(Constraint::Length(l[2], 40.0));
+        let r = s.solve(&opts);
+        assert_eq!(r.status, ConstraintStatus::OverConstrainedRedundant { dof: 0, redundant: 1 }, "{r:?}");
+        assert_eq!(r.conflicts.len(), 1, "one dependency: {:?}", r.conflicts);
+        let group = &r.conflicts[0];
+        assert_eq!(group.kind, ConflictKind::Redundant);
+        assert!(group.inconsistency < 1e-9, "the lengths agree: {}", group.inconsistency);
+        assert!(group.constraints.contains(&first) && group.constraints.contains(&second), "{:?}", group.constraints);
+
+        // A horizontal line 10 long whose ends are 12 apart in x.
+        let mut s = System::new();
+        let (a, b) = (s.point([0.0, 0.0]), s.point([9.0, 0.5]));
+        let line = s.line(a, b);
+        s.constrain(Constraint::Fix(a, [0.0, 0.0]));
+        s.constrain(Constraint::Horizontal(line));
+        let length = s.constrain(Constraint::Length(line, 10.0));
+        let across = s.constrain(Constraint::DistanceX(a, b, 12.0));
+        let r = s.solve(&opts);
+        assert_eq!(r.status, ConstraintStatus::OverConstrainedConflicting { conflicting_groups: 1 }, "{r:?}");
+        assert_eq!(r.conflicts.len(), 1, "one dependency: {:?}", r.conflicts);
+        let group = &r.conflicts[0];
+        assert_eq!(group.kind, ConflictKind::Conflicting);
+        assert!(group.constraints.contains(&length) && group.constraints.contains(&across) && group.constraints.len() <= 3,
+            "the circuit is the two dimensions: {:?}", group.constraints);
+        assert!(group.inconsistency > 1.0, "10 against 12: {}", group.inconsistency);
+
+        // Two radius 10 circles on centres fixed 100 apart cannot touch.
+        let mut s = System::new();
+        let (c1, c2) = (s.point([0.0, 0.0]), s.point([100.0, 0.0]));
+        let (k1, k2) = (s.circle(c1, 10.0), s.circle(c2, 10.0));
+        s.constrain(Constraint::Fix(c1, [0.0, 0.0]));
+        s.constrain(Constraint::Fix(c2, [100.0, 0.0]));
+        s.constrain(Constraint::Radius(k1, 10.0));
+        s.constrain(Constraint::Radius(k2, 10.0));
+        let touch = s.constrain(Constraint::TangentCircles(k1, k2));
+        let r = s.solve(&opts);
+        assert_eq!(r.status, ConstraintStatus::OverConstrainedConflicting { conflicting_groups: 1 }, "{r:?}");
+        assert_eq!(r.conflicts.len(), 1, "one structural conflict: {:?}", r.conflicts);
+        assert_eq!((s.at(c1), s.at(c2)), ([0.0, 0.0], [100.0, 0.0]), "the fixed centres stay");
+        let group = &r.conflicts[0];
+        assert_eq!(group.kind, ConflictKind::Conflicting, "7 rows over 6 unknowns is structurally conflicting: {group:?}");
+        assert!(group.constraints.contains(&touch) && group.inconsistency > 30.0, "{group:?}");
+
+        // Two 10 long links between joints fixed 100 apart: 6 rows over 6 unknowns, independent
+        // at a generic pose, so not over-constrained but geometrically impossible. The same one
+        // group whether the solve stalls on the collinear fold, beside it, or never moves.
+        for (label, b_start, solve_opts) in [
+            ("collinear stationary", [50.0, 0.0], opts),
+            ("off-axis default solve", [50.0, 30.0], opts),
+            ("off-axis non-stationary", [50.0, 30.0], Options { max_iterations: 0, ..opts }),
+        ] {
+            let mut s = System::new();
+            let (a, b, c) = (s.point([0.0, 0.0]), s.point(b_start), s.point([100.0, 0.0]));
+            let fix_a = s.constrain(Constraint::Fix(a, [0.0, 0.0]));
+            let fix_c = s.constrain(Constraint::Fix(c, [100.0, 0.0]));
+            let d_ab = s.constrain(Constraint::Distance(a, b, 10.0));
+            let d_bc = s.constrain(Constraint::Distance(b, c, 10.0));
+            let r = s.solve(&solve_opts);
+            assert_eq!(r.status, ConstraintStatus::OverConstrainedConflicting { conflicting_groups: 1 }, "{label}: {r:?}");
+            assert_eq!(r.conflicts.len(), 1, "{label}: {:?}", r.conflicts);
+            let group = &r.conflicts[0];
+            assert_eq!(group.kind, ConflictKind::GeometricallyImpossible, "{label}: {group:?}");
+            assert_eq!(group.constraints, vec![fix_a, fix_c, d_ab, d_bc], "{label}: {group:?}");
+            assert!(group.inconsistency > 30.0, "{label}: {}", group.inconsistency);
+        }
+    }
+
+    #[test]
+    fn point_freedom_reports_line_slide_and_circle_orbit() {
+        let mut s = System::new();
+        let (a, b) = (s.point([0.0, 0.0]), s.point([10.0, 5.0]));
+        let line = s.line(a, b);
+        s.constrain(Constraint::Fix(a, [0.0, 0.0]));
+        s.constrain(Constraint::Fix(b, [10.0, 5.0]));
+        let slider = s.point([4.0, 2.4]);
+        s.constrain(Constraint::PointOnLine(slider, line));
+        let centre = s.point([0.0, 20.0]);
+        let ring = s.circle(centre, 5.0);
+        s.constrain(Constraint::Fix(centre, [0.0, 20.0]));
+        s.constrain(Constraint::Radius(ring, 5.0));
+        let orbiter = s.point([3.2, 24.1]);
+        s.constrain(Constraint::PointOnCircle(orbiter, ring));
+        let loose_centre = s.point([30.0, 30.0]);
+        let loose = s.circle(loose_centre, 2.0);
+        let r = s.solve(&Options::default());
+        assert_eq!(r.status, ConstraintStatus::UnderConstrained { dof: 5 }, "{r:?}");
+        assert_eq!((r.point_freedoms.len(), r.circle_freedoms.len()), (s.points.len(), s.circles.len()));
+        let cross = |u: P2, v: P2| (u[0] * v[1] - u[1] * v[0]).abs();
+        let unit = |u: P2| (u[0].hypot(u[1]) - 1.0).abs() < 1e-12;
+
+        let free = r.point_freedoms[slider.0];
+        assert_eq!((free.point, free.dof), (slider, 1), "a point on a line slides: {free:?}");
+        assert!(unit(free.axes[0]) && cross(free.axes[0], [10.0, 5.0]) < 1e-9 && free.axes[1] == [0.0, 0.0], "along the line: {free:?}");
+        let free = r.point_freedoms[orbiter.0];
+        let radial = [s.at(orbiter)[0], s.at(orbiter)[1] - 20.0];
+        assert_eq!(free.dof, 1, "a point on a circle orbits: {free:?}");
+        assert!(unit(free.axes[0]) && (free.axes[0][0] * radial[0] + free.axes[0][1] * radial[1]).abs() < 1e-9, "tangent to the circle: {free:?}");
+        assert_eq!(r.point_freedoms[a.0], PointFreedom { point: a, dof: 0, axes: [[0.0; 2]; 2] }, "a fixed point is locked");
+        let free = r.point_freedoms[loose_centre.0];
+        assert!(free.dof == 2 && unit(free.axes[0]) && unit(free.axes[1])
+            && (free.axes[0][0] * free.axes[1][0] + free.axes[0][1] * free.axes[1][1]).abs() < 1e-12, "a loose point is free in the plane: {free:?}");
+
+        let held = r.circle_freedoms[ring.0];
+        assert_eq!((held.circle, held.center_dof, held.radius_free), (ring, 0, false), "{held:?}");
+        let free = r.circle_freedoms[loose.0];
+        assert_eq!((free.center_dof, free.radius_free), (2, true), "{free:?}");
+    }
+
+    #[test]
+    fn driven_dimension_does_not_remove_dof() {
+        let opts = Options::default();
+        let mut s = System::new();
+        let (p, l) = rect(&mut s);
+        s.constrain(Constraint::Fix(p[0], [0.0, 0.0]));
+        s.constrain(Constraint::Length(l[0], 40.0));
+        let before = s.clone().solve(&opts);
+        assert_eq!(before.dof, 1, "the height is free");
+        assert!(before.driven_values.is_empty());
+
+        let diagonal = s.constrain_driven(Constraint::Distance(p[0], p[2], 0.0));
+        let radius_free = s.constrain_driven(Constraint::Horizontal(l[1]));
+        let r = s.solve(&opts);
+        assert!(r.converged, "a driven dimension is not enforced: {r:?}");
+        assert_eq!((r.dof, r.status), (1, ConstraintStatus::UnderConstrained { dof: 1 }), "a driven dimension takes no freedom");
+        assert!(r.redundant.is_empty() && r.conflicts.is_empty());
+        let (q0, q2) = (s.at(p[0]), s.at(p[2]));
+        let measured = (q2[0] - q0[0]).hypot(q2[1] - q0[1]);
+        assert_eq!(r.driven_values, [(diagonal, measured)], "the diagonal is reported as solved; a driven geometric constraint has no value");
+        assert!((measured - 40f64.hypot(q2[1])).abs() < 1e-9, "{measured}");
+        assert!(s.is_driven(diagonal) && s.is_driven(radius_free) && !s.is_driven(0));
+        assert_eq!(s.measure_constraint(&Constraint::Length(l[0], 0.0)), Some(distance(s.at(p[0]), s.at(p[1]))));
+        assert_eq!(s.measure_constraint(&Constraint::Horizontal(l[0])), None);
+
+        // A drag neither enforces the driven dimension nor trips on it.
+        let moved = s.drag(p[2], [40.0, 31.0], &opts);
+        assert!(moved.converged && close(s.at(p[2]), [40.0, 31.0]), "{moved:?} {:?}", s.at(p[2]));
+
+        // Made driving, it takes the last freedom; removed, the freedom is back.
+        assert!(s.remove_constraint(radius_free) && !s.remove_constraint(99));
+        s.constraints[diagonal].set_value(50.0);
+        s.set_driven(diagonal, false);
+        let r = s.solve(&opts);
+        assert!(r.well_constrained() && r.driven_values.is_empty(), "{r:?}");
+        assert!(close(s.at(p[2]), [40.0, 30.0]), "a 30-40-50 triangle: {:?}", s.at(p[2]));
+        s.set_driven(diagonal, true);
+        assert!(s.remove_constraint(diagonal));
+        let id = s.constrain(Constraint::Horizontal(l[0]));
+        assert!(!s.is_driven(id), "a new constraint must not inherit a removed one's flag");
+        assert_eq!(s.solve(&opts).dof, 1);
+    }
+
+    #[test]
+    fn new_constraints_fix_xy_collinear_concentric_diameter_arc_angle_tangent_arcs() {
+        let mut s = System::new();
+        // Two collinear lines on y = 2 from a point fixed by its coordinates.
+        let p: Vec<_> = [[0.7, 2.3], [10.4, 1.6], [15.2, 2.9], [19.5, 1.2]].into_iter().map(|at| s.point(at)).collect();
+        let (l1, l2) = (s.line(p[0], p[1]), s.line(p[2], p[3]));
+        s.constrain(Constraint::FixX(p[0], 1.0));
+        s.constrain(Constraint::FixY(p[0], 2.0));
+        s.constrain(Constraint::Horizontal(l1));
+        s.constrain(Constraint::Length(l1, 10.0));
+        s.constrain(Constraint::Collinear(l1, l2));
+        s.constrain(Constraint::DistanceX(p[1], p[2], 5.0));
+        s.constrain(Constraint::Length(l2, 4.0));
+        // Two concentric circles by their diameters.
+        let (q1, q2) = (s.point([0.2, 9.7]), s.point([1.1, 10.6]));
+        let (k1, k2) = (s.circle(q1, 3.5), s.circle(q2, 6.6));
+        s.constrain(Constraint::Fix(q1, [0.0, 10.0]));
+        s.constrain(Constraint::Concentric(k1, k2));
+        let small = s.constrain(Constraint::Diameter(k1, 8.0));
+        s.constrain(Constraint::Diameter(k2, 12.0));
+        // A quarter arc, and a half arc that leaves its end smoothly.
+        let (o1, s1, e1) = (s.point([30.0, 0.0]), s.point([35.0, 0.0]), s.point([30.6, 4.8]));
+        let a1 = s.arc(o1, s1, e1);
+        s.constrain(Constraint::Fix(o1, [30.0, 0.0]));
+        s.constrain(Constraint::Fix(s1, [35.0, 0.0]));
+        let quarter = s.constrain(Constraint::ArcAngle(a1, PI / 2.0));
+        let (o2, e2) = (s.point([30.4, 8.3]), s.point([29.5, 11.2]));
+        let a2 = s.arc(o2, e1, e2);
+        s.constrain(Constraint::Radius(s.arcs[a2.0].circle, 3.0));
+        s.constrain(Constraint::TangentArcs(a1, a2, e1));
+        s.constrain(Constraint::ArcAngle(a2, PI));
+
+        // The analytic Jacobian against central differences, at the pose as drawn.
+        let scale = s.scale();
+        let branches = s.branches();
+        let n = s.x.len();
+        let (r, jac, rows) = s.evaluate(&s.x, scale, &branches);
+        let dense = jac.dense();
+        let h = 1e-6;
+        for var in 0..n {
+            let (mut plus, mut minus) = (s.x.clone(), s.x.clone());
+            plus[var] += h;
+            minus[var] -= h;
+            let (rp, _, _) = s.evaluate(&plus, scale, &branches);
+            let (rm, _, _) = s.evaluate(&minus, scale, &branches);
+            for i in 0..r.len() {
+                let error = ((rp[i] - rm[i]) / (2.0 * h) - dense[i * n + var]).abs();
+                assert!(error < 1e-7, "{:?}: d(row {i})/d(x{var}) is off by {error:e}", s.constraints[rows[i]]);
+            }
+        }
+
+        let r = s.solve(&Options::default());
+        assert!(r.well_constrained(), "{r:?}");
+        assert_eq!(s.at(p[0]), [1.0, 2.0], "FixX and FixY pin the point exactly");
+        assert!(close(s.at(p[1]), [11.0, 2.0]) && close(s.at(p[2]), [16.0, 2.0]) && close(s.at(p[3]), [20.0, 2.0]),
+            "Collinear puts the second line on the first: {:?} {:?}", s.at(p[2]), s.at(p[3]));
+        assert!(close(s.at(q2), [0.0, 10.0]), "Concentric moves the second centre: {:?}", s.at(q2));
+        assert!((s.radius(k1) - 4.0).abs() < 1e-7 && (s.radius(k2) - 6.0).abs() < 1e-7, "Diameter sets twice the radius");
+        assert!(close(s.at(e1), [30.0, 5.0]), "ArcAngle ends the quarter arc: {:?}", s.at(e1));
+        assert!(close(s.at(o2), [30.0, 8.0]), "TangentArcs lines the centres up with the shared point: {:?}", s.at(o2));
+        assert!(close(s.at(e2), [30.0, 11.0]), "ArcAngle ends the half arc: {:?}", s.at(e2));
+
+        let quarter_c = s.constraints[quarter];
+        assert!((s.measure_constraint(&quarter_c).unwrap() - PI / 2.0).abs() < 1e-9);
+        assert!((s.measure_constraint(&s.constraints[small]).unwrap() - 8.0).abs() < 1e-9);
+        assert_eq!((quarter_c.value(), s.constraints[small].value()), (Some(PI / 2.0), Some(8.0)));
+        // A sweep past half a turn is a root of the same wrapped residual.
+        assert!(s.constraints[quarter].set_value(1.5 * PI) && s.constraints[small].set_value(9.0));
+        let r = s.solve(&Options::default());
+        assert!(r.converged, "{r:?}");
+        assert!(close(s.at(e1), [30.0, -5.0]) && (s.radius(k1) - 4.5).abs() < 1e-7, "{:?} {}", s.at(e1), s.radius(k1));
+        assert!((s.measure_constraint(&s.constraints[quarter]).unwrap() - 1.5 * PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn to_sketch_extracts_rounded_slot_with_hole_and_skips_construction() {
+        use crate::sketch::{Seg, Shape, Tolerance};
+        // A slot of two half circles and two tangent lines, as a sketch draws it: the arcs' ends
+        // are their own points, held on the lines' ends by Coincident.
+        let mut s = System::new();
+        let c1 = s.point([0.0, 0.0]);
+        let c2 = s.point([28.0, 1.0]);
+        let (p1, p2, p3, p4) = (s.point([0.0, -5.5]), s.point([29.0, -4.0]), s.point([27.0, 6.0]), s.point([1.0, 5.0]));
+        let [e1, e2, e3, e4] = [p1, p2, p3, p4].map(|p| {
+            let at = s.at(p);
+            let e = s.point(at);
+            s.constrain(Constraint::Coincident(e, p));
+            e
+        });
+        let a1 = s.arc(c2, e2, e3);
+        let a2 = s.arc(c1, e4, e1);
+        let (bottom, top) = (s.line(p1, p2), s.line(p3, p4));
+        let (k1, k2) = (s.arcs[a1.0].circle, s.arcs[a2.0].circle);
+        for c in [Constraint::Fix(c1, [0.0, 0.0]), Constraint::HorizontalPoints(c1, c2), Constraint::Distance(c1, c2, 30.0),
+                  Constraint::EqualRadius(k1, k2), Constraint::Radius(k1, 5.0), Constraint::TangentAt(bottom, k2, e1),
+                  Constraint::TangentAt(bottom, k1, e2), Constraint::TangentAt(top, k1, e3), Constraint::TangentAt(top, k2, e4)] {
+            s.constrain(c);
+        }
+        // A hole in the middle, on the crossing of two construction centre lines.
+        let mid = s.point([14.0, 0.5]);
+        let hole = s.circle(mid, 2.2);
+        let axis = s.line(c1, c2);
+        let (up, down) = (s.point([15.5, 8.0]), s.point([14.5, -8.0]));
+        let cross_axis = s.line(down, up);
+        for c in [Constraint::Midpoint(mid, axis), Constraint::Radius(hole, 2.0), Constraint::Midpoint(mid, cross_axis),
+                  Constraint::Vertical(cross_axis), Constraint::Length(cross_axis, 16.0)] {
+            s.constrain(c);
+        }
+        assert!(s.solve(&Options::default()).well_constrained());
+
+        // The centre lines as profile lines dangle and branch.
+        assert!(matches!(s.to_sketch(ProfileOptions::default()), Err(ProfileError::OpenEdge { .. })), "a centre line is an open edge until it is construction");
+        s.set_line_construction(axis, true);
+        s.set_line_construction(cross_axis, true);
+        assert!(s.is_line_construction(axis) && !s.is_line_construction(bottom));
+
+        let sketch = s.to_sketch(ProfileOptions::default()).expect("the slot is closed");
+        assert_eq!(sketch.shapes.len(), 2, "one path and one circle, no arc circles and no centre lines: {:?}", sketch.shapes);
+        let Shape::Path { start, segs } = &sketch.shapes[0] else { panic!("the slot is a path: {:?}", sketch.shapes[0]) };
+        // Counter-clockwise from the bottom line's start: line, right arc, line, left arc.
+        assert!(close(*start, [0.0, -5.0]), "{start:?}");
+        let ends = [[30.0, -5.0], [30.0, 5.0], [0.0, 5.0], [0.0, -5.0]];
+        assert_eq!(segs.len(), 4);
+        for (i, (seg, end)) in segs.iter().zip(ends).enumerate() {
+            match (i % 2, seg) {
+                (0, Seg::Line(to)) => assert!(close(*to, end), "segment {i} ends at {to:?}"),
+                (1, Seg::ArcRadius { to, r, .. }) => {
+                    assert!(close(*to, end), "segment {i} ends at {to:?}");
+                    assert!((r - 5.0).abs() < 1e-7, "the arc keeps its exact radius, counter-clockwise: {r}");
+                }
+                _ => panic!("segment {i} is {seg:?}"),
+            }
+        }
+        let Shape::Circle { center, r } = sketch.shapes[1] else { panic!("the hole is a circle: {:?}", sketch.shapes[1]) };
+        assert!(close(center, [15.0, 0.0]) && (r - 2.0).abs() < 1e-7, "{center:?} {r}");
+        let regions = sketch.regions(&Tolerance::default()).unwrap();
+        assert_eq!((regions.len(), regions[0].holes.len()), (1, 1), "the circle is a hole in the slot");
+        let area = 30.0 * 10.0 + PI * 25.0 - PI * 4.0;
+        assert!((regions[0].area() - area).abs() < 1.0, "area {} against {area}", regions[0].area());
+
+        // The same slot as an island's hole runs clockwise: arcs walked backwards, negative radius.
+        let mut nested = s.clone();
+        let far = [nested.point([-20.0, -20.0]), nested.point([50.0, -20.0]), nested.point([50.0, 20.0]), nested.point([-20.0, 20.0])];
+        for i in 0..4 {
+            nested.line(far[i], far[(i + 1) % 4]);
+        }
+        let sketch = nested.to_sketch(ProfileOptions::default()).unwrap();
+        assert_eq!(sketch.shapes.len(), 3);
+        let Shape::Path { segs, .. } = &sketch.shapes[0] else { panic!() };
+        assert!(segs.iter().filter(|seg| matches!(seg, Seg::ArcRadius { r, .. } if (r + 5.0).abs() < 1e-7)).count() == 2, "a hole's arcs are clockwise: {segs:?}");
+        let regions = sketch.regions(&Tolerance::default()).unwrap();
+        assert_eq!(regions.len(), 2, "the plate with the slot cut out, and the island the circle leaves in it");
+        assert!((regions.iter().map(|r| r.area()).sum::<f64>() - (70.0 * 40.0 - (30.0 * 10.0 + PI * 25.0) + PI * 4.0)).abs() < 1.0);
+
+        // A three-quarter arc closed by its chord keeps the long way round.
+        let mut d = System::new();
+        let (o, from, to) = (d.point([0.0, 0.0]), d.point([5.0, 0.0]), d.point([0.0, -5.0]));
+        let arc = d.arc(o, from, to);
+        let chord = d.line(to, from);
+        let sketch = d.to_sketch(ProfileOptions::default()).unwrap();
+        let Shape::Path { start, segs } = &sketch.shapes[0] else { panic!() };
+        assert_eq!((*start, segs.as_slice()), ([0.0, -5.0], [Seg::Line([5.0, 0.0]), Seg::ArcRadius { to: [0.0, -5.0], r: 5.0, large: true }].as_slice()));
+        assert!((sketch.regions(&Tolerance::default()).unwrap()[0].area() - (0.75 * PI * 25.0 + 12.5)).abs() < 0.6);
+
+        // What cannot be a profile says why.
+        let stub = d.line(from, o);
+        assert_eq!(d.to_sketch(ProfileOptions::default()), Err(ProfileError::OpenEdge { line_or_arc: "line 1".into(), endpoint: [0.0, 0.0] }));
+        let open = ProfileOptions { require_closed: false, ..ProfileOptions::default() };
+        assert_eq!(d.to_sketch(open).unwrap(), sketch, "without require_closed a dangling edge is left out");
+        d.line(o, to);
+        assert_eq!(d.to_sketch(ProfileOptions::default()), Err(ProfileError::BranchVertex { at: [5.0, 0.0], degree: 3 }));
+        d.set_line_construction(stub, true);
+        d.set_line_construction(LineId(2), true);
+        d.set_line_construction(chord, true);
+        d.set_arc_construction(arc, true);
+        assert!(d.is_arc_construction(arc));
+        assert_eq!(d.to_sketch(ProfileOptions::default()), Err(ProfileError::Empty), "an arc's backing circle is never a shape");
+        d.set_arc_construction(arc, false);
+        d.set_line_construction(chord, false);
+        let lone = d.circle(o, 1.0);
+        d.set_circle_construction(lone, true);
+        assert!(d.is_circle_construction(lone));
+        assert_eq!(d.to_sketch(ProfileOptions::default()).unwrap(), sketch, "a construction circle is left out");
     }
 }

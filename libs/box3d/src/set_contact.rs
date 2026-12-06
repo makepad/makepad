@@ -7,9 +7,11 @@ use crate::constants::{linear_slop, max_aabb_margin, mesh_rest_offset, speculati
 use crate::contact::{mix_friction, mix_restitution, mix_yield_force, Contact, ContactCache, Manifolds};
 use crate::convex_manifold::{collide_hull_and_capsule, collide_hull_and_sphere, collide_hulls};
 use crate::core::NULL_INDEX;
-use crate::manifold::{make_feature_id, FeatureOwner};
+use crate::manifold::{edge_edge_separation, flip_pair, make_feature_id, make_feature_pair, ClipVertex, FeatureOwner};
 use crate::math_functions::*;
-use crate::math_internal::{distance_squared2, make_plane_from_points, plane_separation, Triangle};
+use crate::math_internal::{
+    arbitrary_perp, distance_squared2, is_within_segments, make_plane_from_points, plane_separation, Triangle,
+};
 use crate::mesh_contact::{cull_points, Point2D};
 use crate::physics_world::{TaskContext, World};
 use crate::recording::RecBuffer;
@@ -71,6 +73,14 @@ pub struct SetContact {
     prev_rows: Vec<Row>,
     patches: Vec<Patch>,
     spare_manifolds: Vec<Manifold>,
+    // Set against set: the pose of B in A at which `pairs` was built, and how
+    // far B may move from it before a pair within the speculative distance
+    // could be missing. Until then the pair list is used as it is.
+    cached_pair_pose: Transform,
+    cached_pair_pad: f32,
+    pair_cache_valid: bool,
+    // False for pairs read from a snapshot, until their slots are checked.
+    pairs_checked: bool,
 }
 
 fn revision(shape: &Shape) -> u64 {
@@ -150,6 +160,14 @@ impl SetContact {
             buf.w_f32(p.rolling_resistance);
             buf.w_vec3(p.tangent_velocity);
         }
+        // A restored contact must reuse or rebuild its pairs on the same
+        // steps as the original, or their pair lists and caches part ways.
+        buf.w_bool(self.pair_cache_valid);
+        if self.pair_cache_valid {
+            buf.w_transform(self.cached_pair_pose);
+            buf.w_f32(self.cached_pair_pad);
+        }
+
         // next_pairs and spare_manifolds are empty workspace. The live
         // pairs are above and the live manifolds precede this payload.
     }
@@ -226,7 +244,24 @@ impl SetContact {
                 tangent_velocity: r.r_vec3(),
             });
         }
-        r.ok.then_some(Self { revisions, query_bounds, triangles, pairs, rows, prev_rows, patches, ..Self::default() })
+        let (pair_cache_valid, cached_pair_pose, cached_pair_pad) = match r.r_u8() {
+            0 => (false, Transform::default(), 0.0),
+            1 => (true, r.r_transform(), r.r_f32()),
+            _ => return None,
+        };
+        r.ok.then_some(Self {
+            revisions,
+            query_bounds,
+            triangles,
+            pairs,
+            rows,
+            prev_rows,
+            patches,
+            cached_pair_pose,
+            cached_pair_pad,
+            pair_cache_valid,
+            ..Self::default()
+        })
     }
 
     pub(crate) fn material_coefficients(&self, manifold: usize) -> (f32, f32, f32) {
@@ -256,6 +291,7 @@ impl SetContact {
     pub(crate) fn recycle(&mut self, manifolds: &mut Manifolds) {
         self.resize_manifolds(manifolds, 0);
         self.query_bounds = None;
+        self.pair_cache_valid = false;
         self.revisions = [0; 2];
         self.triangles.clear();
         self.pairs.clear();
@@ -331,6 +367,698 @@ impl SetContact {
             _ => unreachable!("set contacts require a registered triangle surface"),
         }
     }
+}
+
+// How far a point of B within `reach` of B's origin can move in A's frame
+// between two poses: the translation plus the rotation's chord.
+fn pose_travel(from: Transform, to: Transform, reach: f32) -> f32 {
+    let turn = inv_mul_quat(from.q, to.q);
+    distance(to.p, from.p) + 2.0 * length(turn.v) * reach
+}
+
+fn bounds_reach(bounds: AABB) -> f32 {
+    length(max(abs(bounds.lower_bound), abs(bounds.upper_bound)))
+}
+
+impl SetContact {
+    // Pairs were gathered `cached_pair_pad` beyond the speculative distance, so
+    // until B has moved that far the list still holds every pair that can produce a point.
+    fn pairs_still_cover(&mut self, a: &BoxSetData, b: &BoxSetData, b_to_a: Transform) -> bool {
+        if !self.pair_cache_valid || self.revisions != [a.revision, b.revision] {
+            return false;
+        }
+        let moved = pose_travel(self.cached_pair_pose, b_to_a, b.bounds().map_or(0.0, bounds_reach));
+        if !(moved <= self.cached_pair_pad) {
+            return false;
+        }
+        if !self.pairs_checked {
+            let live = |p: &ChildPair| a.serial(p.children.0) == Some(p.serials.0) && b.serial(p.children.1) == Some(p.serials.1);
+            if !self.pairs.iter().all(live) {
+                return false;
+            }
+            self.pairs_checked = true;
+        }
+        true
+    }
+}
+
+// The guard added to each |rotation| entry. Near-parallel edge axes are skipped
+// outright, so it only has to cover the rounding of the matrix itself.
+const OBB_SAT_EPS: f32 = f32::EPSILON;
+// edge_edge_separation skips an edge pair below this sine of their angle.
+const OBB_PARALLEL_SINE: f32 = 0.005;
+const OBB_CLIP_POINTS: usize = 16;
+
+const T_FACE_AXIS_A: u8 = SeparatingFeature::FaceAxisA as u8;
+const T_FACE_AXIS_B: u8 = SeparatingFeature::FaceAxisB as u8;
+const T_EDGE_PAIR_AXIS: u8 = SeparatingFeature::EdgePairAxis as u8;
+
+fn coords(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn from_coords(c: [f32; 3]) -> Vec3 {
+    vec3(c[0], c[1], c[2])
+}
+
+/// Relative orientation basis precomputed ONCE per BoxSet-vs-BoxSet contact.
+/// All child boxes in set_a share axes I_3; all child boxes in set_b share columns of `rot`.
+struct SetPairBasis {
+    b_to_a: Transform,
+    /// Columns are B's local X, Y, Z axes expressed in A's local frame.
+    rot: Matrix3,
+    /// Entrywise |rot[i][j]| + OBB_SAT_EPS (guards near-parallel edge cross products).
+    abs_rot: Matrix3,
+    /// Pre-normalized 9 cross-product axes a_i x b_j in A's frame, indexed [i * 3 + j].
+    /// `edge_inv_len[i * 3 + j] == 0.0` marks near-parallel edges (skipped in O(1)).
+    edge_axes: [Vec3; 9],
+    edge_inv_len: [f32; 9],
+    // `rot` and `abs_rot` by [row][column], and the inverse pose for a B reference face.
+    r: [[f32; 3]; 3],
+    ar: [[f32; 3]; 3],
+    a_to_b: Transform,
+    rot_inv: Matrix3,
+}
+
+impl SetPairBasis {
+    fn new(b_to_a: Transform) -> Self {
+        let rot = make_matrix_from_quat(b_to_a.q);
+        let columns = [coords(rot.cx), coords(rot.cy), coords(rot.cz)];
+        let mut r = [[0.0; 3]; 3];
+        let mut ar = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[i][j] = columns[j][i];
+                ar[i][j] = columns[j][i].abs() + OBB_SAT_EPS;
+            }
+        }
+        let column = |j: usize| vec3(ar[0][j], ar[1][j], ar[2][j]);
+        let mut edge_axes = [Vec3::ZERO; 9];
+        let mut edge_inv_len = [0.0; 9];
+        for i in 0..3 {
+            let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
+            for j in 0..3 {
+                // a_i x b_j has no component along a_i.
+                let mut axis = [0.0; 3];
+                axis[i1] = -r[i2][j];
+                axis[i2] = r[i1][j];
+                let len = (axis[i1] * axis[i1] + axis[i2] * axis[i2]).sqrt();
+                if len >= OBB_PARALLEL_SINE {
+                    let inv = 1.0 / len;
+                    edge_inv_len[i * 3 + j] = inv;
+                    edge_axes[i * 3 + j] = mul_sv(inv, from_coords(axis));
+                }
+            }
+        }
+        let a_to_b = invert_transform(b_to_a);
+        Self {
+            b_to_a,
+            rot,
+            abs_rot: Matrix3 { cx: column(0), cy: column(1), cz: column(2) },
+            edge_axes,
+            edge_inv_len,
+            r,
+            ar,
+            a_to_b,
+            rot_inv: make_matrix_from_quat(a_to_b.q),
+        }
+    }
+
+    // Separation along A's axis i, B's axis j (with B's centre along it), and
+    // the cross axis `index` (with B's centre along the unnormalized axis).
+    fn face_a_separation(&self, i: usize, t: [f32; 3], ha: [f32; 3], hb: [f32; 3]) -> f32 {
+        let rb = self.ar[i][0] * hb[0] + self.ar[i][1] * hb[1] + self.ar[i][2] * hb[2];
+        t[i].abs() - (ha[i] + rb)
+    }
+
+    fn face_b_separation(&self, j: usize, t: [f32; 3], ha: [f32; 3], hb: [f32; 3]) -> (f32, f32) {
+        let along = self.r[0][j] * t[0] + self.r[1][j] * t[1] + self.r[2][j] * t[2];
+        let ra = self.ar[0][j] * ha[0] + self.ar[1][j] * ha[1] + self.ar[2][j] * ha[2];
+        (along.abs() - (ra + hb[j]), along)
+    }
+
+    fn edge_separation(&self, index: usize, t: [f32; 3], ha: [f32; 3], hb: [f32; 3]) -> Option<(f32, f32)> {
+        let inv = self.edge_inv_len[index];
+        if inv == 0.0 {
+            return None;
+        }
+        let (i, j) = (index / 3, index % 3);
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
+        let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+        let along = t[i2] * self.r[i1][j] - t[i1] * self.r[i2][j];
+        let ra = ha[i1] * self.ar[i2][j] + ha[i2] * self.ar[i1][j];
+        let rb = hb[j1] * self.ar[i][j2] + hb[j2] * self.ar[i][j1];
+        Some(((along.abs() - (ra + rb)) * inv, along))
+    }
+}
+
+// The box hull's layout (hull.rs: BOX_FACES, BOX_EDGES and the point order), so
+// polygons start where collide_hulls starts them and features carry its indices.
+// A face is axis * 2 + positive. FACE_EDGES is its half-edge loop from the face's
+// first edge, FACE_ORIGINS each of those half-edges' origin corner.
+const FACE_EDGES: [[u8; 4]; 6] =
+    [[0, 2, 4, 6], [8, 10, 12, 14], [16, 7, 18, 11], [20, 15, 22, 3], [19, 5, 23, 13], [21, 1, 17, 9]];
+const FACE_ORIGINS: [[u8; 4]; 6] = [[2, 1, 5, 6], [0, 3, 7, 4], [3, 2, 6, 7], [1, 0, 4, 5], [7, 6, 5, 4], [0, 1, 2, 3]];
+// Whether a corner is at the upper bound on x, y and z.
+const CORNER_HIGH: [[bool; 3]; 8] = [
+    [true, true, true],
+    [false, true, true],
+    [false, false, true],
+    [true, false, true],
+    [true, true, false],
+    [false, true, false],
+    [false, false, false],
+    [true, false, false],
+];
+// The even half-edge along an axis, by (high on the next axis) + 2 * (high on the one after),
+// and the two corners each even half-edge runs between, by half its index.
+const AXIS_EDGES: [[u8; 4]; 3] = [[18, 22, 16, 20], [4, 0, 12, 8], [6, 10, 2, 14]];
+const EDGE_CORNERS: [[u8; 2]; 12] =
+    [[2, 1], [1, 5], [5, 6], [6, 2], [0, 3], [3, 7], [7, 4], [4, 0], [3, 2], [6, 7], [1, 0], [4, 5]];
+// The faces on either side of each even half-edge, by half its index.
+const EDGE_FACES: [[u8; 2]; 12] =
+    [[0, 5], [0, 3], [0, 4], [0, 2], [1, 5], [1, 2], [1, 4], [1, 3], [2, 5], [2, 4], [3, 5], [3, 4]];
+
+fn face_normal(face: u8) -> Vec3 {
+    mul_sv(if face % 2 == 1 { 1.0 } else { -1.0 }, AXES[usize::from(face / 2)])
+}
+
+// As write_box places a hull's centre: exact for a thin box, where a midpoint can round to a face.
+fn box_center(bounds: AABB) -> Vec3 {
+    add(mul_sv(0.5, bounds.lower_bound), mul_sv(0.5, bounds.upper_bound))
+}
+
+fn box_corner(bounds: AABB, corner: u8) -> Vec3 {
+    let (lo, hi) = (coords(bounds.lower_bound), coords(bounds.upper_bound));
+    let high = CORNER_HIGH[usize::from(corner)];
+    from_coords(std::array::from_fn(|k| if high[k] { hi[k] } else { lo[k] }))
+}
+
+// The face of a box that most opposes a direction given by its components
+// along the box's own axes.
+fn incident_face(along: [f32; 3]) -> usize {
+    let mut axis = 0;
+    for k in 1..3 {
+        if along[k].abs() > along[axis].abs() {
+            axis = k;
+        }
+    }
+    axis * 2 + usize::from(along[axis] < 0.0)
+}
+
+// collide_hulls' face clipping for two boxes, in the reference box's frame.
+// Its side planes are axis aligned there, so each clip compares one coordinate.
+// Returns the point count and the least separation.
+fn clip_incident_face(
+    points: &mut [LocalManifoldPoint; OBB_CLIP_POINTS],
+    reference: AABB,
+    ref_face: usize,
+    incident: AABB,
+    inc_face: usize,
+    to_reference: impl Fn(Vec3) -> Vec3,
+) -> Option<(usize, f32)> {
+    let (lo, hi) = (coords(reference.lower_bound), coords(reference.upper_bound));
+    let axis = ref_face / 2;
+    let positive = ref_face % 2 == 1;
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let separation = |p: Vec3| if positive { coords(p)[axis] - hi[axis] } else { lo[axis] - coords(p)[axis] };
+    let mut buffers = [[ClipVertex::default(); OBB_CLIP_POINTS]; 2];
+    let mut count = 4;
+    // Each vertex sits where one half-edge of the incident face ends and the next begins.
+    for (m, vertex) in buffers[0][..4].iter_mut().enumerate() {
+        let next = (m + 1) % 4;
+        let position = to_reference(box_corner(incident, FACE_ORIGINS[inc_face][next]));
+        let (incoming, outgoing) = (FACE_EDGES[inc_face][m], FACE_EDGES[inc_face][next]);
+        *vertex = ClipVertex {
+            position,
+            separation: separation(position),
+            pair: make_feature_pair(FeatureOwner::ShapeB, i32::from(incoming), FeatureOwner::ShapeB, i32::from(outgoing)),
+        };
+    }
+    let mut source = 0;
+    for m in 0..4 {
+        // A reference half-edge runs along one in-face axis; its side plane holds the other.
+        let (from, to) = (CORNER_HIGH[usize::from(FACE_ORIGINS[ref_face][m])], CORNER_HIGH[usize::from(FACE_ORIGINS[ref_face][(m + 1) % 4])]);
+        let coordinate = if from[u] != to[u] { v } else { u };
+        let (sign, bound) = if from[coordinate] { (1.0, hi[coordinate]) } else { (-1.0, lo[coordinate]) };
+        let edge = FACE_EDGES[ref_face][m];
+        let outside = |p: Vec3| sign * (coords(p)[coordinate] - bound);
+        let [first, second] = &mut buffers;
+        let (input, output) = if source == 0 { (&*first, second) } else { (&*second, first) };
+        let mut emitted = 0;
+        let mut emit = |vertex: ClipVertex| {
+            // A convex polygon gains one vertex per plane; this holds if rounding breaks that.
+            if emitted < OBB_CLIP_POINTS {
+                output[emitted] = vertex;
+                emitted += 1;
+            }
+        };
+        let mut vertex1 = input[count - 1];
+        let mut distance1 = outside(vertex1.position);
+        for &vertex2 in &input[..count] {
+            let distance2 = outside(vertex2.position);
+            if distance1 <= 0.0 && distance2 <= 0.0 {
+                emit(vertex2);
+            } else if distance1 <= 0.0 && distance2 > 0.0 {
+                let fraction = distance1 / (distance1 - distance2);
+                let position = mul_add(vertex1.position, fraction, sub(vertex2.position, vertex1.position));
+                let mut pair = vertex2.pair;
+                pair.owner2 = FeatureOwner::ShapeA as u8;
+                pair.index2 = edge;
+                emit(ClipVertex { position, separation: separation(position), pair });
+            } else if distance2 <= 0.0 && distance1 > 0.0 {
+                let fraction = distance1 / (distance1 - distance2);
+                let position = mul_add(vertex1.position, fraction, sub(vertex2.position, vertex1.position));
+                let mut pair = vertex1.pair;
+                pair.owner1 = FeatureOwner::ShapeA as u8;
+                pair.index1 = edge;
+                emit(ClipVertex { position, separation: separation(position), pair });
+                emit(vertex2);
+            }
+            vertex1 = vertex2;
+            distance1 = distance2;
+        }
+        count = emitted;
+        source = 1 - source;
+        if count < 3 {
+            return None;
+        }
+    }
+    let normal = mul_sv(if positive { 1.0 } else { -1.0 }, AXES[axis]);
+    let mut min_separation = f32::MAX;
+    for (point, clipped) in points.iter_mut().zip(&buffers[source][..count]) {
+        // The half-way point stays put when the reference face swaps sides.
+        *point = LocalManifoldPoint {
+            point: mul_sub(clipped.position, 0.5 * clipped.separation, normal),
+            separation: clipped.separation,
+            pair: clipped.pair,
+            triangle_index: 0,
+        };
+        min_separation = min_float(min_separation, clipped.separation);
+    }
+    Some((count, min_separation))
+}
+
+const AXES: [Vec3; 3] = [Vec3::AXIS_X, Vec3::AXIS_Y, Vec3::AXIS_Z];
+
+// convex_manifold's reduce_manifold_points at a capacity of four, step for step.
+fn reduce_obb_manifold_points(manifold: &mut LocalManifold, points: &mut [LocalManifoldPoint], speculative: f32) {
+    let mut count = points.len();
+    manifold.points.clear();
+    if count <= 4 {
+        manifold.points.extend_from_slice(points);
+        return;
+    }
+    let normal = manifold.normal;
+    let tol_sqr = speculative * speculative;
+    // The bias gives candidates with similar scores a pecking order across steps.
+    let bias = 0.95;
+
+    // Step 1: an extreme point that is touching. The deeper the better.
+    let search_direction = arbitrary_perp(normal);
+    let mut best_index = usize::MAX;
+    let mut best_score = -f32::MAX;
+    for (index, pt) in points[..count].iter().enumerate() {
+        if pt.separation > speculative {
+            continue;
+        }
+        let score = -pt.separation + dot(search_direction, pt.point);
+        if bias * score > best_score {
+            best_index = index;
+            best_score = score;
+        }
+    }
+    if best_index == usize::MAX {
+        return;
+    }
+    manifold.points.push(points[best_index]);
+    points[best_index] = points[count - 1];
+    count -= 1;
+    let a = manifold.points[0].point;
+
+    // Step 2: the farthest point in the contact plane.
+    best_score = 0.0;
+    best_index = usize::MAX;
+    for (index, pt) in points[..count].iter().enumerate() {
+        let d = sub(pt.point, a);
+        let v = mul_sub(d, dot(d, normal), normal);
+        let separation = max_float(0.0, -pt.separation);
+        let score = length_squared(v) + 4.0 * separation * separation;
+        if bias * score > best_score {
+            best_score = score;
+            best_index = index;
+        }
+    }
+    if best_score < tol_sqr || best_index == usize::MAX {
+        return;
+    }
+    manifold.points.push(points[best_index]);
+    points[best_index] = points[count - 1];
+    count -= 1;
+    let b = manifold.points[1].point;
+
+    // Step 3: the point with the largest triangle.
+    best_score = tol_sqr;
+    best_index = usize::MAX;
+    let mut best_signed_area = 0.0;
+    let ba = sub(b, a);
+    for (index, pt) in points[..count].iter().enumerate() {
+        let signed_area = dot(normal, cross(ba, sub(pt.point, a)));
+        let score = abs_float(signed_area);
+        if bias * score >= best_score {
+            best_score = score;
+            best_index = index;
+            best_signed_area = signed_area;
+        }
+    }
+    if best_index == usize::MAX {
+        return;
+    }
+    manifold.points.push(points[best_index]);
+    points[best_index] = points[count - 1];
+    count -= 1;
+    let c = manifold.points[2].point;
+
+    // Step 4: the point that adds the most area outside that triangle.
+    best_score = tol_sqr;
+    best_index = usize::MAX;
+    let sign = if best_signed_area < 0.0 { -1.0 } else { 1.0 };
+    for (index, pt) in points[..count].iter().enumerate() {
+        let p = pt.point;
+        let u1 = sign * dot(normal, cross(sub(p, a), ba));
+        let u2 = sign * dot(normal, cross(sub(p, b), sub(c, b)));
+        let u3 = sign * dot(normal, cross(sub(p, c), sub(a, c)));
+        let score = max_float(u1, max_float(u2, u3));
+        if bias * score > best_score {
+            best_score = score;
+            best_index = index;
+        }
+    }
+    if best_index != usize::MAX {
+        manifold.points.push(points[best_index]);
+    }
+}
+
+// A reference face on A. Points and normal are already in A's frame.
+fn build_obb_face_a(
+    manifold: &mut LocalManifold,
+    basis: &SetPairBasis,
+    box_a: AABB,
+    box_b: AABB,
+    face: usize,
+    cache: &mut SATCache,
+    speculative: f32,
+) -> bool {
+    let axis = face / 2;
+    let sign = if face % 2 == 1 { 1.0 } else { -1.0 };
+    let inc_face = incident_face(basis.r[axis].map(|along| sign * along));
+    let mut points = [LocalManifoldPoint::default(); OBB_CLIP_POINTS];
+    let to_a = |p: Vec3| add(mul_mv(basis.rot, p), basis.b_to_a.p);
+    let clipped = clip_incident_face(&mut points, box_a, face, box_b, inc_face, to_a);
+    let Some((count, min_separation)) = clipped.filter(|&(_, least)| least < speculative) else {
+        *cache = SATCache::default();
+        return false;
+    };
+    manifold.normal = mul_sv(sign, AXES[axis]);
+    reduce_obb_manifold_points(manifold, &mut points[..count], speculative);
+    *cache = SATCache {
+        separation: min_separation,
+        type_: T_FACE_AXIS_A,
+        index_a: face as u8,
+        index_b: inc_face as u8,
+        ..Default::default()
+    };
+    true
+}
+
+// A reference face on B: clip and reduce in B's frame as collide_hulls does,
+// then carry the result to A's frame with the normal pointing from A to B.
+fn build_obb_face_b(
+    manifold: &mut LocalManifold,
+    basis: &SetPairBasis,
+    box_a: AABB,
+    box_b: AABB,
+    face: usize,
+    cache: &mut SATCache,
+    speculative: f32,
+) -> bool {
+    let axis = face / 2;
+    let sign = if face % 2 == 1 { 1.0 } else { -1.0 };
+    let inc_face = incident_face([0, 1, 2].map(|k| sign * basis.r[k][axis]));
+    let mut points = [LocalManifoldPoint::default(); OBB_CLIP_POINTS];
+    let to_b = |p: Vec3| add(mul_mv(basis.rot_inv, p), basis.a_to_b.p);
+    let clipped = clip_incident_face(&mut points, box_b, face, box_a, inc_face, to_b);
+    let Some((count, min_separation)) = clipped.filter(|&(_, least)| least < speculative) else {
+        *cache = SATCache::default();
+        return false;
+    };
+    manifold.normal = mul_sv(sign, AXES[axis]);
+    reduce_obb_manifold_points(manifold, &mut points[..count], speculative);
+    manifold.normal = neg(mul_mv(basis.rot, manifold.normal));
+    for pt in &mut manifold.points {
+        pt.point = add(mul_mv(basis.rot, pt.point), basis.b_to_a.p);
+        // Flipped so the same crossing has one feature whichever box holds the reference face.
+        pt.pair = flip_pair(pt.pair);
+    }
+    *cache = SATCache {
+        separation: min_separation,
+        type_: T_FACE_AXIS_B,
+        index_a: inc_face as u8,
+        index_b: face as u8,
+        ..Default::default()
+    };
+    true
+}
+
+// The even half-edges of A and B that support a cross axis: A's farthest along
+// the axis toward B, B's farthest against it.
+fn supporting_edges(basis: &SetPairBasis, index: usize, along: f32) -> (u8, u8) {
+    let (i, j) = (index / 3, index % 3);
+    let normal = if along >= 0.0 { basis.edge_axes[index] } else { neg(basis.edge_axes[index]) };
+    let n = coords(normal);
+    let in_b: [f32; 3] = std::array::from_fn(|k| basis.r[0][k] * n[0] + basis.r[1][k] * n[1] + basis.r[2][k] * n[2]);
+    let edge = |axis: usize, toward: [bool; 3]| {
+        let (k1, k2) = ((axis + 1) % 3, (axis + 2) % 3);
+        AXIS_EDGES[axis][usize::from(toward[k1]) + 2 * usize::from(toward[k2])]
+    };
+    (edge(i, n.map(|x| x >= 0.0)), edge(j, in_b.map(|x| x < 0.0)))
+}
+
+// Origin and direction of an even half-edge of A and of B, both in A's frame.
+fn edge_segments(basis: &SetPairBasis, box_a: AABB, box_b: AABB, edge_a: u8, edge_b: u8) -> (Vec3, Vec3, Vec3, Vec3) {
+    let [start_a, end_a] = EDGE_CORNERS[usize::from(edge_a / 2)];
+    let [start_b, end_b] = EDGE_CORNERS[usize::from(edge_b / 2)];
+    let p_a = box_corner(box_a, start_a);
+    let p_b = transform_point(basis.b_to_a, box_corner(box_b, start_b));
+    let q_b = transform_point(basis.b_to_a, box_corner(box_b, end_b));
+    (p_a, sub(box_corner(box_a, end_a), p_a), p_b, sub(q_b, p_b))
+}
+
+// collide_hulls' edge contact for two box edges.
+fn obb_edge_contact(
+    basis: &SetPairBasis,
+    box_a: AABB,
+    box_b: AABB,
+    edge_a: u8,
+    edge_b: u8,
+    cache: &mut SATCache,
+) -> Option<(Vec3, LocalManifoldPoint)> {
+    let (p_a, e_a, p_b, e_b) = edge_segments(basis, box_a, box_b, edge_a, edge_b);
+    let mut normal = normalize(cross(e_a, e_b));
+    if dot(normal, sub(p_a, box_center(box_a))) < 0.0 {
+        normal = neg(normal);
+    }
+    let result = line_distance(p_a, e_a, p_b, e_b);
+    if !is_within_segments(&result) {
+        *cache = SATCache::default();
+        return None;
+    }
+    // This can slide off the end of the edges that selected it.
+    let separation = dot(normal, sub(result.point2, result.point1));
+    let point = LocalManifoldPoint {
+        point: mul_sv(0.5, add(result.point1, result.point2)),
+        separation,
+        pair: make_feature_pair(FeatureOwner::ShapeA, i32::from(edge_a), FeatureOwner::ShapeB, i32::from(edge_b)),
+        triangle_index: 0,
+    };
+    *cache = SATCache { separation, type_: T_EDGE_PAIR_AXIS, index_a: edge_a, index_b: edge_b, ..Default::default() };
+    Some((normal, point))
+}
+
+// collide_hulls' use of last step's feature. `Some` is the answer; `None` asks for the full test.
+fn collide_cached_feature(
+    manifold: &mut LocalManifold,
+    basis: &SetPairBasis,
+    box_a: AABB,
+    box_b: AABB,
+    t: [f32; 3],
+    ha: [f32; 3],
+    hb: [f32; 3],
+    cache: &SATCache,
+    speculative: f32,
+) -> Option<bool> {
+    let slop = linear_slop();
+    let mut rebuilt = SATCache::default();
+    let sign = |face: u8| if face % 2 == 1 { 1.0 } else { -1.0 };
+    match cache.type_ {
+        T_FACE_AXIS_A if cache.index_a < 6 => {
+            let i = usize::from(cache.index_a / 2);
+            let rb = basis.ar[i][0] * hb[0] + basis.ar[i][1] * hb[1] + basis.ar[i][2] * hb[2];
+            if sign(cache.index_a) * t[i] - (ha[i] + rb) >= speculative {
+                return Some(false);
+            }
+            let touching = build_obb_face_a(manifold, basis, box_a, box_b, usize::from(cache.index_a), &mut rebuilt, speculative);
+            (touching && abs_float(cache.separation - rebuilt.separation) < slop).then_some(true)
+        }
+        T_FACE_AXIS_B if cache.index_b < 6 => {
+            let j = usize::from(cache.index_b / 2);
+            let along = basis.r[0][j] * t[0] + basis.r[1][j] * t[1] + basis.r[2][j] * t[2];
+            let ra = basis.ar[0][j] * ha[0] + basis.ar[1][j] * ha[1] + basis.ar[2][j] * ha[2];
+            if -sign(cache.index_b) * along - (ra + hb[j]) >= speculative {
+                return Some(false);
+            }
+            let touching = build_obb_face_b(manifold, basis, box_a, box_b, usize::from(cache.index_b), &mut rebuilt, speculative);
+            (touching && abs_float(cache.separation - rebuilt.separation) < slop).then_some(true)
+        }
+        T_EDGE_PAIR_AXIS if cache.index_a < 24 && cache.index_b < 24 && (cache.index_a | cache.index_b) % 2 == 0 => {
+            let (p_a, e_a, p_b, e_b) = edge_segments(basis, box_a, box_b, cache.index_a, cache.index_b);
+            let [u_a, v_a] = EDGE_FACES[usize::from(cache.index_a / 2)].map(face_normal);
+            let [u_b, v_b] = EDGE_FACES[usize::from(cache.index_b / 2)].map(|face| mul_mv(basis.rot, face_normal(face)));
+            // The two edges still form a face of the Minkowski difference.
+            let (cba, dba) = (-dot(u_b, e_a), -dot(v_b, e_a));
+            let (adc, bdc) = (dot(u_a, e_b), dot(v_a, e_b));
+            if !(cba * dba < 0.0 && adc * bdc < 0.0 && cba * bdc > 0.0) {
+                return None;
+            }
+            let center_b = transform_point(basis.b_to_a, box_center(box_b));
+            if edge_edge_separation(p_a, e_a, box_center(box_a), p_b, e_b, center_b) > speculative {
+                return Some(false);
+            }
+            let (normal, point) = obb_edge_contact(basis, box_a, box_b, cache.index_a, cache.index_b, &mut rebuilt)?;
+            if abs_float(cache.separation - rebuilt.separation) < slop {
+                manifold.points.clear();
+                manifold.points.push(point);
+                manifold.normal = normal;
+                return Some(true);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Fast OBB-vs-OBB narrowphase directly on AABBs in A and B local frames.
+/// Replaces 2x write_box() + generic 144-edge collide_hulls() for BoxSet-vs-BoxSet pairs.
+///
+/// It is collide_hulls for two boxes: the same cached-feature tier, the same
+/// choice between faces and edges, the same clipping order and feature indices.
+/// Only the 15 axis tests differ, read off the shared basis.
+fn collide_box_pair_obb(
+    manifold: &mut LocalManifold,
+    basis: &SetPairBasis,
+    box_a: AABB,
+    box_b: AABB,
+    cache: &mut SATCache,
+    speculative: f32,
+) -> bool {
+    manifold.points.clear();
+    let ca = coords(aabb_center(box_a));
+    let ha = coords(aabb_extents(box_a));
+    let cb = coords(add(mul_mv(basis.rot, aabb_center(box_b)), basis.b_to_a.p));
+    let hb = coords(aabb_extents(box_b));
+    let t = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
+
+    // Last step's feature first: it may still separate the boxes, or still
+    // carry the contact at about the depth it had. The cache is kept as it is.
+    if let Some(touching) = collide_cached_feature(manifold, basis, box_a, box_b, t, ha, hb, cache, speculative) {
+        return touching;
+    }
+    manifold.points.clear();
+    *cache = SATCache::default();
+
+    // Ties keep the earlier axis: A's faces, B's faces, then the cross axes in index order.
+    let mut face_a = (-f32::MAX, 0);
+    for i in 0..3 {
+        let separation = basis.face_a_separation(i, t, ha, hb);
+        if separation > face_a.0 {
+            face_a = (separation, i * 2 + usize::from(t[i] >= 0.0));
+        }
+    }
+    if face_a.0 > speculative {
+        *cache = SATCache { separation: face_a.0, type_: T_FACE_AXIS_A, index_a: face_a.1 as u8, ..Default::default() };
+        return false;
+    }
+    let mut face_b = (-f32::MAX, 0);
+    for j in 0..3 {
+        let (separation, along) = basis.face_b_separation(j, t, ha, hb);
+        if separation > face_b.0 {
+            // B's centre lies along +j from A, so the face turned to A is the negative one.
+            face_b = (separation, j * 2 + usize::from(along < 0.0));
+        }
+    }
+    if face_b.0 > speculative {
+        *cache = SATCache { separation: face_b.0, type_: T_FACE_AXIS_B, index_b: face_b.1 as u8, ..Default::default() };
+        return false;
+    }
+    let mut edge = (-f32::MAX, usize::MAX, 0.0);
+    for index in 0..9 {
+        if let Some((separation, along)) = basis.edge_separation(index, t, ha, hb) {
+            if separation > edge.0 {
+                edge = (separation, index, along);
+            }
+        }
+    }
+    let (edge_a, edge_b) = if edge.1 == usize::MAX { (0, 0) } else { supporting_edges(basis, edge.1, edge.2) };
+    if edge.0 > speculative {
+        *cache = SATCache { separation: edge.0, type_: T_EDGE_PAIR_AXIS, index_a: edge_a, index_b: edge_b, ..Default::default() };
+        return false;
+    }
+
+    // Always build a face contact first, as collide_hulls does (the Jenga problem).
+    let slop = linear_slop();
+    if face_b.0 > face_a.0 + 0.5 * slop {
+        build_obb_face_b(manifold, basis, box_a, box_b, face_b.1, cache, speculative);
+    } else {
+        build_obb_face_a(manifold, basis, box_a, box_b, face_a.1, cache, speculative);
+    }
+    if edge.1 == usize::MAX {
+        // Every edge pair is parallel.
+        return !manifold.points.is_empty();
+    }
+    // A face contact is empty when it does not realize the axis of least
+    // penetration. The edge takes over then, or when it is clearly better
+    // than the face as clipped. A rejected face leaves a zero in the cache.
+    let clipped_face_separation = cache.separation;
+    if manifold.points.is_empty() || edge.0 > 0.90 * clipped_face_separation + 0.5 * slop {
+        // Speculation can miss a vertex-vertex pair: keep the face unless the edge produced a point.
+        if let Some((normal, point)) = obb_edge_contact(basis, box_a, box_b, edge_a, edge_b, cache) {
+            manifold.points.clear();
+            manifold.points.push(point);
+            manifold.normal = normal;
+        }
+    }
+    !manifold.points.is_empty()
+}
+
+// find_hull_support_face on a box, without the hull: the first of -X, +X, -Y,
+// +Y, -Z, +Z that the direction favours most.
+fn box_support_plane(bounds: AABB, direction: Vec3) -> Plane {
+    let (lo, hi) = (bounds.lower_bound, bounds.upper_bound);
+    let faces = [
+        (-direction.x, neg(Vec3::AXIS_X), -lo.x),
+        (direction.x, Vec3::AXIS_X, hi.x),
+        (-direction.y, neg(Vec3::AXIS_Y), -lo.y),
+        (direction.y, Vec3::AXIS_Y, hi.y),
+        (-direction.z, neg(Vec3::AXIS_Z), -lo.z),
+        (direction.z, Vec3::AXIS_Z, hi.z),
+    ];
+    let mut best = faces[0];
+    for face in &faces[1..] {
+        if face.0 > best.0 {
+            best = *face;
+        }
+    }
+    Plane { normal: best.1, offset: best.2 }
 }
 
 // Fixed box topology is shared across all child pairs on a worker.
@@ -426,6 +1154,7 @@ pub(crate) struct SetCollideScratch {
     old_points: Vec<OldPoint>,
     old_impulses: Vec<Option<PatchImpulses>>,
     deepest_drop: Option<DroppedPoint>,
+    cluster_rank: Vec<(f32, usize, f32, usize)>,
     // Set/set descent: (outer node, inner node, outer node's bounds as the inner side tests them).
     descent: Vec<(i32, i32, AABB)>,
     triangle_stack: Vec<i32>,
@@ -745,6 +1474,11 @@ fn reduce_cluster(points: &mut Vec<SetPoint>, projected: &mut Vec<Point2D>, norm
 }
 
 const PATCH_NORMAL_DOT: f32 = 0.996;
+// Faces a fraction of a slop apart, as stepped boxes leave them, share a manifold.
+const CLUSTER_NORMAL_DOT: f32 = 0.995;
+const CLUSTER_OFFSET_SLOPS: f32 = 1.5;
+/// The most manifolds one set contact keeps.
+pub const MAX_SET_MANIFOLDS: usize = 4;
 
 // Return the normal in A's frame and the supplying side. A veto by B returns zero.
 fn set_pair_direction(
@@ -796,15 +1530,9 @@ pub fn debug_set_pair_row(
     let mut sat = cache.pairs[index].cache.sat_cache;
     let bounds_a = box_set_get(set_a, row.slot_a)?.bounds;
     let bounds_b = box_set_get(set_b, row.slot_b)?.bounds;
-    let mut hull_a = None;
-    let mut hull_b = None;
-    let hull_a = scratch_box(&mut hull_a);
-    let hull_b = scratch_box(&mut hull_b);
-    write_box(hull_a, bounds_a);
-    write_box(hull_b, bounds_b);
     let b_to_a = contact.cached_relative_pose;
     let mut local = LocalManifold::default();
-    collide_hulls(&mut local, MAX_MANIFOLD_POINTS as i32, hull_a, hull_b, b_to_a, &mut sat, world.speculative_distance);
+    collide_box_pair_obb(&mut local, &SetPairBasis::new(b_to_a), bounds_a, bounds_b, &mut sat, world.speculative_distance);
     let rot = make_matrix_from_quat(contact.cached_rotation_a);
     let center = crate::body::get_body_sim_from_id(world, a.body_id).local_center;
     let center = rotate_vector(contact.cached_rotation_a, center);
@@ -830,9 +1558,9 @@ fn cluster_for<'a>(
 ) -> &'a mut Cluster {
     if let Some(i) = clusters[..*count].iter().position(|c| {
         c.patch.materials == materials
-            && dot(c.normal, normal) > PATCH_NORMAL_DOT
-            && dot(c.patch.plane.normal, plane.normal) > PATCH_NORMAL_DOT
-            && (plane.offset - c.patch.plane.offset).abs() <= linear_slop()
+            && dot(c.normal, normal) > CLUSTER_NORMAL_DOT
+            && dot(c.patch.plane.normal, plane.normal) > CLUSTER_NORMAL_DOT
+            && (plane.offset - c.patch.plane.offset).abs() <= CLUSTER_OFFSET_SLOPS * linear_slop()
     }) {
         return &mut clusters[i];
     }
@@ -845,6 +1573,65 @@ fn cluster_for<'a>(
     c.normal = normal;
     c.patch = Patch { plane, materials, ..Default::default() };
     c
+}
+
+// The area spanned by a cluster's reduced points, whatever their order.
+fn cluster_area(c: &Cluster) -> f32 {
+    let p = |i: usize| c.points[i].geometry.point;
+    let doubled = |order: &[usize]| {
+        let mut sum = Vec3::ZERO;
+        for (k, &i) in order.iter().enumerate() {
+            sum = add(sum, cross(p(i), p(order[(k + 1) % order.len()])));
+        }
+        dot(sum, c.normal).abs()
+    };
+    0.5 * match c.points.len() {
+        3 => doubled(&[0, 1, 2]),
+        4 => doubled(&[0, 1, 2, 3]).max(doubled(&[0, 2, 1, 3])).max(doubled(&[0, 1, 3, 2])),
+        _ => 0.0,
+    }
+}
+
+// Keep at most MAX_SET_MANIFOLDS clusters: the deepest first, then those with
+// more points, a wider footprint and the lower normal. The last place goes to
+// the cluster that most opposes the deepest one when the ranking would lose
+// it, so a wedged set keeps the normal that locks it. Survivors keep their order.
+fn cap_clusters(clusters: &mut [Cluster], rank: &mut Vec<(f32, usize, f32, usize)>, count: usize) -> usize {
+    if count <= MAX_SET_MANIFOLDS {
+        return count;
+    }
+    rank.clear();
+    rank.extend(clusters[..count].iter().enumerate().map(|(i, c)| {
+        let deepest = c.points.iter().map(|p| p.geometry.separation).fold(f32::INFINITY, f32::min);
+        (deepest, c.points.len(), cluster_area(c), i)
+    }));
+    rank.sort_unstable_by(|x, y| {
+        let (nx, ny) = (clusters[x.3].normal, clusters[y.3].normal);
+        x.0.total_cmp(&y.0)
+            .then(y.1.cmp(&x.1))
+            .then(y.2.total_cmp(&x.2))
+            .then(nx.x.total_cmp(&ny.x))
+            .then(nx.y.total_cmp(&ny.y))
+            .then(nx.z.total_cmp(&ny.z))
+            .then(x.3.cmp(&y.3))
+    });
+    let lead = clusters[rank[0].3].normal;
+    let mut opposing = (0.0, usize::MAX);
+    for (place, entry) in rank.iter().enumerate() {
+        let facing = dot(lead, clusters[entry.3].normal);
+        if facing < opposing.0 {
+            opposing = (facing, place);
+        }
+    }
+    if opposing.1 != usize::MAX && opposing.1 >= MAX_SET_MANIFOLDS {
+        rank.swap(MAX_SET_MANIFOLDS - 1, opposing.1);
+    }
+    let mut keep: [usize; MAX_SET_MANIFOLDS] = std::array::from_fn(|place| rank[place].3);
+    keep.sort_unstable();
+    for (target, source) in keep.into_iter().enumerate() {
+        clusters.swap(target, source);
+    }
+    MAX_SET_MANIFOLDS
 }
 
 // Geometry is in the narrow phase's local frame. A mesh or height field is
@@ -897,6 +1684,7 @@ fn cluster_faces(
     a_to_b: Transform,
     corrected_rows: &mut usize,
     dropped_rows: &mut usize,
+    reduce_ticks: &mut u64,
 ) -> usize {
     let mut count = 0;
     for face in &scratch.faces {
@@ -952,9 +1740,11 @@ fn cluster_faces(
             cache.pairs[face.pair_index].cache.sat_cache = SATCache::default();
         }
     }
+    let reduce_start = crate::timer::get_ticks();
     for c in &mut scratch.clusters[..count] {
         reduce_cluster(&mut c.points, &mut scratch.projected, rotate_vector(a_to_b.q, c.patch.plane.normal));
     }
+    *reduce_ticks += crate::timer::get_ticks() - reduce_start;
     count
 }
 
@@ -970,16 +1760,18 @@ fn collide_convex_pairs(
     sat_calls: &mut i32,
     corrected_rows: &mut usize,
     dropped_rows: &mut usize,
+    reduce_ticks: &mut u64,
 ) -> (usize, bool) {
     if cache.pairs.is_empty() {
         return (0, false);
     }
-    let [storage_a, storage_b] = &mut scratch.hulls;
-    let hull = scratch_box(storage_a);
+    let hull = scratch_box(&mut scratch.hulls[0]);
     let local = &mut scratch.local;
     let capacity = MAX_MANIFOLD_POINTS as i32;
     let mut count = 0;
     let mut missing_patch = false;
+    // Box pairs of two sets share one relative orientation and need no hull.
+    let basis = matches!(geometry_b, ShapeGeometry::BoxSet(_)).then(|| SetPairBasis::new(b_to_a));
     for pair in &mut cache.pairs {
         let (slot_a, slot_b) = pair.children;
         let child = box_set_get(set_a, slot_a).unwrap();
@@ -990,7 +1782,18 @@ fn collide_convex_pairs(
                 continue;
             }
         }
-        write_box(hull, child.bounds);
+        if basis.is_none() {
+            write_box(hull, child.bounds);
+        }
+        let half = aabb_extents(child.bounds);
+        let inner_radius = half.x.min(half.y).min(half.z);
+        let support_plane = |hull: &HullData, direction: Vec3| {
+            if basis.is_some() {
+                box_support_plane(child.bounds, direction)
+            } else {
+                hull.planes[crate::hull::find_hull_support_face(hull, direction) as usize]
+            }
+        };
         let (radius_b, material_b) = match geometry_b {
             ShapeGeometry::Sphere(sphere) => {
                 collide_hull_and_sphere(
@@ -1024,10 +1827,10 @@ fn collide_convex_pairs(
             ShapeGeometry::BoxSet(set_b) => {
                 *sat_calls += 1;
                 let child_b = box_set_get(set_b, slot_b).unwrap();
-                let other = scratch_box(storage_b);
-                write_box(other, child_b.bounds);
-                collide_hulls(local, capacity, hull, other, b_to_a, &mut pair.cache.sat_cache, speculative);
-                (0.25 * other.inner_radius, child_b.material)
+                let basis = basis.as_ref().unwrap();
+                collide_box_pair_obb(local, basis, child.bounds, child_b.bounds, &mut pair.cache.sat_cache, speculative);
+                let half_b = aabb_extents(child_b.bounds);
+                (0.25 * half_b.x.min(half_b.y).min(half_b.z), child_b.material)
             }
             _ => unreachable!("unregistered set/convex pair"),
         };
@@ -1037,12 +1840,11 @@ fn collide_convex_pairs(
         }
         // Use the supporting box face in A's frame, including for an edge or
         // vertex contact. Support-face lookup breaks ties in box topology order.
-        let face = crate::hull::find_hull_support_face(hull, local.normal);
-        let plane = hull.planes[face as usize];
+        let plane = support_plane(hull, local.normal);
         let materials =
             [material_index(child.material, material_counts[0]), material_index(material_b, material_counts[1])];
         let row = Row { slot_a, serial_a: pair.serials.0, slot_b, serial_b: pair.serials.1 };
-        let rolling_radius = max_float(0.25 * hull.inner_radius, radius_b);
+        let rolling_radius = max_float(0.25 * inner_radius, radius_b);
         let old = local.normal;
         if set_a.indexed_box_count() == 1
             && !matches!(geometry_b, ShapeGeometry::BoxSet(b) if b.indexed_box_count() > 1)
@@ -1112,8 +1914,7 @@ fn collide_convex_pairs(
             let patch_plane = if n != old {
                 point.project_separation(old, n);
                 *corrected_rows += 1;
-                let face = crate::hull::find_hull_support_face(hull, n);
-                hull.planes[face as usize]
+                support_plane(hull, n)
             } else {
                 plane
             };
@@ -1127,9 +1928,11 @@ fn collide_convex_pairs(
             missing_patch |= convex_bounds.is_some();
         }
     }
+    let reduce_start = crate::timer::get_ticks();
     for c in &mut scratch.clusters[..count] {
         reduce_cluster(&mut c.points, &mut scratch.projected, c.patch.plane.normal);
     }
+    *reduce_ticks += crate::timer::get_ticks() - reduce_start;
     (count, missing_patch)
 }
 
@@ -1413,13 +2216,34 @@ pub(crate) fn compute_set_manifolds(
             task.sat_call_count += cache.pairs.len() as i32;
             task.sat_cache_hit_count += hits;
             task.set_triangle_visits += cache.triangles.len();
-            cluster_faces(scratch, &mut cache, set, a_to_b, &mut task.set_corrected_rows, &mut task.set_dropped_rows)
+            cluster_faces(
+                scratch,
+                &mut cache,
+                set,
+                a_to_b,
+                &mut task.set_corrected_rows,
+                &mut task.set_dropped_rows,
+                &mut task.contact_reduce_ticks,
+            )
         }
         (ShapeGeometry::BoxSet(set_a), geometry_b) => {
             let mut convex_bounds = None;
             task.set_box_visits += if let ShapeGeometry::BoxSet(set_b) = geometry_b {
-                let a_to_b = inv_mul_world_transforms(xf_b, xf_a);
-                set_child_pairs(&mut cache, &mut scratch.descent, set_a, set_b, a_to_b, b_to_a, world.speculative_distance)
+                if cache.pairs_still_cover(set_a, set_b, b_to_a) {
+                    0
+                } else {
+                    // Gather pairs this much beyond the speculative distance, so
+                    // slow relative motion can reuse the list for several steps.
+                    let pad = 2.0 * world.speculative_distance + 8.0 * linear_slop();
+                    let margin = world.speculative_distance + pad;
+                    let a_to_b = inv_mul_world_transforms(xf_b, xf_a);
+                    let visits = set_child_pairs(&mut cache, &mut scratch.descent, set_a, set_b, a_to_b, b_to_a, margin);
+                    cache.cached_pair_pose = b_to_a;
+                    cache.cached_pair_pad = pad;
+                    cache.pair_cache_valid = true;
+                    cache.pairs_checked = true;
+                    visits
+                }
             } else {
                 let bounds = match geometry_b {
                     ShapeGeometry::Hull(hull) => transform_box_bounds(hull.aabb, b_to_a),
@@ -1453,6 +2277,7 @@ pub(crate) fn compute_set_manifolds(
                 &mut task.sat_call_count,
                 &mut task.set_corrected_rows,
                 &mut task.set_dropped_rows,
+                &mut task.contact_reduce_ticks,
             );
             if count > 0 && missing_patch {
                 contact.flags &= !crate::contact::RELATIVE_TRANSFORM_VALID;
@@ -1461,6 +2286,9 @@ pub(crate) fn compute_set_manifolds(
         }
         _ => unreachable!("unregistered set contact"),
     };
+    let cap_start = crate::timer::get_ticks();
+    count = cap_clusters(&mut scratch.clusters, &mut scratch.cluster_rank, count);
+    task.contact_reduce_ticks += crate::timer::get_ticks() - cap_start;
     if let Some(deepest) = scratch.deepest_drop {
         // Even if another patch survived unchanged, motion along a seam
         // can expose a discarded witness within the pose-recycling distance.
@@ -1506,6 +2334,135 @@ mod tests {
             seed ^= seed << 5;
             seed as f32 / u32::MAX as f32
         }
+    }
+
+    #[test]
+    fn test_obb_sat_matches_hull_sat_equivalence() {
+        let mut next = seeded_fractions(0x1234_5677);
+        let speculative = speculative_distance();
+        let (mut hull_a, mut hull_b) = (None, None);
+        let (hull_a, hull_b) = (scratch_box(&mut hull_a), scratch_box(&mut hull_b));
+        let (mut reference, mut fast, mut again) = (LocalManifold::default(), LocalManifold::default(), LocalManifold::default());
+        let mut kinds = [0; 4]; // separated, face on A, face on B, edge pair
+        let mut borderline = 0;
+        let (mut followed, mut followed_apart) = (0, 0);
+        for round in 0..5000 {
+            let mut bounds = || {
+                let c = vec3(next() - 0.5, next() - 0.5, next() - 0.5);
+                let h = vec3(0.1 + 0.5 * next(), 0.1 + 0.5 * next(), 0.1 + 0.5 * next());
+                AABB { lower_bound: sub(c, h), upper_bound: add(c, h) }
+            };
+            let (box_a, box_b) = (bounds(), bounds());
+            let axis = normalize(vec3(next() - 0.5, next() - 0.5, next() - 0.5));
+            let q = match round % 5 {
+                // Parallel boxes, a turn about one shared axis, a grazing tilt, and free rotations.
+                0 => Quat::IDENTITY,
+                1 => make_quat_from_axis_angle(AXES[round / 5 % 3], 6.3 * next()),
+                2 => make_quat_from_axis_angle(axis, 0.02 * next()),
+                _ => make_quat_from_axis_angle(axis, 6.3 * next()),
+            };
+            // Slide B along a direction until the gap is a chosen depth or distance,
+            // from well inside the speculative margin to just beyond it.
+            let direction = normalize(vec3(next() - 0.5, next() - 0.5, next() - 0.5));
+            let target = -0.06 + 0.09 * next();
+            let gap = |distance: f32| {
+                let basis = SetPairBasis::new(Transform { p: mul_sv(distance, direction), q });
+                let (ha, hb) = (coords(aabb_extents(box_a)), coords(aabb_extents(box_b)));
+                let cb = add(mul_mv(basis.rot, aabb_center(box_b)), basis.b_to_a.p);
+                let t = coords(sub(cb, aabb_center(box_a)));
+                let mut best = -f32::MAX;
+                for k in 0..3 {
+                    best = best.max(basis.face_a_separation(k, t, ha, hb)).max(basis.face_b_separation(k, t, ha, hb).0);
+                }
+                (0..9).filter_map(|e| basis.edge_separation(e, t, ha, hb)).fold(best, |best, e| best.max(e.0))
+            };
+            let (mut near, mut far) = (0.0, 6.0);
+            for _ in 0..40 {
+                let mid = 0.5 * (near + far);
+                if gap(mid) < target { near = mid } else { far = mid }
+            }
+            let b_to_a = Transform { p: mul_sv(far, direction), q };
+            write_box(hull_a, box_a);
+            write_box(hull_b, box_b);
+            let mut hull_cache = SATCache::default();
+            collide_hulls(&mut reference, MAX_MANIFOLD_POINTS as i32, hull_a, hull_b, b_to_a, &mut hull_cache, speculative);
+            let basis = SetPairBasis::new(b_to_a);
+            let mut cache = SATCache::default();
+            let touching = collide_box_pair_obb(&mut fast, &basis, box_a, box_b, &mut cache, speculative);
+            assert_eq!(touching, !fast.points.is_empty(), "round {round}: the result must say whether points exist");
+
+            // Both then follow the same small motion with the caches they just wrote.
+            // The cached tier must make the same calls: separated, rebuilt, or tested in full.
+            for _ in 0..2 {
+                let nudge = vec3(0.004 * (next() - 0.5), 0.004 * (next() - 0.5), 0.004 * (next() - 0.5));
+                let turn = make_quat_from_axis_angle(direction, 0.004 * (next() - 0.5));
+                let moved = Transform { p: add(b_to_a.p, nudge), q: mul_quat(turn, b_to_a.q) };
+                let (mut hull_next, mut next_cache) = (hull_cache, cache);
+                collide_hulls(&mut reference, MAX_MANIFOLD_POINTS as i32, hull_a, hull_b, moved, &mut hull_next, speculative);
+                collide_box_pair_obb(&mut again, &SetPairBasis::new(moved), box_a, box_b, &mut next_cache, speculative);
+                let near_limit = |c: &SATCache| (c.separation - speculative).abs() < 1.0e-4;
+                if reference.points.len() != again.points.len() || hull_next.type_ != next_cache.type_ {
+                    // Only a feature at a threshold of the cached tier may go either way.
+                    assert!(near_limit(&hull_cache) || near_limit(&hull_next) || near_limit(&next_cache)
+                        || (hull_next.separation - next_cache.separation).abs() < 2.0e-3,
+                        "round {round}: after a nudge the hull has {} points of feature {} at {}, the boxes {} of {} at {}",
+                        reference.points.len(), hull_next.type_, hull_next.separation,
+                        again.points.len(), next_cache.type_, next_cache.separation);
+                    followed_apart += 1;
+                    continue;
+                }
+                followed += 1;
+                for p in &again.points {
+                    let twin = reference.points.iter().find(|r| r.pair == p.pair);
+                    assert!(
+                        twin.is_some_and(|r| length(sub(r.point, p.point)) < 1.0e-4 && (r.separation - p.separation).abs() < 1.0e-4),
+                        "round {round}: after a nudge, point {:?} at {} with {:?} has no counterpart in {:?}",
+                        p.point, p.separation, p.pair, reference.points
+                    );
+                }
+            }
+            collide_hulls(&mut reference, MAX_MANIFOLD_POINTS as i32, hull_a, hull_b, b_to_a, &mut SATCache::default(), speculative);
+
+            // Within a few float steps of one of collide_hulls' thresholds the two may take
+            // different sides: its speculative cut-off, or its choice between two features.
+            let close = 1.0e-4;
+            if reference.points.is_empty() != fast.points.is_empty() {
+                let kept = if reference.points.is_empty() { cache.separation } else { hull_cache.separation };
+                assert!(kept > speculative - close, "round {round}: only a contact at the speculative limit may differ, at {kept}");
+                borderline += 1;
+                continue;
+            }
+            if reference.points.is_empty() {
+                kinds[0] += 1;
+                continue;
+            }
+            // Each cache holds the depth of its whole clipped feature. The four points a
+            // face keeps depend on where its polygon starts, which the two do not share.
+            let (deep, fast_deep) = (hull_cache.separation, cache.separation);
+            if hull_cache.type_ != cache.type_ || dot(reference.normal, fast.normal) <= 0.9999 {
+                // A different feature is only acceptable as an equally good one.
+                assert!((deep - fast_deep).abs() < 20.0 * close,
+                    "round {round}: feature {} against {} must be a near tie, depths {deep} and {fast_deep}",
+                    hull_cache.type_, cache.type_);
+                borderline += 1;
+                continue;
+            }
+            kinds[match cache.type_ { T_FACE_AXIS_A => 1, T_FACE_AXIS_B => 2, _ => 3 }] += 1;
+            assert!((deep - fast_deep).abs() < close, "round {round}: depth {fast_deep} must match {deep}");
+            assert!(dot(reference.normal, fast.normal) > 0.9999, "round {round}: the normals must align");
+            // The same polygon order and feature indices as the box hull give the same reduced points.
+            assert_eq!(reference.points.len(), fast.points.len(), "round {round}: the reduced point counts must match");
+            for p in &fast.points {
+                let twin = reference.points.iter().find(|r| r.pair == p.pair);
+                assert!(
+                    twin.is_some_and(|r| length(sub(r.point, p.point)) < close && (r.separation - p.separation).abs() < close),
+                    "round {round}: point {:?} at {} with {:?} has no counterpart in {:?}", p.point, p.separation, p.pair, reference.points
+                );
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 100), "every outcome must be exercised: {kinds:?}");
+        assert!(borderline < 100, "threshold cases must stay rare, got {borderline}");
+        assert!(followed > 9000 && followed_apart < 200, "the cached tier must agree: {followed} followed, {followed_apart} apart");
     }
 
     #[test]

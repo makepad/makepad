@@ -53,10 +53,32 @@ pub const SIM_SET_CONTACT: u32 = 0x04000000;
 /// The patch indices and rolling radii are reusable, but their materials must be mixed again.
 pub(crate) const SET_MATERIALS_DIRTY: u32 = 0x08000000;
 
-/// These contact types require the scalar solver in every graph color.
+/// Set on a touching contact iff it is currently stored in `graph.colors[c].convex_contacts`
+/// (4-wide SIMD path). Always false when `color_index == OVERFLOW_INDEX` or `manifold_count != 1`.
+pub const SIM_WIDE_SOLVER: u32 = 0x1000_0000;
+
+/// These contact types can hold several manifolds. With more than one they need the
+/// scalar solver; a set contact with exactly one manifold solves 4-wide.
 #[inline]
-pub(crate) fn contact_requires_scalar_solver(flags: u32) -> bool {
+pub(crate) fn contact_can_be_multi_manifold(flags: u32) -> bool {
     flags & (SIM_MESH_CONTACT | SIM_TUBE_CONTACT | SIM_SET_CONTACT) != 0
+}
+
+/// Whether a touching contact belongs in its color's `convex_contacts` (4-wide solver)
+/// rather than `contacts` (scalar solver). Mesh and tube contacts always solve scalar.
+#[inline]
+pub fn contact_uses_wide_solver(flags: u32, manifold_count: i32, color_index: i32) -> bool {
+    color_index != crate::constraint_graph::OVERFLOW_INDEX
+        && manifold_count == 1
+        && (flags & (SIM_MESH_CONTACT | SIM_TUBE_CONTACT)) == 0
+}
+
+/// `contact_uses_wide_solver` under `World::enable_wide_set_contacts`: with the switch
+/// off every set contact keeps the scalar solver, the reference the 4-wide path is
+/// tested against.
+#[inline]
+pub(crate) fn contact_wants_wide_solver(wide_set_contacts: bool, flags: u32, manifold_count: i32, color_index: i32) -> bool {
+    (wide_set_contacts || (flags & SIM_SET_CONTACT) == 0) && contact_uses_wide_solver(flags, manifold_count, color_index)
 }
 
 /// A contact edge is used to connect bodies and contacts together
@@ -868,8 +890,7 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
     if color_index != NULL_INDEX {
         // contact is an active constraint
         b3_assert!(set_index == AWAKE_SET);
-        let multi_manifold = contact_requires_scalar_solver(flags);
-        crate::constraint_graph::remove_contact_from_graph(world, body_id_a, body_id_b, color_index, local_index, multi_manifold);
+        crate::constraint_graph::remove_contact_from_graph(world, body_id_a, body_id_b, color_index, local_index, flags);
     } else {
         // contact is non-touching or is sleeping or is a sensor
         b3_assert!(set_index != AWAKE_SET || (flags & CONTACT_TOUCHING_FLAG) == 0);
