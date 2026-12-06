@@ -19,5 +19,5 @@ makepad-flow-ui = { path = "../flow_ui" }
 makepad-live-frame = { path = "../live_frame" }
 makepad-look = { path = "../look" }
 makepad-gen = { path = "../gen" }
-makepad-ai-hub = { path = "../ai/hub", default-features = false }
+makepad-ai-hub = { path = "../ai/hub", default-features = false, features = ["server"] }
 makepad-strict-json = { path = "../strict_json" }

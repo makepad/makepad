@@ -97,7 +97,7 @@ script_mod! {
                 save_btn := TBtn{text: "Save"}
                 path_input := FieldInput{
                     width: 190
-                    empty_text: "name.csv"
+                    empty_text: "name.xlsx or .csv"
                 }
             }
             demo_pick := View{
@@ -384,6 +384,18 @@ fn initial_workbook() -> Workbook {
     docs::docs().initial()
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum MpSheetsAction {
+    #[default]
+    None,
+    CellClicked {
+        sheet: String,
+        pos: Pos,
+        hyperlink: Option<String>,
+    },
+    WorkbookModified,
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct MpSheets {
     #[deref]
@@ -393,6 +405,12 @@ pub struct MpSheets {
 
     #[rust(initial_workbook())]
     wb: Workbook,
+    #[rust]
+    meta: crate::xlsx::WorkbookMeta,
+    #[rust]
+    embedded: bool,
+    #[rust]
+    read_only: bool,
     #[rust]
     editing: Option<Pos>,
     /// Some(text): the in-cell editor needs seeding and focus on the next draw.
@@ -481,14 +499,142 @@ enum MoreRow {
     Function(usize),
 }
 
-fn more_rows() -> Vec<MoreRow> {
-    let mut rows: Vec<MoreRow> = MORE_COMMANDS.iter().map(|c| MoreRow::Command(c)).collect();
+fn more_rows(embedded: bool) -> Vec<MoreRow> {
+    let mut rows: Vec<MoreRow> = MORE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| !embedded || !matches!(*c, "New" | "Open" | "Save"))
+        .map(|c| MoreRow::Command(c))
+        .collect();
     rows.push(MoreRow::Header);
     rows.extend((0..FUNCTIONS.len()).map(MoreRow::Function));
     rows
 }
 
 impl MpSheets {
+    pub fn workbook(&self) -> &Workbook {
+        &self.wb
+    }
+    pub fn workbook_mut(&mut self) -> &mut Workbook {
+        &mut self.wb
+    }
+
+    pub fn set_embedded_mode(&mut self, cx: &mut Cx, embedded: bool) {
+        self.embedded = embedded;
+        let phone = self.chrome_mode.is_some_and(|(m, _)| m.phone());
+        self.view
+            .widget(cx, ids!(new_btn))
+            .set_visible(cx, !embedded && !phone);
+        self.view
+            .widget(cx, ids!(disk_controls))
+            .set_visible(cx, !embedded && self.can_save());
+        self.view
+            .widget(cx, ids!(demo_pick))
+            .set_visible(cx, !embedded && !docs::docs().demos().is_empty());
+        if embedded && self.wb.sheet().hidden {
+            self.wb.active = self.wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
+            self.reset_loaded_sheet_view(cx);
+        }
+        self.after_model_change(cx);
+    }
+
+    pub fn set_read_only(&mut self, cx: &mut Cx, read_only: bool) {
+        self.read_only = read_only;
+        self.fill = None;
+        self.storage_stat = None;
+        self.storage_load = None;
+        for id in [ids!(formula_input), ids!(rename_input)] {
+            self.view.text_input(cx, id).set_is_read_only(cx, read_only);
+        }
+        for id in [
+            ids!(undo_btn),
+            ids!(redo_btn),
+            ids!(add_tab),
+            ids!(del_tab),
+            ids!(bold_btn),
+            ids!(italic_btn),
+            ids!(align_l),
+            ids!(align_c),
+            ids!(align_r),
+            ids!(fmt_gen),
+            ids!(fmt_dec),
+            ids!(fmt_thou),
+            ids!(fmt_pct),
+            ids!(fx_menu),
+        ] {
+            self.view.widget(cx, id).set_disabled(cx, read_only);
+        }
+        let mut grid = self.view.widget(cx, ids!(grid));
+        let resizable = !read_only;
+        script_apply_eval!(cx, grid, { allow_col_resize: #(resizable) allow_row_resize: #(resizable) });
+        self.after_model_change(cx);
+    }
+
+    pub fn set_workbook(&mut self, cx: &mut Cx, mut wb: Workbook) {
+        if wb.sheets.is_empty() {
+            wb = Workbook::default();
+        }
+        wb.active = wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
+        self.wb = wb;
+        self.meta = Default::default();
+        self.fill = None;
+        self.storage_load = None;
+        self.storage_save = None;
+        self.storage_stat = None;
+        self.status.clear();
+        self.reset_loaded_sheet_view(cx);
+        self.after_model_change(cx);
+    }
+
+    pub fn notify_workbook_changed(&mut self, cx: &mut Cx) {
+        self.widths_applied = false;
+        self.save_armed = None;
+        self.sync_chrome(cx);
+        self.view.redraw(cx);
+    }
+
+    fn grid_rows(&self) -> usize {
+        self.wb.sheet().used_range().map_or(ROWS, |(_, (r, _))| {
+            r.saturating_add(100).clamp(ROWS, 100_000)
+        })
+    }
+
+    fn visible_sheet_indices(&self) -> Vec<usize> {
+        self.wb
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !self.embedded || !s.hidden)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn select_sheet_by_name(&mut self, cx: &mut Cx, name: &str) -> bool {
+        let Some(index) = self.wb.sheet_index(name) else {
+            return false;
+        };
+        if self.embedded && self.wb.sheets[index].hidden {
+            return false;
+        }
+        self.select_sheet(cx, index);
+        true
+    }
+
+    fn select_sheet(&mut self, cx: &mut Cx, index: usize) {
+        if index != self.wb.active {
+            self.grid(cx).rows_moved(cx);
+        }
+        self.wb.active = index;
+        self.widths_applied = false;
+        self.status = format!("Sheet {}", self.wb.sheet().name);
+        self.after_model_change(cx);
+    }
+
+    fn modified(&mut self, cx: &mut Cx) {
+        self.save_armed = None;
+        cx.widget_action(self.widget_uid(), MpSheetsAction::WorkbookModified);
+    }
+
     fn grid(&self, cx: &Cx) -> DataGridRef {
         self.view.data_grid(cx, ids!(grid))
     }
@@ -504,6 +650,9 @@ impl MpSheets {
     // -- editing -----------------------------------------------------------
 
     fn start_edit(&mut self, cx: &mut Cx, pos: Pos, replace: Option<String>) {
+        if self.read_only {
+            return;
+        }
         if self.editing.is_some() {
             self.commit_live_editor(cx);
         }
@@ -523,7 +672,10 @@ impl MpSheets {
         if let Some(pos) = self.editing {
             if let Some((_, widget)) = self.grid(cx).get_item(pos.0, pos.1) {
                 let text = widget.as_text_input().text();
-                self.wb.set_input(pos, &text);
+                if self.wb.sheet().input(pos) != text {
+                    self.wb.set_input(pos, &text);
+                    self.modified(cx);
+                }
             }
         }
         self.editing = None;
@@ -533,11 +685,17 @@ impl MpSheets {
     }
 
     fn commit_edit(&mut self, cx: &mut Cx, pos: Pos, text: &str, step: (isize, isize)) {
-        self.wb.set_input(pos, text);
+        if self.read_only {
+            return;
+        }
+        if self.wb.sheet().input(pos) != text {
+            self.wb.set_input(pos, text);
+            self.modified(cx);
+        }
         self.editing = None;
         self.edit_seed = None;
         if step != (0, 0) {
-            let row = (pos.0 as isize + step.0).clamp(0, ROWS as isize - 1) as usize;
+            let row = (pos.0 as isize + step.0).clamp(0, self.grid_rows() as isize - 1) as usize;
             let col = (pos.1 as isize + step.1).clamp(0, COLS as isize - 1) as usize;
             let grid = self.grid(cx);
             grid.set_selection(cx, Some(GridSelection::single(row, col)));
@@ -568,7 +726,7 @@ impl MpSheets {
             GridSelectKind::All => {
                 r0 = 0;
                 c0 = 0;
-                r1 = ROWS - 1;
+                r1 = self.grid_rows() - 1;
                 c1 = COLS - 1;
             }
             GridSelectKind::Rows => {
@@ -577,7 +735,7 @@ impl MpSheets {
             }
             GridSelectKind::Cols => {
                 r0 = 0;
-                r1 = ROWS - 1;
+                r1 = self.grid_rows() - 1;
             }
             GridSelectKind::Cells => (),
         }
@@ -649,6 +807,12 @@ impl MpSheets {
     ) -> makepad_ai_services::wire::ToolResult {
         let summary = self.ai_summary(cx);
         let writes = matches!(call.tool.as_str(), "write_cell" | "set_range");
+        if writes && self.read_only {
+            return makepad_ai_services::wire::ToolResult::failed(
+                &call.call_id,
+                "Workbook is read-only",
+            );
+        }
         let result = crate::ai::answer(call, || summary, &mut self.wb);
         if writes && result.outcome.is_ok() {
             self.status = result.note.clone();
@@ -694,7 +858,9 @@ impl MpSheets {
         // Portrait keeps the document name, Undo and More; landscape keeps
         // the wide command row; New/Open/Save move to More on every phone.
         for id in [ids!(new_btn), ids!(open_btn), ids!(save_btn)] {
-            self.view.widget(cx, id).set_visible(cx, !phone);
+            self.view
+                .widget(cx, id)
+                .set_visible(cx, !phone && !self.embedded);
         }
         for id in [
             ids!(redo_btn), ids!(bold_btn), ids!(italic_btn), ids!(align_l), ids!(align_c),
@@ -818,6 +984,9 @@ impl MpSheets {
 
     /// Drop the chosen function into the formula bar (the fx menu's action).
     fn insert_function(&mut self, cx: &mut Cx, index: usize) {
+        if self.read_only {
+            return;
+        }
         let Some((name, help)) = FUNCTIONS.get(index) else {
             return;
         };
@@ -835,6 +1004,20 @@ impl MpSheets {
         let fi = self.view.text_input(cx, ids!(formula_input));
         fi.set_text(cx, &text);
         fi.take_key_focus(cx);
+    }
+
+    fn delete_sheet(&mut self, cx: &mut Cx) {
+        if self.read_only || self.visible_sheet_indices().len() <= 1 {
+            return;
+        }
+        self.wb.remove_sheet(self.wb.active);
+        if self.embedded && self.wb.sheet().hidden {
+            self.wb.active = self.wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
+        }
+        self.modified(cx);
+        self.reset_loaded_sheet_view(cx);
+        self.status = "Sheet removed".into();
+        self.after_model_change(cx);
     }
 
     fn run_more(&mut self, cx: &mut Cx, command: &str) {
@@ -858,7 +1041,7 @@ impl MpSheets {
             Some("Two decimals") => self.apply_format(cx, |f| f.num = NumFormat::Fixed2),
             Some("Thousands") => self.apply_format(cx, |f| f.num = NumFormat::Thousands),
             Some("Percent") => self.apply_format(cx, |f| f.num = NumFormat::Percent),
-            Some("Rename sheet") => {
+            Some("Rename sheet") if !self.read_only => {
                 self.renaming = true;
                 let field = self.view.text_input(cx, ids!(rename_input));
                 field.set_text(cx, &self.wb.sheet().name.clone());
@@ -866,14 +1049,7 @@ impl MpSheets {
                 field.take_key_focus(cx);
                 self.view.redraw(cx);
             }
-            Some("Delete sheet") => {
-                let i = self.wb.active;
-                self.wb.remove_sheet(i);
-                self.grid(cx).rows_moved(cx);
-                self.widths_applied = false;
-                self.status = "Sheet removed".into();
-                self.after_model_change(cx);
-            }
+            Some("Delete sheet") => self.delete_sheet(cx),
             _ => {}
         }
     }
@@ -900,7 +1076,9 @@ impl MpSheets {
             .set_text(cx, &line);
 
         let phone = self.chrome_mode.is_some_and(|(m, _)| m.phone());
-        let msg = if self.status.is_empty() && phone {
+        let msg = if self.status.is_empty() && self.read_only {
+            format!("{} · Read-only", self.wb.sheet().name)
+        } else if self.status.is_empty() && phone {
             // No keyboard on the phone: say where the selection is instead.
             format!(
                 "{} · {} · {} cell{}",
@@ -976,16 +1154,17 @@ impl MpSheets {
     }
 
     fn sync_tabs(&mut self, cx: &mut Cx) {
-        let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         let active = self.wb.active;
+        let visible = self.visible_sheet_indices();
         let c = theme::colors(cx);
         for i in 0..MAX_TABS {
             let w = self.tab_id(cx, i);
-            match names.get(i) {
-                Some(name) => {
+            match visible.get(i) {
+                Some(&index) => {
+                    let name = &self.wb.sheets[index].name;
                     w.set_visible(cx, true);
                     self.tab_button(cx, i).set_text(cx, name);
-                    let (bg, fg) = if i == active {
+                    let (bg, fg) = if index == active {
                         (c.accent, c.bg)
                     } else {
                         (c.bg_light, c.fg)
@@ -1013,33 +1192,47 @@ impl MpSheets {
     // -- commands ----------------------------------------------------------
 
     fn apply_format(&mut self, cx: &mut Cx, f: impl Fn(&mut sheet::CellFormat) + Copy) {
+        if self.read_only {
+            return;
+        }
         let cells = self.selection_cells(cx);
         self.wb.set_format(&cells, f);
+        self.modified(cx);
         self.sync_chrome(cx);
         self.grid(cx).redraw(cx);
     }
 
     fn undo(&mut self, cx: &mut Cx) {
+        if self.read_only {
+            return;
+        }
         let active = self.wb.active;
         self.status = if self.wb.undo() {
+            self.modified(cx);
             "Undo".into()
         } else {
             "Nothing to undo".into()
         };
         if self.wb.active != active {
+            self.widths_applied = false;
             self.grid(cx).rows_moved(cx);
         }
         self.after_model_change(cx);
     }
 
     fn redo(&mut self, cx: &mut Cx) {
+        if self.read_only {
+            return;
+        }
         let active = self.wb.active;
         self.status = if self.wb.redo() {
+            self.modified(cx);
             "Redo".into()
         } else {
             "Nothing to redo".into()
         };
         if self.wb.active != active {
+            self.widths_applied = false;
             self.grid(cx).rows_moved(cx);
         }
         self.after_model_change(cx);
@@ -1063,12 +1256,16 @@ impl MpSheets {
     }
 
     fn paste_clipboard(&mut self, cx: &mut Cx, text: &str) {
+        if self.read_only {
+            return;
+        }
         let rows = sheet::parse_tsv(text);
         if rows.is_empty() {
             return;
         }
         let ((r0, c0), _) = self.selection_rect(cx);
         self.wb.paste_block((r0, c0), &rows);
+        self.modified(cx);
         let h = rows.len().saturating_sub(1);
         let w = rows.iter().map(|r| r.len()).max().unwrap_or(1).saturating_sub(1);
         self.grid(cx).set_selection(
@@ -1076,7 +1273,7 @@ impl MpSheets {
             Some(GridSelection {
                 kind: GridSelectKind::Cells,
                 anchor: (r0, c0),
-                head: ((r0 + h).min(ROWS - 1), (c0 + w).min(COLS - 1)),
+                head: ((r0 + h).min(self.grid_rows() - 1), (c0 + w).min(COLS - 1)),
             }),
         );
         self.status = format!("Pasted {} x {}", rows.len(), w + 1);
@@ -1110,7 +1307,9 @@ impl MpSheets {
         if exists && sheet.file.as_deref() != Some(path) {
             reasons.push(format!("{path} already exists"));
         }
-        if sheet.used_range().is_none() {
+        if sheet.used_range().is_none()
+            && (!docs::is_xlsx(path) || self.wb.sheets.iter().all(|s| s.used_range().is_none()))
+        {
             reasons.push("the sheet is empty".to_string());
         }
         if reasons.is_empty() {
@@ -1123,6 +1322,9 @@ impl MpSheets {
     /// The status after a successful save. CSV holds what cells show, so a
     /// sheet's formulas are written as their current values; say so.
     fn saved_status(path: &str, formulas: usize) -> String {
+        if docs::is_xlsx(path) {
+            return format!("Saved {path}");
+        }
         match formulas {
             0 => format!("Saved {path}"),
             1 => format!("Saved {path} (CSV: 1 formula saved as its value)"),
@@ -1133,7 +1335,19 @@ impl MpSheets {
     /// Write the active sheet to the jail (the existence check is done).
     fn storage_write(&mut self, cx: &mut Cx, path: String) {
         let Some(storage) = &self.storage else { return };
-        let id = storage.set(cx, &path, sheet::to_csv(self.wb.sheet()).into_bytes());
+        let bytes = if docs::is_xlsx(&path) {
+            match crate::xlsx::write_workbook_bytes(&self.wb, &self.meta) {
+                Ok(data) => data,
+                Err(e) => {
+                    self.status = format!("Save failed: {e}");
+                    self.sync_chrome(cx);
+                    return;
+                }
+            }
+        } else {
+            sheet::to_csv(self.wb.sheet()).into_bytes()
+        };
+        let id = storage.set(cx, &path, bytes);
         self.storage_save = Some((id, path.clone(), self.wb.active));
         self.status = format!("Saving {path}…");
         self.sync_chrome(cx);
@@ -1166,6 +1380,16 @@ impl MpSheets {
             if self.storage_load.as_ref().map(|(id, _)| *id == response.request_id).unwrap_or(false) {
                 let (_, key) = self.storage_load.take().unwrap();
                 match &response.result {
+                    Ok(StorageResult::Value(Some(bytes))) if docs::is_xlsx(&key) => {
+                        match crate::xlsx::read_workbook_bytes(bytes) {
+                            Ok((book, meta)) => self.install_document(
+                                cx,
+                                docs::Document::Workbook(book, meta),
+                                &key,
+                            ),
+                            Err(e) => self.status = format!("Open failed: {e}"),
+                        }
+                    }
                     Ok(StorageResult::Value(Some(bytes))) => {
                         let text = String::from_utf8_lossy(bytes);
                         let mut loaded = sheet::sheet_from_csv(&Self::name_for_key(&key), &text);
@@ -1221,6 +1445,9 @@ impl MpSheets {
     }
 
     fn open_csv(&mut self, cx: &mut Cx) {
+        if self.embedded || self.read_only {
+            return;
+        }
         let path = self.csv_path(cx);
         if path.is_empty() {
             self.status = "Type a file name to open".to_string();
@@ -1235,22 +1462,38 @@ impl MpSheets {
             self.sync_chrome(cx);
             return;
         }
-        match docs::docs().load(&path) {
-            Ok(mut sheet) => {
-                sheet.file = Some(path.clone());
-                self.wb.open_loaded_sheet(sheet);
-                self.reset_loaded_sheet_view(cx);
-                self.status = format!("Opened {path}");
-            }
+        match docs::docs().load_document(&path) {
+            Ok(document) => self.install_document(cx, document, &path),
             Err(e) => self.status = format!("Open failed: {e}"),
         }
         self.after_model_change(cx);
+    }
+
+    fn install_document(&mut self, cx: &mut Cx, document: docs::Document, path: &str) {
+        match document {
+            docs::Document::Sheet(mut sheet) => {
+                sheet.file = Some(path.to_owned());
+                self.wb.open_loaded_sheet(sheet);
+                self.reset_loaded_sheet_view(cx);
+            }
+            docs::Document::Workbook(mut wb, meta) => {
+                for sheet in &mut wb.sheets {
+                    sheet.file = Some(path.to_owned());
+                }
+                self.set_workbook(cx, wb);
+                self.meta = meta;
+            }
+        }
+        self.status = format!("Opened {path}");
     }
 
     /// Save the active sheet as CSV. Never guesses a path, and asks (a
     /// second press on the same path) before replacing a file that is not
     /// this sheet's own or writing an empty sheet.
     fn save_csv(&mut self, cx: &mut Cx) {
+        if self.embedded || self.read_only {
+            return;
+        }
         let path = self.csv_path(cx);
         if path.is_empty() {
             self.save_armed = None;
@@ -1281,7 +1524,7 @@ impl MpSheets {
                 return;
             }
         }
-        self.status = match docs.save(&path, self.wb.sheet()) {
+        self.status = match docs.save_document(&path, &self.wb, &self.meta) {
             Ok(()) => {
                 let sheet = self.wb.sheet_mut();
                 sheet.file = Some(path.clone());
@@ -1293,6 +1536,9 @@ impl MpSheets {
     }
 
     fn open_demo(&mut self, cx: &mut Cx, index: usize) {
+        if self.embedded || self.read_only {
+            return;
+        }
         if self.wb.sheets.len() >= MAX_TABS {
             self.status = format!("At most {MAX_TABS} sheets");
             self.sync_chrome(cx);
@@ -1314,12 +1560,12 @@ impl MpSheets {
     }
 
     fn new_sheet_doc(&mut self, cx: &mut Cx) {
-        self.wb = Workbook::default();
-        self.grid(cx).rows_moved(cx);
-        self.widths_applied = false;
+        if self.embedded || self.read_only {
+            return;
+        }
+        self.set_workbook(cx, Workbook::default());
         self.status = "New workbook".into();
-        self.grid(cx).set_selection(cx, Some(GridSelection::single(0, 0)));
-        self.after_model_change(cx);
+        self.sync_status(cx);
     }
 
     // -- fill handle -------------------------------------------------------
@@ -1406,12 +1652,16 @@ impl MpSheets {
     }
 
     fn commit_fill(&mut self, cx: &mut Cx, f: FillDrag) {
+        if self.read_only {
+            return;
+        }
         let dest = Self::fill_dest(&f);
         if dest == (f.s0, f.s1) {
             self.view.redraw(cx);
             return;
         }
         self.wb.fill((f.s0, f.s1), dest);
+        self.modified(cx);
         self.grid(cx).set_selection(
             cx,
             Some(GridSelection {
@@ -1495,7 +1745,7 @@ impl Widget for MpSheets {
 
         while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
             if let Some(mut list) = step.as_portal_list().borrow_mut() {
-                let rows = more_rows();
+                let rows = more_rows(self.embedded);
                 list.set_item_range(cx, 0, rows.len());
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(row) = rows.get(index) else {
@@ -1516,7 +1766,7 @@ impl Widget for MpSheets {
             let Some(mut grid) = grid_ref.borrow_mut() else {
                 continue;
             };
-            grid.set_grid_size(ROWS, COLS);
+            grid.set_grid_size(self.grid_rows(), COLS);
             if !self.widths_applied {
                 self.widths_applied = true;
                 // Every column is written, not just the overridden ones: the
@@ -1569,6 +1819,7 @@ impl Widget for MpSheets {
                 let text = self.wb.sheet().display(pos);
                 let align = fmt.align.factor(value.is_num());
                 let color = match &value {
+                    _ if self.wb.sheet().hyperlink(pos).is_some() => Some(c.accent),
                     Value::Err(_) => Some(c.red),
                     Value::Bool(_) => Some(c.green),
                     _ => None,
@@ -1613,7 +1864,7 @@ impl Widget for MpSheets {
 
             // The fill handle sits on the selection's bottom-right corner.
             if let Some(sel) = sel {
-                if sel.kind == GridSelectKind::Cells && editing.is_none() {
+                if !self.read_only && sel.kind == GridSelectKind::Cells && editing.is_none() {
                     let (_, r1) = sel.row_range();
                     let (_, c1) = sel.col_range();
                     if let Some(cr) = self
@@ -1685,7 +1936,7 @@ impl Widget for MpSheets {
         if let Event::Storage(responses) = event {
             self.on_storage(cx, responses);
         }
-        if self.handle_fill_gesture(cx, event) {
+        if !self.read_only && self.handle_fill_gesture(cx, event) {
             return;
         }
         self.handle_global_keys(cx, event);
@@ -1708,8 +1959,10 @@ impl Widget for MpSheets {
             let has_demos = !source.demos().is_empty();
             self.view
                 .widget(cx, ids!(disk_controls))
-                .set_visible(cx, can_save);
-            self.view.widget(cx, ids!(demo_pick)).set_visible(cx, has_demos);
+                .set_visible(cx, can_save && !self.embedded);
+            self.view
+                .widget(cx, ids!(demo_pick))
+                .set_visible(cx, has_demos && !self.embedded);
             let mut demo_labels = Vec::with_capacity(source.demos().len() + 1);
             demo_labels.push("Open demo...".to_string());
             demo_labels.extend(source.demos().iter().map(|demo| demo.title.to_string()));
@@ -1731,7 +1984,16 @@ impl Widget for MpSheets {
                 DataGridAction::EditCell { row, col, replace } => {
                     self.start_edit(cx, (row, col), replace);
                 }
-                DataGridAction::CellClicked { .. } => {
+                DataGridAction::CellClicked { row, col, .. } => {
+                    let pos = (row, col);
+                    cx.widget_action(
+                        self.widget_uid(),
+                        MpSheetsAction::CellClicked {
+                            sheet: self.wb.sheet().name.clone(),
+                            pos,
+                            hyperlink: self.wb.sheet().hyperlink(pos).map(|h| h.target.clone()),
+                        },
+                    );
                     if self.editing.is_some() {
                         self.commit_live_editor(cx);
                     }
@@ -1740,16 +2002,18 @@ impl Widget for MpSheets {
                     self.status.clear();
                     self.sync_chrome(cx);
                 }
-                DataGridAction::ClearCells => {
+                DataGridAction::ClearCells if !self.read_only => {
                     let cells = self.selection_cells(cx);
                     self.wb.clear_cells(&cells);
+                    self.modified(cx);
                     self.status = format!("Cleared {} cells", cells.len());
                     self.after_model_change(cx);
                 }
                 DataGridAction::ColumnResized {
                     display_col, width, ..
-                } => {
+                } if !self.read_only => {
                     self.wb.sheet_mut().col_widths.insert(display_col, width);
+                    self.modified(cx);
                 }
                 _ => (),
             }
@@ -1785,7 +2049,7 @@ impl Widget for MpSheets {
         // name box: jump to a cell
         if let Some((text, _)) = self.view.text_input(cx, ids!(name_box)).returned(actions) {
             if let Some(pos) = sheet::name_pos(&text) {
-                let pos = (pos.0.min(ROWS - 1), pos.1.min(COLS - 1));
+                let pos = (pos.0.min(self.grid_rows() - 1), pos.1.min(COLS - 1));
                 let grid = self.grid(cx);
                 grid.set_selection(cx, Some(GridSelection::single(pos.0, pos.1)));
                 grid.scroll_cell_into_view(cx, pos.0, pos.1);
@@ -1859,19 +2123,16 @@ impl Widget for MpSheets {
 
         // sheet tabs
         for i in 0..MAX_TABS {
-            if i < self.wb.sheets.len() && self.tab_button(cx, i).clicked(actions) {
-                if i != self.wb.active {
-                    self.grid(cx).rows_moved(cx);
+            if self.tab_button(cx, i).clicked(actions) {
+                if let Some(&index) = self.visible_sheet_indices().get(i) {
+                    self.select_sheet(cx, index);
                 }
-                self.wb.active = i;
-                self.widths_applied = false;
-                self.status = format!("Sheet {}", self.wb.sheets[i].name);
-                self.after_model_change(cx);
             }
         }
-        if self.view.button(cx, ids!(add_tab)).clicked(actions) {
-            if self.wb.sheets.len() < MAX_TABS {
+        if !self.read_only && self.view.button(cx, ids!(add_tab)).clicked(actions) {
+            if self.visible_sheet_indices().len() < MAX_TABS {
                 self.wb.add_sheet();
+                self.modified(cx);
                 self.grid(cx).rows_moved(cx);
                 self.widths_applied = false;
                 self.status = "New sheet".into();
@@ -1882,18 +2143,13 @@ impl Widget for MpSheets {
             }
         }
         if self.view.button(cx, ids!(del_tab)).clicked(actions) {
-            let i = self.wb.active;
-            self.wb.remove_sheet(i);
-            self.grid(cx).rows_moved(cx);
-            self.widths_applied = false;
-            self.status = "Sheet removed".into();
-            self.after_model_change(cx);
+            self.delete_sheet(cx);
         }
         if self.view.button(cx, ids!(more_btn)).clicked(actions) {
             let open = !self.more_open;
             self.set_more_open(cx, open);
         }
-        let rows = more_rows();
+        let rows = more_rows(self.embedded);
         let list = self.view.portal_list(cx, ids!(more_list));
         for (index, item) in list.items_with_actions(actions) {
             if !item.as_button().clicked(actions) {
@@ -1911,8 +2167,14 @@ impl Widget for MpSheets {
             .text_input(cx, ids!(rename_input))
             .returned(actions)
         {
+            if self.read_only {
+                return;
+            }
             let i = self.wb.active;
-            self.wb.rename_sheet(i, &text);
+            if !text.trim().is_empty() && self.wb.sheets[i].name != text.trim() {
+                self.wb.rename_sheet(i, &text);
+                self.modified(cx);
+            }
             self.view.text_input(cx, ids!(rename_input)).set_text(cx, "");
             if self.renaming {
                 self.renaming = false;
@@ -1922,6 +2184,55 @@ impl Widget for MpSheets {
             self.status = format!("Renamed to {text}");
             self.after_model_change(cx);
         }
+    }
+}
+
+impl MpSheetsRef {
+    pub fn select_sheet_by_name(&self, cx: &mut Cx, name: &str) -> bool {
+        self.borrow_mut()
+            .is_some_and(|mut inner| inner.select_sheet_by_name(cx, name))
+    }
+
+    pub fn set_embedded_mode(&self, cx: &mut Cx, embedded: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_embedded_mode(cx, embedded);
+        }
+    }
+
+    pub fn set_read_only(&self, cx: &mut Cx, read_only: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_read_only(cx, read_only);
+        }
+    }
+
+    pub fn set_workbook(&self, cx: &mut Cx, wb: Workbook) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_workbook(cx, wb);
+        }
+    }
+
+    pub fn workbook(&self) -> Option<std::cell::Ref<'_, Workbook>> {
+        self.borrow()
+            .map(|inner| std::cell::Ref::map(inner, |s| s.workbook()))
+    }
+
+    /// Drop the guard before calling [`Self::notify_workbook_changed`].
+    pub fn workbook_mut(&self) -> Option<std::cell::RefMut<'_, Workbook>> {
+        self.borrow_mut()
+            .map(|inner| std::cell::RefMut::map(inner, |s| s.workbook_mut()))
+    }
+
+    pub fn notify_workbook_changed(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.notify_workbook_changed(cx);
+        }
+    }
+
+    pub fn actions(&self, actions: &Actions) -> Vec<MpSheetsAction> {
+        actions
+            .filter_widget_actions_cast::<MpSheetsAction>(self.widget_uid())
+            .filter(|a| !matches!(a, MpSheetsAction::None))
+            .collect()
     }
 }
 
@@ -1947,6 +2258,105 @@ mod tests {
         overlay.end(&mut cx2d);
         root.end(&mut cx2d);
         cx2d.end_pass(&pass);
+    }
+
+    #[test]
+    fn embedded_mode_hides_hidden_sheets_and_emits_cell_clicked() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let widget = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::install(vm);
+            script_mod(vm);
+            let value = script_eval!(vm, { use mod.widgets.* MpSheets {} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let sheets = widget.as_mp_sheets();
+        let mut wb = Workbook::default();
+        wb.ensure_hidden_sheet("Sheet1");
+        wb.sheets[0].name = "_MailLinks".into();
+        wb.add_sheet();
+        wb.rename_sheet(1, "Invoices");
+        wb.set_cell_with_link(
+            (1250, 0),
+            "Email",
+            None,
+            Some(sheet::CellHyperlink {
+                target: "https://example.test/mail/42".into(),
+                tooltip: None,
+            }),
+        );
+        wb.ensure_hidden_sheet("Import Metadata");
+        let summary = wb.add_sheet();
+        wb.rename_sheet(summary, "Summary");
+        sheets.set_embedded_mode(&mut cx, true);
+        sheets.set_workbook(&mut cx, wb);
+        sheets.set_read_only(&mut cx, true);
+        assert!(!sheets.select_sheet_by_name(&mut cx, "_MailLinks"));
+        let mut inner = sheets.borrow_mut().unwrap();
+        assert_eq!(inner.wb.active, 1);
+        assert!(inner.grid_rows() > 1250);
+        assert_eq!(inner.tab_button(&cx, 0).text(), "Invoices");
+        assert_eq!(inner.tab_button(&cx, 1).text(), "Summary");
+        assert!(!inner.tab_id(&cx, 2).visible());
+        let tab = inner.tab_button(&cx, 1).widget_uid();
+        let click = cx
+            .capture_actions(|cx| cx.widget_action(tab, ButtonAction::Clicked(Default::default())));
+        inner.handle_event(&mut cx, &Event::Actions(click), &mut Scope::empty());
+        assert_eq!(inner.wb.active, summary);
+        assert!(inner.select_sheet_by_name(&mut cx, "invoices"));
+        assert!(!inner.view.widget(&cx, ids!(disk_controls)).visible());
+        inner.paste_clipboard(&mut cx, "blocked");
+        assert_eq!(inner.wb.sheet().input((0, 0)), "");
+        let uid = inner.grid(&cx).widget_uid();
+        let event = cx.capture_actions(|cx| {
+            cx.widget_action(
+                uid,
+                DataGridAction::CellClicked {
+                    row: 1250,
+                    col: 0,
+                    modifiers: Default::default(),
+                },
+            )
+        });
+        let actions = cx.capture_actions(|cx| {
+            inner.handle_event(cx, &Event::Actions(event), &mut Scope::empty())
+        });
+        drop(inner);
+        assert!(
+            matches!(sheets.actions(&actions).as_slice(), [MpSheetsAction::CellClicked {
+            sheet, pos: (1250, 0), hyperlink: Some(link),
+        }] if sheet == "Invoices" && link == "https://example.test/mail/42")
+        );
+        sheets.workbook_mut().unwrap().set_input((1, 1), "42");
+        sheets.notify_workbook_changed(&mut cx);
+        assert_eq!(sheets.workbook().unwrap().sheet().input((1, 1)), "42");
+        sheets.set_read_only(&mut cx, false);
+        let actions =
+            cx.capture_actions(|cx| sheets.borrow_mut().unwrap().paste_clipboard(cx, "editable"));
+        assert!(matches!(
+            sheets.actions(&actions).as_slice(),
+            [MpSheetsAction::WorkbookModified]
+        ));
+        assert_eq!(sheets.workbook().unwrap().sheet().input((0, 0)), "editable");
+        for redo in [false, true] {
+            let actions = cx.capture_actions(|cx| {
+                let mut inner = sheets.borrow_mut().unwrap();
+                if redo {
+                    inner.redo(cx);
+                } else {
+                    inner.undo(cx);
+                }
+            });
+            assert!(matches!(
+                sheets.actions(&actions).as_slice(),
+                [MpSheetsAction::WorkbookModified]
+            ));
+            assert_eq!(
+                sheets.workbook().unwrap().sheet().input((0, 0)),
+                if redo { "editable" } else { "" }
+            );
+        }
     }
 
     #[test]

@@ -12,12 +12,13 @@
 //! pow     := unary ('^' pow)?            // right associative
 //! unary   := ('-' | '+') unary | atom
 //! atom    := number | string | TRUE | FALSE | '(' compare ')'
-//!          | name '(' args ')' | ref (':' ref)?
+//!          | name '(' args ')' | (sheet '!')? ref (':' ref)?
 //! ```
 //!
 //! Note that unary minus binds *tighter* than `^`, so `-3^2` is `9` — the
 //! behaviour Excel has and most other languages do not.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
@@ -330,6 +331,8 @@ pub enum Expr {
     ErrLit(ErrKind),
     Ref(CellRef),
     Range(CellRef, CellRef),
+    SheetRef(String, CellRef),
+    SheetRange(String, CellRef, CellRef),
     Neg(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
@@ -344,31 +347,64 @@ impl Expr {
         }
     }
 
-    /// Every cell this expression reads, ranges expanded. `cap` bounds the
+    /// Every local cell this expression reads, ranges expanded. `cap` bounds the
     /// expansion so a stray `A1:ZZ100000` cannot blow up the dependency graph.
     pub fn each_ref(&self, cap: usize, f: &mut impl FnMut(usize, usize)) {
+        self.each_ref_on(None, cap, f);
+    }
+
+    // A reference qualified with the current sheet's name is also a local
+    // dependency. Workbook callers include these edges in the local DAG.
+    pub(crate) fn each_ref_on(
+        &self,
+        sheet: Option<&str>,
+        cap: usize,
+        f: &mut impl FnMut(usize, usize),
+    ) {
         match self {
             Expr::Ref(r) => f(r.row, r.col),
-            Expr::Range(a, b) => {
-                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
-                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-                if (r1 - r0 + 1).saturating_mul(c1 - c0 + 1) > cap {
-                    return;
-                }
-                for r in r0..=r1 {
-                    for c in c0..=c1 {
-                        f(r, c);
+            Expr::Neg(e) => e.each_ref_on(sheet, cap, f),
+            Expr::Bin(_, a, b) => {
+                a.each_ref_on(sheet, cap, f);
+                b.each_ref_on(sheet, cap, f);
+            }
+            Expr::Call(name, args) if name == "SUMIF" && args.len() == 3 => {
+                args[0].each_ref_on(sheet, cap, f);
+                args[1].each_ref_on(sheet, cap, f);
+                if let (Some(criteria), Some(target)) = (
+                    CellRange::from_expr(&args[0]),
+                    CellRange::from_expr(&args[2]),
+                ) {
+                    if let Ok(sum) = target.with_shape(criteria.rows, criteria.cols) {
+                        sum.each_local_cell(sheet, cap, f);
                     }
                 }
             }
-            Expr::Neg(e) => e.each_ref(cap, f),
-            Expr::Bin(_, a, b) => {
-                a.each_ref(cap, f);
-                b.each_ref(cap, f);
-            }
             Expr::Call(_, args) => {
                 for a in args {
-                    a.each_ref(cap, f);
+                    a.each_ref_on(sheet, cap, f);
+                }
+            }
+            _ => {
+                if let Some(range) = CellRange::from_expr(self) {
+                    range.each_local_cell(sheet, cap, f);
+                }
+            }
+        }
+    }
+
+    /// Visit qualified reference names without expanding their rectangles.
+    pub fn each_sheet_ref(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Expr::SheetRef(sheet, _) | Expr::SheetRange(sheet, ..) => f(sheet),
+            Expr::Neg(e) => e.each_sheet_ref(f),
+            Expr::Bin(_, a, b) => {
+                a.each_sheet_ref(f);
+                b.each_sheet_ref(f);
+            }
+            Expr::Call(_, args) => {
+                for arg in args {
+                    arg.each_sheet_ref(f);
                 }
             }
             _ => (),
@@ -388,6 +424,16 @@ impl Expr {
                 (Some(a), Some(b)) => Expr::Range(a, b),
                 _ => Expr::ErrLit(ErrKind::Ref),
             },
+            Expr::SheetRef(sheet, r) => match r.translate(drow, dcol) {
+                Some(r) => Expr::SheetRef(sheet.clone(), r),
+                None => Expr::ErrLit(ErrKind::Ref),
+            },
+            Expr::SheetRange(sheet, a, b) => {
+                match (a.translate(drow, dcol), b.translate(drow, dcol)) {
+                    (Some(a), Some(b)) => Expr::SheetRange(sheet.clone(), a, b),
+                    _ => Expr::ErrLit(ErrKind::Ref),
+                }
+            }
             Expr::Neg(e) => Expr::Neg(Box::new(e.translate(drow, dcol))),
             Expr::Bin(op, a, b) => Expr::Bin(
                 *op,
@@ -427,6 +473,22 @@ impl Expr {
             Expr::Ref(r) => out.push_str(&r.to_a1()),
             Expr::Range(a, b) => {
                 let _ = write!(out, "{}:{}", a.to_a1(), b.to_a1());
+            }
+            Expr::SheetRef(sheet, a) | Expr::SheetRange(sheet, a, _) => {
+                if sheet
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !sheet.starts_with(|c: char| c.is_ascii_digit())
+                    && parse_a1(sheet).is_none()
+                {
+                    out.push_str(sheet);
+                } else {
+                    let _ = write!(out, "'{}'", sheet.replace('\'', "''"));
+                }
+                let _ = write!(out, "!{}", a.to_a1());
+                if let Expr::SheetRange(_, _, b) = self {
+                    let _ = write!(out, ":{}", b.to_a1());
+                }
             }
             Expr::Neg(e) => {
                 out.push('-');
@@ -621,6 +683,11 @@ impl Parser {
         if c == '"' {
             return self.parse_string();
         }
+        if c == '\'' {
+            let sheet = self.quoted_sheet_prefix()?;
+            let first = self.word();
+            return self.reference(Some(sheet), &first);
+        }
         if c == '#' {
             return self.parse_error_literal();
         }
@@ -656,7 +723,6 @@ impl Parser {
 
     fn parse_error_literal(&mut self) -> Result<Expr, ErrKind> {
         let start = self.pos;
-        // Error literals are the only tokens with '!' or '?' in them.
         while let Some(c) = self.peek_at(0) {
             if c.is_ascii_alphanumeric() || "#/!?0".contains(c) {
                 self.pos += 1;
@@ -711,9 +777,8 @@ impl Parser {
         s.parse::<f64>().map(Expr::Num).map_err(|_| ErrKind::Parse)
     }
 
-    /// A word is a function call, a boolean literal, or a cell reference /
-    /// range. `$` may only appear in references.
-    fn parse_word(&mut self) -> Result<Expr, ErrKind> {
+    fn word(&mut self) -> String {
+        self.skip_ws();
         let start = self.pos;
         while let Some(c) = self.peek_at(0) {
             if c.is_ascii_alphanumeric() || c == '$' || c == '_' || c == '.' {
@@ -722,11 +787,63 @@ impl Parser {
                 break;
             }
         }
-        let word: String = self.chars[start..self.pos].iter().collect();
-        if word.is_empty() {
-            return Err(ErrKind::Parse);
-        }
+        self.chars[start..self.pos].iter().collect()
+    }
 
+    fn quoted_sheet_prefix(&mut self) -> Result<String, ErrKind> {
+        self.pos += 1;
+        let mut sheet = String::new();
+        while let Some(c) = self.peek_at(0) {
+            self.pos += 1;
+            if c != '\'' {
+                sheet.push(c);
+            } else if self.peek_at(0) == Some('\'') {
+                self.pos += 1;
+                sheet.push(c);
+            } else if self.peek_at(0) == Some('!') && !sheet.is_empty() {
+                self.pos += 1;
+                return Ok(sheet);
+            } else {
+                break;
+            }
+        }
+        Err(ErrKind::Parse)
+    }
+
+    fn reference(&mut self, sheet: Option<String>, first: &str) -> Result<Expr, ErrKind> {
+        let a = parse_a1(first).ok_or(ErrKind::Parse)?;
+        if self.peek() != Some(':') {
+            return Ok(match sheet {
+                Some(s) => Expr::SheetRef(s, a),
+                None => Expr::Ref(a),
+            });
+        }
+        self.pos += 1;
+        let (prefix, last) = if self.peek() == Some('\'') {
+            (Some(self.quoted_sheet_prefix()?), self.word())
+        } else {
+            let word = self.word();
+            if self.peek() == Some('!') {
+                self.pos += 1;
+                (Some(word), self.word())
+            } else {
+                (None, word)
+            }
+        };
+        if let Some(prefix) = prefix {
+            if !sheet.as_deref().is_some_and(|s| eq_ignore_case(s, &prefix)) {
+                return Err(ErrKind::Parse);
+            }
+        }
+        let b = parse_a1(&last).ok_or(ErrKind::Parse)?;
+        Ok(match sheet {
+            Some(s) => Expr::SheetRange(s, a, b),
+            None => Expr::Range(a, b),
+        })
+    }
+
+    fn parse_word(&mut self) -> Result<Expr, ErrKind> {
+        let word = self.word();
         // function call
         if self.peek() == Some('(') {
             self.pos += 1;
@@ -750,27 +867,13 @@ impl Parser {
             return Ok(Expr::Call(word.to_ascii_uppercase(), args));
         }
 
-        // reference, possibly a range
-        if let Some(a) = parse_a1(&word) {
-            if self.peek() == Some(':') {
-                let save = self.pos;
-                self.pos += 1;
-                self.skip_ws();
-                let s2 = self.pos;
-                while let Some(c) = self.peek_at(0) {
-                    if c.is_ascii_alphanumeric() || c == '$' {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let word2: String = self.chars[s2..self.pos].iter().collect();
-                if let Some(b) = parse_a1(&word2) {
-                    return Ok(Expr::Range(a, b));
-                }
-                self.pos = save;
-            }
-            return Ok(Expr::Ref(a));
+        if self.peek() == Some('!') {
+            self.pos += 1;
+            let first = self.word();
+            return self.reference(Some(word), &first);
+        }
+        if parse_a1(&word).is_some() {
+            return self.reference(None, &word);
         }
 
         match word.to_ascii_uppercase().as_str() {
@@ -785,10 +888,87 @@ impl Parser {
 // evaluation
 // ---------------------------------------------------------------------------
 
+/// Sparse computed values shared by point lookups and column-range scans.
+/// One bitmap covers a machine word of rows; only occupied values have slots.
+#[derive(Default)]
+pub struct ValueCache {
+    blocks: HashMap<(usize, usize), ColumnBlock>,
+}
+
+#[derive(Default)]
+struct ColumnBlock {
+    occupied: u64,
+    values: Vec<Value>,
+}
+
+impl ColumnBlock {
+    fn slot(&self, bit: u64) -> usize {
+        (self.occupied & (bit - 1)).count_ones() as usize
+    }
+
+    fn get(&self, bit: u64) -> Option<&Value> {
+        (self.occupied & bit != 0).then(|| &self.values[self.slot(bit)])
+    }
+}
+
+impl ValueCache {
+    const ROWS: usize = u64::BITS as usize;
+
+    fn bit(row: usize) -> u64 {
+        1 << (row % Self::ROWS)
+    }
+
+    pub(crate) fn get(&self, (row, col): (usize, usize)) -> Option<&Value> {
+        self.blocks
+            .get(&(row / Self::ROWS, col))?
+            .get(Self::bit(row))
+    }
+
+    pub(crate) fn set(&mut self, (row, col): (usize, usize), value: Value) {
+        use std::collections::hash_map::Entry;
+        let key = (row / Self::ROWS, col);
+        let bit = Self::bit(row);
+        if value == Value::Empty {
+            if let Entry::Occupied(mut entry) = self.blocks.entry(key) {
+                let block = entry.get_mut();
+                if block.occupied & bit != 0 {
+                    block.values.remove(block.slot(bit));
+                    block.occupied &= !bit;
+                    if block.occupied == 0 {
+                        entry.remove();
+                    }
+                }
+            }
+        } else {
+            let block = self.blocks.entry(key).or_default();
+            let slot = block.slot(bit);
+            if block.occupied & bit != 0 {
+                block.values[slot] = value;
+            } else {
+                block.values.insert(slot, value);
+                block.occupied |= bit;
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+}
+
 /// Where a formula reads its cells from. The sheet implements this over its
 /// computed-value cache, so evaluation itself never recurses into other cells.
 pub trait CellSource {
     fn cell_value(&mut self, row: usize, col: usize) -> Value;
+    fn sheet_cell_value(&mut self, _sheet: &str, _row: usize, _col: usize) -> Value {
+        Value::Err(ErrKind::Ref)
+    }
+
+    /// A workbook can lend its value cache for the duration of a range scan.
+    /// Other sources need only implement the individual lookups.
+    fn cached_values(&self, _sheet: Option<&str>) -> Result<Option<&ValueCache>, ErrKind> {
+        Ok(None)
+    }
 }
 
 /// A plain map-backed source — used by the tests and by any caller that just
@@ -809,8 +989,9 @@ pub fn eval(expr: &Expr, src: &mut dyn CellSource) -> Value {
         Expr::Bool(b) => Value::Bool(*b),
         Expr::ErrLit(e) => Value::Err(*e),
         Expr::Ref(r) => src.cell_value(r.row, r.col),
+        Expr::SheetRef(sheet, r) => src.sheet_cell_value(sheet, r.row, r.col),
         // A bare range outside a function has no single value.
-        Expr::Range(..) => Value::Err(ErrKind::Value),
+        Expr::Range(..) | Expr::SheetRange(..) => Value::Err(ErrKind::Value),
         Expr::Neg(e) => match eval(e, src).as_num() {
             Ok(n) => Value::Num(-n),
             Err(e) => Value::Err(e),
@@ -908,23 +1089,12 @@ fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
 /// Evaluate one argument into a flat list of values, expanding ranges.
 fn arg_values(expr: &Expr, src: &mut dyn CellSource) -> Result<Vec<Value>, ErrKind> {
     match expr {
-        Expr::Range(a, b) => {
-            let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
-            let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-            if (r1 - r0 + 1).saturating_mul(c1 - c0 + 1) > 1_000_000 {
-                return Err(ErrKind::Num);
+        Expr::Range(..) | Expr::SheetRange(..) => {
+            let (_, _, cells) = extract_range_cells(expr, src)?;
+            if let Some(error) = cells.iter().find_map(Value::err) {
+                return Err(error);
             }
-            let mut out = Vec::new();
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    let v = src.cell_value(r, c);
-                    if let Some(e) = v.err() {
-                        return Err(e);
-                    }
-                    out.push(v);
-                }
-            }
-            Ok(out)
+            Ok(cells)
         }
         other => {
             let v = eval(other, src);
@@ -942,7 +1112,7 @@ fn arg_values(expr: &Expr, src: &mut dyn CellSource) -> Result<Vec<Value>, ErrKi
 fn arg_nums(args: &[Expr], src: &mut dyn CellSource) -> Result<Vec<f64>, ErrKind> {
     let mut out = Vec::new();
     for a in args {
-        let from_range = matches!(a, Expr::Range(..));
+        let from_range = matches!(a, Expr::Range(..) | Expr::SheetRange(..));
         for v in arg_values(a, src)? {
             match &v {
                 Value::Num(n) => out.push(*n),
@@ -963,6 +1133,378 @@ fn arg_nums(args: &[Expr], src: &mut dyn CellSource) -> Result<Vec<f64>, ErrKind
         }
     }
     Ok(out)
+}
+
+pub(crate) fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || ((!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+}
+
+#[derive(Clone, Copy)]
+struct CellRange<'a> {
+    sheet: Option<&'a str>,
+    row: usize,
+    col: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl<'a> CellRange<'a> {
+    fn from_expr(expr: &'a Expr) -> Option<Self> {
+        let (sheet, a, b) = match expr {
+            Expr::Ref(a) => (None, a, a),
+            Expr::Range(a, b) => (None, a, b),
+            Expr::SheetRef(s, a) => (Some(s.as_str()), a, a),
+            Expr::SheetRange(s, a, b) => (Some(s.as_str()), a, b),
+            _ => return None,
+        };
+        Some(Self {
+            sheet,
+            row: a.row.min(b.row),
+            col: a.col.min(b.col),
+            rows: a.row.abs_diff(b.row).saturating_add(1),
+            cols: a.col.abs_diff(b.col).saturating_add(1),
+        })
+    }
+
+    fn checked(expr: &'a Expr) -> Result<Self, ErrKind> {
+        let range = Self::from_expr(expr).ok_or(ErrKind::Value)?;
+        if range.rows.saturating_mul(range.cols) > 1_000_000 {
+            return Err(ErrKind::Num);
+        }
+        Ok(range)
+    }
+
+    fn with_shape(mut self, rows: usize, cols: usize) -> Result<Self, ErrKind> {
+        self.row.checked_add(rows - 1).ok_or(ErrKind::Ref)?;
+        self.col.checked_add(cols - 1).ok_or(ErrKind::Ref)?;
+        self.rows = rows;
+        self.cols = cols;
+        Ok(self)
+    }
+
+    fn each_local_cell(self, local: Option<&str>, cap: usize, f: &mut impl FnMut(usize, usize)) {
+        if self
+            .sheet
+            .is_some_and(|s| !local.is_some_and(|name| eq_ignore_case(s, name)))
+            || self.rows.saturating_mul(self.cols) > cap
+        {
+            return;
+        }
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                f(self.row + r, self.col + c);
+            }
+        }
+    }
+
+    fn collect(self, src: &mut dyn CellSource) -> Result<Vec<Value>, ErrKind> {
+        let collect = |read: &mut dyn FnMut(usize, usize) -> Value| {
+            let mut cells = Vec::with_capacity(self.rows * self.cols);
+            for r in 0..self.rows {
+                for c in 0..self.cols {
+                    cells.push(read(r, c));
+                }
+            }
+            cells
+        };
+        if let Some(values) = src.cached_values(self.sheet)? {
+            let mut range = RangeValues::cached(values, self);
+            Ok(collect(&mut |r, c| range.get(r, c).clone()))
+        } else {
+            Ok(collect(&mut |r, c| match self.sheet {
+                Some(name) => src.sheet_cell_value(name, self.row + r, self.col + c),
+                None => src.cell_value(self.row + r, self.col + c),
+            }))
+        }
+    }
+}
+
+fn extract_range_cells(
+    expr: &Expr,
+    src: &mut dyn CellSource,
+) -> Result<(usize, usize, Vec<Value>), ErrKind> {
+    let range = CellRange::checked(expr)?;
+    Ok((range.rows, range.cols, range.collect(src)?))
+}
+
+// Backtrack to the latest * on a mismatch. Both cursors advance by Unicode
+// scalar values, so ? consumes exactly one character.
+fn wildcard_match(mut pattern: &str, mut text: &str) -> bool {
+    let mut star = None;
+    loop {
+        let mut tokens = pattern.chars();
+        match tokens.next() {
+            Some('*') => {
+                pattern = tokens.as_str();
+                star = Some((pattern, text));
+                continue;
+            }
+            None if text.is_empty() => return true,
+            Some(token) => {
+                let single = token == '?';
+                let ch = if token == '~' && tokens.as_str().starts_with(['*', '?', '~']) {
+                    tokens.next().unwrap()
+                } else {
+                    token
+                };
+                let mut chars = text.chars();
+                if chars.next().is_some_and(|c| {
+                    single
+                        || c.eq_ignore_ascii_case(&ch)
+                        || ((!c.is_ascii() || !ch.is_ascii())
+                            && c.to_lowercase().eq(ch.to_lowercase()))
+                }) {
+                    text = chars.as_str();
+                    pattern = tokens.as_str();
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        let Some((rest, matched)) = star else {
+            return false;
+        };
+        let mut chars = matched.chars();
+        if chars.next().is_none() {
+            return false;
+        }
+        pattern = rest;
+        text = chars.as_str();
+        star = Some((rest, text));
+    }
+}
+
+enum Criterion<'a> {
+    Literal(&'a Value),
+    NumericText(&'a str, f64),
+    Number(BinOp, f64),
+    Text(BinOp, &'a str),
+    Wildcard(BinOp, &'a str),
+}
+
+impl<'a> Criterion<'a> {
+    fn new(value: &'a Value) -> Self {
+        let Value::Text(text) = value else {
+            return Self::Literal(value);
+        };
+        let operator = [
+            ("<>", BinOp::Ne),
+            ("<=", BinOp::Le),
+            (">=", BinOp::Ge),
+            ("=", BinOp::Eq),
+            ("<", BinOp::Lt),
+            (">", BinOp::Gt),
+        ]
+        .into_iter()
+        .find_map(|(prefix, op)| text.strip_prefix(prefix).map(|s| (op, s)));
+        let (op, operand) = operator.unwrap_or((BinOp::Eq, text));
+        if let Ok(n) = operand.parse::<f64>() {
+            if operator.is_some() {
+                Self::Number(op, n)
+            } else {
+                Self::NumericText(operand, n)
+            }
+        } else if matches!(op, BinOp::Eq | BinOp::Ne) && operand.contains(['*', '?', '~']) {
+            Self::Wildcard(op, operand)
+        } else {
+            Self::Text(op, operand)
+        }
+    }
+
+    fn matches(&self, cell: &Value) -> bool {
+        if cell.err().is_some() {
+            return false;
+        }
+        let (op, order) = match *self {
+            Self::Literal(value) => return cell == value,
+            Self::NumericText(text, n) => {
+                return match cell {
+                    Value::Num(value) => *value == n,
+                    Value::Text(value) => eq_ignore_case(text, value),
+                    _ => false,
+                }
+            }
+            Self::Number(op, n) => {
+                let v = match cell {
+                    Value::Num(v) => *v,
+                    Value::Empty => 0.0,
+                    _ => return op == BinOp::Ne,
+                };
+                (op, v.partial_cmp(&n))
+            }
+            Self::Text(op, operand) => {
+                let text = match cell {
+                    Value::Text(s) => s.as_str(),
+                    Value::Empty => "",
+                    _ => return op == BinOp::Ne,
+                };
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    return eq_ignore_case(text, operand) == (op == BinOp::Eq);
+                }
+                (op, Some(text.to_lowercase().cmp(&operand.to_lowercase())))
+            }
+            Self::Wildcard(op, pattern) => {
+                let matched = match cell {
+                    Value::Text(s) => wildcard_match(pattern, s),
+                    _ => false,
+                };
+                return matched == (op == BinOp::Eq);
+            }
+        };
+        match op {
+            BinOp::Eq => order.is_some_and(|o| o.is_eq()),
+            BinOp::Ne => !order.is_some_and(|o| o.is_eq()),
+            BinOp::Lt => order.is_some_and(|o| o.is_lt()),
+            BinOp::Le => order.is_some_and(|o| o.is_le()),
+            BinOp::Gt => order.is_some_and(|o| o.is_gt()),
+            BinOp::Ge => order.is_some_and(|o| o.is_ge()),
+            _ => false,
+        }
+    }
+}
+
+fn matches_criterion(cell: &Value, criterion: &Value) -> bool {
+    Criterion::new(criterion).matches(cell)
+}
+
+// Borrow the sheet's sparse map when available. This keeps workbook IFS
+// evaluation at constant extra space per range, including for text columns.
+enum RangeValues<'a> {
+    Cached {
+        values: &'a ValueCache,
+        range: CellRange<'a>,
+        last_key: Option<(usize, usize)>,
+        block: Option<&'a ColumnBlock>,
+    },
+    Flat(Vec<Value>, usize),
+}
+
+impl<'a> RangeValues<'a> {
+    fn cached(values: &'a ValueCache, range: CellRange<'a>) -> Self {
+        Self::Cached {
+            values,
+            range,
+            last_key: None,
+            block: None,
+        }
+    }
+
+    fn get(&mut self, r: usize, c: usize) -> &Value {
+        match self {
+            Self::Cached {
+                values,
+                range,
+                last_key,
+                block,
+            } => {
+                let row = range.row + r;
+                let key = (row / ValueCache::ROWS, range.col + c);
+                if *last_key != Some(key) {
+                    *block = values.blocks.get(&key);
+                    *last_key = Some(key);
+                }
+                block
+                    .and_then(|b| b.get(ValueCache::bit(row)))
+                    .unwrap_or(&Value::Empty)
+            }
+            Self::Flat(values, cols) => &values[r * *cols + c],
+        }
+    }
+}
+
+fn conditional_aggregate(
+    name: &str,
+    args: &[Expr],
+    src: &mut dyn CellSource,
+) -> Result<Value, ErrKind> {
+    let (pairs, sum_expr) = match name {
+        "COUNTIFS" if args.len() >= 2 && args.len() % 2 == 0 => (args, None),
+        "SUMIFS" if args.len() >= 3 && args.len() % 2 == 1 => (&args[1..], Some(&args[0])),
+        "COUNTIF" if args.len() == 2 => (args, None),
+        "SUMIF" if (2..=3).contains(&args.len()) => {
+            (&args[..2], Some(args.get(2).unwrap_or(&args[0])))
+        }
+        _ => return Err(ErrKind::Value),
+    };
+    let shape = CellRange::checked(&pairs[0])?;
+    let mut criteria = Vec::with_capacity(pairs.len() / 2);
+    let mut ranges = Vec::new();
+    for pair in pairs.chunks_exact(2) {
+        let range = CellRange::checked(&pair[0])?;
+        if (range.rows, range.cols) != (shape.rows, shape.cols) {
+            return Err(ErrKind::Value);
+        }
+        let criterion = eval(&pair[1], src);
+        if let Some(error) = criterion.err() {
+            return Err(error);
+        }
+        criteria.push(criterion);
+        ranges.push((&pair[0], range));
+    }
+    if let Some(expr) = sum_expr {
+        let range = CellRange::from_expr(expr).ok_or(ErrKind::Value)?;
+        // SUMIF uses an anchor; SUMIFS requires an exactly matching rectangle.
+        if name != "SUMIF" && (range.rows, range.cols) != (shape.rows, shape.cols) {
+            return Err(ErrKind::Value);
+        }
+        ranges.push((expr, range.with_shape(shape.rows, shape.cols)?));
+    }
+    let mut cached = Vec::with_capacity(ranges.len());
+    for (_, range) in &ranges {
+        let Some(map) = src.cached_values(range.sheet)? else {
+            break;
+        };
+        cached.push(RangeValues::cached(map, *range));
+    }
+    if cached.len() == ranges.len() {
+        let prepared: Vec<_> = criteria.iter().map(Criterion::new).collect();
+        return scan_criteria(&mut cached, shape, criteria.len(), |i, value| {
+            prepared[i].matches(value)
+        });
+    }
+
+    // Sources without a workbook cache supply a flat rectangle via their scalar API.
+    let mut values = Vec::with_capacity(ranges.len());
+    for (expr, range) in ranges {
+        let cells = if name == "SUMIF" && values.len() == criteria.len() {
+            range.collect(src)?
+        } else {
+            extract_range_cells(expr, src)?.2
+        };
+        values.push(RangeValues::Flat(cells, range.cols));
+    }
+    scan_criteria(&mut values, shape, criteria.len(), |i, value| {
+        matches_criterion(value, &criteria[i])
+    })
+}
+
+fn scan_criteria(
+    values: &mut [RangeValues<'_>],
+    shape: CellRange<'_>,
+    count: usize,
+    matches: impl Fn(usize, &Value) -> bool,
+) -> Result<Value, ErrKind> {
+    let (criteria, sum) = values.split_at_mut(count);
+    let mut total = 0.0;
+    for r in 0..shape.rows {
+        for c in 0..shape.cols {
+            if !criteria
+                .iter_mut()
+                .enumerate()
+                .all(|(i, range)| matches(i, range.get(r, c)))
+            {
+                continue;
+            }
+            match sum.first_mut().map(|range| range.get(r, c)) {
+                None => total += 1.0,
+                Some(Value::Num(n)) => total += n,
+                Some(Value::Err(e)) => return Err(*e),
+                _ => {}
+            }
+        }
+    }
+    Ok(num(total))
 }
 
 fn eval_call(name: &str, args: &[Expr], src: &mut dyn CellSource) -> Value {
@@ -990,6 +1532,20 @@ fn eval_call(name: &str, args: &[Expr], src: &mut dyn CellSource) -> Value {
     }
 
     match name {
+        "IFERROR" => {
+            let [expr, fallback] = args else {
+                return Value::Err(ErrKind::Value);
+            };
+            let result = eval(expr, src);
+            if result.err().is_some() {
+                eval(fallback, src)
+            } else {
+                result
+            }
+        }
+        "SUMIF" | "COUNTIF" | "SUMIFS" | "COUNTIFS" => {
+            conditional_aggregate(name, args, src).unwrap_or_else(Value::Err)
+        }
         "AND" | "OR" => {
             let mut all = true;
             let mut any = false;
@@ -1159,6 +1715,11 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("COUNT", "COUNT(range) — count numbers"),
     ("COUNTA", "COUNTA(range) — count non-empty"),
     ("IF", "IF(test, then, else)"),
+    ("IFERROR", "IFERROR(value, fallback)"),
+    ("SUMIF", "SUMIF(range, criterion, [sum_range])"),
+    ("COUNTIF", "COUNTIF(range, criterion)"),
+    ("SUMIFS", "SUMIFS(sum_range, range, criterion, …)"),
+    ("COUNTIFS", "COUNTIFS(range, criterion, …)"),
     ("AND", "AND(a, b, …) — all true"),
     ("OR", "OR(a, b, …) — any true"),
     ("NOT", "NOT(a) — invert"),
@@ -1196,6 +1757,129 @@ mod tests {
     }
 
     // -- numbers, strings, precedence ------------------------------------
+
+    #[test]
+    fn sumif_countif_and_iferror_evaluate_accurately() {
+        let cells = [
+            ("A1", Value::Text("USD".into())),
+            ("A2", Value::Text("EUR".into())),
+            ("B1", Value::Num(101.0)),
+            ("B2", Value::Num(50.0)),
+        ];
+        for (expr, expected) in [
+            (r#"SUMIF(A1:A2,"usd",B1:B2)"#, 101.0),
+            (r#"COUNTIF(A1:A2,"<>EUR")"#, 1.0),
+            (r#"COUNTIF(B1:B2,">100")"#, 1.0),
+            (r#"COUNTIF(B1:B2,"50")"#, 1.0),
+            (r#"SUMIF(B1:B2,">=50")"#, 151.0),
+            ("IFERROR(42,1/0)", 42.0),
+        ] {
+            assert_eq!(ev(expr, &cells), Value::Num(expected), "{expr}");
+        }
+        assert_eq!(n(r#"IFERROR(1/0,"N/A")"#), Value::Text("N/A".into()));
+    }
+
+    #[test]
+    fn cross_sheet_refs_sumifs_and_countifs_evaluate_accurately() {
+        for (src, printed) in [
+            (
+                "'Bank Transactions'!$L$2:$L$10",
+                "'Bank Transactions'!$L$2:$L$10",
+            ),
+            ("Sheet2!A1", "Sheet2!A1"),
+            (
+                "'Client''s Sheet'!B2:'Client''s Sheet'!B5",
+                "'Client''s Sheet'!B2:B5",
+            ),
+            ("Q1!B2:q1!B5", "'Q1'!B2:B5"),
+            ("'123'!A1", "'123'!A1"),
+        ] {
+            let ast = parse(src).unwrap();
+            assert_eq!(ast.to_formula(), printed);
+            assert_eq!(parse(printed).unwrap(), ast);
+        }
+        for invalid in [
+            "''!A1",
+            "'S!A1",
+            "'S' !A1",
+            "S!A1:T!B2",
+            "S!A1:'T'!B2",
+            "S!",
+        ] {
+            assert_eq!(parse(invalid), Err(ErrKind::Parse), "{invalid}");
+        }
+        let mixed = parse("-SUM('Q1'!$A1:B$9,C1)+Sheet2!A1").unwrap();
+        let mut sheets = Vec::new();
+        mixed.each_sheet_ref(&mut |name| sheets.push(name.to_owned()));
+        assert_eq!(sheets, ["Q1", "Sheet2"]);
+        let mut local = Vec::new();
+        mixed.each_ref(100, &mut |r, c| local.push((r, c)));
+        assert_eq!(local, [(0, 2)]);
+        assert_eq!(
+            mixed.translate(1, 1).to_formula(),
+            "-SUM('Q1'!$A2:C$9,D2)+Sheet2!B2"
+        );
+        assert_eq!(n("Missing!A1"), Value::Err(ErrKind::Ref));
+
+        struct Bank;
+        impl CellSource for Bank {
+            fn cell_value(&mut self, _: usize, _: usize) -> Value {
+                Value::Empty
+            }
+            fn sheet_cell_value(&mut self, sheet: &str, r: usize, c: usize) -> Value {
+                assert!(sheet.eq_ignore_ascii_case("Bank"));
+                let row = [
+                    ("Q1", "Out", "VAT", 12.0),
+                    ("Q1", "In", "VAT", 8.0),
+                    ("Q2", "Out", "VAT", 6.0),
+                    ("Q1", "Out", "Private", 4.0),
+                    ("Q1", "Out", "VAT", -3.0),
+                ][r];
+                match c {
+                    0 => Value::Text(row.0.into()),
+                    1 => Value::Text(row.1.into()),
+                    2 => Value::Text(row.2.into()),
+                    3 => Value::Num(row.3),
+                    _ => Value::Empty,
+                }
+            }
+        }
+        for (expr, expected) in [
+            (
+                r#"SUMIFS(Bank!D1:D5,Bank!A1:A5,"q1",Bank!B1:B5,"out",Bank!C1:C5,"<>Private")"#,
+                Value::Num(9.0),
+            ),
+            (
+                r#"COUNTIFS(Bank!A1:A5,"Q1",Bank!D1:D5,">0",Bank!C1:C5,"<>Private")"#,
+                Value::Num(2.0),
+            ),
+            (r#"SUMIFS(Bank!D1:D1,Bank!B1,"out")"#, Value::Num(12.0)),
+            (
+                r#"SUMIFS(Bank!D1:D2,Bank!A1:B1,"*")"#,
+                Value::Err(ErrKind::Value),
+            ),
+            (
+                r#"COUNTIFS(Bank!A1:A2,"*",Bank!A1:B1,"*")"#,
+                Value::Err(ErrKind::Value),
+            ),
+            (
+                r#"COUNTIFS(Bank!A1:A1000001,"*")"#,
+                Value::Err(ErrKind::Num),
+            ),
+            ("SUM(Bank!D5:D1)", Value::Num(27.0)),
+        ] {
+            assert_eq!(eval(&parse(expr).unwrap(), &mut Bank), expected, "{expr}");
+        }
+        let cells = [("A1", Value::Text("É*?".into())), ("A2", Value::Bool(true))];
+        for (expr, expected) in [
+            (r#"COUNTIFS(A1:A3,"?~*~?")"#, 1.0),
+            (r#"COUNTIFS(A1:A3,"é*")"#, 1.0),
+            (r#"COUNTIFS(A1:A3,"")"#, 1.0),
+            ("COUNTIFS(A1:A3,TRUE)", 1.0),
+        ] {
+            assert_eq!(ev(expr, &cells), Value::Num(expected), "{expr}");
+        }
+    }
 
     #[test]
     fn arithmetic_precedence() {

@@ -1,5 +1,5 @@
 //! Durable normalized messages and shared term postings, owned by a worker.
-use crate::source::MailMessage;
+use crate::source::{AttachmentRef, LabelDelta, MailMessage};
 use makepad_search::{document_terms, fold, TextIndex};
 use makepad_sqlite::{Connection, Value as Sql};
 use makepad_strict_json::{obj, parse, Value};
@@ -13,20 +13,36 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MessageSummary {
     pub id: u64,
     pub message_id: String,
     pub subject: String,
     pub from: String,
     pub to: String,
+    /// `Cc`, `Reply-To` and `References` on their own; empty in rows cached
+    /// before they were kept.
+    pub cc: String,
+    pub reply_to: String,
+    pub references: String,
     pub date: i64,
     pub mailboxes: Vec<String>,
     /// Further " / "-joined mailbox paths this message belongs to.
     pub labels: Vec<String>,
     pub attachments: Vec<String>,
+    pub has_attachment: bool,
     pub preview: String,
     pub incomplete: bool,
+    /// The provider's conversation id; empty when it has none.
+    pub thread_id: String,
+    /// The provider's raw label ids.
+    pub label_ids: Vec<String>,
+    pub unread: bool,
+    pub starred: bool,
+    /// False while only list metadata and a snippet are cached.
+    pub body_fetched: bool,
+    /// One per attachment, for a source that fetches them by reference.
+    pub attachment_refs: Vec<AttachmentRef>,
 }
 
 /// The role of a mailbox by its name, for the smart folders and icons. Gmail
@@ -99,49 +115,87 @@ impl PreparedMessage {
             subject: message.subject,
             from: message.from,
             to: message.to,
+            cc: message.cc,
+            reply_to: message.reply_to,
+            references: message.references,
             date: message.date,
             mailboxes: message.mailboxes,
             labels: message.labels,
+            has_attachment: message.has_attachment || !message.attachments.is_empty(),
             attachments: message.attachments,
             preview,
             incomplete: message.incomplete,
+            thread_id: message.thread_id,
+            label_ids: message.label_ids,
+            unread: message.unread,
+            starred: message.starred,
+            body_fetched: message.body_fetched,
+            attachment_refs: message.attachment_refs,
         };
-        let json = obj(vec![
-            ("message_id", Value::Str(summary.message_id.clone())),
-            ("subject", Value::Str(summary.subject.clone())),
-            ("from", Value::Str(summary.from.clone())),
-            ("to", Value::Str(summary.to.clone())),
-            ("date", Value::Int(summary.date)),
-            (
-                "mailboxes",
-                Value::Arr(summary.mailboxes.iter().cloned().map(Value::Str).collect()),
-            ),
-            (
-                "labels",
-                Value::Arr(summary.labels.iter().cloned().map(Value::Str).collect()),
-            ),
-            (
-                "attachments",
-                Value::Arr(
-                    summary
-                        .attachments
-                        .iter()
-                        .cloned()
-                        .map(Value::Str)
-                        .collect(),
-                ),
-            ),
-            ("preview", Value::Str(summary.preview.clone())),
-            ("incomplete", Value::Bool(summary.incomplete)),
-        ])
-        .to_json();
+        let json = summary_json(&summary);
         let terms_text = terms.join("\n");
         Self { summary, body: message.body, presentation: message.presentation, terms, json, terms_text }
+    }
+    /// Content reads can finish after a label change from history or the UI.
+    pub(crate) fn keep_labels(&mut self, row: &MessageSummary) {
+        self.summary.mailboxes.clone_from(&row.mailboxes);
+        self.summary.labels.clone_from(&row.labels);
+        self.summary.label_ids.clone_from(&row.label_ids);
+        self.summary.unread = row.unread;
+        self.summary.starred = row.starred;
+        self.json = summary_json(&self.summary);
+    }
+    /// The start of the text, as the message list shows it.
+    pub fn preview(&self) -> &str {
+        &self.summary.preview
     }
     pub fn staging_bytes(&self) -> usize {
         self.body.len() + self.presentation.len() + self.json.len() * 2
             + self.terms_text.len() * 2 + self.terms.len() * std::mem::size_of::<String>()
     }
+}
+/// The cached metadata of one message.
+fn summary_json(summary: &MessageSummary) -> String {
+    let list = |items: &[String]| Value::Arr(items.iter().cloned().map(Value::Str).collect());
+    obj(vec![
+        ("message_id", Value::Str(summary.message_id.clone())),
+        ("subject", Value::Str(summary.subject.clone())),
+        ("from", Value::Str(summary.from.clone())),
+        ("to", Value::Str(summary.to.clone())),
+        ("cc", Value::Str(summary.cc.clone())),
+        ("reply_to", Value::Str(summary.reply_to.clone())),
+        ("references", Value::Str(summary.references.clone())),
+        ("date", Value::Int(summary.date)),
+        ("mailboxes", list(&summary.mailboxes)),
+        ("labels", list(&summary.labels)),
+        ("attachments", list(&summary.attachments)),
+        ("has_attachment", Value::Bool(summary.has_attachment)),
+        ("preview", Value::Str(summary.preview.clone())),
+        ("incomplete", Value::Bool(summary.incomplete)),
+        ("thread_id", Value::Str(summary.thread_id.clone())),
+        ("label_ids", list(&summary.label_ids)),
+        ("unread", Value::Bool(summary.unread)),
+        ("starred", Value::Bool(summary.starred)),
+        ("body_fetched", Value::Bool(summary.body_fetched)),
+        (
+            "attachment_refs",
+            Value::Arr(
+                summary
+                    .attachment_refs
+                    .iter()
+                    .map(|att| {
+                        obj(vec![
+                            ("name", Value::Str(att.name.clone())),
+                            ("mime_type", Value::Str(att.mime_type.clone())),
+                            ("size", Value::Int(att.size_bytes as i64)),
+                            ("remote_id", Value::Str(att.remote_id.clone())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+    .to_json()
 }
 pub struct MailIndex {
     db: Connection,
@@ -206,12 +260,34 @@ impl CachePartition {
                     message_id: text(&meta, "message_id"),
                     from: text(&meta, "from"),
                     to: text(&meta, "to"),
+                    cc: text(&meta, "cc"),
+                    reply_to: text(&meta, "reply_to"),
+                    references: text(&meta, "references"),
                     date: meta.get("date").and_then(Value::as_i64).unwrap_or(0),
                     mailboxes: strings(&meta, "mailboxes"),
                     labels: strings(&meta, "labels"),
                     attachments: strings(&meta, "attachments"),
+                    has_attachment: flag(&meta, "has_attachment", false),
                     preview: text(&meta, "preview"),
-                    incomplete: meta.get("incomplete").and_then(Value::as_bool).unwrap_or(false),
+                    incomplete: flag(&meta, "incomplete", false),
+                    thread_id: text(&meta, "thread_id"),
+                    label_ids: strings(&meta, "label_ids"),
+                    unread: flag(&meta, "unread", false),
+                    starred: flag(&meta, "starred", false),
+                    // Rows written before this field hold whole messages.
+                    body_fetched: flag(&meta, "body_fetched", true),
+                    attachment_refs: meta
+                        .get("attachment_refs")
+                        .and_then(Value::as_arr)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|att| AttachmentRef {
+                            name: text(att, "name"),
+                            mime_type: text(att, "mime_type"),
+                            size_bytes: att.get("size").and_then(Value::as_u64).unwrap_or(0),
+                            remote_id: text(att, "remote_id"),
+                        })
+                        .collect(),
                 };
                 loaded.terms.insert_terms(id, terms.lines());
                 loaded.keys.insert(key, (id, revision));
@@ -238,6 +314,9 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 fn text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or("").into()
+}
+fn flag(value: &Value, key: &str, default: bool) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 fn strings(value: &Value, key: &str) -> Vec<String> {
     value
@@ -288,11 +367,15 @@ impl MailIndex {
                 .map_err(err)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
         }
-        #[cfg(not(unix))]
-        let _ = new_parent;
+        if new_parent {
+            // Derived text of private mail: kept out of backups where the
+            // system offers that. The cache is rebuilt when it is missing.
+            let _ = makepad_network::at_rest::exclude_from_backups(parent);
+        }
         let mut db = Connection::open(path, Duration::from_millis(500)).map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS mail_documents_v1(id INTEGER PRIMARY KEY, source TEXT NOT NULL, item_key TEXT NOT NULL, revision TEXT NOT NULL, metadata TEXT NOT NULL, body TEXT NOT NULL, terms TEXT NOT NULL, UNIQUE(source,item_key));").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS mail_presentations_v1(id INTEGER PRIMARY KEY, html TEXT NOT NULL);").map_err(err)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS mail_source_state_v1(source TEXT PRIMARY KEY, cursor TEXT NOT NULL);").map_err(err)?;
         let max = db
             .query("SELECT MAX(id) FROM mail_documents_v1", &[])
             .map_err(err)?
@@ -403,6 +486,117 @@ impl MailIndex {
         }
         Ok(())
     }
+    /// Where the source's last complete sync ended.
+    pub fn load_cursor(&mut self) -> Result<Option<String>, String> {
+        Ok(self
+            .db
+            .query("SELECT cursor FROM mail_source_state_v1 WHERE source=?", &[Sql::text(&self.source)])
+            .map_err(err)?
+            .rows
+            .first()
+            .and_then(|row| row[0].as_text().map(str::to_owned)))
+    }
+    pub fn save_cursor(&mut self, cursor: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO mail_source_state_v1(source,cursor) VALUES(?,?)",
+                &[Sql::text(&self.source), Sql::text(cursor)],
+            )
+            .map(|_| ())
+            .map_err(err)
+    }
+    /// Apply a label change to a cached message in place; its text, terms
+    /// and body stay as they are. Returns the delta that undoes it, or
+    /// `None` when the message is not cached.
+    pub fn update_labels(&mut self, delta: &LabelDelta) -> Result<Option<LabelDelta>, String> {
+        let Some(id) = self.keys.get(&delta.key).map(|entry| entry.0) else {
+            return Ok(None);
+        };
+        let Some(old) = self.records.get(&id).cloned() else {
+            return Ok(None);
+        };
+        let mut new = (*old).clone();
+        if let Some(ids) = &delta.current_ids {
+            new.label_ids.clone_from(ids);
+        } else {
+            new.label_ids.retain(|label| !delta.remove_labels.contains(label));
+            for label in &delta.add_labels {
+                if !new.label_ids.contains(label) {
+                    new.label_ids.push(label.clone());
+                }
+            }
+        }
+        if delta.resolved_mailboxes.is_empty() {
+            // Only the ids are known: the system labels place the message,
+            // and the labels the person made stay as they were.
+            let derived = crate::gmail::parse::resolve_labels(&new.label_ids, &Default::default());
+            let hidden = matches!(derived.mailboxes.first().map(String::as_str), Some("Trash" | "Spam"));
+            let mut labels = derived.labels;
+            if !hidden {
+                let kept: Vec<String> = old
+                    .labels
+                    .iter()
+                    .filter(|label| !crate::gmail::parse::is_system_place(label) && !labels.contains(label))
+                    .cloned()
+                    .collect();
+                labels.extend(kept);
+            }
+            new.mailboxes = derived.mailboxes;
+            new.labels = labels;
+            new.unread = derived.unread;
+            new.starred = derived.starred;
+        } else {
+            new.mailboxes = delta.resolved_mailboxes.clone();
+            new.labels = delta.resolved_labels.clone();
+        }
+        new.unread = delta.unread.unwrap_or(new.unread);
+        new.starred = delta.starred.unwrap_or(new.starred);
+        let undo = LabelDelta {
+            key: delta.key.clone(),
+            current_ids: None,
+            add_labels: old.label_ids.iter().filter(|label| !new.label_ids.contains(label)).cloned().collect(),
+            remove_labels: new.label_ids.iter().filter(|label| !old.label_ids.contains(label)).cloned().collect(),
+            resolved_mailboxes: old.mailboxes.clone(),
+            resolved_labels: old.labels.clone(),
+            unread: Some(old.unread),
+            starred: Some(old.starred),
+        };
+        if old.label_ids == new.label_ids && old.mailboxes == new.mailboxes && old.labels == new.labels
+            && old.unread == new.unread && old.starred == new.starred {
+            return Ok(Some(undo));
+        }
+        self.db
+            .execute(
+                "UPDATE mail_documents_v1 SET metadata=? WHERE id=?",
+                &[Sql::text(summary_json(&new)), Sql::Integer(id as i64)],
+            )
+            .map_err(err)?;
+        self.count_summary(&old, false);
+        self.count_summary(&new, true);
+        self.records.insert(id, Arc::new(new));
+        Ok(Some(undo))
+    }
+    /// Replace a message's snippet with its whole text and attachment list.
+    /// Its place and flags stay the index's own: they move through sync and
+    /// the person's changes, and a fetch begun before one must not undo it.
+    pub fn update_full_body(&mut self, id: u64, mut message: MailMessage) -> Result<Arc<MessageSummary>, String> {
+        let key = self.item_key(id)?;
+        let (Some(old), Some(revision)) =
+            (self.records.get(&id).cloned(), self.keys.get(&key).map(|entry| entry.1.clone()))
+        else {
+            return Err("Message is no longer cached".into());
+        };
+        message.mailboxes = old.mailboxes.clone();
+        message.labels = old.labels.clone();
+        message.label_ids = old.label_ids.clone();
+        message.unread = old.unread;
+        message.starred = old.starred;
+        self.upsert(&key, &revision, PreparedMessage::new(message))?;
+        self.records.get(&id).cloned().ok_or_else(|| "Message is no longer cached".into())
+    }
+    pub fn is_body_fetched(&self, id: u64) -> bool {
+        self.records.get(&id).is_some_and(|row| row.body_fetched)
+    }
     /// Count a message under its own mailbox and under every label.
     fn count_summary(&mut self, summary: &MessageSummary, add: bool) {
         let mailboxes = summary.mailboxes.clone();
@@ -479,7 +673,7 @@ impl MailIndex {
         let mut candidates: Option<BTreeSet<u64>> = None;
         for part in &query {
             if part.negative
-                || ["before", "after", "has", "mailbox", "folder", "kind"].contains(&part.field.as_str())
+                || ["before", "after", "has", "is", "mailbox", "folder", "kind"].contains(&part.field.as_str())
             {
                 continue;
             }
@@ -541,7 +735,12 @@ impl MailIndex {
                         .attachments
                         .iter()
                         .any(|a| search_text(a).contains(&part.value)),
-                    "has" => part.value == "attachment" && !row.attachments.is_empty(),
+                    "has" => part.value == "attachment" && (row.has_attachment || !row.attachments.is_empty()),
+                    "is" => match part.value.as_str() {
+                        "unread" => row.unread,
+                        "read" => !row.unread,
+                        _ => row.starred,
+                    },
                     "before" | "after" => {
                         let date = makepad_civil_time::parse_iso(&part.value)
                             .ok_or("Use dates as YYYY-MM-DD")?
@@ -678,8 +877,8 @@ fn parse_query(raw: &str) -> Result<Vec<QueryPart>, String> {
         let piece = if negative { &piece[1..] } else { &piece };
         let (field, value) = if let Some((field, value)) = piece.split_once(':') {
             if ![
-                "from", "to", "subject", "body", "filename", "before", "after", "has", "mailbox",
-                "folder", "kind",
+                "from", "to", "subject", "body", "filename", "before", "after", "has", "is",
+                "mailbox", "folder", "kind",
             ]
             .contains(&field)
             {
@@ -703,6 +902,9 @@ fn parse_query(raw: &str) -> Result<Vec<QueryPart>, String> {
         if field == "has" && !value.eq_ignore_ascii_case("attachment") {
             return Err("Use has:attachment to find messages with attachments".into());
         }
+        if field == "is" && !["unread", "read", "starred"].contains(&value.to_ascii_lowercase().as_str()) {
+            return Err("Use is:unread, is:read or is:starred".into());
+        }
         parts.push(QueryPart {
             field,
             value: search_text(value),
@@ -710,4 +912,86 @@ fn parse_query(raw: &str) -> Result<Vec<QueryPart>, String> {
         });
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gmail::testutil::TempDir;
+
+    #[test]
+    fn cursor_and_label_delta_persist_across_reopen() {
+        let dir = TempDir::new("index");
+        let cache = dir.path().join("cache").join("mail.sqlite3");
+        let message = |subject: &str, label_ids: &[&str]| MailMessage {
+            message_id: format!("<{subject}@example.test>"),
+            subject: subject.into(),
+            from: "Ann <ann@example.test>".into(),
+            cc: "Cy <cy@example.test>".into(),
+            reply_to: "desk@example.test".into(),
+            references: "<root@example.test>".into(),
+            body: "A short snippet".into(),
+            has_attachment: subject == "First",
+            mailboxes: vec!["Inbox".into()],
+            labels: vec!["Work / Plans".into(), "Categories / Updates".into()],
+            thread_id: "thread-1".into(),
+            label_ids: label_ids.iter().map(|id| id.to_string()).collect(),
+            unread: true,
+            ..Default::default()
+        };
+        {
+            let mut index = MailIndex::open(&cache, "gmail:a").unwrap();
+            assert_eq!(index.load_cursor().unwrap(), None, "a new cache has no position");
+            index.begin().unwrap();
+            index.upsert("m1", "rev", PreparedMessage::new(message("First", &["INBOX", "UNREAD", "Label_1", "CATEGORY_UPDATES"]))).unwrap();
+            index.upsert("m2", "rev", PreparedMessage::new(message("Second", &["INBOX", "UNREAD"]))).unwrap();
+            index.save_cursor("{\"version\":1}").unwrap();
+            index.commit().unwrap();
+
+            // Ids only: the system labels place the message, user labels stay.
+            let archive = LabelDelta { key: "m1".into(), remove_labels: vec!["INBOX".into(), "UNREAD".into()], add_labels: vec!["STARRED".into()], ..Default::default() };
+            let undo = index.update_labels(&archive).unwrap().expect("m1 is cached");
+            let row = index.records[&index.keys["m1"].0].clone();
+            assert_eq!(row.mailboxes, ["All Mail"], "archived");
+            assert_eq!(row.labels, ["Categories / Updates", "Work / Plans"], "the user label is kept");
+            assert_eq!((row.unread, row.starred), (false, true));
+            assert_eq!(row.label_ids, ["Label_1", "CATEGORY_UPDATES", "STARRED"]);
+            assert_eq!((undo.add_labels.as_slice(), undo.remove_labels.as_slice()), (&["INBOX".to_string(), "UNREAD".to_string()][..], &["STARRED".to_string()][..]));
+            assert_eq!(index.update_labels(&LabelDelta { key: "absent".into(), ..Default::default() }).unwrap().map(|_| ()), None);
+
+            // A resolved delta replaces the place outright; trash hides the labels.
+            let moved = LabelDelta { key: "m2".into(), resolved_mailboxes: vec!["Sent".into()], resolved_labels: vec!["Travel".into()], remove_labels: vec!["UNREAD".into()], unread: Some(false), ..Default::default() };
+            index.update_labels(&moved).unwrap();
+            let trash = LabelDelta { key: "m2".into(), add_labels: vec!["TRASH".into()], remove_labels: vec!["INBOX".into()], ..Default::default() };
+            let untrash = index.update_labels(&trash).unwrap().unwrap();
+            let row = index.records[&index.keys["m2"].0].clone();
+            assert_eq!((row.mailboxes.as_slice(), row.labels.len()), (&["Trash".to_string()][..], 0));
+            index.update_labels(&untrash).unwrap();
+            let row = index.records[&index.keys["m2"].0].clone();
+            assert_eq!((row.mailboxes.clone(), row.labels.clone(), row.unread), (vec!["Sent".to_string()], vec!["Travel".to_string()], false), "the undo restores the place");
+            let paths: Vec<String> = index.search("", 10, || false).unwrap().mailboxes.iter().map(|m| m.path.join(" / ")).collect();
+            assert_eq!(paths, ["All Mail", "Categories", "Categories / Updates", "Sent", "Travel", "Work", "Work / Plans"], "folder counts follow the changes");
+        }
+        // Everything above is durable: a new index over the same file reads it back.
+        let mut index = MailIndex::open(&cache, "gmail:a").unwrap();
+        assert_eq!(index.load_cursor().unwrap().as_deref(), Some("{\"version\":1}"));
+        let ranges = index.cache_ranges(1);
+        let loaded = CachePartition::load(&cache, "gmail:a", ranges[0], &AtomicU64::new(0), || false).unwrap();
+        index.install_partition(0, loaded);
+        let row = index.records[&index.keys["m1"].0].clone();
+        assert_eq!((row.mailboxes.clone(), row.unread, row.starred, row.thread_id.as_str()), (vec!["All Mail".to_string()], false, true, "thread-1"));
+        assert!(!row.body_fetched, "a snippet row stays marked for a full fetch");
+        assert_eq!((row.cc.as_str(), row.reply_to.as_str(), row.references.as_str()), ("Cy <cy@example.test>", "desk@example.test", "<root@example.test>"), "the reply headers are cached");
+        let subjects = |index: &mut MailIndex, query: &str| -> Vec<String> {
+            index.search(query, 10, || false).unwrap().hits.iter().map(|hit| hit.subject.clone()).collect()
+        };
+        assert_eq!(subjects(&mut index, "is:starred"), ["First"]);
+        assert_eq!(subjects(&mut index, "has:attachment"), ["First"]);
+        assert_eq!(subjects(&mut index, "is:unread").len(), 0);
+        assert_eq!(subjects(&mut index, "is:read -is:starred"), ["Second"]);
+        assert_eq!(subjects(&mut index, "snippet").len(), 2, "label changes leave the text searchable");
+        assert!(index.search("is:flagged", 10, || false).is_err(), "an unknown is: value is refused");
+        // Another account's position is its own.
+        assert_eq!(MailIndex::open(&cache, "gmail:b").unwrap().load_cursor().unwrap(), None);
+    }
 }

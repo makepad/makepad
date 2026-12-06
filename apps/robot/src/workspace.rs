@@ -76,6 +76,24 @@ pub fn valid_pose(q: Pose) -> bool {
         .all(|(&a, &(lo, hi))| a.is_finite() && (lo..=hi).contains(&a))
 }
 
+/// Measured joint angles from physical hardware may rest a fraction of a degree
+/// outside nominal URDF limits due to encoder calibration noise at a stop.
+pub fn valid_measured_pose(q: Pose) -> bool {
+    const MEASURED_MARGIN_RAD: f64 = 0.035;
+    q.iter()
+        .zip(JOINT_LIMITS.iter())
+        .all(|(&a, &(lo, hi))| {
+            a.is_finite() && ((lo - MEASURED_MARGIN_RAD)..=(hi + MEASURED_MARGIN_RAD)).contains(&a)
+        })
+}
+
+pub fn clamp_to_limits(q: Pose) -> Pose {
+    std::array::from_fn(|i| {
+        let (lo, hi) = JOINT_LIMITS[i];
+        q[i].clamp(lo, hi)
+    })
+}
+
 #[derive(Debug)]
 pub struct Conflict {
     pub link: Option<usize>,

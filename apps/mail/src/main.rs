@@ -1,12 +1,26 @@
-//! Standalone Mail: read-only local Apple Mail search, with an explicit demo mode.
+//! Standalone Mail. Gmail by default; `--apple-mail` (or `--mail-root <DIR>`)
+//! opens a folder of Apple Mail read-only, and `--demo` the demo mailbox.
+//! `--ai-demo` shows the AI virtual mailboxes with a sample one, offline: no
+//! account, no Google, its files in a scratch folder of the run.
+//!
+//! The mailbox has a second window, Bookkeeping & VAT. It is made when the
+//! mailbox asks for it, hidden when it is closed, and ends with the main one.
 
 pub use makepad_widgets;
 use makepad_ai_services::port::{AiServicePort, PortEvent};
-use makepad_app_mail::{ai, view::MailView, local_view::LocalMailView, source::LocalConfig};
+use makepad_app_mail::{
+    ai,
+    bookkeeping::BookkeepingAction,
+    bookkeeping_window::BookkeepingView,
+    mailbox_view::{MailboxView, MailboxViewAction},
+    source::LocalConfig,
+    view::MailView,
+};
 use makepad_strict_json::Value;
 use makepad_widgets::*;
 
-app_main!(App);
+// The spreadsheet of an AI virtual mailbox draws its cells in the code font.
+app_main!(App, font_assets: ["makepad_widgets/resources/jetbrains_mono_variable.ttf"]);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -21,7 +35,18 @@ script_mod! {
                 body +: {
                     padding: 0 margin: 0 spacing: 0 flow: Overlay
                     mail := MailView{}
-                    local_mail := LocalMailView{visible: false}
+                    mailbox_view := MailboxView{visible: false}
+                }
+            }
+            // The books of the mailbox. Not made until asked for.
+            bookkeeping_window := Window{
+                create_on_start: false
+                window.title: "Bookkeeping & VAT"
+                window.inner_size: vec2(1520, 920)
+                pass +: { clear_color: theme.color_bg_app }
+                body +: {
+                    padding: 0 margin: 0 spacing: 0
+                    bookkeeping := BookkeepingView{}
                 }
             }
         }
@@ -38,11 +63,33 @@ pub struct App {
     ai_context: String,
     #[rust]
     closing: bool,
+    /// The real mailbox (Gmail or Apple Mail) shows, not the demo.
     #[rust]
-    local_mode: bool,
+    mailbox_mode: bool,
+    /// The mailbox and the books were told that the app is going.
+    #[rust]
+    shut_down: bool,
 }
 
 impl App {
+    /// The app is going. The books first: the draft being written and a
+    /// spreadsheet's last edits are saved, a sign-in waiting for its
+    /// browser, the worker's requests in flight, the AI scanner, the
+    /// bookkeeping worker, a PDF being parsed and the assistant's fleet
+    /// probes are stopped. Both views wait for their last save here.
+    fn shutdown_mailbox(&mut self, cx: &mut Cx) {
+        if !self.mailbox_mode || std::mem::replace(&mut self.shut_down, true) {
+            return;
+        }
+        if let Some(mut view) = self.ui.child_by_path(ids!(bookkeeping)).borrow_mut::<BookkeepingView>() {
+            view.shutdown(cx);
+        }
+        if let Some(mut view) = self.ui.child_by_path(ids!(mailbox_view)).borrow_mut::<MailboxView>() {
+            view.shutdown(cx);
+        }
+        makepad_ai_hub::hub_chat::stop_fleet_probes();
+    }
+
     fn ai_summary(&self, cx: &mut Cx) -> String {
         self.ui
             .widget(cx, ids!(mail))
@@ -137,25 +184,43 @@ impl MatchEvent for App {
         if let Some(size) = size_from_args(&args) {
             self.ui.window(cx, ids!(main_window)).resize(cx, size);
         }
-        self.local_mode = !args.iter().any(|a| a == "--demo") && (cfg!(target_os = "macos") || args.iter().any(|a| a == "--mail-root"));
-        if self.local_mode {
-            let arg = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i+1)).map(std::path::PathBuf::from);
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-            let config = LocalConfig::for_mail_root(
-                arg("--mail-root").unwrap_or_else(|| home.join("Library/Mail")),
-                arg("--mail-cache"),
-            );
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        self.mailbox_mode = !has("--demo");
+        if self.mailbox_mode {
             // Resolve the initial, hidden child before the indexed tree has been drawn.
-            let local = self.ui.child_by_path(ids!(local_mail));
-            if let Some(mut view) = local.borrow_mut::<LocalMailView>() {
-                view.configure(config);
-                log!("mail: local view configured");
+            let mailbox = self.ui.child_by_path(ids!(mailbox_view));
+            if let Some(mut view) = mailbox.borrow_mut::<MailboxView>() {
+                // Apple Mail is an explicit choice: its folder needs Full
+                // Disk Access, which a default start never asks for.
+                if has("--ai-demo") {
+                    let dir = std::env::temp_dir().join(format!("makepad-mail-ai-demo-{}", std::process::id()));
+                    view.configure_ai_demo(dir);
+                    log!("mail: AI virtual mailboxes, sample data, offline");
+                } else if has("--apple-mail") || has("--mail-root") {
+                    let arg = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i+1)).map(std::path::PathBuf::from);
+                    // A test instance reads the mail in its own home, never the person's.
+                    let home = std::env::var_os("MAKEPAD_TEST_HOME")
+                        .map(std::path::PathBuf::from)
+                        .filter(|home| home.is_absolute())
+                        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                        .unwrap_or_default();
+                    view.configure_apple_mail(LocalConfig::for_mail_root(
+                        arg("--mail-root").unwrap_or_else(|| home.join("Library/Mail")),
+                        arg("--mail-cache"),
+                    ));
+                    log!("mail: Apple Mail folder, read-only");
+                } else {
+                    view.configure_gmail();
+                    log!("mail: Gmail");
+                }
+                // This app has the window the books open in.
+                view.enable_bookkeeping(cx);
             } else {
-                error!("mail: local view was not created");
+                error!("mail: the mailbox view was not created");
                 return;
             }
             self.ui.child_by_path(ids!(mail)).set_visible(cx, false);
-            local.set_visible(cx, true);
+            mailbox.set_visible(cx, true);
             // Private mailbox contents are not registered with the demo AI bus.
             return;
         }
@@ -165,7 +230,39 @@ impl MatchEvent for App {
         }
     }
 
-    fn handle_actions(&mut self, _cx: &mut Cx, _actions: &Actions) {}
+    fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if !self.mailbox_mode {
+            return;
+        }
+        let mailbox = self.ui.child_by_path(ids!(mailbox_view));
+        let bookkeeping = self.ui.child_by_path(ids!(bookkeeping));
+        for action in actions.filter_widget_actions_cast::<MailboxViewAction>(mailbox.widget_uid()) {
+            match action {
+                MailboxViewAction::OpenBookkeeping(context) => {
+                    if let Some(mut view) = bookkeeping.borrow_mut::<BookkeepingView>() {
+                        view.configure_context(cx, context);
+                    }
+                    self.ui.window(cx, ids!(bookkeeping_window)).show(cx);
+                }
+                // The account's caches go next: the books let go of its
+                // mail first. Their own `.xlsx` files are never deleted.
+                MailboxViewAction::SigningOut => {
+                    if let Some(mut view) = bookkeeping.borrow_mut::<BookkeepingView>() {
+                        view.clear_mail_client(cx);
+                    }
+                }
+                MailboxViewAction::None => {}
+            }
+        }
+        for action in actions.filter_widget_actions_cast::<BookkeepingAction>(bookkeeping.widget_uid()) {
+            if let BookkeepingAction::OpenEmailInMainWindow { msg_key } = action {
+                if let Some(mut view) = mailbox.borrow_mut::<MailboxView>() {
+                    view.focus_message_by_key(cx, &msg_key);
+                }
+                self.ui.window(cx, ids!(main_window)).show(cx);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -194,10 +291,35 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        // Quit and a signal end the app with this event and no close
+        // request before it.
+        if let Event::Shutdown = event {
+            self.shutdown_mailbox(cx);
+        }
+        if let (Event::WindowCloseRequested(request), true) = (event, self.mailbox_mode) {
+            if self.ui.window(cx, ids!(bookkeeping_window)).window_id() == Some(request.window_id) {
+                // The books' window is put away, not closed: its edits are
+                // sent to be written, the assistant stops, and the mailbox
+                // shows it again as it was.
+                request.accept_close.set(false);
+                if let Some(mut view) = self.ui.child_by_path(ids!(bookkeeping)).borrow_mut::<BookkeepingView>() {
+                    view.flush_and_pause(cx);
+                }
+                self.ui.window(cx, ids!(bookkeeping_window)).set_visible(cx, false);
+                return;
+            }
+            if self.ui.window(cx, ids!(main_window)).window_id() == Some(request.window_id) {
+                // The main window ends the app, also while the books' window
+                // is open or put away.
+                self.shutdown_mailbox(cx);
+                cx.quit();
+                return;
+            }
+        }
         if let Event::Custom(json) = event {
             if is_close_requested(json) {
-                if self.local_mode {
-                    if let Some(mut view) = self.ui.child_by_path(ids!(local_mail)).borrow_mut::<LocalMailView>() { view.shutdown(); }
+                if self.mailbox_mode {
+                    self.shutdown_mailbox(cx);
                     cx.quit();
                     return;
                 }

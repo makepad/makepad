@@ -48,3 +48,5 @@ makepad-wm-api = { path = "../../libs/wm_api", optional = true }
 makepad-ai-services = { path = "../../libs/ai/services" }
 # The module contract: what the window manager seats in-process (src/module.rs).
 makepad-app-module = { path = "../../libs/app_module" }
+makepad-zip-file = { path = "../../libs/zip_file" }
+makepad-civil-time = { path = "../../libs/civil_time" }
