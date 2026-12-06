@@ -426,6 +426,7 @@ impl OpenReq {
             Ok("offscreen") => (backend_id::HEADLESS, 0),
             Ok("metal") => (backend_id::METAL, window_flags),
             Ok("mali") => (backend_id::MALI, window_flags),
+            Ok("amd") => (backend_id::AMD, window_flags),
             Ok("gl") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::GL, window_flags | if hidden { open_flags::OFFSCREEN_WINDOWS } else { 0 }),
             Ok("gl") if cfg!(target_os = "android") => (backend_id::GL, window_flags),
             Ok("vulkan") if cfg!(all(target_os = "linux", not(makepad_os))) && !hidden => (backend_id::VULKAN, window_flags),
@@ -592,6 +593,8 @@ pub mod backend_id {
     pub const NVCHANNEL: u32 = 5;
     /// ARM Mali-T860 (Midgard v5) hardware GPU backend registered by MakepadOS (`Hal::register_backend`).
     pub const MALI: u32 = 6;
+    /// AMD GCN5 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware GPU backend registered by MakepadOS (`Hal::register_backend`).
+    pub const AMD: u32 = 7;
     /// Request Vulkan first, then GLES. HalInfo always returns the selected backend.
     pub const AUTO: u32 = u32::MAX - 1;
     pub const NONE: u32 = u32::MAX;
@@ -608,6 +611,8 @@ pub mod dialect {
     pub const SASS: u32 = 5;
     /// ARM Mali Midgard (Mali-T860) compiled VLIW shader container (`MKPMAL1`).
     pub const MIDGARD: u32 = 6;
+    /// AMD GCN5 / RDNA2 / RDNA3 compiled GPU shader container (`MKPAMD1`).
+    pub const AMDGPU: u32 = 7;
 }
 
 /// Texture formats and their size.

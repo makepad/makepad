@@ -82,7 +82,8 @@ impl DrawVars {
         };
         let mut opts = crate::makepad_script::shader_compile::ShaderCompileOptions::new(
             backend,
-            vm.host.cx().shader_const_table_mode() && dialect != makepad_hal::dialect::MIDGARD,
+            vm.host.cx().shader_const_table_mode()
+                && !matches!(dialect, makepad_hal::dialect::MIDGARD | makepad_hal::dialect::AMDGPU),
             vulkan,
             false,
             true,

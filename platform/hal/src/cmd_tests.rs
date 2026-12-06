@@ -150,6 +150,12 @@ fn mali_backend_and_midgard_dialect_ids() {
     assert_eq!(dialect::MIDGARD, 6);
 }
 
+#[test]
+fn amd_backend_and_amdgpu_dialect_ids() {
+    assert_eq!(backend_id::AMD, 7);
+    assert_eq!(dialect::AMDGPU, 7);
+}
+
 #[cfg(makepad_os)]
 #[test]
 fn makepad_os_auto_prefers_registered_backend_then_headless() {
@@ -157,6 +163,15 @@ fn makepad_os_auto_prefers_registered_backend_then_headless() {
     impl Backend for MockMali {
         fn info(&self) -> HalInfo {
             HalInfo { backend: backend_id::MALI, dialect: dialect::MIDGARD, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 4096, ..Default::default() }
+        }
+        fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {}
+        fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
+        fn next_due(&self, _world: &crate::session::World, _session: u32) -> Option<u64> { None }
+    }
+    struct MockAmd;
+    impl Backend for MockAmd {
+        fn info(&self) -> HalInfo {
+            HalInfo { backend: backend_id::AMD, dialect: dialect::AMDGPU, formats: 1 << format::RGBA8, msaa: 1, dpi: 1.0, max_texture: 16384, ..Default::default() }
         }
         fn submit(&mut self, _world: &mut crate::session::World, _session: u32, _view: &crate::buffers::CmdView) {}
         fn step(&mut self, _world: &mut crate::session::World, _session: u32) {}
@@ -175,4 +190,11 @@ fn makepad_os_auto_prefers_registered_backend_then_headless() {
     let opened = hal_mali.open(&OpenReq { backend: backend_id::AUTO, app_key: 2, flags: 0, dpi_hint: 1.0, parent: 0 });
     assert_ne!(opened.session, 0);
     assert_eq!((opened.backend, opened.dialect), (backend_id::MALI, dialect::MIDGARD));
+
+    // With AMD registered, AUTO picks AMD and dialect AMDGPU.
+    let hal_amd = Hal::new();
+    hal_amd.register_backend(backend_id::AMD, Box::new(|_ctx: &BackendCtx| Ok(Box::new(MockAmd) as Box<dyn Backend>)));
+    let opened_amd = hal_amd.open(&OpenReq { backend: backend_id::AUTO, app_key: 3, flags: 0, dpi_hint: 1.0, parent: 0 });
+    assert_ne!(opened_amd.session, 0);
+    assert_eq!((opened_amd.backend, opened_amd.dialect), (backend_id::AMD, dialect::AMDGPU));
 }
