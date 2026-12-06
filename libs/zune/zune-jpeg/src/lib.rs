@@ -186,7 +186,9 @@ mod marker;
 mod mcu;
 mod mcu_prog;
 mod misc;
+#[cfg(any(not(makepad_os), all(feature = "neon", target_arch = "aarch64")))]
 mod unsafe_utils;
+#[cfg(not(makepad_os))]
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;
 mod upsampler;

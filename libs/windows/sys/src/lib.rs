@@ -32149,3 +32149,100 @@ unsafe fn destroy_SpeechHypothesisHandler(raw:*mut ::core::ffi::c_void){drop(Box
 impl crate::core::ObjectBuilder {pub fn add_SpeechHypothesisHandler(&mut self,implementation:Box<dyn SpeechHypothesisHandlerImpl>){let mut iids=Vec::new();iids.push(IID_SpeechHypothesisHandler); iids.push(crate::Win32::System::Com::IAgileObject::IID); unsafe{self.add(&VTABLE_SpeechHypothesisHandler as *const SpeechHypothesisHandler_Vtbl as *const ::core::ffi::c_void,Box::into_raw(Box::new(implementation)) as *mut ::core::ffi::c_void,destroy_SpeechHypothesisHandler,iids);}}}
 impl SpeechHypothesisHandler {pub fn implement(implementation:Box<dyn SpeechHypothesisHandlerImpl>)->Self{let mut object=crate::core::ObjectBuilder::new();object.add_SpeechHypothesisHandler(implementation);unsafe{Self::from_raw(object.finish().expect("delegate")).expect("delegate pointer")}}}
 }
+
+/// Desktop capture APIs that supplement the generated Win32 subset.
+pub mod desktop_capture {
+    use crate::{
+        core::{BOOL, HRESULT},
+        Win32::{
+            Foundation::HWND,
+            Graphics::Gdi::{HBITMAP, HDC, MONITORINFO},
+        },
+    };
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    pub struct MONITORINFOEXW {
+        pub info: MONITORINFO,
+        pub device: [u16; 32],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BITMAPINFOHEADER {
+        pub size: u32,
+        pub width: i32,
+        pub height: i32,
+        pub planes: u16,
+        pub bits: u16,
+        pub compression: u32,
+        pub image_bytes: u32,
+        pub x_ppm: i32,
+        pub y_ppm: i32,
+        pub colors: u32,
+        pub important: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BITMAPINFO {
+        pub header: BITMAPINFOHEADER,
+        pub color: u32,
+    }
+
+    #[link(name = "USER32", kind = "raw-dylib")]
+    extern "system" {
+        pub fn GetWindowTextLengthW(window: HWND) -> i32;
+        pub fn GetWindowTextW(window: HWND, text: *mut u16, count: i32) -> i32;
+        pub fn SetWindowDisplayAffinity(window: HWND, affinity: u32) -> BOOL;
+        pub fn GetWindowDisplayAffinity(window: HWND, affinity: *mut u32) -> BOOL;
+        pub fn PrintWindow(window: HWND, dc: HDC, flags: u32) -> BOOL;
+        pub fn ReleaseDC(window: HWND, dc: HDC) -> i32;
+        pub fn DrawIconEx(
+            dc: HDC,
+            x: i32,
+            y: i32,
+            icon: *mut c_void,
+            w: i32,
+            h: i32,
+            step: u32,
+            brush: *mut c_void,
+            flags: u32,
+        ) -> BOOL;
+    }
+    #[link(name = "dwmapi", kind = "raw-dylib")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(
+            window: HWND,
+            attribute: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> HRESULT;
+    }
+    #[link(name = "GDI32", kind = "raw-dylib")]
+    extern "system" {
+        pub fn CreateCompatibleDC(dc: HDC) -> HDC;
+        pub fn CreateCompatibleBitmap(dc: HDC, w: i32, h: i32) -> HBITMAP;
+        pub fn SelectObject(dc: HDC, object: *mut c_void) -> *mut c_void;
+        pub fn BitBlt(
+            dst: HDC,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            src: HDC,
+            sx: i32,
+            sy: i32,
+            rop: u32,
+        ) -> BOOL;
+        pub fn GetDIBits(
+            dc: HDC,
+            bitmap: HBITMAP,
+            start: u32,
+            lines: u32,
+            bits: *mut c_void,
+            info: *mut BITMAPINFO,
+            usage: u32,
+        ) -> i32;
+        pub fn DeleteObject(object: *mut c_void) -> BOOL;
+        pub fn DeleteDC(dc: HDC) -> BOOL;
+    }
+}

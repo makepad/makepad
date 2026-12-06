@@ -12,7 +12,7 @@ exclude = ["/benches/images/*", "/tests/*", "/.idea/*", "/.gradle/*", "/test-ima
 description = "A fast, correct and safe jpeg decoder"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(makepad_os)'] }
 
 [features]
 x86 = []

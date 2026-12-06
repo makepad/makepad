@@ -18,6 +18,9 @@ log = ["makepad-zune-core/log"]
 portable-simd = []
 default = ["sse", "std"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
 [dependencies]
 makepad-zune-core = { path = "../zune-core", version = "0.5.1" }
 makepad-zune-inflate = { path = "../zune-inflate", version = "0.2.54", default-features = false, features = ["zlib"] }
