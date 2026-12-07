@@ -161,14 +161,35 @@ impl Cx {
         request
     }
 
+    /// Enqueue a read of the X11/Wayland primary selection, returning immediately.
+    /// Match the returned request id in `Event::Clipboard`. On platforms without a
+    /// primary selection, the HAL answers with empty content.
+    pub fn read_primary_selection(&mut self) -> u64 {
+        if !self.script_data.std.has_grant(HostGrants::CLIPBOARD) {
+            return 0;
+        }
+        self.clipboard.next += 1;
+        let request = self.clipboard.next;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.platform_ops.push_back(crate::cx_api::CxOsOp::ReadPrimarySelection(request));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.clipboard.pending.push(request);
+            self.new_next_frame();
+        }
+        request
+    }
+
     /// A read as its platform op goes out: a hosted child reads its host's clipboard (the one
     /// every app of the host shares).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn hal_clipboard_read(&mut self, request: u64) {
-        if self.hal.hosted.is_some() {
+    pub(crate) fn hal_clipboard_read(&mut self, request: u64, primary: bool) {
+        if !primary && self.hal.hosted.is_some() {
             Cx::send_studio_message(crate::studio::AppToStudio::Relay(crate::studio::ChildRelay::ReadClipboard { request_id: request }));
         } else {
-            self.hal.frames.w.clip_read(request, false);
+            self.hal.frames.w.clip_read(request, primary);
         }
     }
 
