@@ -1268,6 +1268,71 @@ fn has_compact(types: &impl crate::shader_types::ShaderTypes, output: &ShaderOut
     false
 }
 
+fn is_direct_typed_gl_leaf(ty: &ShaderTypeKind) -> bool {
+    matches!(
+        ty,
+        ShaderTypeKind::Packed(_)
+            | ShaderTypeKind::F32
+            | ShaderTypeKind::F16
+            | ShaderTypeKind::U32
+            | ShaderTypeKind::AtomicU32
+            | ShaderTypeKind::Bool
+            | ShaderTypeKind::I32
+            | ShaderTypeKind::AtomicI32
+            | ShaderTypeKind::Vec(_)
+    )
+}
+
+fn has_int_attr(ty: &ShaderTypeKind) -> bool {
+    match ty {
+        ShaderTypeKind::Struct { fields, .. } => fields.iter().any(|f| has_int_attr(&f.ty.data.ty)),
+        other => is_int_format(other),
+    }
+}
+
+/// Enable typed GL vertex/instance attributes (`geom_*`, `inst_*`) when either
+/// compact formats are present or integer attributes (`u32`/`i32`/`vec*u`/`vec*i`)
+/// would otherwise travel through `vec4` float attributes + `floatBitsToUint`
+/// (which is undefined for NaN bit patterns in GLSL ES 3.00).
+fn use_typed_gl_attribs(
+    types: &impl crate::shader_types::ShaderTypes,
+    output: &ShaderOutput,
+    geometry_slots: usize,
+    instance_slots: usize,
+) -> bool {
+    if has_compact(types, output) {
+        return true;
+    }
+    let mut has_int = false;
+    let mut attr_count = 0usize;
+    for io in &output.io {
+        if !matches!(io.kind, ShaderIoKind::VertexBuffer | ShaderIoKind::DynInstance | ShaderIoKind::RustInstance) {
+            continue;
+        }
+        let ty = &types.type_data(io.ty).ty;
+        if has_int_attr(ty) {
+            has_int = true;
+        }
+        match ty {
+            ShaderTypeKind::Struct { fields, .. } => {
+                if fields.is_empty() || !fields.iter().all(|f| is_direct_typed_gl_leaf(&f.ty.data.ty)) {
+                    return false;
+                }
+                attr_count += fields.len();
+            }
+            other if is_direct_typed_gl_leaf(other) => {
+                attr_count += 1;
+            }
+            _ => return false,
+        }
+    }
+    if !has_int || attr_count > GLSL_MAX_VERTEX_ATTRIBS {
+        return false;
+    }
+    let max_stride = if output.glsl_webgl2 { WEBGL_MAX_ATTRIB_STRIDE } else { GLES_MAX_ATTRIB_STRIDE };
+    geometry_slots * 4 <= max_stride && instance_slots * 4 <= max_stride
+}
+
 /// A record field by GL's rule: f32 lanes, an integer vector on a 4-lane
 /// boundary in attribute records.
 fn push_gl_field(types: &impl crate::shader_types::ShaderTypes, out: &mut Vec<RecField>, io_index: usize, pod: ShaderTypeId, attribute: bool, offset: &mut usize) {
@@ -1319,8 +1384,6 @@ fn gl_attr_ty(ir: &mut IrModule, ty: &ShaderTypeKind) -> TyId {
 /// to -w..w unless Vulkan renders).
 pub fn build_gl_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl crate::shader_types::ShaderTypes) -> GlDrawInfo {
     let mut info = GlDrawInfo::default();
-    let typed = has_compact(types, output);
-    info.typed_geometry = typed;
     let mut geometry = Vec::new();
     let mut instance = Vec::new();
     let mut offset = 0;
@@ -1344,6 +1407,8 @@ pub fn build_gl_entries(output: &ShaderOutput, ir: &mut IrModule, types: &impl c
     }
     info.geometry_slots = record_end(&geometry);
     info.instance_slots = record_end(&instance);
+    let typed = use_typed_gl_attribs(types, output, info.geometry_slots, info.instance_slots);
+    info.typed_geometry = typed;
     let geometry_vec4s = (info.geometry_slots + 3) / 4;
     let instance_vec4s = (info.instance_slots + 3) / 4;
     if !typed && geometry_vec4s + instance_vec4s > GLSL_MAX_VERTEX_ATTRIBS {

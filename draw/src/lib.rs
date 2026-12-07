@@ -56,7 +56,14 @@ pub use crate::{
     },
     size_expr::{SizeExprContext, SizeExprId, SizeExprSimple, SizeExprStore, SizeExprUnit},
     shader::{
-        draw_cube::DrawCube, draw_glyph::DrawGlyph, draw_pbr::DrawPbr,
+        draw_cube::DrawCube, draw_glyph::DrawGlyph,
+        draw_glyph_field::{
+            DrawGlyphField, GlyphColorSpan, GlyphFieldGroup, GlyphFieldItem, GlyphFieldScaleEntry,
+            GlyphFieldSlot, GlyphRecord, GlyphSlotTable, MonospaceCell, ProseRunOptions,
+            RetainedGlyphRun, GLYPH_FLAG_BOLD, GLYPH_FLAG_DIM, GLYPH_FLAG_STRIKE,
+            GLYPH_FLAG_UNDERLINE,
+        },
+        draw_pbr::DrawPbr,
         draw_pbr::DrawPbrMaterialState, draw_pbr::DrawPbrRefractive, draw_pbr::DrawPbrTextureSet,
         draw_nv12::DrawNv12, draw_quad::DrawAffineQuad, draw_quad::DrawCachedQuad, draw_quad::DrawColor, draw_quad::DrawQuad, draw_rotated_text::DrawRotatedText,
         draw_rotated_text::PathGlyphInstance, draw_rotated_text::PathTextPlacement,
@@ -97,6 +104,7 @@ pub const SCRIPT_MOD_STEPS: &[(&str, fn(&mut ScriptVm) -> ScriptValue)] = &[
     ("draw_cube", crate::shader::draw_cube::script_mod),
     ("glyph_coverage", makepad_script::glyph_coverage::script_mod),
     ("draw_glyph", crate::shader::draw_glyph::script_mod),
+    ("draw_glyph_field", crate::shader::draw_glyph_field::script_mod),
     ("draw_text", crate::shader::draw_text::script_mod),
     ("draw_rotated_text", crate::shader::draw_rotated_text::script_mod),
     ("draw_sploded_hairline", crate::shader::draw_sploded_hairline::script_mod),

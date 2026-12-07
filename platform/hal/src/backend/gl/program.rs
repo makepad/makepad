@@ -77,8 +77,8 @@ fn attr_format(format: u32, lanes: u32) -> (GLint, GLenum, bool) {
         9 => (2, sys::SHORT, true),
         10 => (4, sys::UNSIGNED_BYTE, true),
         11 => (4, sys::BYTE, true),
-        12 => (1, sys::UNSIGNED_INT, false),
-        _ => (1, sys::INT, false),
+        12 => (lanes.clamp(1, 4) as GLint, sys::UNSIGNED_INT, false),
+        _ => (lanes.clamp(1, 4) as GLint, sys::INT, false),
     }
 }
 

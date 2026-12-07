@@ -312,6 +312,32 @@ fn slug_curves_share_one_texture() {
     assert!(a.seen.atlases.iter().any(|x| x.0 == atlas::SLUG));
 }
 
+#[test]
+fn slug_store_grows_before_evicting_glyphs() {
+    // Small base raster width (64) sets initial slug rows to 4 (4096 curves),
+    // which a couple hundred glyphs overflow, forcing SlugStore::grow.
+    let hal = Hal::new();
+    hal.with_world(|w| {
+        w.font_service().set_atlas_size(Size::new(64, 64));
+        w.max_texture = 2048;
+    });
+    let mut a = Client::new(&hal, 1);
+    a.open_font(1, PLEX);
+    let glyphs: Vec<u32> = (1..240).collect();
+    for batch in glyphs.chunks(32) {
+        a.request(1, kind::SLUG, batch, 64.0);
+        assert!(a.wait(10, |s| batch.iter().all(|g| s.ready.contains_key(&(*g, 0, kind::SLUG)))));
+    }
+    let stats = hal.font_stats();
+    assert!(stats.growths >= 1, "slug store should grow instead of evicting: {stats:?}");
+    assert_eq!(stats.evictions, 0, "no slug glyph should be evicted while store can grow");
+    assert!(a.seen.evicted.is_empty(), "client should receive no evictions");
+    let slug_heights: Vec<u32> = a.seen.atlases.iter().filter(|x| x.0 == atlas::SLUG).map(|x| x.3).collect();
+    assert!(slug_heights.len() >= 2 && slug_heights.last() > slug_heights.first(), "slug atlas grew: {slug_heights:?}");
+    let first_gen = a.seen.atlases.iter().find(|x| x.0 == atlas::SLUG).unwrap().4;
+    assert!(a.seen.atlases.iter().filter(|x| x.0 == atlas::SLUG).all(|x| x.4 == first_gen), "generation stays unchanged across growth");
+}
+
 
 /// The plane `plane` (0 = R .. 3 = A of BGRA bytes) of a rectangle's pixels, one byte per pixel.
 fn plane_of(bytes: &[u8], plane: u32) -> Vec<u8> {

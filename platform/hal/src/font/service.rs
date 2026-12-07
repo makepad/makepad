@@ -36,6 +36,8 @@ const EVICT_FRACTION: f32 = 0.25;
 /// The most a grown raster atlas's texture takes up, as much as a 2048x8192 BGRA texture (the
 /// host keeps a copy of the same size). Under 4 GiB of GPU memory it's 1/64 of that memory.
 const MAX_RASTER_BYTES: u64 = 64 * 1024 * 1024;
+/// The most a grown slug curve texture takes up (2048x2048 RGBA32F = 64 MiB = 2,097,152 curves).
+const MAX_SLUG_BYTES: u64 = 64 * 1024 * 1024;
 /// How long a grown raster atlas waits for new glyphs before it goes back to its base size.
 const RASTER_IDLE_NS: u64 = 300_000_000_000;
 /// Entries per `GlyphsReady` event.
@@ -894,16 +896,19 @@ impl FontService {
         let slot = loop {
             let id = self.next_slot;
             let Some(s) = self.slug.as_mut() else { return Ok(None) };
-            if run > s.capacity_curves() {
-                self.stats.oversized += 1;
-                return Ok(None);
-            }
             if s.alloc(id, font, glyph, curves, tick).is_some() {
                 self.next_slot += 1;
                 break id;
             }
             if s.has_retired() {
                 return Err(());
+            }
+            if self.grow_slug(gpu, world) {
+                continue;
+            }
+            if run > self.slug.as_ref().expect("slug atlas").capacity_curves() {
+                self.stats.oversized += 1;
+                return Ok(None);
             }
             let fence = RetireFence::capture(world, &self.closed_frames);
             let taken = self.slug.as_mut().expect("slug atlas").evict_for(run, curves.band_count > 0, fence);
@@ -928,6 +933,56 @@ impl FontService {
         let (tex, width) = (s.tex, s.width as u32);
         self.upload(gpu, world, tex, [0, first, width, rows], &bytes);
         Ok(Some(slot))
+    }
+
+    /// Moves a full slug curve store to a texture twice as tall, up to `MAX_SLUG_BYTES`
+    /// and `world.max_texture`, preserving every existing glyph's curve offset.
+    fn grow_slug(&mut self, gpu: &mut dyn Gpu, world: &mut World) -> bool {
+        let now = world.now();
+        if self.in_background || self.grow_refused_at.is_some_and(|at| now < at + RASTER_IDLE_NS) {
+            return false;
+        }
+        let Some(s) = self.slug.as_ref() else { return false };
+        let working_set = crate::gpu_limits::gpu_working_set_bytes();
+        let cap = if working_set == 0 { MAX_SLUG_BYTES } else { MAX_SLUG_BYTES.min(working_set / 64) };
+        let tallest = (cap as usize / (s.width * 16)).min(world.max_texture as usize);
+        let (old_rows, new_rows) = (s.rows, (s.rows * 2).min(tallest));
+        if new_rows <= old_rows {
+            return false;
+        }
+        let width = s.width;
+        let bytes = (width * new_rows * 16) as u64;
+        let room = gpu.gpu_budget().is_none_or(|(budget, used)| budget.saturating_sub(used) >= bytes + crate::gpu_pressure::ui_reserve(budget));
+        if !room {
+            self.grow_refused_at = Some(now);
+            return false;
+        }
+        let Some(tex) = self.host_texture(gpu, world, format::RGBA32F, width, new_rows, LABEL_SLUG, now) else {
+            self.grow_refused_at = Some(now);
+            return false;
+        };
+        let s = self.slug.as_mut().expect("slug atlas");
+        let (old, generation) = (s.tex, s.generation);
+        s.grow(tex, new_rows);
+        let old_bytes = s.first_rows_bytes(old_rows);
+        self.upload(gpu, world, tex, [0, 0, width as u32, old_rows as u32], &old_bytes);
+        let (w, h) = (width as u32, new_rows as u32);
+        for (&(sid, kind), &alias) in self.aliases.iter().filter(|((_, kind), _)| *kind == atlas::SLUG) {
+            if let Some(e) = world.session_mut(sid).and_then(|s| s.textures.get_mut(sid, alias).ok()) {
+                e.val.w = w;
+                e.val.h = h;
+                e.val.lent = Some(LentRef { child: HOST, tex, window: Id::NONE });
+            }
+            world.to_session(sid, |q| q.atlas_info(kind, alias, w, h, generation));
+        }
+        if let Some(host) = world.session_mut(HOST) {
+            if host.textures.remove(HOST, old).is_ok() {
+                host.ledger.remove(Kind::Texture, old.index);
+                gpu.texture_destroy(HOST, old);
+            }
+        }
+        self.stats.growths += 1;
+        true
     }
 
     /// Makes room in a full raster atlas: slots no session holds go first, then it grows (if
