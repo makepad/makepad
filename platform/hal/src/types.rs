@@ -642,10 +642,25 @@ pub mod format {
     pub const ASTC4X4: u32 = 13;
     /// one-channel half-float render target / data texture (filterable)
     pub const R16F: u32 = 14;
-    pub const COUNT: u32 = 15;
-    /// RGBA8 with sRGB encoding on write (the shader outputs linear colour): a render target
-    /// of the Android XR projection chains only (`hal_xr_linear_frames`), outside the texture
-    /// formats every backend lists (`COUNT`); Vulkan alone maps it.
+    /// two-channel 32-bit float render target / data texture
+    pub const RG32F: u32 = 15;
+    /// four-channel signed normalized 8-bit texture
+    pub const RGBA8_SNORM: u32 = 16;
+    /// packed 10-10-10-2 unsigned normalized color texture / render target
+    pub const RGB10A2UNORM: u32 = 17;
+    /// packed 11-11-10 unsigned float HDR color texture / render target
+    pub const RG11B10F: u32 = 18;
+    /// one-channel signed 32-bit integer texture / render target
+    pub const R32SINT: u32 = 19;
+    /// four-channel unsigned 32-bit integer texture / render target
+    pub const RGBA32UINT: u32 = 20;
+    /// four-channel signed 32-bit integer texture / render target
+    pub const RGBA32SINT: u32 = 21;
+    /// 16-bit unsigned normalized depth target
+    pub const DEPTH16: u32 = 22;
+    pub const COUNT: u32 = 23;
+    /// RGBA8 with sRGB encoding on write (the shader outputs linear colour); supported on
+    /// Vulkan, Metal, D3D11 and GLES 3.
     pub const RGBA8_SRGB: u32 = 32;
     /// A two-plane 4:2:0 picture for a video encoder: luma (one byte per pixel) then chroma (U V
     /// at half resolution both ways). A render pass draws into one plane, its layer: 0 luma (an
@@ -659,12 +674,13 @@ pub mod format {
     /// Bytes per texel; 0 for an unknown format.
     pub const fn texel_bytes(f: u32) -> u64 {
         match f {
-            RGBA8 | BGRA8 | DEPTH32F | DEPTH24_STENCIL8 | R32F | RG16F | R32UINT | RGBA8_SRGB => 4,
+            RGBA8 | BGRA8 | DEPTH32F | DEPTH24_STENCIL8 | R32F | RG16F | R32UINT | RGBA8_SRGB
+            | RGBA8_SNORM | RGB10A2UNORM | RG11B10F | R32SINT => 4,
             // 16 bytes per 4x4 texels; NV12: its luma plane's (the chroma adds half: `level_bytes`)
             R8 | BC7 | BC5 | ASTC4X4 | NV12 => 1,
-            RG8 | R16F => 2,
-            RGBA16F => 8,
-            RGBA32F => 16,
+            RG8 | R16F | DEPTH16 => 2,
+            RGBA16F | RG32F => 8,
+            RGBA32F | RGBA32UINT | RGBA32SINT => 16,
             _ => 0,
         }
     }
@@ -681,10 +697,18 @@ pub mod format {
             RGBA32F => "Rgba32F",
             DEPTH32F => "Depth32F",
             DEPTH24_STENCIL8 => "Depth24Stencil8",
+            DEPTH16 => "Depth16",
             R32F => "R32F",
             RG16F => "Rg16F",
             R16F => "R16F",
+            RG32F => "Rg32F",
+            RGBA8_SNORM => "Rgba8Snorm",
+            RGB10A2UNORM => "Rgb10A2Unorm",
+            RG11B10F => "Rg11B10F",
             R32UINT => "R32Uint",
+            R32SINT => "R32Sint",
+            RGBA32UINT => "Rgba32Uint",
+            RGBA32SINT => "Rgba32Sint",
             BC7 => "Bc7",
             BC5 => "Bc5",
             ASTC4X4 => "Astc4x4",
@@ -693,7 +717,7 @@ pub mod format {
     }
 
     pub const fn is_depth(f: u32) -> bool {
-        f == DEPTH32F || f == DEPTH24_STENCIL8
+        f == DEPTH32F || f == DEPTH24_STENCIL8 || f == DEPTH16
     }
 
     /// The render-target planes of `f` (a pass's layer picks one): 2 for NV12, else 1.
@@ -763,6 +787,14 @@ pub mod pass_load {
     pub const LOAD: u8 = 0;
     pub const CLEAR: u8 = 1;
     pub const DONT_CARE: u8 = 2;
+}
+
+/// `Pass::stencil_load` values. Default `0` inherits `Pass::load[4]` for backwards compatibility.
+pub mod pass_stencil_load {
+    pub const INHERIT_DEPTH: u8 = 0;
+    pub const LOAD: u8 = 1;
+    pub const CLEAR: u8 = 2;
+    pub const DONT_CARE: u8 = 3;
 }
 
 /// How input events encode their small enums. Shared by the backends that produce the events
@@ -1544,6 +1576,26 @@ pub struct Pass {
     /// rect as viewport and scissor bound and that view's block of `uniforms`. Draw scissors
     /// are relative to each rect's origin. Not with `views` 2, nor with `damage`.
     pub view_rects: Range,
+    /// Stencil clear value when depth/stencil attachment is cleared.
+    pub clear_stencil: u32,
+    /// Independent stencil load action (`pass_stencil_load::*`); 0 inherits `load[4]`.
+    pub stencil_load: u8,
+    /// Mip level rendered for each colour attachment (default 0).
+    pub color_mip: [u16; 4],
+    /// Optional byte range in the arena holding [`DrawExt`] wire records for draws in this pass.
+    pub draw_exts: Range,
+}
+
+impl Pass {
+    /// Resolves `stencil_load` into a `pass_load::*` constant.
+    pub const fn effective_stencil_load(&self) -> u8 {
+        match self.stencil_load {
+            pass_stencil_load::LOAD => pass_load::LOAD,
+            pass_stencil_load::CLEAR => pass_load::CLEAR,
+            pass_stencil_load::DONT_CARE => pass_load::DONT_CARE,
+            _ => self.load[4],
+        }
+    }
 }
 
 unsafe impl Plain for Pass {}
@@ -1640,6 +1692,8 @@ impl Draw {
     /// Cull front faces. Setting both this bit and [`Draw::CULL`] is invalid.
     pub const CULL_FRONT: u32 = 128;
     pub const CULL_MASK: u32 = Self::CULL | Self::CULL_FRONT;
+    /// Non-indexed draw: `Draw::index` holds `[first_vertex, vertex_count]` and `Draw::ib` is ignored.
+    pub const NON_INDEXED: u32 = 256;
 
     pub const fn cull_mode(flags: u32) -> Option<CullMode> {
         match flags & Self::CULL_MASK {
@@ -1794,6 +1848,9 @@ pub struct PipelineDesc {
     pub varyings: u32,
     /// bit `i` set when the fragment stage writes colour output `i`
     pub outputs: u32,
+    /// Optional byte range inside the pipeline blob holding one wire [`RenderStateDesc`]
+    /// (active when `flags & pipeline_flags::EXTENDED_STATE != 0`).
+    pub render_state: Range,
 }
 
 /// `PipelineDesc::flags` bits.
@@ -1805,6 +1862,174 @@ pub mod pipeline_flags {
     /// MSL binding table ends with one shape per sampled slot, after the custom uniform
     /// buffers. TEXTURE_SHAPE_3D selects a volume; NONE preserves the ordinary binding.
     pub const METAL_TEXTURE_SHAPES: u32 = 2;
+    /// Pipeline blob carries an extended [`RenderStateDesc`] record at `PipelineDesc::render_state`.
+    pub const EXTENDED_STATE: u32 = 4;
+}
+
+/// `RenderStateDesc::state_flags` bits.
+pub mod render_state_flags {
+    pub const DEPTH_TEST: u8 = 1 << 0;
+    pub const DEPTH_WRITE: u8 = 1 << 1;
+    pub const STENCIL_TEST: u8 = 1 << 2;
+    pub const UNCLIPPED_DEPTH: u8 = 1 << 3;
+    pub const ALPHA_TO_COVERAGE: u8 = 1 << 4;
+}
+
+/// Extended per-pipeline 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`, 72-byte `Wire`).
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RenderStateDesc {
+    /// 0=PointList, 1=LineList, 2=LineStrip, 3=TriangleList, 4=TriangleStrip
+    pub topology: u8,
+    /// 0=CCW, 1=CW
+    pub front_face: u8,
+    /// 0=None, 1=Front, 2=Back
+    pub cull: u8,
+    /// [`render_state_flags`] bitmask
+    pub state_flags: u8,
+    /// 0=Never, 1=Less, 2=Equal, 3=LessEqual, 4=Greater, 5=NotEqual, 6=GreaterEqual, 7=Always
+    pub depth_compare: u8,
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
+    pub _pad0: u8,
+    /// `[compare, fail_op, depth_fail_op, pass_op]`
+    /// Stencil ops: 0=Keep, 1=Zero, 2=Replace, 3=Invert, 4=IncClamp, 5=DecClamp, 6=IncWrap, 7=DecWrap
+    pub stencil_front: [u8; 4],
+    pub stencil_back: [u8; 4],
+    pub depth_bias: i32,
+    pub depth_bias_slope_bits: u32,
+    pub depth_bias_clamp_bits: u32,
+    /// Per-attachment RGBA write mask (bits 0..3 = R, G, B, A).
+    pub color_write_mask: [u8; 4],
+    /// Per-attachment blend enable (0 = off, non-zero = on).
+    pub blend_enable: [u8; 4],
+    /// Per-attachment `[src_color, dst_color, op_color, src_alpha, dst_alpha, op_alpha]`.
+    /// Factors 0..12: Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst,
+    ///   DstAlpha, OneMinusDstAlpha, SrcAlphaSaturated, Constant, OneMinusConstant.
+    /// Ops 0..4: Add, Subtract, ReverseSubtract, Min, Max.
+    pub blend_params: [[u8; 6]; 4],
+    pub sample_mask: u32,
+    pub _pad1: [u32; 2],
+}
+
+impl Default for RenderStateDesc {
+    fn default() -> Self {
+        Self {
+            topology: 3, // TriangleList
+            front_face: 0, // CCW
+            cull: 0, // None
+            state_flags: 0,
+            depth_compare: 7, // Always
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            _pad0: 0,
+            stencil_front: [7, 0, 0, 0],
+            stencil_back: [7, 0, 0, 0],
+            depth_bias: 0,
+            depth_bias_slope_bits: 0,
+            depth_bias_clamp_bits: 0,
+            color_write_mask: [0x0F; 4],
+            blend_enable: [0; 4],
+            blend_params: [[1, 0, 0, 1, 0, 0]; 4],
+            sample_mask: u32::MAX,
+            _pad1: [0; 2],
+        }
+    }
+}
+
+/// Dynamic per-draw sampler descriptor (8-byte `Wire`).
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HalSamplerDesc {
+    /// 0=ClampToEdge, 1=Repeat, 2=MirrorRepeat
+    pub address_u: u8,
+    pub address_v: u8,
+    pub address_w: u8,
+    /// bit 0: mag_linear, bit 1: min_linear, bit 2: mip_linear, bit 3: has_compare
+    pub filter_flags: u8,
+    /// Compare op 0..7 (same as `RenderStateDesc::depth_compare`)
+    pub compare: u8,
+    pub max_anisotropy: u8,
+    /// `lod_min` quantized in 1/16ths (0..255 -> 0.0..15.9375)
+    pub lod_min_q4: u8,
+    /// `lod_max` quantized in 1/4ths (0..254 -> 0.0..63.5; 255 -> unbounded)
+    pub lod_max_q2: u8,
+}
+
+impl Default for HalSamplerDesc {
+    fn default() -> Self {
+        Self {
+            address_u: 0,
+            address_v: 0,
+            address_w: 0,
+            filter_flags: 0,
+            compare: 7,
+            max_anisotropy: 1,
+            lod_min_q4: 0,
+            lod_max_q2: 255,
+        }
+    }
+}
+
+/// `DrawExt::flags` bits.
+pub mod draw_ext_flags {
+    pub const HAS_BLEND_COLOR: u32 = 1 << 0;
+    pub const HAS_STENCIL_REF: u32 = 1 << 1;
+    pub const HAS_VIEWPORT: u32 = 1 << 2;
+    pub const HAS_DEPTH_RANGE: u32 = 1 << 3;
+    pub const HAS_BASE_VERTEX: u32 = 1 << 4;
+}
+
+/// Extended per-draw 3D state stored in the command arena via `Pass::draw_exts` (72-byte `Wire`).
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawExt {
+    /// 0-based index of the draw inside its pass's `draws` slice.
+    pub draw_index: u32,
+    /// [`draw_ext_flags`] bits.
+    pub flags: u32,
+    /// Extra uniform buffer ids for custom slots 4..8 (`CmdWriter::put_ids` element range).
+    pub ubufs_extra: Range,
+    /// Dynamic [`HalSamplerDesc`] records in binding order (byte range in arena).
+    pub samplers: Range,
+    pub blend_color: [f32; 4],
+    pub stencil_ref: u32,
+    pub viewport_override: [f32; 4],
+    pub depth_range: [f32; 2],
+    pub base_vertex: i32,
+}
+
+impl Default for DrawExt {
+    fn default() -> Self {
+        Self {
+            draw_index: 0,
+            flags: 0,
+            ubufs_extra: Range::default(),
+            samplers: Range::default(),
+            blend_color: [0.0; 4],
+            stencil_ref: 0,
+            viewport_override: [0.0; 4],
+            depth_range: [0.0, 1.0],
+            base_vertex: 0,
+        }
+    }
+}
+
+/// Parameters for `HalCmd::TextureCopy` (52-byte `Wire` record).
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureCopyParams {
+    pub src_mip: u32,
+    pub src_layer: u32,
+    pub src_origin: [u32; 3],
+    pub dst_mip: u32,
+    pub dst_layer: u32,
+    pub dst_origin: [u32; 3],
+    pub extent: [u32; 3],
 }
 
 /// `PipelineDesc::blend` bits.

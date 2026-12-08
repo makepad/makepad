@@ -1614,7 +1614,17 @@ impl TextureFormat {
         match self {
             Self::Storage { format, width, height } => {
                 use crate::makepad_script::shader_ir_compute::StorageTextureFormat as F;
-                let pixel = match format { F::R16f => TexturePixel::Rf16, F::R8unorm => TexturePixel::Ru8, F::R32f => TexturePixel::Rf32, F::R32uint => TexturePixel::Ru32, F::Rgba8unorm => TexturePixel::RGBAu8, F::Rgba16f => TexturePixel::RGBAf16 };
+                let pixel = match format {
+                    F::R16f => TexturePixel::Rf16,
+                    F::R8unorm => TexturePixel::Ru8,
+                    F::R32f => TexturePixel::Rf32,
+                    F::R32uint => TexturePixel::Ru32,
+                    F::Rgba8unorm => TexturePixel::RGBAu8,
+                    F::Bgra8unorm => TexturePixel::BGRAu8,
+                    F::Rgba16f => TexturePixel::RGBAf16,
+                    F::Rgba32f => TexturePixel::RGBAf32,
+                    F::Rgba32uint | F::Rgba32sint | F::R32sint | F::Rg32f => return None,
+                };
                 Some(TextureAlloc { width: *width, height: *height, pixel, category: TextureCategory::Render })
             }
             Self::RenderBGRAu8 { size, .. } => {

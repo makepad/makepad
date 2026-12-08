@@ -123,6 +123,7 @@ fn desc_w(w: &mut W, d: &PipelineDesc) {
     for v in [d.blend, d.flags, d.shader, d.name, d.source, d.instance_stride, d.varyings, d.outputs] {
         w.u32(v);
     }
+    w.range(d.render_state);
 }
 
 fn desc_r(r: &mut R) -> Res<PipelineDesc> {
@@ -142,6 +143,7 @@ fn desc_r(r: &mut R) -> Res<PipelineDesc> {
         instance_stride: r.u32()?,
         varyings: r.u32()?,
         outputs: r.u32()?,
+        render_state: r.range()?,
     })
 }
 

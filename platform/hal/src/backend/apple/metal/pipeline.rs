@@ -4,7 +4,7 @@
 //! nothing is composed here.
 
 use super::device::{Device, Done, Mailbox};
-use super::resources::mtl_format;
+use super::resources::{mtl_format, MtlFmt};
 use crate::types::*;
 use makepad_apple_sys::*;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// One pipeline state for a target layout other than the pipeline's own: the pass's attachment
 /// formats, blend mode and sample count, built from the retained functions on a want or draw.
 pub struct Variant {
-    formats: Vec<MTLPixelFormat>,
-    depth: MTLPixelFormat,
+    formats: Vec<MtlFmt>,
+    depth: MtlFmt,
     blend: bool,
     /// samples per pixel of the pass it draws in (an MSAA pass's, `Pass::samples`; else 1)
     samples: u8,
@@ -23,7 +23,7 @@ pub struct Variant {
 }
 
 impl Variant {
-    fn matches(&self, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> bool {
+    fn matches(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         self.depth == depth && self.blend == blend && self.samples == samples && self.formats == formats
     }
 }
@@ -61,7 +61,11 @@ pub struct PipeState {
     can_blend: bool,
     /// the fragment stage can discard: a layout without colour attachments still runs it
     discards: bool,
-    declared: Vec<MTLPixelFormat>,
+    declared: Vec<MtlFmt>,
+    /// Extended 3D fixed-function state (`pipeline_flags::EXTENDED_STATE`), if any.
+    pub render_state: Option<RenderStateDesc>,
+    /// Depth format compiled into the base states.
+    base_depth: MtlFmt,
     /// the two base states that finished (ready is announced when both did)
     settled: AtomicU8,
     failed: AtomicBool,
@@ -86,19 +90,21 @@ unsafe impl Sync for PipeState {}
 pub struct Compiled {
     source: Arc<str>,
     desc: PipelineDesc,
+    render_state: Option<RenderStateDesc>,
     functions: (RcObjcId, RcObjcId),
     solid: RcObjcId,
     blend: RcObjcId,
-    variants: Vec<(Vec<MTLPixelFormat>, MTLPixelFormat, bool, u8, RcObjcId)>,
+    variants: Vec<(Vec<MtlFmt>, MtlFmt, bool, u8, RcObjcId)>,
 }
 
 impl Compiled {
     /// Whether a pipeline of `source` and `desc` compiles to these states: the same source in
     /// full, and the same of what a state is built from besides (its attachments, outputs, blend,
     /// math). The rest of a description names the pipeline, or is read at a draw.
-    pub fn is(&self, source: &str, desc: &PipelineDesc) -> bool {
+    pub fn is(&self, source: &str, desc: &PipelineDesc, render_state: Option<RenderStateDesc>) -> bool {
         let d = &self.desc;
-        d.color_formats == desc.color_formats && d.outputs == desc.outputs && d.blend == desc.blend && d.flags == desc.flags && *self.source == *source
+        d.color_formats == desc.color_formats && d.outputs == desc.outputs && d.blend == desc.blend && d.flags == desc.flags
+            && self.render_state == render_state && *self.source == *source
     }
 }
 
@@ -121,21 +127,45 @@ pub struct Pipe {
 /// family blends, whose alpha the shader writes. One- and two-channel targets (normals, velocity,
 /// masks) have no alpha to blend by, and 32-bit float and integer targets are data: they all
 /// write raw (a float2 output into a blended RG16Float attachment comes out as zeros on Apple GPUs).
-fn blendable(format: MTLPixelFormat) -> bool {
-    matches!(format, MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA16Float)
+fn blendable(format: MtlFmt) -> bool {
+    matches!(format, MtlFmt::BGRA8_UNORM | MtlFmt::RGBA8_UNORM | MtlFmt::RGBA8_UNORM_SRGB | MtlFmt::RGBA16_FLOAT)
 }
 
 /// Formats blendable on at least one Metal GPU. The driver decides support for 32-bit float.
-fn supports_add_blend(format: MTLPixelFormat) -> bool {
+fn supports_add_blend(format: MtlFmt) -> bool {
     matches!(format,
-        MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB | MTLPixelFormat::RGBA8Unorm
-        | MTLPixelFormat::R8Unorm | MTLPixelFormat::RG8Unorm | MTLPixelFormat::RGBA16Float
-        | MTLPixelFormat::RG16Float | MTLPixelFormat::R16Float | MTLPixelFormat::R32Float | MTLPixelFormat::RGBA32Float)
+        MtlFmt::BGRA8_UNORM | MtlFmt::BGRA8_UNORM_SRGB | MtlFmt::RGBA8_UNORM | MtlFmt::RGBA8_UNORM_SRGB
+        | MtlFmt::R8_UNORM | MtlFmt::RG8_UNORM | MtlFmt::RGBA16_FLOAT | MtlFmt::RGB10A2_UNORM | MtlFmt::RG11B10_FLOAT
+        | MtlFmt::RG16_FLOAT | MtlFmt::R16_FLOAT | MtlFmt::R32_FLOAT | MtlFmt::RG32_FLOAT | MtlFmt::RGBA32_FLOAT)
 }
 
-fn add_blend_error(formats: &[MTLPixelFormat], written: u8) -> Option<String> {
+fn add_blend_error(formats: &[MtlFmt], written: u8) -> Option<String> {
     let bad = formats.iter().enumerate().any(|(i, f)| i < 8 && written & (1 << i) != 0 && !supports_add_blend(*f));
     bad.then(|| format!("blend_op: @Add requires Metal color attachment blending for {formats:?}"))
+}
+
+/// Maps WebGPU RGBA write mask bits (R=1, G=2, B=4, A=8) to Metal `MTLColorWriteMask` (R=8, G=4, B=2, A=1).
+fn mtl_write_mask(mask: u8) -> u64 {
+    let mut out = 0u64;
+    if mask & 0x1 != 0 { out |= 1 << 3; } // Red
+    if mask & 0x2 != 0 { out |= 1 << 2; } // Green
+    if mask & 0x4 != 0 { out |= 1 << 1; } // Blue
+    if mask & 0x8 != 0 { out |= 1 << 0; } // Alpha
+    out
+}
+
+fn mtl_blend_factor(f: u8) -> u64 {
+    match f {
+        0..=12 => f as u64,
+        _ => 1, // One
+    }
+}
+
+fn mtl_blend_op(op: u8) -> u64 {
+    match op {
+        0..=4 => op as u64,
+        _ => 0, // Add
+    }
 }
 
 /// The blend every blendable colour target uses: premultiplied over, or per-channel max for a
@@ -157,12 +187,39 @@ unsafe fn set_blend(color_attachment: ObjcId, max: bool, add: bool) {
 /// empty write mask, so drawing ordinary one-output items into an MRT pass leaves the other
 /// attachments intact. Written targets use the selected blend when `blend`; Over/Max keep
 /// their format eligibility, while Add blends every written target that passed its format check.
-unsafe fn describe_attachments(descriptor: ObjcId, formats: &[MTLPixelFormat], written: u8, blend: bool, max: bool, add: bool) {
+unsafe fn describe_attachments(
+    descriptor: ObjcId,
+    formats: &[MtlFmt],
+    written: u8,
+    blend: bool,
+    max: bool,
+    add: bool,
+    render_state: Option<&RenderStateDesc>,
+) {
     let color_attachments: ObjcId = msg_send![descriptor, colorAttachments];
     for (index, format) in formats.iter().enumerate() {
         let attachment: ObjcId = msg_send![color_attachments, objectAtIndexedSubscript: index as u64];
-        let () = msg_send![attachment, setPixelFormat: *format];
-        if index >= 8 || written & (1 << index) == 0 {
+        let () = msg_send![attachment, setPixelFormat: format.0];
+        if let Some(rs) = render_state {
+            if index >= 4 || written & (1 << index) == 0 {
+                let () = msg_send![attachment, setBlendingEnabled: NO];
+                let () = msg_send![attachment, setWriteMask: 0u64];
+            } else {
+                let () = msg_send![attachment, setWriteMask: mtl_write_mask(rs.color_write_mask[index])];
+                if rs.blend_enable[index] != 0 {
+                    let p = rs.blend_params[index];
+                    let () = msg_send![attachment, setBlendingEnabled: YES];
+                    let () = msg_send![attachment, setSourceRGBBlendFactor: mtl_blend_factor(p[0])];
+                    let () = msg_send![attachment, setDestinationRGBBlendFactor: mtl_blend_factor(p[1])];
+                    let () = msg_send![attachment, setRgbBlendOperation: mtl_blend_op(p[2])];
+                    let () = msg_send![attachment, setSourceAlphaBlendFactor: mtl_blend_factor(p[3])];
+                    let () = msg_send![attachment, setDestinationAlphaBlendFactor: mtl_blend_factor(p[4])];
+                    let () = msg_send![attachment, setAlphaBlendOperation: mtl_blend_op(p[5])];
+                } else {
+                    let () = msg_send![attachment, setBlendingEnabled: NO];
+                }
+            }
+        } else if index >= 8 || written & (1 << index) == 0 {
             let () = msg_send![attachment, setBlendingEnabled: NO];
             let () = msg_send![attachment, setWriteMask: 0u64];
         } else if blend && (add || blendable(*format)) {
@@ -174,9 +231,11 @@ unsafe fn describe_attachments(descriptor: ObjcId, formats: &[MTLPixelFormat], w
 }
 
 /// Describes the attachments and shader stages for a base state or a pass-specific variant.
+#[allow(clippy::too_many_arguments)]
 fn build_descriptor(
-    vertex: ObjcId, fragment: ObjcId, formats: &[MTLPixelFormat], depth: MTLPixelFormat,
+    vertex: ObjcId, fragment: ObjcId, formats: &[MtlFmt], depth: MtlFmt,
     written: u8, blend: bool, blend_max: bool, blend_add: bool, discards: bool, samples: u8,
+    render_state: Option<&RenderStateDesc>,
 ) -> RcObjcId {
     let descriptor = RcObjcId::from_owned(NonNull::new(unsafe { msg_send![class!(MTLRenderPipelineDescriptor), new] }).expect("descriptor"));
     unsafe {
@@ -185,8 +244,14 @@ fn build_descriptor(
         if !formats.is_empty() || discards {
             let _: () = msg_send![descriptor.as_id(), setFragmentFunction: fragment];
         }
-        describe_attachments(descriptor.as_id(), formats, written, blend, blend_max, blend_add);
-        let _: () = msg_send![descriptor.as_id(), setDepthAttachmentPixelFormat: depth];
+        describe_attachments(descriptor.as_id(), formats, written, blend, blend_max, blend_add, render_state);
+        let _: () = msg_send![descriptor.as_id(), setDepthAttachmentPixelFormat: depth.0];
+        let stencil_fmt = if depth.has_stencil() { depth.0 } else { MtlFmt::INVALID.0 };
+        let _: () = msg_send![descriptor.as_id(), setStencilAttachmentPixelFormat: stencil_fmt];
+        if let Some(rs) = render_state {
+            let a2c = if rs.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0 { YES } else { NO };
+            let _: () = msg_send![descriptor.as_id(), setAlphaToCoverageEnabled: a2c];
+        }
         if samples > 1 {
             let _: () = msg_send![descriptor.as_id(), setRasterSampleCount: samples as u64];
         }
@@ -210,7 +275,7 @@ impl PipeState {
         let variants = self.variants.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter_map(|v| match v.pipeline.get() { Some(Ok(p)) => Some((v.formats.clone(), v.depth, v.blend, v.samples, p.clone())), _ => None })
             .collect();
-        Some(Compiled { source: self.source.clone(), desc: *desc, functions: functions.clone(), solid: solid.clone(), blend: blend.clone(), variants })
+        Some(Compiled { source: self.source.clone(), desc: *desc, render_state: self.render_state, functions: functions.clone(), solid: solid.clone(), blend: blend.clone(), variants })
     }
 
     fn failure(&self, error: String) {
@@ -244,11 +309,11 @@ impl PipeState {
         self.failed.load(Ordering::Acquire) || matches!(self.solid.get(), Some(Err(_))) || matches!(self.blend.get(), Some(Err(_)))
     }
 
-    fn uses_base(&self, formats: &[MTLPixelFormat], depth: MTLPixelFormat, samples: u8) -> bool {
-        samples <= 1 && depth == MTLPixelFormat::Depth32Float && formats == self.declared.as_slice()
+    fn uses_base(&self, formats: &[MtlFmt], depth: MtlFmt, samples: u8) -> bool {
+        samples <= 1 && depth == self.base_depth && formats == self.declared.as_slice()
     }
 
-    pub(super) fn want_layout(self: &Arc<Self>, dev: &Device, layout: u32, formats: &[MTLPixelFormat], depth: MTLPixelFormat, samples: u8) {
+    pub(super) fn want_layout(self: &Arc<Self>, dev: &Device, layout: u32, formats: &[MtlFmt], depth: MtlFmt, samples: u8) {
         if self.failed.load(Ordering::Acquire) { return; }
         {
             let mut wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,7 +382,7 @@ impl PipeState {
     }
 
     /// Looks up a ready state without queuing a compile or creating a variant.
-    pub fn has_ready(&self, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> bool {
+    pub fn has_ready(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         if self.base_failed() { return false; }
         let want_blend = blend && self.can_blend;
         if self.uses_base(formats, depth, samples) {
@@ -330,7 +395,7 @@ impl PipeState {
     }
 
     /// Whether a draw would build this variant now. A cached failure is already settled.
-    pub fn lacks(&self, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> bool {
+    pub fn lacks(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         if self.base_failed() || !self.base_ready() || self.uses_base(formats, depth, samples) { return false; }
         let want_blend = blend && self.can_blend;
         !self.variants.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|v| {
@@ -339,7 +404,7 @@ impl PipeState {
     }
 
     /// Once the base is ready, the first draw can use a missing variant in this frame.
-    pub fn ensure_variant(&self, device: ObjcId, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> Select {
+    pub fn ensure_variant(&self, device: ObjcId, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> Select {
         if self.base_failed() { return Select::Failed; }
         let want_blend = blend && self.can_blend;
         if self.uses_base(formats, depth, samples) {
@@ -357,12 +422,12 @@ impl PipeState {
         self.build_variant_sync(device, &variant)
     }
 
-    pub fn select(&self, dev: &Device, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> Select {
+    pub fn select(&self, dev: &Device, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> Select {
         self.ensure_variant(dev.device, formats, depth, blend, samples)
     }
 
     /// A speculative depth-only or MSAA pass keeps its current mode until the upgrade is ready.
-    pub fn ready_for(self: &Arc<Self>, dev: &Device, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> bool {
+    pub fn ready_for(self: &Arc<Self>, dev: &Device, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> bool {
         if self.base_failed() { return false; }
         let want_blend = blend && self.can_blend;
         if self.uses_base(formats, depth, samples) {
@@ -378,7 +443,7 @@ impl PipeState {
         matches!(variant.pipeline.get(), Some(Ok(_)))
     }
 
-    fn variant(&self, formats: &[MTLPixelFormat], depth: MTLPixelFormat, blend: bool, samples: u8) -> Arc<Variant> {
+    fn variant(&self, formats: &[MtlFmt], depth: MtlFmt, blend: bool, samples: u8) -> Arc<Variant> {
         let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = variants.iter().find(|v| v.matches(formats, depth, blend, samples)) {
             return v.clone();
@@ -389,12 +454,13 @@ impl PipeState {
     }
 
     fn variant_descriptor(&self, vertex: &RcObjcId, fragment: &RcObjcId, variant: &Variant) -> Result<RcObjcId, String> {
-        if self.blend_add && variant.blend {
+        if self.render_state.is_none() && self.blend_add && variant.blend {
             if let Some(error) = add_blend_error(&variant.formats, self.written) { return Err(error); }
         }
         Ok(build_descriptor(
             vertex.as_id(), fragment.as_id(), &variant.formats, variant.depth,
             self.written, variant.blend, self.blend_max, self.blend_add, self.discards, variant.samples,
+            self.render_state.as_ref(),
         ))
     }
 
@@ -473,9 +539,31 @@ pub enum Select {
 /// backend reads; `PipelineReady` / `PipelineFailed` arrive through the mailbox. With `taken`
 /// (the states of an identical pipeline, [`Compiled::is`]) nothing compiles: the state is ready
 /// as it returns and no message follows.
-pub(super) fn create(dev: &Device, sid: u32, id: Id, incarnation: Arc<crate::font::FrameProgress>, source: &str, desc: &PipelineDesc, name: &str, taken: Option<Compiled>) -> Arc<PipeState> {
-    let declared = mtl_format(desc.color_formats[0]).unwrap_or(MTLPixelFormat::BGRA8Unorm);
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create(
+    dev: &Device,
+    sid: u32,
+    id: Id,
+    incarnation: Arc<crate::font::FrameProgress>,
+    source: &str,
+    desc: &PipelineDesc,
+    render_state: Option<RenderStateDesc>,
+    name: &str,
+    taken: Option<Compiled>,
+) -> Arc<PipeState> {
+    let declared = mtl_format(desc.color_formats[0]).unwrap_or(MtlFmt::BGRA8_UNORM);
     let raw = desc.blend & pipeline_blend::RAW != 0;
+    let base_depth = if let Some(rs) = &render_state {
+        if rs.state_flags & render_state_flags::STENCIL_TEST != 0 {
+            MtlFmt::DEPTH32_FLOAT_STENCIL8
+        } else if rs.state_flags & (render_state_flags::DEPTH_TEST | render_state_flags::DEPTH_WRITE) != 0 {
+            MtlFmt::DEPTH32_FLOAT
+        } else {
+            MtlFmt::INVALID
+        }
+    } else {
+        MtlFmt::DEPTH32_FLOAT
+    };
     let state = Arc::new(PipeState {
         functions: OnceLock::new(),
         solid: OnceLock::new(),
@@ -486,10 +574,12 @@ pub(super) fn create(dev: &Device, sid: u32, id: Id, incarnation: Arc<crate::fon
         blend_max: desc.blend & pipeline_blend::MAX != 0,
         blend_add: desc.blend & pipeline_blend::ADD != 0,
         name: name.to_owned(),
-        can_blend: (declared == MTLPixelFormat::BGRA8Unorm || desc.blend & pipeline_blend::ADD != 0) && !raw,
+        can_blend: render_state.is_none() && (declared == MtlFmt::BGRA8_UNORM || desc.blend & pipeline_blend::ADD != 0) && !raw,
         discards: source.contains("discard_fragment"),
         // RGBA8 is format zero, so the output mask determines the attachment span.
         declared: desc.color_formats.iter().copied().take((u32::BITS - desc.outputs.leading_zeros()) as usize).filter_map(mtl_format).collect(),
+        render_state,
+        base_depth,
         settled: AtomicU8::new(0),
         failed: AtomicBool::new(false),
         sid,
@@ -603,8 +693,9 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool) {
             // independent descriptors: a driver may consume them after this call returns
             for blend in [true, false] {
                 let descriptor = build_descriptor(
-                    vertex.as_id(), fragment.as_id(), &ready.declared, MTLPixelFormat::Depth32Float,
+                    vertex.as_id(), fragment.as_id(), &ready.declared, ready.base_depth,
                     ready.written, blend && ready.can_blend, ready.blend_max, ready.blend_add, ready.discards, 1,
+                    ready.render_state.as_ref(),
                 );
                 let ready = ready.clone();
                 let completion = objc_block!(move |pipeline: ObjcId, error: ObjcId| {
@@ -663,13 +754,15 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let _pool = Pool::new();
         let device = RcObjcId::from_owned(NonNull::new(unsafe { MTLCreateSystemDefaultDevice() }).expect("Metal device"));
         let (vertex, fragment) = test_functions(device.as_id());
-        for (depth, expected) in [(MTLPixelFormat::Invalid, 0), (MTLPixelFormat::Depth32Float, 252)] {
+        for (depth, expected) in [(MtlFmt::INVALID, 0), (MtlFmt::DEPTH32_FLOAT, 252), (MtlFmt::DEPTH32_FLOAT_STENCIL8, 260)] {
             let descriptor = build_descriptor(
-                vertex.as_id(), fragment.as_id(), &[MTLPixelFormat::RGBA8Unorm], depth,
-                1, false, false, false, false, 1,
+                vertex.as_id(), fragment.as_id(), &[MtlFmt::RGBA8_UNORM], depth,
+                1, false, false, false, false, 1, None,
             );
             let actual: u64 = unsafe { msg_send![descriptor.as_id(), depthAttachmentPixelFormat] };
             assert_eq!(actual, expected, "descriptor for {depth:?}");
+            let stencil_actual: u64 = unsafe { msg_send![descriptor.as_id(), stencilAttachmentPixelFormat] };
+            assert_eq!(stencil_actual, if depth.has_stencil() { expected } else { 0 });
         }
     }
 
@@ -680,11 +773,11 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
         let dev = Device::new(mailbox).expect("Metal device");
         let desc = PipelineDesc { outputs: 1, color_formats: [format::RGBA8, 0, 0, 0], ..Default::default() };
-        let create_state = |taken| create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, &desc, "depth formats", taken);
+        let create_state = |taken| create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, &desc, None, "depth formats", taken);
         let state = create_state(None);
-        let formats = [MTLPixelFormat::RGBA8Unorm];
-        let depth = MTLPixelFormat::Depth32Float;
-        let absent = MTLPixelFormat::Invalid;
+        let formats = [MtlFmt::RGBA8_UNORM];
+        let depth = MtlFmt::DEPTH32_FLOAT;
+        let absent = MtlFmt::INVALID;
         assert!(state.uses_base(&formats, depth, 1), "the declared layout with depth uses the base state");
         assert!(!state.uses_base(&formats, absent, 1), "a colour-only pass needs its own state");
 
@@ -726,7 +819,7 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let (wake, events) = mpsc::channel();
         let mailbox = Mailbox::new(Arc::new(move |_, _| { let _ = wake.send(()); }));
         let dev = Device::new(mailbox).expect("Metal device");
-        let state = create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, desc, "base compile", None);
+        let state = create(&dev, 1, Id::new(0, 1), Arc::default(), MSL, desc, None, "base compile", None);
         events.recv_timeout(Duration::from_secs(30)).expect("base compile completion");
         let mut done = dev.mailbox.take();
         assert_eq!(done.len(), 1, "one outcome for the base compile");
@@ -744,10 +837,10 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let desc = PipelineDesc { outputs: 1, color_formats: [format::RGBA8, 0, 0, 0], ..Default::default() };
         let (dev, state, base) = compile_base(&desc);
         base.expect("base pipeline ready");
-        let formats = [MTLPixelFormat::RGBA8Unorm];
-        let absent = MTLPixelFormat::Invalid;
+        let formats = [MtlFmt::RGBA8_UNORM];
+        let absent = MtlFmt::INVALID;
         assert!(state.lacks(&formats, absent, false, 1), "first colour-only draw needs a variant");
-        let Select::State(base_pso) = state.select(&dev, &formats, MTLPixelFormat::Depth32Float, false, 1) else { panic!("missing base state") };
+        let Select::State(base_pso) = state.select(&dev, &formats, MtlFmt::DEPTH32_FLOAT, false, 1) else { panic!("missing base state") };
         let Select::State(color_pso) = state.select(&dev, &formats, absent, false, 1) else { panic!("first draw needs the colour-only state immediately") };
         assert_ne!(base_pso, color_pso, "the colour-only draw needs a different descriptor");
         assert!(!state.lacks(&formats, absent, false, 1));
@@ -756,7 +849,7 @@ fragment float4 fragment_main() { return float4(1.0); }";
 
         let compiled = state.compiled(&desc).expect("completed pipeline");
         drop(state);
-        let restored = create(&dev, 2, Id::new(0, 1), Arc::default(), MSL, &desc, "relaunch", Some(compiled));
+        let restored = create(&dev, 2, Id::new(0, 1), Arc::default(), MSL, &desc, None, "relaunch", Some(compiled));
         assert!(!restored.lacks(&formats, absent, false, 1), "relaunch already has the colour-only state");
         assert!(matches!(restored.select(&dev, &formats, absent, false, 1), Select::State(p) if p == color_pso));
     }
@@ -765,23 +858,24 @@ fragment float4 fragment_main() { return float4(1.0); }";
     fn select_stays_pending_before_base_ready_for_non_base_layout() {
         let _pool = Pool::new();
         let dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
-        let formats = [MTLPixelFormat::RGBA8Unorm];
+        let formats = [MtlFmt::RGBA8_UNORM];
         let state = PipeState {
             functions: OnceLock::new(), solid: OnceLock::new(), blend: OnceLock::new(),
             variants: Mutex::new(Vec::new()), wanted: Mutex::new(Vec::new()), written: 1,
             blend_max: false, blend_add: false, can_blend: false, discards: false,
-            name: "pending".into(), declared: formats.to_vec(), settled: AtomicU8::new(0), failed: AtomicBool::new(false),
+            name: "pending".into(), declared: formats.to_vec(), render_state: None, base_depth: MtlFmt::DEPTH32_FLOAT,
+            settled: AtomicU8::new(0), failed: AtomicBool::new(false),
             sid: 1, id: Id::new(0, 1), incarnation: Arc::default(), mailbox: dev.mailbox.clone(), source: MSL.into(),
         };
         let check_pending = || {
             assert!(!state.base_ready());
-            assert!(!state.lacks(&formats, MTLPixelFormat::Invalid, false, 1), "work ahead waits for the base");
-            assert!(matches!(state.select(&dev, &formats, MTLPixelFormat::Invalid, false, 1), Select::Pending));
+            assert!(!state.lacks(&formats, MtlFmt::INVALID, false, 1), "work ahead waits for the base");
+            assert!(matches!(state.select(&dev, &formats, MtlFmt::INVALID, false, 1), Select::Pending));
             assert!(state.variants.lock().unwrap().is_empty(), "a pending draw creates no variants");
         };
         check_pending();
         let (vertex, fragment) = test_functions(dev.device);
-        let descriptor = build_descriptor(vertex.as_id(), fragment.as_id(), &formats, MTLPixelFormat::Depth32Float, 1, false, false, false, false, 1);
+        let descriptor = build_descriptor(vertex.as_id(), fragment.as_id(), &formats, MtlFmt::DEPTH32_FLOAT, 1, false, false, false, false, 1, None);
         let mut error: ObjcId = nil;
         let solid: ObjcId = unsafe { msg_send![dev.device, newRenderPipelineStateWithDescriptor: descriptor.as_id() error: &mut error] };
         let solid = RcObjcId::from_owned(NonNull::new(solid).unwrap_or_else(|| panic!("{}", describe_error(error, "no solid state"))));
@@ -796,8 +890,8 @@ fragment float4 fragment_main() { return float4(1.0); }";
         let desc = PipelineDesc { outputs: 1, color_formats: [format::BGRA8, 0, 0, 0], blend: pipeline_blend::ADD, ..Default::default() };
         let (dev, state, base) = compile_base(&desc);
         base.expect("BGRA8 supports additive blending");
-        let formats = [MTLPixelFormat::R32Uint];
-        let absent = MTLPixelFormat::Invalid;
+        let formats = [MtlFmt::R32_UINT];
+        let absent = MtlFmt::INVALID;
         let take_failure = |layout| match dev.mailbox.take().as_slice() {
             [Done::PipelineLayoutFailed { layout: got, log, .. }] if *got == layout => log.clone(),
             _ => panic!("expected one synchronous failure for layout {layout}"),
@@ -817,11 +911,10 @@ fragment float4 fragment_main() { return float4(1.0); }";
 
     #[test]
     fn declared_unblendable_add_fails_base_compile_without_metal_validation_error() {
-        use MTLPixelFormat::*;
         let _pool = Pool::new();
-        assert!(add_blend_error(&[R32Float, RGBA32Float], 0b11).is_none(), "Metal decides 32-bit float blend support");
-        assert!(add_blend_error(&[R32Uint], 0).is_none(), "unwritten attachments do not blend");
-        for format in [R32Uint, Depth32Float, Invalid, BC5_RGUnorm, BC7_RGBAUnorm, ASTC_4x4_LDR] {
+        assert!(add_blend_error(&[MtlFmt::R32_FLOAT, MtlFmt::RGBA32_FLOAT], 0b11).is_none(), "Metal decides 32-bit float blend support");
+        assert!(add_blend_error(&[MtlFmt::R32_UINT], 0).is_none(), "unwritten attachments do not blend");
+        for format in [MtlFmt::R32_UINT, MtlFmt::DEPTH32_FLOAT, MtlFmt::INVALID, MtlFmt::BC5_RG_UNORM, MtlFmt::BC7_RGBA_UNORM, MtlFmt::ASTC_4X4_LDR] {
             assert!(add_blend_error(&[format], 1).is_some(), "reject written {format:?} before calling Metal");
         }
         let desc = PipelineDesc { outputs: 1, color_formats: [format::R32UINT, 0, 0, 0], blend: pipeline_blend::ADD, ..Default::default() };
@@ -830,11 +923,11 @@ fragment float4 fragment_main() { return float4(1.0); }";
         assert!(log.contains("blend_op: @Add requires Metal color attachment blending") && log.contains("R32Uint"), "{log}");
         assert!(state.functions.get().is_none(), "the error precedes library compilation");
         assert!(!state.base_ready());
-        assert!(!state.lacks(&[R32Uint], Invalid, true, 1));
-        for depth in [Depth32Float, Invalid] {
-            assert!(matches!(state.select(&dev, &[R32Uint], depth, true, 1), Select::Failed));
+        assert!(!state.lacks(&[MtlFmt::R32_UINT], MtlFmt::INVALID, true, 1));
+        for depth in [MtlFmt::DEPTH32_FLOAT, MtlFmt::INVALID] {
+            assert!(matches!(state.select(&dev, &[MtlFmt::R32_UINT], depth, true, 1), Select::Failed));
         }
-        state.want_layout(&dev, 1, &[R32Uint], Invalid, 1);
+        state.want_layout(&dev, 1, &[MtlFmt::R32_UINT], MtlFmt::INVALID, 1);
         assert!(dev.mailbox.take().is_empty(), "a failed base emits no further pipeline or layout events");
     }
 }

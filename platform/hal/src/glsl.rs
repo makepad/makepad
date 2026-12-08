@@ -93,7 +93,7 @@ impl GlslPipeline {
         let pick = word(&mut bytes)?;
         let nb = word(&mut bytes)?; let na = word(&mut bytes)?; let nt = word(&mut bytes)?;
         let twins = word(&mut bytes)?;
-        if instance_texture > 1 || pick > 1 || !(5..=9).contains(&nb) { return Err("invalid GLSL reflection".into()); }
+        if instance_texture > 1 || pick > 1 || !(5..=13).contains(&nb) { return Err("invalid GLSL reflection".into()); }
         let vertex = string(&mut bytes)?; let fragment = string(&mut bytes)?;
         let mut blocks = Vec::new(); let mut attributes = Vec::new(); let mut textures = Vec::new();
         for _ in 0..nb { blocks.push(string(&mut bytes)?); }

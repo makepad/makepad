@@ -391,6 +391,7 @@ pub(crate) mod tests {
         let sps = annex_b::split_annex_b(&key.data).into_iter().find(|n| match codec {
             StreamVideoCodec::H264 => annex_b::nal_unit_type(n) == annex_b::NAL_TYPE_SPS,
             StreamVideoCodec::Hevc => annex_b::hevc_nal_unit_type(n) == annex_b::HEVC_NAL_TYPE_SPS,
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => false,
         }).expect("SPS in first key picture");
         let limits = reorder_limits(codec, sps).expect("read first key picture's SPS");
         eprintln!("{}: {limits:?}, SPS {sps:02x?}", encoder.description());

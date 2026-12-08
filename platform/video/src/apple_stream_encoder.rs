@@ -210,6 +210,9 @@ impl AppleStreamEncoder {
             StreamVideoCodec::H264 if options.full_chroma => return Err(VideoFileError::new("Apple 4:4:4 encoding requires HEVC")),
             StreamVideoCodec::H264 => kCMVideoCodecType_H264,
             StreamVideoCodec::Hevc => kCMVideoCodecType_HEVC,
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
+                return Err(VideoFileError::new(format!("Apple stream encoder does not support {:?}", options.codec)));
+            }
         };
         let shared = Box::new(Mutex::new(EncoderShared { packets: Vec::new(), done: 0, error: None }));
         let refcon = shared.as_ref() as *const Mutex<EncoderShared> as *mut c_void;

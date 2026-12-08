@@ -31,7 +31,7 @@ fn every_command_round_trips() {
     assert_eq!(media, 9);
     assert_eq!(fonts, 3);
     assert!(media <= 15, "the media section is budgeted at 15 commands, it has {media}");
-    assert_eq!(CMD_TABLE.len(), 62 + 6 + 4 + media + fonts + 8 + 2 + 4 + 1 + 3 + 3 + 3 + 4 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 1 + 1);
+    assert_eq!(CMD_TABLE.len(), 62 + 6 + 4 + media + fonts + 8 + 2 + 4 + 1 + 3 + 3 + 3 + 4 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 1 + 1 + 4);
     for ((cmd, want), (tag, name, _)) in w.cmds().iter().zip(&expected).zip(CMD_TABLE) {
         assert_eq!(cmd.tag, *tag, "{name}");
         let got = cmd.decode(w.arena()).unwrap_or_else(|| panic!("{name} does not decode"));
@@ -40,6 +40,163 @@ fn every_command_round_trips() {
     let tags: std::collections::HashSet<u16> = CMD_TABLE.iter().map(|t| t.0).collect();
     assert_eq!(tags.len(), CMD_TABLE.len(), "tags are unique");
     assert!(Cmd { tag: 9999, ..Default::default() }.decode(&[]).is_none());
+}
+
+#[test]
+fn hal_cmd_roundtrip_new_copy_cmds() {
+    use crate::buffers::{draw_ext_for, read_samplers, PipelineBlob, Wire};
+    use crate::cmds::{cmd_tag, HalCmd};
+
+    // 1. Command wire encode/decode round-trip for BufferCopy, BufferClear, TextureCopy, TextureGenerateMips.
+    let mut w = CmdWriter::new(1);
+    let src_buf = Id::new(1, 1);
+    let dst_buf = Id::new(2, 1);
+    let src_tex = Id::new(3, 1);
+    let dst_tex = Id::new(4, 1);
+    let copy_params = TextureCopyParams {
+        src_mip: 1,
+        src_layer: 2,
+        src_origin: [4, 8, 0],
+        dst_mip: 0,
+        dst_layer: 1,
+        dst_origin: [2, 2, 0],
+        extent: [16, 16, 1],
+    };
+    w.buffer_copy(src_buf, dst_buf, 16, 32, 64);
+    w.buffer_clear(dst_buf, 8, 24);
+    w.texture_copy_params(src_tex, dst_tex, copy_params);
+    w.texture_generate_mips(dst_tex);
+
+    let cmds = w.cmds();
+    let arena = w.arena();
+    assert_eq!(cmds.len(), 4);
+    assert_eq!(cmds[0].tag, cmd_tag::BufferCopy);
+    assert_eq!(
+        cmds[0].decode(arena),
+        Some(HalCmd::BufferCopy { src: src_buf, dst: dst_buf, src_off: 16, dst_off: 32, len: 64 })
+    );
+    assert_eq!(cmds[1].tag, cmd_tag::BufferClear);
+    assert_eq!(cmds[1].decode(arena), Some(HalCmd::BufferClear { id: dst_buf, off: 8, len: 24 }));
+    assert_eq!(cmds[2].tag, cmd_tag::TextureCopy);
+    match cmds[2].decode(arena) {
+        Some(HalCmd::TextureCopy { src, dst, params }) => {
+            assert_eq!((src, dst), (src_tex, dst_tex));
+            assert_eq!(params.len(), TextureCopyParams::SIZE);
+            assert_eq!(TextureCopyParams::read(params), copy_params);
+        }
+        other => panic!("unexpected decode: {other:?}"),
+    }
+    assert_eq!(cmds[3].tag, cmd_tag::TextureGenerateMips);
+    assert_eq!(cmds[3].decode(arena), Some(HalCmd::TextureGenerateMips { id: dst_tex }));
+
+    // 2. Extended RenderStateDesc + PipelineBlob round-trip.
+    let rs = RenderStateDesc {
+        topology: 4,
+        front_face: 1,
+        cull: 2,
+        state_flags: render_state_flags::DEPTH_TEST | render_state_flags::DEPTH_WRITE | render_state_flags::STENCIL_TEST,
+        depth_compare: 3,
+        stencil_read_mask: 0xAA,
+        stencil_write_mask: 0x55,
+        _pad0: 0,
+        stencil_front: [2, 0, 1, 2],
+        stencil_back: [4, 3, 4, 5],
+        depth_bias: -2,
+        depth_bias_slope_bits: 1.5f32.to_bits(),
+        depth_bias_clamp_bits: 0.25f32.to_bits(),
+        color_write_mask: [0x0F, 0x07, 0x03, 0x01],
+        blend_enable: [1, 0, 1, 0],
+        blend_params: [[4, 5, 0, 1, 5, 0], [1, 0, 0, 1, 0, 0], [11, 12, 1, 0, 1, 4], [1, 0, 0, 1, 0, 0]],
+        sample_mask: 0xFFFF_FFFF,
+        _pad1: [0; 2],
+    };
+    let blob_bytes = CmdWriter::pipeline_blob_with_state(PipelineDesc::default(), b"code", &[0, 1, 2, 3, 4, 0], &[16], &rs);
+    let parsed = PipelineBlob::parse(&blob_bytes).expect("valid extended pipeline blob");
+    assert_eq!(parsed.render_state, Some(rs));
+    assert_ne!(parsed.desc.flags & pipeline_flags::EXTENDED_STATE, 0);
+
+    // 3. DrawExt + HalSamplerDesc round-trip through Pass::draw_exts.
+    let mut fw = CmdWriter::new(1);
+    let s0 = HalSamplerDesc {
+        address_u: 1,
+        address_v: 2,
+        address_w: 0,
+        filter_flags: 0b0111,
+        compare: 3,
+        max_anisotropy: 8,
+        lod_min_q4: 16,
+        lod_max_q2: 32,
+    };
+    let samplers_rng = fw.put_items(&[s0]);
+    let extra_ubufs = fw.put_ids(&[Id::new(10, 1), Id::new(11, 2)]);
+    fw.frame_begin(1, FrameMeta::default());
+    fw.pass(Pass {
+        clear_stencil: 0x7F,
+        stencil_load: pass_stencil_load::CLEAR,
+        color_mip: [1, 0, 0, 0],
+        ..Default::default()
+    });
+    fw.draw_ext(
+        Draw { flags: Draw::NON_INDEXED, index: [0, 3], inst: Inst::none(1), ..Default::default() },
+        DrawExt {
+            draw_index: 0,
+            flags: draw_ext_flags::HAS_BLEND_COLOR | draw_ext_flags::HAS_STENCIL_REF | draw_ext_flags::HAS_VIEWPORT | draw_ext_flags::HAS_DEPTH_RANGE | draw_ext_flags::HAS_BASE_VERTEX,
+            ubufs_extra: extra_ubufs,
+            samplers: samplers_rng,
+            blend_color: [0.1, 0.2, 0.3, 0.4],
+            stencil_ref: 42,
+            viewport_override: [1.0, 2.0, 30.0, 40.0],
+            depth_range: [0.1, 0.9],
+            base_vertex: -3,
+        },
+    );
+    fw.frame_end(Id::new(9, 1), target::TEXTURE);
+    let fbuf = fw.buf();
+    let view = unsafe { fbuf.view().unwrap() };
+    let pass = &view.passes[0];
+    assert_eq!(pass.effective_stencil_load(), pass_load::CLEAR);
+    let got_ext = draw_ext_for(view.arena, pass.draw_exts, 0).expect("draw ext");
+    assert_eq!(got_ext.stencil_ref, 42);
+    assert_eq!(got_ext.base_vertex, -3);
+    assert_eq!(got_ext.blend_color, [0.1, 0.2, 0.3, 0.4]);
+    let got_samplers: Vec<_> = read_samplers(view.arena, got_ext.samplers).collect();
+    assert_eq!(got_samplers, vec![s0]);
+
+    // 4. End-to-end execution of BufferCopy, BufferClear, TextureCopy, TextureGenerateMips on Headless.
+    let hal = Hal::new();
+    let sid = open(&hal, 0);
+    let mut ew = CmdWriter::new(sid);
+    ew.buffer_create(src_buf, buffer_kind::STORAGE, 32, Attr::default());
+    ew.buffer_create(dst_buf, buffer_kind::STORAGE, 32, Attr::default());
+    ew.buffer_update_owned(src_buf, 0, (0u8..32).collect());
+    ew.buffer_copy(src_buf, dst_buf, 4, 8, 16);
+    ew.buffer_clear(dst_buf, 12, 4);
+    ew.texture_create(src_tex, usage::SAMPLED | usage::RENDER_TARGET, format::RGBA8, 16, 16, [1, 4], Attr::default());
+    ew.texture_create(dst_tex, usage::SAMPLED | usage::RENDER_TARGET, format::RGBA8, 16, 16, [1, 4], Attr::default());
+    ew.texture_copy_params(
+        src_tex,
+        dst_tex,
+        TextureCopyParams { src_mip: 0, src_layer: 0, src_origin: [0, 0, 0], dst_mip: 0, dst_layer: 0, dst_origin: [0, 0, 0], extent: [8, 8, 1] },
+    );
+    ew.texture_generate_mips(dst_tex);
+    ew.read_buffers(7, &[BufferReadRange { id: dst_buf, offset: 0, len: 32 }]);
+    hal.submit(&ew.buf());
+
+    let mut store = EventStore::new(sid, 16, 1024);
+    let mut got_bytes = None;
+    store.pump_events(&hal, 0, |_, ev, held| {
+        if let crate::events::HalEvent::BufferLeases { req: 7, status, .. } = ev {
+            assert_eq!(status, readback::OK);
+            got_bytes = Some(held[0].to_vec());
+        }
+    });
+    let bytes = got_bytes.expect("BufferLeases event");
+    let mut expected_bytes = vec![0u8; 32];
+    expected_bytes[8..24].copy_from_slice(&(4u8..20).collect::<Vec<u8>>());
+    expected_bytes[12..16].fill(0);
+    assert_eq!(bytes, expected_bytes);
+    let st = hal.with_world(|w| w.session(sid).unwrap().stats);
+    assert_eq!((st.bad_args, st.stale_ids), (0, 0));
 }
 
 #[test]

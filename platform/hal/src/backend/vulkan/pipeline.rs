@@ -16,7 +16,7 @@ pub(super) const ABSENT: u32 = u32::MAX;
 pub(super) const VIDEO_SHAPE: u32 = 6;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(super) struct PassKey { pub colors: [u32; 4], pub depth: u32, pub load: [u8; 5], /** 1, or 2: a multiview pass */ pub views: u8, /** a fragment density map attachment after the others */ pub fdm: bool,
+pub(super) struct PassKey { pub colors: [u32; 4], pub depth: u32, pub load: [u8; 5], pub stencil_load: u8, /** 1, or 2: a multiview pass */ pub views: u8, /** a fragment density map attachment after the others */ pub fdm: bool,
     /** samples per pixel: 1, or an MSAA pass (`Pass::samples`) rendering into multisampled attachments resolved into the pass's own at its end */ pub samples: u8,
     /** the depth is stored at the pass's end (`exec::depth_kept`), else nothing reads it and it stays in tile memory */ pub depth_kept: bool,
     /** an MSAA pass's multisampled images are stored at its end (`exec::twins_kept`), else they live for the pass alone (transient: resolved, never stored) */ pub ms_kept: bool }
@@ -30,6 +30,11 @@ impl RenderPass {
         let mut colors = Vec::new();
         let count = key.colors.iter().rposition(|f| *f != ABSENT).map_or(0, |i| i + 1);
         let load = |i: usize| match key.load[i] {
+            pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
+            pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
+            _ => vk::AttachmentLoadOp::DONT_CARE,
+        };
+        let sload = match key.stencil_load {
             pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
             pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
             _ => vk::AttachmentLoadOp::DONT_CARE,
@@ -51,7 +56,7 @@ impl RenderPass {
             let store = if key.depth_kept { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE };
             attachments.push(vk::AttachmentDescription::default().format(vk_format(key.depth).ok_or("unknown depth format")?)
                 .samples(vk::SampleCountFlags::TYPE_1).load_op(load(4)).store_op(store)
-                .stencil_load_op(load(4)).stencil_store_op(store)
+                .stencil_load_op(sload).stencil_store_op(store)
                 .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL).final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
         }
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors);
@@ -127,10 +132,15 @@ impl RenderPass {
         let depth_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         let depth_at = attachments.len() as u32;
         let depth_aspect = if key.depth == crate::types::format::DEPTH24_STENCIL8 { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let sload = match key.stencil_load {
+            pass_load::LOAD => vk::AttachmentLoadOp::LOAD,
+            pass_load::CLEAR => vk::AttachmentLoadOp::CLEAR,
+            _ => vk::AttachmentLoadOp::DONT_CARE,
+        };
         if key.depth != ABSENT {
             let fmt = vk_format(key.depth).ok_or("unknown depth format")?;
             attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(samples).load_op(load(4)).store_op(ms_store)
-                .stencil_load_op(load(4)).stencil_store_op(ms_store).initial_layout(depth_layout).final_layout(depth_layout));
+                .stencil_load_op(sload).stencil_store_op(ms_store).initial_layout(depth_layout).final_layout(depth_layout));
             attachments.push(vk::AttachmentDescription2::default().format(fmt).samples(vk::SampleCountFlags::TYPE_1).load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::STORE).stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::STORE)
                 .initial_layout(depth_layout).final_layout(depth_layout));
@@ -159,6 +169,7 @@ impl Drop for RenderPass { fn drop(&mut self) { unsafe { self.dev.raw.destroy_re
 pub(super) struct Program {
     pub dev: Arc<Device>,
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
     pub name: String,
     pub code: SpirvPipeline,
     pub bindings: Vec<u32>,
@@ -187,8 +198,9 @@ pub(super) struct Program {
 
 impl Program {
     /// `video`: the samplers of its video slots (`None`: an ordinary image's for each).
-    pub fn new(dev: Arc<Device>, desc: PipelineDesc, code: SpirvPipeline, bindings: Vec<u32>, vertex_stride: u32, storage: Vec<StorageBinding>, video: Option<&[VideoSampler]>, name: &str) -> Result<Arc<Self>, String> {
-        if bindings.len() < pipeline_binding::BUFFERS || bindings.len() > pipeline_binding::BUFFERS + 4
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(dev: Arc<Device>, desc: PipelineDesc, render_state: Option<RenderStateDesc>, code: SpirvPipeline, bindings: Vec<u32>, vertex_stride: u32, storage: Vec<StorageBinding>, video: Option<&[VideoSampler]>, name: &str) -> Result<Arc<Self>, String> {
+        if bindings.len() < pipeline_binding::BUFFERS || bindings.len() > pipeline_binding::BUFFERS + 8
             || bindings[pipeline_binding::TEXTURES] as usize != code.textures.len() || vertex_stride % 4 != 0 {
             return Err("SPIR-V pipeline binding/layout mismatch".into());
         }
@@ -204,7 +216,7 @@ impl Program {
             None if slots == 0 => Vec::new(),
             None => vec![dev.video_sampler(0, None)?; slots],
         };
-        let mut out = Self { dev, desc, name: name.to_owned(), code, bindings, storage, vertex_stride, layout: vk::PipelineLayout::null(),
+        let mut out = Self { dev, desc, render_state, name: name.to_owned(), code, bindings, storage, vertex_stride, layout: vk::PipelineLayout::null(),
             descriptors: vk::DescriptorSetLayout::null(), serial: super::sets::serial(), descriptor_types: Vec::new(), dynamic: Vec::new(), samplers: Vec::new(), video,
             vertex: vk::ShaderModule::null(), fragment: vk::ShaderModule::null(),
             xr_vertex: vk::ShaderModule::null(), xr_fragment: vk::ShaderModule::null() };
@@ -324,14 +336,17 @@ impl Drop for Pipeline { fn drop(&mut self) { unsafe { self.program.dev.raw.dest
 /// A pipeline's render pass compatibility (formats, views, samples per pixel: a pipeline made
 /// for an MSAA pass rasterises at its sample count and must never draw in another) and its
 /// draw state.
-struct VariantKey { colors: [u32; 4], depth: u32, flags: u32, views: u8, samples: u8 }
+struct VariantKey { colors: [u32; 4], depth: u32, flags: u32, views: u8, samples: u8, stencil_ref: u8, blend_color: [u32; 4] }
 
 impl VariantKey {
-    fn new(program: &Program, pass: PassKey, flags: u32) -> Self {
+    fn new(program: &Program, pass: PassKey, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Self {
         let mut flags = flags & (Draw::BLEND | Draw::CULL_MASK | Draw::DEPTH_WRITE | Draw::WIREFRAME | Draw::DEPTH_GREATER);
         if pass.depth == ABSENT { flags &= !(Draw::DEPTH_WRITE | Draw::DEPTH_GREATER); } // no depth attachment: the bit changes nothing
         if program.desc.blend & pipeline_blend::RAW != 0 { flags &= !Draw::BLEND; } // a raw write never blends: neither does the bit
-        Self { colors: pass.colors, depth: pass.depth, flags, views: pass.views, samples: pass.samples.max(1) }
+        let (stencil_ref, blend_color) = if program.render_state.is_some() {
+            (stencil_ref, blend_color.map(f32::to_bits))
+        } else { (0, [0; 4]) };
+        Self { colors: pass.colors, depth: pass.depth, flags, views: pass.views, samples: pass.samples.max(1), stencil_ref, blend_color }
     }
 }
 
@@ -354,6 +369,7 @@ pub fn refused_pipeline() -> Option<&'static str> { REFUSED.get().map(String::as
 /// replaced a lost one). `key` names identical creates, which share one program.
 pub(super) struct Source {
     pub desc: PipelineDesc,
+    pub render_state: Option<RenderStateDesc>,
     pub name: String,
     pub code: SpirvPipeline,
     pub bindings: Vec<u32>,
@@ -420,16 +436,16 @@ impl State {
         for i in 0..4 { if program.desc.outputs & (1 << i) != 0 { colors[i] = program.desc.color_formats[i]; } }
         let raw = program.desc.blend & pipeline_blend::RAW != 0;
         if raw && !matches!(colors[0], format::RGBA16F | format::RGBA32F | format::R32F) { return; }
-        let key = PassKey { colors, depth: format::DEPTH32F, load: [pass_load::DONT_CARE; 5], views: 1, fdm: false, samples: 1, depth_kept: true, ms_kept: false };
+        let key = PassKey { colors, depth: format::DEPTH32F, load: [pass_load::DONT_CARE; 5], stencil_load: pass_load::DONT_CARE, views: 1, fdm: false, samples: 1, depth_kept: true, ms_kept: false };
         // data targets are drawn raw unless the shader explicitly requests Add
         let blends = !raw && (program.desc.blend & pipeline_blend::ADD != 0 || matches!(colors[0], format::BGRA8 | format::RGBA8 | format::RGBA16F));
         let flags = Draw::DEPTH_WRITE | if blends { Draw::BLEND } else { 0 };
-        let made = RenderPass::new(program.dev.clone(), key).and_then(|pass| create_variant(program.clone(), &pass, flags));
+        let made = RenderPass::new(program.dev.clone(), key).and_then(|pass| create_variant(program.clone(), &pass, flags, 0, [0.0; 4]));
         if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); note_refusal(e); }
         // out of memory is not this pipeline's failure: the first draw that needs it tries again
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return; }
         if let Err(log) = &made { self.reject_layout(key, log); }
-        lock(&self.variants).insert(VariantKey::new(program, key, flags), made);
+        lock(&self.variants).insert(VariantKey::new(program, key, flags, 0, [0.0; 4]), made);
     }
 
     /// Whether a draw into a pass of `key` with `flags` would compile its pipeline now: the
@@ -437,7 +453,7 @@ impl State {
     pub fn lacks(&self, key: PassKey, flags: u32) -> bool {
         if self.blend_failed.load(Ordering::Acquire) { return false; }
         let Some(Ok(program)) = self.program.get() else { return false };
-        !lock(&self.variants).contains_key(&VariantKey::new(program, key, flags))
+        !lock(&self.variants).contains_key(&VariantKey::new(program, key, flags, 0, [0.0; 4]))
     }
 
     fn reject_layout(&self, key: PassKey, reason: &str) {
@@ -456,13 +472,13 @@ impl State {
     /// target can already be refused when creating its compatible render pass.
     pub fn warm_variant(&self, dev: &Arc<Device>, key: PassKey, flags: u32) {
         match RenderPass::new(dev.clone(), key) {
-            Ok(pass) => { self.select(&pass, flags); }
+            Ok(pass) => { self.select_ext(&pass, flags, 0, [0.0; 4]); }
             Err(reason) => {
                 eprintln!("[hal-vulkan] render pass for a pipeline variant: {reason}");
                 if out_of_memory(&reason) { return; }
                 if let Some(Ok(program)) = self.program.get() {
                     let mut variants = lock(&self.variants);
-                    if let Err(log) = variants.entry(VariantKey::new(program, key, flags)).or_insert(Err(reason)) {
+                    if let Err(log) = variants.entry(VariantKey::new(program, key, flags, 0, [0.0; 4])).or_insert(Err(reason)) {
                         self.reject_layout(key, log);
                     }
                 }
@@ -484,11 +500,15 @@ impl State {
     /// rather than showing without the draw. None while the program itself compiles (the app
     /// paints again at PipelineReady) or when the pipeline failed.
     pub fn select(&self, pass: &RenderPass, flags: u32) -> Option<Arc<Pipeline>> {
+        self.select_ext(pass, flags, 0, [0.0; 4])
+    }
+
+    pub fn select_ext(&self, pass: &RenderPass, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Option<Arc<Pipeline>> {
         if self.blend_failed.load(Ordering::Acquire) { return None; }
         let program = self.program.get()?.as_ref().ok()?.clone();
-        let key = VariantKey::new(&program, pass.key, flags);
+        let key = VariantKey::new(&program, pass.key, flags, stencil_ref, blend_color);
         if let Some(made) = lock(&self.variants).get(&key) { return made.as_ref().ok().cloned(); }
-        let made = create_variant(program, pass, flags);
+        let made = create_variant(program, pass, flags, stencil_ref, blend_color);
         if let Err(e) = &made { eprintln!("[hal-vulkan] pipeline variant: {e}"); note_refusal(e); }
         // out of memory is not kept: the next draw tries again (the frame skips it meanwhile)
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return None; }
@@ -510,7 +530,7 @@ impl State {
         let program = {
             let mut programs = lock(&self.video);
             let made = programs.entry(video.to_vec()).or_insert_with(|| {
-                let made = Program::new(base.dev.clone(), self.src.desc, self.src.code.clone(), self.src.bindings.clone(), self.src.stride, self.src.storage.clone(), Some(video), &self.src.name);
+                let made = Program::new(base.dev.clone(), self.src.desc, self.src.render_state, self.src.code.clone(), self.src.bindings.clone(), self.src.stride, self.src.storage.clone(), Some(video), &self.src.name);
                 if let Err(e) = &made { eprintln!("[hal-vulkan] video pipeline: {e}"); }
                 made
             });
@@ -520,9 +540,9 @@ impl State {
                 Err(log) => { self.reject_layout(pass.key, log); return None; }
             }
         };
-        let key = (video.to_vec(), VariantKey::new(&program, pass.key, flags));
+        let key = (video.to_vec(), VariantKey::new(&program, pass.key, flags, 0, [0.0; 4]));
         if let Some(made) = lock(&self.video_variants).get(&key) { return made.as_ref().ok().cloned(); }
-        let made = create_variant(program, pass, flags);
+        let made = create_variant(program, pass, flags, 0, [0.0; 4]);
         if let Err(e) = &made { eprintln!("[hal-vulkan] video pipeline variant: {e}"); note_refusal(e); }
         if made.as_ref().is_err_and(|e| out_of_memory(e)) { return None; }
         let mut variants = lock(&self.video_variants);
@@ -533,22 +553,97 @@ impl State {
 }
 
 fn require_add_blend(dev: &Device, format: u32, name: &str) -> Result<(), String> {
-    if !dev.formats.get(format as usize).is_some_and(|p| p.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)) {
+    if !super::resources::format_features(dev, format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
         return Err(format!("shader `{name}`: blend_op: @Add requires VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT for target format {format}"));
     }
     Ok(())
 }
 
-fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32) -> Result<Arc<Pipeline>, String> {
-    let cull = match Draw::cull_mode(flags) {
-        Some(CullMode::None) => vk::CullModeFlags::NONE,
-        Some(CullMode::Back) => vk::CullModeFlags::BACK,
-        Some(CullMode::Front) => vk::CullModeFlags::FRONT,
-        None => return Err("conflicting Draw::CULL and Draw::CULL_FRONT flags".into()),
+fn vk_topology(t: u8) -> vk::PrimitiveTopology {
+    match t {
+        0 => vk::PrimitiveTopology::POINT_LIST,
+        1 => vk::PrimitiveTopology::LINE_LIST,
+        2 => vk::PrimitiveTopology::LINE_STRIP,
+        4 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+fn vk_compare(c: u8) -> vk::CompareOp {
+    match c {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+fn vk_stencil_op(op: u8) -> vk::StencilOp {
+    match op {
+        0 => vk::StencilOp::KEEP,
+        1 => vk::StencilOp::ZERO,
+        2 => vk::StencilOp::REPLACE,
+        3 => vk::StencilOp::INVERT,
+        4 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        5 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        6 => vk::StencilOp::INCREMENT_AND_WRAP,
+        7 => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+fn vk_blend_factor(f: u8) -> vk::BlendFactor {
+    match f {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_COLOR,
+        7 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        8 => vk::BlendFactor::DST_ALPHA,
+        9 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        10 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        11 => vk::BlendFactor::CONSTANT_COLOR,
+        12 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        _ => vk::BlendFactor::ONE,
+    }
+}
+
+fn vk_blend_op(op: u8) -> vk::BlendOp {
+    match op {
+        1 => vk::BlendOp::SUBTRACT,
+        2 => vk::BlendOp::REVERSE_SUBTRACT,
+        3 => vk::BlendOp::MIN,
+        4 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32, stencil_ref: u8, blend_color: [f32; 4]) -> Result<Arc<Pipeline>, String> {
+    let rs = program.render_state;
+    let cull = if let Some(rs) = rs {
+        match rs.cull {
+            1 => vk::CullModeFlags::FRONT,
+            2 => vk::CullModeFlags::BACK,
+            _ => vk::CullModeFlags::NONE,
+        }
+    } else {
+        match Draw::cull_mode(flags) {
+            Some(CullMode::None) => vk::CullModeFlags::NONE,
+            Some(CullMode::Back) => vk::CullModeFlags::BACK,
+            Some(CullMode::Front) => vk::CullModeFlags::FRONT,
+            None => return Err("conflicting Draw::CULL and Draw::CULL_FRONT flags".into()),
+        }
     };
     let dev = &program.dev;
     let add = program.desc.blend & pipeline_blend::ADD != 0;
-    if add && program.desc.blend & pipeline_blend::RAW == 0 && flags & Draw::BLEND != 0 {
+    if rs.is_none() && add && program.desc.blend & pipeline_blend::RAW == 0 && flags & Draw::BLEND != 0 {
         for (i, f) in pass.key.colors.iter().enumerate() {
             if *f != ABSENT && program.desc.outputs & (1 << i) != 0 { require_add_blend(dev, *f, &program.name)?; }
         }
@@ -566,36 +661,90 @@ fn create_variant(program: Arc<Program>, pass: &RenderPass, flags: u32) -> Resul
         .format(match (words - i * 4).min(4) { 1 => vk::Format::R32_SFLOAT, 2 => vk::Format::R32G32_SFLOAT,
             3 => vk::Format::R32G32B32_SFLOAT, _ => vk::Format::R32G32B32A32_SFLOAT })).collect();
     let vertex = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(if words == 0 { &[] } else { &bindings }).vertex_attribute_descriptions(&attrs);
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(rs.map_or(vk::PrimitiveTopology::TRIANGLE_LIST, |r| vk_topology(r.topology)));
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     let lines = flags & Draw::WIREFRAME != 0 && program.dev.features.fill_mode_non_solid == vk::TRUE;
-    let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(if lines { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(if lines { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
         .cull_mode(cull)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
-    // an MSAA pass: its sample count, per-sample shading off (one fragment shader run per pixel);
-    // an opaque draw's alpha is its coverage of the pixel (alpha to coverage: a cut-out's edge,
-    // `cut_coverage` in the scene shaders), stored as 1 where the device can (alpha to one)
+        .front_face(if rs.is_some_and(|r| r.front_face == 1) { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE })
+        .line_width(1.0);
+    if let Some(r) = rs {
+        let slope = f32::from_bits(r.depth_bias_slope_bits);
+        let clamp = f32::from_bits(r.depth_bias_clamp_bits);
+        if r.depth_bias != 0 || slope != 0.0 {
+            raster = raster.depth_bias_enable(true)
+                .depth_bias_constant_factor(r.depth_bias as f32)
+                .depth_bias_slope_factor(slope)
+                .depth_bias_clamp(clamp);
+        }
+    }
     let msaa = pass.key.samples > 1;
-    let a2c = msaa && flags & Draw::BLEND == 0 && program.desc.blend & pipeline_blend::RAW == 0;
+    let a2c = if let Some(r) = rs {
+        r.state_flags & render_state_flags::ALPHA_TO_COVERAGE != 0
+    } else {
+        msaa && flags & Draw::BLEND == 0 && program.desc.blend & pipeline_blend::RAW == 0
+    };
     let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags(pass.key.samples.max(1) as u32))
-        .alpha_to_coverage_enable(a2c).alpha_to_one_enable(a2c && dev.features.alpha_to_one == vk::TRUE);
+        .alpha_to_coverage_enable(a2c).alpha_to_one_enable(rs.is_none() && a2c && dev.features.alpha_to_one == vk::TRUE);
     let count = pass.key.colors.iter().rposition(|f| *f != ABSENT).map_or(0, |i| i + 1);
     let attachments: Vec<_> = (0..count).map(|i| {
-        let writes = program.desc.outputs & (1 << i) != 0 && pass.key.colors[i] != ABSENT;
-        let blend = writes && flags & Draw::BLEND != 0 && program.desc.blend & pipeline_blend::RAW == 0 && pass.key.colors[i] != format::R32UINT;
-        let op = if program.desc.blend & pipeline_blend::MAX != 0 { vk::BlendOp::MAX } else { vk::BlendOp::ADD };
-        let dest = if add { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA };
-        vk::PipelineColorBlendAttachmentState::default().blend_enable(blend)
-            .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(dest).color_blend_op(op)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(dest).alpha_blend_op(op)
-            .color_write_mask(if writes { vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A } else { vk::ColorComponentFlags::empty() })
+        if let Some(r) = rs {
+            let mask = r.color_write_mask[i];
+            let mut cm = vk::ColorComponentFlags::empty();
+            if mask & 1 != 0 { cm |= vk::ColorComponentFlags::R; }
+            if mask & 2 != 0 { cm |= vk::ColorComponentFlags::G; }
+            if mask & 4 != 0 { cm |= vk::ColorComponentFlags::B; }
+            if mask & 8 != 0 { cm |= vk::ColorComponentFlags::A; }
+            let blend_on = r.blend_enable[i] != 0 && pass.key.colors[i] != ABSENT
+                && !matches!(pass.key.colors[i], format::R32UINT | format::R32SINT | format::RGBA32UINT | format::RGBA32SINT);
+            let [sc, dc, oc, sa, da, oa] = r.blend_params[i];
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(blend_on)
+                .src_color_blend_factor(vk_blend_factor(sc))
+                .dst_color_blend_factor(vk_blend_factor(dc))
+                .color_blend_op(vk_blend_op(oc))
+                .src_alpha_blend_factor(vk_blend_factor(sa))
+                .dst_alpha_blend_factor(vk_blend_factor(da))
+                .alpha_blend_op(vk_blend_op(oa))
+                .color_write_mask(if pass.key.colors[i] != ABSENT { cm } else { vk::ColorComponentFlags::empty() })
+        } else {
+            let writes = program.desc.outputs & (1 << i) != 0 && pass.key.colors[i] != ABSENT;
+            let blend = writes && flags & Draw::BLEND != 0 && program.desc.blend & pipeline_blend::RAW == 0 && pass.key.colors[i] != format::R32UINT;
+            let op = if program.desc.blend & pipeline_blend::MAX != 0 { vk::BlendOp::MAX } else { vk::BlendOp::ADD };
+            let dest = if add { vk::BlendFactor::ONE } else { vk::BlendFactor::ONE_MINUS_SRC_ALPHA };
+            vk::PipelineColorBlendAttachmentState::default().blend_enable(blend)
+                .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(dest).color_blend_op(op)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(dest).alpha_blend_op(op)
+                .color_write_mask(if writes { vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A } else { vk::ColorComponentFlags::empty() })
+        }
     }).collect();
     if dev.features.independent_blend == vk::FALSE && attachments.windows(2).any(|a| a[0].blend_enable != a[1].blend_enable || a[0].color_write_mask != a[1].color_write_mask) {
         return Err("device lacks independent blend for this MRT layout".into());
     }
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(pass.key.depth != ABSENT)
-        .depth_write_enable(pass.key.depth != ABSENT && flags & Draw::DEPTH_WRITE != 0).depth_compare_op(if flags & Draw::DEPTH_GREATER != 0 { vk::CompareOp::GREATER } else { vk::CompareOp::LESS_OR_EQUAL });
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments).blend_constants(blend_color);
+    let depth = if let Some(r) = rs {
+        let has_depth = pass.key.depth != ABSENT;
+        let face = |s: [u8; 4]| vk::StencilOpState {
+            fail_op: vk_stencil_op(s[1]),
+            pass_op: vk_stencil_op(s[3]),
+            depth_fail_op: vk_stencil_op(s[2]),
+            compare_op: vk_compare(s[0]),
+            compare_mask: r.stencil_read_mask as u32,
+            write_mask: r.stencil_write_mask as u32,
+            reference: stencil_ref as u32,
+        };
+        vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(has_depth && r.state_flags & render_state_flags::DEPTH_TEST != 0)
+            .depth_write_enable(has_depth && r.state_flags & render_state_flags::DEPTH_WRITE != 0)
+            .depth_compare_op(vk_compare(r.depth_compare))
+            .stencil_test_enable(has_depth && r.state_flags & render_state_flags::STENCIL_TEST != 0)
+            .front(face(r.stencil_front))
+            .back(face(r.stencil_back))
+    } else {
+        vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(pass.key.depth != ABSENT)
+            .depth_write_enable(pass.key.depth != ABSENT && flags & Draw::DEPTH_WRITE != 0).depth_compare_op(if flags & Draw::DEPTH_GREATER != 0 { vk::CompareOp::GREATER } else { vk::CompareOp::LESS_OR_EQUAL })
+    };
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)

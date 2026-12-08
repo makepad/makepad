@@ -1540,7 +1540,8 @@ impl Cx {
         let rec = fb.geo.entry(slot).or_insert(GeoRec { gen, vb: Id::NONE, ib: Id::NONE, vb_bytes: 0, ib_bytes: 0 });
         let (mut vb, mut ib, mut vb_bytes, mut ib_bytes) = (rec.vb, rec.ib, rec.vb_bytes, rec.ib_bytes);
         let g = &mut self.geometries[gid];
-        if g.dirty_vertices || vb.is_none() {
+        if g.dirty_vertices || vb.is_none() || (!g.vertices.is_empty() && g.vertices.byte_len() as u64 != vb_bytes) {
+            g.dirty_vertex_ranges.clear();
             let bytes = g.vertices.as_bytes();
             if bytes.is_empty() {
                 // the CPU copy was released and the HAL holds nothing: nothing to upload
@@ -1558,13 +1559,25 @@ impl Cx {
                 fb.stats.bytes_uploaded += bytes.len() as u64;
                 g.dirty_vertices = false;
             }
+        } else if !g.dirty_vertex_ranges.is_empty() {
+            let bytes = g.vertices.as_bytes();
+            for range in g.dirty_vertex_ranges.drain(..) {
+                let start = range.start.min(bytes.len());
+                let end = range.end.min(bytes.len());
+                if start < end {
+                    // SAFETY: Geometry staging remains live and immutable through submit.
+                    unsafe { fb.w.buffer_update_borrowed(vb, start as u64, &bytes[start..end]) };
+                    fb.stats.bytes_uploaded += (end - start) as u64;
+                }
+            }
         }
         if g.dirty_indices || ib.is_none() {
             let bytes = g.indices.as_bytes();
             if bytes.is_empty() {
                 g.dirty_indices = false;
             } else {
-                if bytes.len() as u64 != ib_bytes || ib.is_none() {
+                if ib.is_none() || bytes.len() as u64 > ib_bytes
+                    || (ib_bytes > 4096 && (bytes.len() as u64) * 4 < ib_bytes) {
                     if !ib.is_none() {
                         fb.buffer_destroy(ib);
                     }
@@ -1577,7 +1590,7 @@ impl Cx {
                 g.dirty_indices = false;
             }
         }
-        g.dirty = g.dirty_vertices || g.dirty_indices;
+        g.dirty = g.dirty_vertices || !g.dirty_vertex_ranges.is_empty() || g.dirty_indices;
         let u32_indices = g.index_width == 4;
         let rec = fb.geo.get_mut(&slot).expect("inserted above");
         (rec.vb, rec.ib, rec.vb_bytes, rec.ib_bytes) = (vb, ib, vb_bytes, ib_bytes);

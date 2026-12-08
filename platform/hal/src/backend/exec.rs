@@ -188,6 +188,14 @@ pub trait Gpu {
         s.events.buffer_leases(req, readback::NO_RASTER, Vec::new());
     }
     fn buffer_evictable(&mut self, sid: u32, id: Id);
+    /// GPU-to-GPU buffer copy (validated bounds).
+    fn buffer_copy(&mut self, _s: &mut Session, _src: Id, _dst: Id, _src_off: u64, _dst_off: u64, _len: u64) {}
+    /// GPU buffer zero-fill (validated bounds).
+    fn buffer_clear(&mut self, _s: &mut Session, _id: Id, _off: u64, _len: u64) {}
+    /// GPU texture-to-texture subregion copy (validated dimensions/mips/layers).
+    fn texture_copy(&mut self, _s: &mut Session, _src: Id, _dst: Id, _params: &TextureCopyParams) {}
+    /// GPU mipmap chain generation from level 0.
+    fn texture_generate_mips(&mut self, _s: &mut Session, _id: Id) {}
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, attr: Attr) -> PipeStatus;
     /// Whether the pipeline was still compiling (it no longer counts as pending).
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool;
@@ -775,6 +783,10 @@ pub fn submit(gpu: &mut dyn Gpu, world: &mut World, sid: u32, view: &CmdView) {
 
 /// Fires the due timers of a session (a late pump fires once and re-arms from now).
 pub fn step_timers(world: &mut World, sid: u32) {
+    #[cfg(any(makepad_os, test))]
+    if let Some(host) = crate::audio_host::registered() {
+        crate::audio_host::poll_devices(host, world);
+    }
     let now = world.now();
     let Some(s) = world.session_mut(sid) else { return };
     s.events.set_time(now);
@@ -2067,6 +2079,97 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             }
             Err(_) => s.stale(),
         },
+        HalCmd::BufferCopy { src, dst, src_off, dst_off, len } => {
+            if src.index >= LENT_BASE || dst.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let (Ok(sb), Ok(db)) = (s.buffers.get(sid, src), s.buffers.get(sid, dst)) else {
+                s.stale();
+                return;
+            };
+            let ok = src_off.checked_add(len).is_some_and(|end| end <= sb.val.size)
+                && dst_off.checked_add(len).is_some_and(|end| end <= db.val.size);
+            if !ok {
+                s.bad();
+                return;
+            }
+            if len > 0 {
+                s.ledger.touch(Kind::Buffer, src.index, src.gen, s.frame, now);
+                s.ledger.touch(Kind::Buffer, dst.index, dst.gen, s.frame, now);
+                gpu.buffer_copy(s, src, dst, src_off, dst_off, len);
+            }
+        }
+        HalCmd::BufferClear { id, off, len } => {
+            if id.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let Ok(b) = s.buffers.get(sid, id) else {
+                s.stale();
+                return;
+            };
+            if off.checked_add(len).is_none_or(|end| end > b.val.size) {
+                s.bad();
+                return;
+            }
+            if len > 0 {
+                s.ledger.touch(Kind::Buffer, id.index, id.gen, s.frame, now);
+                gpu.buffer_clear(s, id, off, len);
+            }
+        }
+        HalCmd::TextureCopy { src, dst, params } => {
+            if src.index >= LENT_BASE || dst.index >= LENT_BASE || params.len() != <TextureCopyParams as crate::buffers::Wire>::SIZE {
+                s.bad();
+                return;
+            }
+            let p = <TextureCopyParams as crate::buffers::Wire>::read(params);
+            let (Ok(st), Ok(dt)) = (s.textures.get(sid, src), s.textures.get(sid, dst)) else {
+                s.stale();
+                return;
+            };
+            let (st, dt) = (st.val.clone(), dt.val.clone());
+            let [ew, eh, ed] = p.extent;
+            if ew == 0 || eh == 0 || ed == 0 || st.format != dt.format || p.src_mip >= st.mips || p.dst_mip >= dt.mips {
+                s.bad();
+                return;
+            }
+            let (sw, sh) = ((st.w >> p.src_mip).max(1), (st.h >> p.src_mip).max(1));
+            let (dw, dh) = ((dt.w >> p.dst_mip).max(1), (dt.h >> p.dst_mip).max(1));
+            let src_z = p.src_layer.checked_add(p.src_origin[2]).and_then(|z| z.checked_add(ed));
+            let dst_z = p.dst_layer.checked_add(p.dst_origin[2]).and_then(|z| z.checked_add(ed));
+            let fits = p.src_origin[0].checked_add(ew).is_some_and(|v| v <= sw)
+                && p.src_origin[1].checked_add(eh).is_some_and(|v| v <= sh)
+                && p.dst_origin[0].checked_add(ew).is_some_and(|v| v <= dw)
+                && p.dst_origin[1].checked_add(eh).is_some_and(|v| v <= dh)
+                && src_z.is_some_and(|z| z <= st.depth.max(1))
+                && dst_z.is_some_and(|z| z <= dt.depth.max(1));
+            if !fits {
+                s.bad();
+                return;
+            }
+            s.ledger.touch(Kind::Texture, src.index, src.gen, s.frame, now);
+            s.ledger.touch(Kind::Texture, dst.index, dst.gen, s.frame, now);
+            gpu.texture_copy(s, src, dst, &p);
+        }
+        HalCmd::TextureGenerateMips { id } => {
+            if id.index >= LENT_BASE {
+                s.bad();
+                return;
+            }
+            let Ok(t) = s.textures.get(sid, id) else {
+                s.stale();
+                return;
+            };
+            if format::is_block(t.val.format) || format::is_depth(t.val.format) {
+                s.bad();
+                return;
+            }
+            if t.val.mips > 1 {
+                s.ledger.touch(Kind::Texture, id.index, id.gen, s.frame, now);
+                gpu.texture_generate_mips(s, id);
+            }
+        }
         HalCmd::PipelineCreate { id, dialect, attr, desc } => match PipelineBlob::parse(desc) {
             Some(b) => {
                 let obj = PipelineObj { dialect, desc: b.desc, blob: desc.into(), unsupported: None };
@@ -2204,6 +2307,9 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         HalCmd::DragReply { window, to, answer, fullscreen } => os_window(gpu, s, window, OsCmd::DragReply { id: window, to, answer, fullscreen }),
 
         // ---- media
+        #[cfg(any(makepad_os, test))]
+        HalCmd::AudioUse { .. } | HalCmd::AudioEntry { .. }
+            if crate::audio_host::registered().is_some_and(|host| crate::audio_host::dispatch(host, s, &c)) => {}
         HalCmd::ArStart { .. } | HalCmd::ArStop {} | HalCmd::VideoPrepare { .. } | HalCmd::VideoControl { .. } | HalCmd::AudioUse { .. } | HalCmd::AudioEntry { .. } | HalCmd::Midi { .. } | HalCmd::GameOut { .. } | HalCmd::Location { .. } | HalCmd::Permission { .. } | HalCmd::NativeLayerCreate { .. } | HalCmd::NativeLayerOp { .. } | HalCmd::NativeLayerDestroy { .. } | HalCmd::VideoInput { .. } => {
             if !gpu.media(s, &c) {
                 media_unavailable(s, &c);

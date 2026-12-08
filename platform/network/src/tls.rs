@@ -1334,7 +1334,7 @@ pub(crate) mod platform;
 #[path = "backend/windows/tls_server.rs"]
 pub(crate) mod platform;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", all(target_os = "linux", not(makepad_os)))))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "windows", target_os = "linux")))]
 mod unsupported_aes {
     use std::{cell::Cell, io};
 
@@ -1471,11 +1471,142 @@ mod platform {
     }
 }
 
+#[cfg(all(target_os = "linux", makepad_os))]
+mod platform {
+    use makepad_os_net::aead_ext::Aes256;
+    use makepad_os_net::crypto::{self, Aes128};
+    use makepad_os_net::tls13::{TlsServerConfig, TlsStream as NetTlsStream};
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::time::Instant;
+
+    pub(super) struct NativeAes128Ecb(Aes128);
+    impl NativeAes128Ecb {
+        pub(super) fn new(key: &[u8; 16]) -> io::Result<Self> { Ok(Self(Aes128::new(key))) }
+        pub(super) fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            for blk in blocks.chunks_exact_mut(16) {
+                let arr: [u8; 16] = blk.try_into().unwrap();
+                blk.copy_from_slice(&self.0.encrypt_block(&arr));
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct NativeAes256Ecb(Aes256);
+    impl NativeAes256Ecb {
+        pub(super) fn new(key: &[u8; 32]) -> io::Result<Self> { Ok(Self(Aes256::new(key))) }
+        pub(super) fn encrypt_blocks(&mut self, blocks: &mut [u8]) -> io::Result<()> {
+            for blk in blocks.chunks_exact_mut(16) {
+                let arr: [u8; 16] = blk.try_into().unwrap();
+                blk.copy_from_slice(&self.0.encrypt_block(&arr));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn generate_p256() -> io::Result<[u8; 97]> {
+        let mut seed = [0u8; 32];
+        super::os_random(&mut seed)?;
+        let secret = crypto::p256_secret_from(|d| {
+            *d = seed;
+            seed = crypto::sha256(&seed);
+        });
+        crypto::p256_key_from_secret(&secret)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "P-256 key generation failed"))
+    }
+
+    pub fn ecdh_p256(key: &[u8; 97], peer_point: &[u8]) -> io::Result<[u8; 32]> {
+        let d: &[u8; 32] = key[65..].try_into().unwrap();
+        let pt: &[u8; 65] = peer_point.try_into().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad point"))?;
+        crypto::p256_ecdh(d, pt).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid P-256 peer point"))
+    }
+
+    pub fn sign_p256_sha256(key: &[u8; 97], msg: &[u8]) -> io::Result<Vec<u8>> {
+        let d: &[u8; 32] = key[65..].try_into().unwrap();
+        let raw = crypto::p256_sign_rfc6979(d, msg)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid P-256 private key"))?;
+        Ok(crypto::ecdsa_der_from_raw(&raw))
+    }
+
+    pub fn verify_p256_sha256(point: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        let Ok(pt): Result<&[u8; 65], _> = point.try_into() else { return false };
+        let Some(raw) = crypto::ecdsa_raw_from_der(sig) else { return false };
+        crypto::p256_verify(pt, msg, &raw)
+    }
+
+    pub struct ServerConfig {
+        cfg: TlsServerConfig,
+    }
+
+    impl ServerConfig {
+        pub fn new(cert: &[u8], key: &super::ServerKey) -> io::Result<Self> {
+            let super::ServerKey::P256(key_x963) = key else {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "RSA server keys require Linux OpenSSL"));
+            };
+            Ok(Self { cfg: TlsServerConfig { key_x963: *key_x963, cert_der: cert.to_vec() } })
+        }
+
+        pub fn accept(&self, tcp: TcpStream, deadline: Option<Instant>) -> io::Result<ServerStream> {
+            let prev = if let Some(end) = deadline {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"));
+                }
+                let prev = tcp.read_timeout()?;
+                tcp.set_read_timeout(Some(rem))?;
+                Some(prev)
+            } else {
+                None
+            };
+            let mut rnd = [0u8; 96];
+            super::os_random(&mut rnd)?;
+            let stream = NetTlsStream::accept(tcp, self.cfg.clone(), &rnd)?;
+            if let Some(t) = prev {
+                let _ = stream.get_ref().set_read_timeout(t);
+            }
+            Ok(ServerStream { inner: stream, write_finished: false })
+        }
+    }
+
+    pub struct ServerStream {
+        inner: NetTlsStream<TcpStream>,
+        write_finished: bool,
+    }
+
+    impl ServerStream {
+        pub fn tcp(&self) -> &TcpStream { self.inner.get_ref() }
+        pub fn buffered(&self) -> usize { self.inner.buffered() }
+        pub fn finish_write(&mut self) {
+            if !self.write_finished {
+                let _ = self.inner.close();
+                let _ = self.inner.get_ref().shutdown(Shutdown::Write);
+                self.write_finished = true;
+            }
+        }
+        pub fn shutdown(&mut self) {
+            if !self.write_finished {
+                let _ = self.inner.close();
+                self.write_finished = true;
+            }
+            let _ = self.inner.get_ref().shutdown(Shutdown::Both);
+        }
+    }
+
+    impl Read for ServerStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.inner.read(buf) }
+    }
+
+    impl Write for ServerStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.inner.write(buf) }
+        fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+    }
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "tvos",
-    all(target_os = "linux", not(makepad_os)),
+    target_os = "linux",
     target_os = "windows",
     target_os = "android"
 )))]

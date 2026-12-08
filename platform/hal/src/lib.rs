@@ -121,6 +121,8 @@ pub mod framecap;
 pub mod inspect;
 pub mod a11y;
 pub mod media;
+#[cfg(any(makepad_os, test))]
+pub mod audio_host;
 pub mod native_layer;
 pub mod profile;
 pub mod threadcpu;
@@ -153,6 +155,8 @@ pub use types::*;
 
 // Options JIT code reaches in this crate's unmarked items; the binding refuses a tagged Option with no entry.
 relax_api::option_layouts! {
+    DrawExt,
+    RenderStateDesc,
     #[cfg(windows)]
     (),
     #[cfg(target_os = "android")]
@@ -868,6 +872,10 @@ impl Hal {
         if let Some(s) = st.world.session_mut(id) {
             s.dpi = info.dpi;
             s.events.startup();
+            #[cfg(any(makepad_os, test))]
+            if let Some(host) = audio_host::registered() {
+                s.events.audio_devices(&media::pack_audio_devices(&host.list_devices()));
+            }
         }
         self.finish(guard, &[id]);
         info
@@ -878,6 +886,10 @@ impl Hal {
     fn settle(st: &mut State) -> Vec<(u32, bool)> {
         let mut closed = Vec::new();
         while let Some((id, how)) = st.world.pop_close() {
+            #[cfg(any(makepad_os, test))]
+            if let Some(host) = audio_host::registered() {
+                host.session_closed(id);
+            }
             if let Some((_, b)) = st.backend.as_mut() {
                 b.session_closed(&mut st.world, id);
             }

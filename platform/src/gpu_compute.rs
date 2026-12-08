@@ -209,7 +209,20 @@ pub(crate) struct ComputeState {
 }
 pub(crate) fn storage_format(format: compiler::StorageTextureFormat) -> u32 {
     use compiler::StorageTextureFormat as F;
-    match format { F::R16f => hal::format::R16F, F::R8unorm => hal::format::R8, F::R32f => hal::format::R32F, F::R32uint => hal::format::R32UINT, F::Rgba8unorm => hal::format::RGBA8, F::Rgba16f => hal::format::RGBA16F }
+    match format {
+        F::R16f => hal::format::R16F,
+        F::R8unorm => hal::format::R8,
+        F::R32f => hal::format::R32F,
+        F::R32uint => hal::format::R32UINT,
+        F::R32sint => hal::format::R32SINT,
+        F::Rg32f => hal::format::RG32F,
+        F::Rgba8unorm => hal::format::RGBA8,
+        F::Bgra8unorm => hal::format::BGRA8,
+        F::Rgba16f => hal::format::RGBA16F,
+        F::Rgba32f => hal::format::RGBA32F,
+        F::Rgba32uint => hal::format::RGBA32UINT,
+        F::Rgba32sint => hal::format::RGBA32SINT,
+    }
 }
 impl Cx {
     /// Upload a tightly packed subrectangle into the same texture kernels write.

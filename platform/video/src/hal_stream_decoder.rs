@@ -36,6 +36,9 @@ impl HalStreamDecoder {
 
     /// `gpu`: pictures stay in the decoder's GPU buffers (`DecodedFrame::gpu`), else CPU NV12.
     pub fn new_with(codec: StreamVideoCodec, size: [u32; 2], gpu: bool) -> Result<Self, VideoFileError> {
+        if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+            return Err(VideoFileError::new(format!("HAL stream decoder does not support {codec:?}")));
+        }
         let flags = if gpu { hal::GPU } else { 0 } | if codec == StreamVideoCodec::Hevc { hal::HEVC } else { 0 };
         let id = hal::hal_stream_decoder_open(size[0], size[1], flags);
         if id == 0 {

@@ -35,7 +35,7 @@ impl Backend for Headless {
             dialect: dialect::NONE,
             // a badge layer is kept and drawn like any frame here: nothing
             flags: info_flags::WINDOW_BADGES,
-            formats: (1u64 << format::COUNT) - 1,
+            formats: ((1u64 << format::COUNT) - 1) | (1u64 << format::RGBA8_SRGB),
             msaa: 1,
             dpi: 1.0,
             max_texture: MAX_TEXTURE,
@@ -113,6 +113,23 @@ impl Gpu for Headless {
         s.events.buffer_leases(req, status, result.unwrap_or_default());
     }
     fn buffer_evictable(&mut self, _sid: u32, _id: Id) {}
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        let Some(data) = self.buffers.get(&(s.id, src))
+            .and_then(|b| b.get(src_off as usize..src_off as usize + len as usize))
+            .map(|sl| sl.to_vec()) else { return };
+        if let Some(target) = self.buffers.get_mut(&(s.id, dst)) {
+            if let Some(slice) = target.get_mut(dst_off as usize..dst_off as usize + len as usize) {
+                slice.copy_from_slice(&data);
+            }
+        }
+    }
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, off: u64, len: u64) {
+        if let Some(target) = self.buffers.get_mut(&(s.id, id)) {
+            if let Some(slice) = target.get_mut(off as usize..off as usize + len as usize) {
+                slice.fill(0);
+            }
+        }
+    }
     fn pipeline_create(&mut self, _s: &mut Session, _id: Id, _dialect: u32, _blob: &PipelineBlob, _attr: Attr) -> PipeStatus {
         PipeStatus::Ready
     }

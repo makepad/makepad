@@ -91,18 +91,20 @@ struct Bound {
     scissor: Option<(i32, i32, u32, u32)>,
     /// the view (`Pass::view_rects`) whose rect the viewport is, None: the pass's viewport
     view: Option<usize>,
+    viewport_overridden: bool,
 }
 
 struct Prepared {
     pipeline: Arc<Pipeline>,
-    vertex: Arc<Buffer>,
-    index: Arc<Buffer>,
+    vertex: Option<Arc<Buffer>>,
+    index: Option<Arc<Buffer>>,
     descriptors: vk::DescriptorSet,
     /// the dynamic offsets of the set's arena bindings, in binding order (`Program::dynamic`)
     offsets: [u32; MAX_DYNAMIC],
     /// where among `offsets` the pass block's is (a view of the pass binds its own block there)
     pass_offset: Option<usize>,
     first_instance: u32,
+    ext: Option<DrawExt>,
 }
 
 #[derive(Default)]
@@ -900,7 +902,7 @@ impl Vulkan {
         // an MSAA pass's multisampled images outlive it when a pass continues them; a profiled
         // pass keeps them too, since its split runs each load what the one before stored
         let ms_kept = samples > 1 && (batch.prof.is_some() || exec::twins_kept(pass, view));
-        let mut key = PassKey { colors: [ABSENT; 4], depth: depth.as_ref().map_or(ABSENT, |d| d.desc.format), load: pass.load, views, fdm: density.is_some(), samples, depth_kept, ms_kept };
+        let mut key = PassKey { colors: [ABSENT; 4], depth: depth.as_ref().map_or(ABSENT, |d| d.desc.format), load: pass.load, stencil_load: pass.effective_stencil_load(), views, fdm: density.is_some(), samples, depth_kept, ms_kept };
         for (i, c) in &colors { key.colors[*i] = c.desc.format; }
         if partial { key.load[0] = pass_load::LOAD; }
         let render_pass = if let Some(pass) = self.passes.get(&key) { pass.clone() } else {
@@ -931,7 +933,8 @@ impl Vulkan {
         }).collect());
         let damage_mask = damage.as_ref().map(|rects| rects.iter().enumerate()
             .filter(|(_, r)| r.extent.width > 0 && r.extent.height > 0).fold(0u32, |mask, (i, _)| mask | 1 << i));
-        for d in draws {
+        for (draw_idx, d) in draws.iter().enumerate() {
+            let ext = crate::buffers::draw_ext_for(view.arena, pass.draw_exts, draw_idx as u32);
             s.stats.draws += 1;
             if Draw::cull_mode(d.flags).is_none() {
                 s.bad();
@@ -971,7 +974,7 @@ impl Vulkan {
                 }
             }
             let stale_before = s.stats.stale_ids;
-            match self.prepare(s, pass, d, view.arena, pick, &render_pass, &attachments, uniforms, batch, now, deps) {
+            match self.prepare(s, pass, d, ext, view.arena, pick, &render_pass, &attachments, uniforms, batch, now, deps) {
                 Ok(Some(p)) => prepared.push((d, p)),
                 Ok(None) => {
                     s.stats.skipped_draws += 1;
@@ -1018,14 +1021,14 @@ impl Vulkan {
         }
         if let Some(ms) = msaa_depth {
             attachment_views.push(view_of(&ms, 0));
-            clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: 0 } });
+            clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: pass.clear_stencil as u32 } });
             named.push(Arc::downgrade(&ms));
             batch.images.push(ms);
         }
         if let Some(depth) = &depth {
             depth.transition(batch.cb, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             attachment_views.push(if views > 1 { depth.array_view() } else { depth.layers[0] });
-            clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: 0 } });
+            clear.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: pass.clear_depth, stencil: pass.clear_stencil as u32 } });
             s.ledger.touch(Kind::Texture, pass.depth.index, pass.depth.gen, s.frame, now);
         }
         if let Some(view) = density { attachment_views.push(view); }
@@ -1089,7 +1092,7 @@ impl Vulkan {
         let whole_q = if prof_key.is_some() && split_q.is_none() { batch.prof.as_mut().and_then(|p| p.reserve(1)) } else { None };
         let load_pass = match split_q {
             Some(_) => {
-                let key = PassKey { load: [pass_load::LOAD; 5], ..key };
+                let key = PassKey { load: [pass_load::LOAD; 5], stencil_load: pass_load::LOAD, ..key };
                 Some(if let Some(pass) = self.passes.get(&key) { pass.clone() } else {
                     let pass = RenderPass::new(self.dev.clone(), key)?; self.passes.insert(key, pass.clone()); pass
                 })
@@ -1191,8 +1194,9 @@ impl Vulkan {
                 if scissors.is_empty() { continue; }
                 if prof_key.is_some() {
                     let program = &p.pipeline.program;
+                    let geo = p.vertex.as_ref().map_or(0, |b| b.size) + p.index.as_ref().map_or(0, |b| b.size);
                     records.push(gpu_prof::DrawRecord::new(s, d, view.arena, v[2], v[3], depth.is_some(), program.desc.instance_stride as u64 * 4,
-                        p.vertex.size + p.index.size, program.code.textures.len()));
+                        geo, program.code.textures.len()));
                 }
                 if bound.pipeline != p.pipeline.raw {
                     self.dev.raw.cmd_bind_pipeline(batch.cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline.raw);
@@ -1200,18 +1204,36 @@ impl Vulkan {
                     bound.pipeline = p.pipeline.raw;
                     batch.pipelines.push(p.pipeline.clone());
                 }
-                if bound.vertex != p.vertex.buffer {
-                    self.dev.raw.cmd_bind_vertex_buffers(batch.cb, 0, &[p.vertex.buffer], &[0]);
-                    s.stats.binds += 1;
-                    bound.vertex = p.vertex.buffer;
-                    batch.buffers.push(p.vertex.clone());
+                if let Some(vertex) = &p.vertex {
+                    if bound.vertex != vertex.buffer {
+                        self.dev.raw.cmd_bind_vertex_buffers(batch.cb, 0, &[vertex.buffer], &[0]);
+                        s.stats.binds += 1;
+                        bound.vertex = vertex.buffer;
+                        batch.buffers.push(vertex.clone());
+                    }
                 }
-                let index_type = if d.flags & Draw::INDEX_U32 != 0 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
-                if bound.index != (p.index.buffer, index_type) {
-                    self.dev.raw.cmd_bind_index_buffer(batch.cb, p.index.buffer, 0, index_type);
-                    s.stats.binds += 1;
-                    bound.index = (p.index.buffer, index_type);
-                    batch.buffers.push(p.index.clone());
+                if let Some(index) = &p.index {
+                    let index_type = if d.flags & Draw::INDEX_U32 != 0 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                    if bound.index != (index.buffer, index_type) {
+                        self.dev.raw.cmd_bind_index_buffer(batch.cb, index.buffer, 0, index_type);
+                        s.stats.binds += 1;
+                        bound.index = (index.buffer, index_type);
+                        batch.buffers.push(index.clone());
+                    }
+                }
+                if !viewed {
+                    let has_vp = p.ext.is_some_and(|e| e.flags & (draw_ext_flags::HAS_VIEWPORT | draw_ext_flags::HAS_DEPTH_RANGE) != 0);
+                    if has_vp {
+                        let e = p.ext.unwrap();
+                        let vp_r = if e.flags & draw_ext_flags::HAS_VIEWPORT != 0 { e.viewport_override } else { [v[0] - offset[0] as f32, v[1] - offset[1] as f32, v[2], v[3]] };
+                        let dr = if e.flags & draw_ext_flags::HAS_DEPTH_RANGE != 0 { e.depth_range } else { [0.0, 1.0] };
+                        let ov = vk::Viewport { x: vp_r[0], y: vp_r[1] + vp_r[3], width: vp_r[2], height: -vp_r[3], min_depth: dr[0], max_depth: dr[1] };
+                        self.dev.raw.cmd_set_viewport(batch.cb, 0, &[ov]);
+                        bound.viewport_overridden = true;
+                    } else if bound.viewport_overridden {
+                        self.dev.raw.cmd_set_viewport(batch.cb, 0, &[viewport]);
+                        bound.viewport_overridden = false;
+                    }
                 }
                 let dynamic = p.pipeline.program.dynamic.len();
                 // (a view of the pass binds the set with its own pass block, below)
@@ -1260,11 +1282,17 @@ impl Vulkan {
                         self.dev.raw.cmd_set_scissor(batch.cb, 0, std::slice::from_ref(scissor));
                         bound.scissor = Some(rect);
                     }
+                    let base_vertex = p.ext.map_or(0, |e| e.base_vertex);
+                    let non_indexed = d.flags & Draw::NON_INDEXED != 0;
                     let whole = (d.inst_ranges.len == 0).then_some([0, d.inst.count]);
                     for [start, count] in whole.into_iter().chain(read_pairs(view.arena, d.inst_ranges)) {
                         if start.checked_add(count).is_none_or(|end| end > d.inst.count) { s.bad(); continue; }
                         let Some(first) = p.first_instance.checked_add(start) else { s.bad(); continue; };
-                        self.dev.raw.cmd_draw_indexed(batch.cb, d.index[1], count, d.index[0], 0, first);
+                        if non_indexed {
+                            self.dev.raw.cmd_draw(batch.cb, d.index[1], count, d.index[0], first);
+                        } else {
+                            self.dev.raw.cmd_draw_indexed(batch.cb, d.index[1], count, d.index[0], base_vertex, first);
+                        }
                         drew |= count != 0;
                     }
                 }
@@ -1299,7 +1327,7 @@ impl Vulkan {
             }
         }
         for (i, color) in colors {
-            if !pick && color.desc.mips > 1 { self.generate_mips(&color, pass.layer[i], batch); }
+            if !pick && pass.color_mip[i] == 0 && color.desc.mips > 1 { self.generate_mips(&color, pass.layer[i], batch); }
             color.transition(batch.cb, color.sampled_layout());
             batch.rendered(&color);
         }
@@ -1401,17 +1429,17 @@ impl Vulkan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
+    fn prepare(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
         uniforms: PacketUniforms<'_>, batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>) -> Result<Option<Prepared>, String> {
         let (mut bins, mut images) = (std::mem::take(&mut self.draw_bins), std::mem::take(&mut self.draw_images));
         bins.clear(); images.clear();
-        let prepared = self.prepare_with(s, pass, d, arena, pick, render_pass, attachments, uniforms, batch, now, deps, &mut bins, &mut images);
+        let prepared = self.prepare_with(s, pass, d, ext, arena, pick, render_pass, attachments, uniforms, batch, now, deps, &mut bins, &mut images);
         (self.draw_bins, self.draw_images) = (bins, images);
         prepared
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_with(&mut self, s: &mut Session, pass: &Pass, d: &Draw, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
+    fn prepare_with(&mut self, s: &mut Session, pass: &Pass, d: &Draw, ext: Option<DrawExt>, arena: &[u8], pick: bool, render_pass: &RenderPass, attachments: &[Arc<Image>],
         uniforms: PacketUniforms<'_>, batch: &mut Batch, now: u64, deps: &mut Vec<LentRef>, bins: &mut Vec<BufferBinding>,
         images: &mut Vec<ImageBinding>) -> Result<Option<Prepared>, String> {
         let (tex_ids, pick_ids) = (id_bytes(arena, d.tex), id_bytes(arena, d.pick_tex));
@@ -1426,8 +1454,10 @@ impl Vulkan {
                 }
             }
         }
+        let stencil_ref = ext.filter(|e| e.flags & draw_ext_flags::HAS_STENCIL_REF != 0).map_or(0, |e| (e.stencil_ref & 0xff) as u8);
+        let blend_color = ext.filter(|e| e.flags & draw_ext_flags::HAS_BLEND_COLOR != 0).map_or([0.0; 4], |e| e.blend_color);
         let pipe_key = (d.pipeline, d.flags, render_pass.raw);
-        let held = self.draw_memo.pipeline.as_ref().filter(|m| m.key == pipe_key).map(|m| m.pipeline.clone());
+        let held = if ext.is_none() { self.draw_memo.pipeline.as_ref().filter(|m| m.key == pipe_key).map(|m| m.pipeline.clone()) } else { None };
         let same_pipeline = held.is_some();
         let pipeline = match held {
             Some(held) => held,
@@ -1441,7 +1471,7 @@ impl Vulkan {
                     let picture = self.resolve(s, id_at(arena, d.tex, i)).filter(|image| image.video.conversion != vk::SamplerYcbcrConversion::null());
                     video.push(match picture { Some(image) => image.video, None => self.dev.video_sampler(0, None)? });
                 }
-                let selected = if video.is_empty() { state.select(render_pass, d.flags) } else { state.select_video(render_pass, d.flags, &video) };
+                let selected = if video.is_empty() { state.select_ext(render_pass, d.flags, stencil_ref, blend_color) } else { state.select_video(render_pass, d.flags, &video) };
                 let Some(pipeline) = selected else {
                     // its program still compiles: it goes before the compiles no frame waits for
                     if state.program.get().is_none() { super::Compilers::waited(&state.rank); }
@@ -1453,7 +1483,7 @@ impl Vulkan {
         crate::compute::validate_draw(s, d, arena, &pipeline.program.storage)?;
         let p = &pipeline.program;
         // (a program with video slots picks its pipeline by the pictures bound: never kept)
-        let keep = p.video.is_empty();
+        let keep = p.video.is_empty() && ext.is_none();
         let buf_map = self.buf.session(s.id);
         let buffer = |id: Id| buf_map.and_then(|m| m.get(id.index)).filter(|b| b.gen == id.gen).map(|b| b.buffer.clone());
         let same = |held: &Option<(Id, Arc<Buffer>)>, id: Id| held.as_ref().filter(|(at, _)| *at == id).map(|(_, b)| b.clone());
@@ -1462,10 +1492,19 @@ impl Vulkan {
         let held_inst = same(&self.draw_memo.inst, d.inst.id);
         let same_inst = held_inst.is_some();
         let mut new_inst = None;
-        let vertex = match held_vertex { Some(b) => b, None => buffer(d.vb).ok_or("missing vertex buffer")? };
-        let index = match held_index { Some(b) => b, None => buffer(d.ib).ok_or("missing index buffer")? };
-        let width = if d.flags & Draw::INDEX_U32 != 0 { 4 } else { 2 };
-        if (d.index[0] as u64 + d.index[1] as u64) * width > index.size { return Err("index range exceeds buffer".into()); }
+        let vertex = if d.vb.is_none() {
+            None
+        } else {
+            Some(match held_vertex { Some(b) => b, None => buffer(d.vb).ok_or("missing vertex buffer")? })
+        };
+        let index = if d.flags & Draw::NON_INDEXED != 0 {
+            None
+        } else {
+            let idx = match held_index { Some(b) => b, None => buffer(d.ib).ok_or("missing index buffer")? };
+            let width = if d.flags & Draw::INDEX_U32 != 0 { 4 } else { 2 };
+            if (d.index[0] as u64 + d.index[1] as u64) * width > idx.size { return Err("index range exceeds buffer".into()); }
+            Some(idx)
+        };
         let mut first_instance = 0;
         let mut offsets = [0u32; MAX_DYNAMIC];
         if d.inst.id.is_none() && p.code.instance_binding != ABSENT { return Err("a draw without instance data for a pipeline that reads instances".into()); }
@@ -1518,7 +1557,7 @@ impl Vulkan {
         }
         for (i, slot) in p.bindings[pipeline_binding::BUFFERS..].iter().enumerate() {
             if *slot == ABSENT { continue; }
-            let id = d.ubufs[i];
+            let id = if i < 4 { d.ubufs[i] } else { ext.map_or(Id::NONE, |e| id_at(arena, e.ubufs_extra, i - 4)) };
             let b = self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).ok_or("missing custom uniform buffer")?;
             if b.buffer.size > self.dev.properties.limits.max_uniform_buffer_range as u64 { return Err("uniform buffer exceeds device range".into()); }
             bins.push((*slot, vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorBufferInfo::default().buffer(b.buffer.buffer).range(b.buffer.size), b.buffer.serial));
@@ -1559,7 +1598,7 @@ impl Vulkan {
                     if image.video != *v && image.video.conversion != vk::SamplerYcbcrConversion::null() { return Err("a video picture bound with another conversion's program".into()); }
                     Some(v.sampler)
                 } else { None };
-                if sampler.is_none() && !self.dev.formats[image.desc.format as usize].optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+                if sampler.is_none() && !super::resources::format_features(&self.dev, image.desc.format).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
                     if i < 32 { unfiltered |= 1 << i } else { high = true }
                 }
                 self.bind_image(s, id, image, *shape, p.code.texture_base + i as u32, attachments, batch, now, images, sampler)?;
@@ -1618,10 +1657,10 @@ impl Vulkan {
                 m.images.clear(); m.images.extend_from_slice(images);
             }
         }
-        if !same_vertex { memo.vb = Some((d.vb, vertex.clone())); }
-        if !same_index { memo.ib = Some((d.ib, index.clone())); }
+        if !same_vertex { if let Some(v) = &vertex { memo.vb = Some((d.vb, v.clone())); } }
+        if !same_index { if let Some(idx) = &index { memo.ib = Some((d.ib, idx.clone())); } }
         if let Some(b) = new_inst { memo.inst = Some((d.inst.id, b)); }
-        Ok(Some(Prepared { pipeline, vertex, index, descriptors: set, offsets, pass_offset, first_instance }))
+        Ok(Some(Prepared { pipeline, vertex, index, descriptors: set, offsets, pass_offset, first_instance, ext }))
     }
 
     fn write_set(&self, s: &mut Session, set: vk::DescriptorSet, bins: &[BufferBinding], images: &[ImageBinding]) {
@@ -1663,8 +1702,8 @@ impl Vulkan {
         Ok(())
     }
 
-    fn generate_mips(&self, image: &Image, layer: u32, batch: &mut Batch) {
-        let features = self.dev.formats[image.desc.format as usize].optimal_tiling_features;
+    pub(super) fn generate_mips(&self, image: &Image, layer: u32, batch: &mut Batch) {
+        let features = super::resources::format_features(&self.dev, image.desc.format);
         let filter = if features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let (w, h) = (image.desc.w, image.desc.h);
         // every level reads the one above: about a third of level 0, read and written

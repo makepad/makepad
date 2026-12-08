@@ -371,6 +371,20 @@ impl Cx {
         self.import_image_handle(handle, makepad_hal::texture_handle::VIDEO)
     }
 
+    /// A BGRA8 picture another GPU device shares (`handle`: its native export handle, on macOS an
+    /// IOSurface id), as a texture over its memory: nothing is copied. The sharer keeps the
+    /// picture alive while frames that draw the texture may still run on the GPU.
+    pub fn import_shared_bgra(&mut self, handle: u64, width: u32, height: u32) -> Texture {
+        let texture = Texture::new_with_format(self, TextureFormat::SharedBGRAu8 {
+            id: crate::shared_framebuf::PresentableImageId::alloc(), width: width as usize, height: height as usize, initial: true,
+        });
+        let id = texture.texture_id();
+        self.textures[id].alloc_shared();
+        let hal = self.hal_external_texture(id);
+        self.hal.frames.w.texture_import(hal, handle, makepad_hal::texture_handle::NATIVE);
+        texture
+    }
+
     fn import_image_handle(&mut self, handle: u64, kind: u32) -> Texture {
         let texture = Texture::new_with_format(self, TextureFormat::VideoYuvPlane);
         let id = self.hal_external_texture(texture.texture_id());

@@ -125,6 +125,9 @@ unsafe fn hevc_transform(track: Option<&FileTrack>) -> Result<Option<(IMFTransfo
 }
 
 fn create_transform(codec: StreamVideoCodec, track: Option<&FileTrack>) -> Result<(IMFTransform, Option<IMFActivate>), VideoFileError> {
+    if matches!(codec, StreamVideoCodec::Vp9 | StreamVideoCodec::Av1) {
+        return Err(VideoFileError::new("Windows stream decoder does not support VP9/AV1"));
+    }
     if codec == StreamVideoCodec::Hevc {
         return unsafe { hevc_transform(track)? }.map(|(transform, entry)| (transform, Some(entry)))
             .ok_or_else(|| VideoFileError::new(HEVC_MISSING));
@@ -277,6 +280,7 @@ impl WindowsStreamDecoder {
 
     pub fn decodes_file(codec: StreamVideoCodec) -> bool {
         if codec == StreamVideoCodec::H264 { return true; }
+        if codec != StreamVideoCodec::Hevc { return false; }
         static HEVC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *HEVC.get_or_init(|| unsafe {
             if let Ok(Some((_transform, activate))) = hevc_transform(None) {

@@ -8,7 +8,7 @@ use super::pipeline::{PipeState, Select};
 use super::resources::*;
 use super::timing::*;
 use super::{window_row, LayerSize, Metal};
-use crate::buffers::{id_at, read_ids, read_pairs, CmdView, Wire};
+use crate::buffers::{draw_ext_for, id_at, read_ids, read_pairs, read_samplers, CmdView, Wire};
 use crate::cmds::HalCmd;
 use crate::ledger::Kind;
 use crate::session::{LentRef, Session, TextureObj, World, HOST};
@@ -52,26 +52,26 @@ pub(super) struct FrameScratch {
     indices: Vec<usize>,
     views: Vec<exec::PassView>,
     colors: Vec<(usize, Id, ObjcId)>,
-    formats: Vec<MTLPixelFormat>,
+    formats: Vec<MtlFmt>,
     twin_textures: Vec<ObjcId>,
     shaders: Vec<Arc<str>>,
 }
 
 /// A pick or drawable uses BGRA8. A render texture (including an embedded window's
 /// surface) uses its HAL format. Both state selection and layout probes use this rule.
-pub(super) fn attachment_format(s: &Session, texture: Id, format: u32) -> MTLPixelFormat {
+pub(super) fn attachment_format(s: &Session, texture: Id, format: u32) -> MtlFmt {
     let format = if texture.is_none() { Some(format) } else { s.textures.get(s.id, texture).ok().map(|t| t.val.format) };
-    format.and_then(mtl_format).unwrap_or(MTLPixelFormat::BGRA8Unorm)
+    format.and_then(mtl_format).unwrap_or(MtlFmt::BGRA8_UNORM)
 }
 
-fn mtl_depth_format(format: Option<u32>) -> MTLPixelFormat {
-    format.filter(|f| format::is_depth(*f)).and_then(mtl_format).unwrap_or(MTLPixelFormat::Depth32Float)
+fn mtl_depth_format(format: Option<u32>) -> MtlFmt {
+    format.filter(|f| format::is_depth(*f)).and_then(mtl_format).unwrap_or(MtlFmt::DEPTH32_FLOAT)
 }
 
 /// Metal depth-attachment format for a pass. A pass without depth uses `Invalid`.
-pub(super) fn depth_attachment_format(s: &Session, texture: Id) -> MTLPixelFormat {
+pub(super) fn depth_attachment_format(s: &Session, texture: Id) -> MtlFmt {
     if texture.is_none() {
-        MTLPixelFormat::Invalid
+        MtlFmt::INVALID
     } else {
         mtl_depth_format(s.textures.get(s.id, texture).ok().map(|t| t.val.format))
     }
@@ -147,19 +147,29 @@ impl ProfPass {
 }
 
 /// Short name of a pixel format and its bytes per pixel.
-fn format_name(f: MTLPixelFormat) -> (&'static str, u64) {
+fn format_name(f: MtlFmt) -> (&'static str, u64) {
     match f {
-        MTLPixelFormat::RGBA8Unorm => ("rgba8", 4),
-        MTLPixelFormat::BGRA8Unorm => ("bgra8", 4),
-        MTLPixelFormat::R8Unorm => ("r8", 1),
-        MTLPixelFormat::RG8Unorm => ("rg8", 2),
-        MTLPixelFormat::RGBA16Float => ("rgba16f", 8),
-        MTLPixelFormat::RGBA32Float => ("rgba32f", 16),
-        MTLPixelFormat::R32Float => ("r32f", 4),
-        MTLPixelFormat::RG16Float => ("rg16f", 4),
-        MTLPixelFormat::R16Float => ("r16f", 2),
-        MTLPixelFormat::R32Uint => ("r32u", 4),
-        MTLPixelFormat::Depth32Float => ("d32f", 4),
+        MtlFmt::RGBA8_UNORM => ("rgba8", 4),
+        MtlFmt::RGBA8_UNORM_SRGB => ("rgba8srgb", 4),
+        MtlFmt::RGBA8_SNORM => ("rgba8snorm", 4),
+        MtlFmt::BGRA8_UNORM => ("bgra8", 4),
+        MtlFmt::RGB10A2_UNORM => ("rgb10a2", 4),
+        MtlFmt::RG11B10_FLOAT => ("rg11b10f", 4),
+        MtlFmt::R8_UNORM => ("r8", 1),
+        MtlFmt::RG8_UNORM => ("rg8", 2),
+        MtlFmt::RGBA16_FLOAT => ("rgba16f", 8),
+        MtlFmt::RG32_FLOAT => ("rg32f", 8),
+        MtlFmt::RGBA32_FLOAT => ("rgba32f", 16),
+        MtlFmt::RGBA32_UINT => ("rgba32u", 16),
+        MtlFmt::RGBA32_SINT => ("rgba32i", 16),
+        MtlFmt::R32_FLOAT => ("r32f", 4),
+        MtlFmt::RG16_FLOAT => ("rg16f", 4),
+        MtlFmt::R16_FLOAT => ("r16f", 2),
+        MtlFmt::R32_UINT => ("r32u", 4),
+        MtlFmt::R32_SINT => ("r32i", 4),
+        MtlFmt::DEPTH16_UNORM => ("d16", 2),
+        MtlFmt::DEPTH32_FLOAT => ("d32f", 4),
+        MtlFmt::DEPTH32_FLOAT_STENCIL8 => ("d32fs8", 8),
         _ => ("?", 4),
     }
 }
@@ -278,19 +288,52 @@ struct Encoder {
     pso: ObjcId,
     depth_state: ObjcId,
     cull: u64,
+    /// MTLWinding: 0 CW, 1 CCW (default)
+    front_face: u64,
+    /// MTLDepthClipMode: 0 clip, 1 clamp
+    depth_clip: u64,
+    depth_bias: (f32, f32, f32),
+    blend_color: [f32; 4],
+    stencil_ref: u32,
     /// MTLTriangleFillMode: 0 fill, 1 lines (`Draw::WIREFRAME`)
     fill: u64,
     scissor: Option<[u32; 4]>,
     /// the viewport set (a pass's view rects set one per view)
     viewport: [f32; 4],
+    depth_range: [f32; 2],
     /// buffer and offset bound at each vertex / fragment buffer slot
     buffers: [(ObjcId, u64); 32],
     /// texture bound at each fragment/vertex texture slot (Metal's argument table: 31)
     textures: [ObjcId; 31],
+    /// dynamic sampler bound at each vertex/fragment sampler slot (Metal: 16)
+    samplers: [ObjcId; 16],
     size: [u64; 2],
 }
 
 impl Encoder {
+    fn new(id: ObjcId, viewport: [f32; 4], size: [u64; 2]) -> Self {
+        Self {
+            id,
+            binds: 0,
+            pso: nil,
+            depth_state: nil,
+            cull: 0,
+            front_face: 1,
+            depth_clip: 0,
+            depth_bias: (0.0, 0.0, 0.0),
+            blend_color: [0.0; 4],
+            stencil_ref: 0,
+            fill: 0,
+            scissor: None,
+            viewport,
+            depth_range: [0.0, 1.0],
+            buffers: [(nil, u64::MAX); 32],
+            textures: [nil; 31],
+            samplers: [nil; 16],
+            size,
+        }
+    }
+
     fn buffer(&mut self, buffer: ObjcId, offset: u64, index: u64) {
         let slot = &mut self.buffers[(index as usize).min(31)];
         if *slot == (buffer, offset) {
@@ -319,15 +362,42 @@ impl Encoder {
         self.binds += 2;
     }
 
-    fn set_viewport(&mut self, v: [f32; 4]) {
-        if self.viewport == v {
+    fn sampler(&mut self, sampler: ObjcId, index: usize) {
+        if index >= 16 {
+            return;
+        }
+        if self.samplers[index] == sampler {
+            return;
+        }
+        self.samplers[index] = sampler;
+        unsafe {
+            let _: () = msg_send![self.id, setVertexSamplerState: sampler atIndex: index as u64];
+            let _: () = msg_send![self.id, setFragmentSamplerState: sampler atIndex: index as u64];
+        }
+        self.binds += 2;
+    }
+
+    fn set_viewport_depth(&mut self, v: [f32; 4], depth_range: [f32; 2]) {
+        if self.viewport == v && self.depth_range == depth_range {
             return;
         }
         self.viewport = v;
-        let vp = MTLViewport { originX: v[0] as f64, originY: v[1] as f64, width: v[2].max(0.0) as f64, height: v[3].max(0.0) as f64, znear: 0.0, zfar: 1.0 };
+        self.depth_range = depth_range;
+        let vp = MTLViewport {
+            originX: v[0] as f64,
+            originY: v[1] as f64,
+            width: v[2].max(0.0) as f64,
+            height: v[3].max(0.0) as f64,
+            znear: depth_range[0] as f64,
+            zfar: depth_range[1] as f64,
+        };
         unsafe {
             let _: () = msg_send![self.id, setViewport: vp];
         }
+    }
+
+    fn set_viewport(&mut self, v: [f32; 4]) {
+        self.set_viewport_depth(v, [0.0, 1.0]);
     }
 
     /// A draw call's scissor, clamped to the target as Metal requires.
@@ -430,18 +500,26 @@ fn configure_pass(descriptor: ObjcId, pass: &Pass, colors: &[(usize, Id, ObjcId)
         let _: () = msg_send![d, setResolveTexture: nil];
         let _: () = msg_send![d, setLoadAction: MTLLoadAction::DontCare];
         let _: () = msg_send![d, setStoreAction: MTLStoreAction::DontCare];
+        let st: ObjcId = msg_send![descriptor, stencilAttachment];
+        let _: () = msg_send![st, setTexture: nil];
+        let _: () = msg_send![st, setResolveTexture: nil];
+        let _: () = msg_send![st, setLoadAction: MTLLoadAction::DontCare];
+        let _: () = msg_send![st, setStoreAction: MTLStoreAction::DontCare];
         for (k, (i, _, obj)) in colors.iter().enumerate() {
             let a: ObjcId = msg_send![attachments, objectAtIndexedSubscript: *i as u64];
             let load = pass.load[*i];
+            let mip = pass.color_mip[*i] as u64;
             let (store, resolve) = attachment_store(twins.is_some(), transient, last, load != pass_load::DONT_CARE);
             if let Some(t) = twins {
                 let _: () = msg_send![a, setTexture: t.colors[k]];
                 if resolve {
                     let _: () = msg_send![a, setResolveTexture: *obj];
+                    let _: () = msg_send![a, setResolveLevel: mip];
                     let _: () = msg_send![a, setResolveSlice: pass.layer[*i] as u64];
                 }
             } else {
                 let _: () = msg_send![a, setTexture: *obj];
+                let _: () = msg_send![a, setLevel: mip];
             }
             if pass.layer[*i] != 0 {
                 let _: () = msg_send![a, setSlice: pass.layer[*i] as u64];
@@ -466,10 +544,28 @@ fn configure_pass(descriptor: ObjcId, pass: &Pass, colors: &[(usize, Id, ObjcId)
             } else {
                 let _: () = msg_send![d, setTexture: obj];
             }
-            let _: () = msg_send![d, setStoreAction: store];
+            let _: () = msg_send![d, setStoreAction: store.clone()];
             let _: () = msg_send![d, setLoadAction: if first { load_action(pass.load[4]) } else { MTLLoadAction::Load }];
             if first && pass.load[4] == pass_load::CLEAR {
                 let _: () = msg_send![d, setClearDepth: pass.clear_depth as f64];
+            }
+            let pixel: u64 = msg_send![obj, pixelFormat];
+            if pixel == MtlFmt::DEPTH32_FLOAT_STENCIL8.0 {
+                let s_load = pass.effective_stencil_load();
+                if let Some(twin) = depth_twin {
+                    let _: () = msg_send![st, setTexture: twin];
+                    if resolve {
+                        let _: () = msg_send![st, setResolveTexture: obj];
+                        let _: () = msg_send![st, setStencilResolveFilter: 0u64];
+                    }
+                } else {
+                    let _: () = msg_send![st, setTexture: obj];
+                }
+                let _: () = msg_send![st, setStoreAction: store];
+                let _: () = msg_send![st, setLoadAction: if first { load_action(s_load) } else { MTLLoadAction::Load }];
+                if first && s_load == pass_load::CLEAR {
+                    let _: () = msg_send![st, setClearStencil: pass.clear_stencil];
+                }
             }
         }
         // The descriptor is reused: never leave a previous buffer's samples attached.
@@ -539,12 +635,12 @@ fn close_encoder(id: ObjcId, sample: Option<(ObjcId, usize)>) {
 /// A pass's attachments for the GPU profiler: "bgra8 clear/store, d32f load/store", and the
 /// bytes they load and store (tile memory in and out).
 #[allow(clippy::too_many_arguments)]
-fn describe_attachments(s: &Session, sid: u32, pass: &Pass, colors: &[(usize, Id, ObjcId)], formats: &[MTLPixelFormat], depth_kept: Option<bool>, depth_only: bool, pixels: u64) -> (String, u64) {
+fn describe_attachments(s: &Session, sid: u32, pass: &Pass, colors: &[(usize, Id, ObjcId)], formats: &[MtlFmt], depth_kept: Option<bool>, depth_only: bool, pixels: u64) -> (String, u64) {
     let load_name = |l: u8| match l { pass_load::LOAD => "load", pass_load::CLEAR => "clear", _ => "dontcare" };
     let mut parts = Vec::new();
     let mut bytes = 0u64;
     for (k, (i, id, _)) in colors.iter().enumerate() {
-        let (name, bpp) = format_name(formats.get(k).copied().unwrap_or(MTLPixelFormat::BGRA8Unorm));
+        let (name, bpp) = format_name(formats.get(k).copied().unwrap_or(MtlFmt::BGRA8_UNORM));
         let load = pass.load[*i];
         let store = load != pass_load::DONT_CARE;
         bytes += pixels * bpp * ((load == pass_load::LOAD) as u64 + store as u64);
@@ -1126,8 +1222,8 @@ impl Metal {
             }
         }
         let format_of = |id| s.textures.get(sid, id).ok().map(|t| t.val.format).or_else(|| created.get(&id).copied());
-        let color_format = |id| format_of(id).map(|f| mtl_format(f).unwrap_or(MTLPixelFormat::BGRA8Unorm));
-        let mut needed: Vec<(Arc<PipeState>, Vec<MTLPixelFormat>, MTLPixelFormat, bool, u8)> = Vec::new();
+        let color_format = |id| format_of(id).map(|f| mtl_format(f).unwrap_or(MtlFmt::BGRA8_UNORM));
+        let mut needed: Vec<(Arc<PipeState>, Vec<MtlFmt>, MtlFmt, bool, u8)> = Vec::new();
         for cmd in view.cmds {
             let Some(HalCmd::Frame { target, kind, packet }) = cmd.decode(view.arena) else { continue };
             let Some(packet) = view.frames.get(packet as usize) else { continue };
@@ -1137,7 +1233,7 @@ impl Metal {
             'pass: for pass in &view.passes[passes] {
                 if pass.kind != crate::types::pass_kind::DRAW || pass.draws.is_empty() { continue; }
                 let Some(draws) = slice(pass.draws, view.draws.len()) else { continue };
-                let depth = if pass.depth.is_none() { MTLPixelFormat::Invalid } else { mtl_depth_format(format_of(pass.depth)) };
+                let depth = if pass.depth.is_none() { MtlFmt::INVALID } else { mtl_depth_format(format_of(pass.depth)) };
                 self.work_ahead_seen.clear();
                 for d in &view.draws[draws] {
                     if Draw::cull_mode(d.flags).is_none() { continue; }
@@ -1151,7 +1247,7 @@ impl Metal {
                     continue;
                 }
 
-                let mut formats = [MTLPixelFormat::BGRA8Unorm; 4];
+                let mut formats = [MtlFmt::BGRA8_UNORM; 4];
                 let mut nfmt = 0;
                 for &id in pass.color.iter().filter(|id| !id.is_none()) {
                     if !pick {
@@ -1546,7 +1642,7 @@ impl Metal {
     /// depth) is a depth-only pass: no colour tile memory, and pipelines that cannot discard run
     /// no fragment stage at all. Only once every draw's depth-only state is ready (they are
     /// queued here); until then the pass is drawn as declared, so no draw is ever left out.
-    fn depth_only(&mut self, sid: u32, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], depth_format: MTLPixelFormat) -> bool {
+    fn depth_only(&mut self, sid: u32, is_window: bool, pick: bool, pass: &Pass, draws: &[Draw], depth_format: MtlFmt) -> bool {
         if !depth_only_candidate(is_window, pick, pass) {
             return false;
         }
@@ -1570,7 +1666,7 @@ impl Metal {
     /// An MSAA pass's samples per pixel (`Pass::samples`): a count the GPU has (`HalInfo::msaa`),
     /// once every draw's state for it into `formats` is ready (they are queued here); until then
     /// the pass draws single sampled, so no draw is ever left out. A pick draws single sampled.
-    fn pass_samples(&mut self, sid: u32, pick: bool, pass: &Pass, draws: &[Draw], formats: &[MTLPixelFormat], depth_format: MTLPixelFormat) -> u8 {
+    fn pass_samples(&mut self, sid: u32, pick: bool, pass: &Pass, draws: &[Draw], formats: &[MtlFmt], depth_format: MtlFmt) -> u8 {
         let n = pass.samples;
         if !supports_pass_msaa(pick, n, self.info.msaa) {
             return 1;
@@ -1759,7 +1855,7 @@ impl Metal {
                 }
             }
         };
-        debug_assert_eq!(depth.is_some(), depth_format != MTLPixelFormat::Invalid);
+        debug_assert_eq!(depth.is_some(), depth_format != MtlFmt::INVALID);
         // the formats every draw's pipeline state is built for (a pick draws into 8-bit twins)
         let formats = &mut scratch.formats;
         formats.clear();
@@ -1815,7 +1911,7 @@ impl Metal {
             return None;
         };
         let mut cur_sample = first_sample;
-        let mut enc = Encoder { id: encoder_id, binds: 0, pso: nil, depth_state: nil, cull: 0, fill: 0, scissor: None, viewport, buffers: [(nil, u64::MAX); 32], textures: [nil; 31], size: scissor_size };
+        let mut enc = Encoder::new(encoder_id, viewport, scissor_size);
         // the GPU profiler's draw records
         let mut prof_draws: Vec<gpu_prof::DrawRecord> = Vec::new();
         // an ablation frame of the GPU profiler leaves out one shader's draws
@@ -1849,7 +1945,7 @@ impl Metal {
                 }
                 configure_pass(descriptor, pass, colors, depth_obj, depth_kept, false, g == runs.len() - 1, cur_sample.filter(|_| stage), twins.as_ref());
                 let Some(id) = open_encoder(cb, descriptor, viewport, cur_sample.filter(|_| !stage)) else { return None };
-                enc = Encoder { id, binds: 0, pso: nil, depth_state: nil, cull: 0, fill: 0, scissor: None, viewport, buffers: [(nil, u64::MAX); 32], textures: [nil; 31], size: scissor_size };
+                enc = Encoder::new(id, viewport, scissor_size);
             }
             s.stats.draws += 1;
             let Some(cull_mode) = Draw::cull_mode(d.flags) else {
@@ -1897,14 +1993,25 @@ impl Metal {
                     continue;
                 }
             };
-            let vb = buf_map.as_deref_mut().and_then(|m| m.get_mut(d.vb.index)).filter(|b| b.gen == d.vb.gen).map(|b| {
-                b.last_bound = seq;
-                b.buffer.as_id()
-            });
-            let ib = buf_map.as_deref_mut().and_then(|m| m.get_mut(d.ib.index)).filter(|b| b.gen == d.ib.gen).map(|b| {
-                b.last_bound = seq;
-                b.buffer.as_id()
-            });
+            let non_indexed = d.flags & Draw::NON_INDEXED != 0;
+            let ext = draw_ext_for(view.arena, pass.draw_exts, di as u32);
+            let rs = pipe.state.render_state;
+            let vb = if d.vb.is_none() {
+                Some(nil)
+            } else {
+                buf_map.as_deref_mut().and_then(|m| m.get_mut(d.vb.index)).filter(|b| b.gen == d.vb.gen).map(|b| {
+                    b.last_bound = seq;
+                    b.buffer.as_id()
+                })
+            };
+            let ib = if non_indexed {
+                Some(nil)
+            } else {
+                buf_map.as_deref_mut().and_then(|m| m.get_mut(d.ib.index)).filter(|b| b.gen == d.ib.gen).map(|b| {
+                    b.last_bound = seq;
+                    b.buffer.as_id()
+                })
+            };
             let (Some(vb), Some(ib)) = (vb, ib) else {
                 s.stats.skipped_draws += 1;
                 continue;
@@ -1938,18 +2045,53 @@ impl Metal {
                 }
                 enc.binds += 1;
             }
-            if depth.is_some() {
-                let state = match (d.flags & Draw::DEPTH_GREATER != 0, d.flags & Draw::DEPTH_WRITE != 0) {
-                    (false, true) => self.dev.depth_write.as_id(),
-                    (false, false) => self.dev.depth_no_write.as_id(),
-                    (true, true) => self.dev.depth_greater_write.as_id(),
-                    (true, false) => self.dev.depth_greater_no_write.as_id(),
-                };
-                if enc.depth_state != state {
-                    enc.depth_state = state;
-                    unsafe {
-                        let _: () = msg_send![enc.id, setDepthStencilState: state];
+            if let Some(rs) = rs {
+                if depth.is_some() {
+                    let state = self.dev.depth_stencil_state(&rs, true, depth_format.has_stencil());
+                    if enc.depth_state != state {
+                        enc.depth_state = state;
+                        unsafe { let _: () = msg_send![enc.id, setDepthStencilState: state]; }
                     }
+                }
+                let ff = if rs.front_face == 1 { 0u64 } else { 1u64 };
+                if enc.front_face != ff {
+                    enc.front_face = ff;
+                    unsafe { let _: () = msg_send![enc.id, setFrontFacingWinding: ff]; }
+                }
+                let dc = if rs.state_flags & render_state_flags::UNCLIPPED_DEPTH != 0 { 1u64 } else { 0u64 };
+                if enc.depth_clip != dc {
+                    enc.depth_clip = dc;
+                    unsafe { let _: () = msg_send![enc.id, setDepthClipMode: dc]; }
+                }
+                let bias = (rs.depth_bias as f32, f32::from_bits(rs.depth_bias_slope_bits), f32::from_bits(rs.depth_bias_clamp_bits));
+                if enc.depth_bias != bias {
+                    enc.depth_bias = bias;
+                    unsafe { let _: () = msg_send![enc.id, setDepthBias: bias.0 slopeScale: bias.1 clamp: bias.2]; }
+                }
+            } else {
+                if depth.is_some() {
+                    let state = match (d.flags & Draw::DEPTH_GREATER != 0, d.flags & Draw::DEPTH_WRITE != 0) {
+                        (false, true) => self.dev.depth_write.as_id(),
+                        (false, false) => self.dev.depth_no_write.as_id(),
+                        (true, true) => self.dev.depth_greater_write.as_id(),
+                        (true, false) => self.dev.depth_greater_no_write.as_id(),
+                    };
+                    if enc.depth_state != state {
+                        enc.depth_state = state;
+                        unsafe { let _: () = msg_send![enc.id, setDepthStencilState: state]; }
+                    }
+                }
+                if enc.front_face != 1 {
+                    enc.front_face = 1;
+                    unsafe { let _: () = msg_send![enc.id, setFrontFacingWinding: 1u64]; }
+                }
+                if enc.depth_clip != 0 {
+                    enc.depth_clip = 0;
+                    unsafe { let _: () = msg_send![enc.id, setDepthClipMode: 0u64]; }
+                }
+                if enc.depth_bias != (0.0, 0.0, 0.0) {
+                    enc.depth_bias = (0.0, 0.0, 0.0);
+                    unsafe { let _: () = msg_send![enc.id, setDepthBias: 0.0f32 slopeScale: 0.0f32 clamp: 0.0f32]; }
                 }
             }
             let fill = if d.flags & Draw::WIREFRAME != 0 { 1u64 } else { 0u64 };
@@ -1959,16 +2101,42 @@ impl Metal {
                     let _: () = msg_send![enc.id, setTriangleFillMode: fill];
                 }
             }
-            let cull = match cull_mode {
-                CullMode::None => 0u64,
-                CullMode::Front => 1u64,
-                CullMode::Back => 2u64,
+            let cull = if let Some(rs) = rs {
+                match rs.cull {
+                    1 => 1u64,
+                    2 => 2u64,
+                    _ => 0u64,
+                }
+            } else {
+                match cull_mode {
+                    CullMode::None => 0u64,
+                    CullMode::Front => 1u64,
+                    CullMode::Back => 2u64,
+                }
             };
             if enc.cull != cull {
                 enc.cull = cull;
                 unsafe {
                     let _: () = msg_send![enc.id, setCullMode: cull];
                 }
+            }
+            if let Some(ext) = &ext {
+                if ext.flags & draw_ext_flags::HAS_BLEND_COLOR != 0 && enc.blend_color != ext.blend_color {
+                    enc.blend_color = ext.blend_color;
+                    let c = ext.blend_color;
+                    unsafe { let _: () = msg_send![enc.id, setBlendColorRed: c[0] green: c[1] blue: c[2] alpha: c[3]]; }
+                }
+                if ext.flags & draw_ext_flags::HAS_STENCIL_REF != 0 && enc.stencil_ref != ext.stencil_ref {
+                    enc.stencil_ref = ext.stencil_ref;
+                    unsafe { let _: () = msg_send![enc.id, setStencilReferenceValue: ext.stencil_ref]; }
+                }
+                if !viewed && (ext.flags & (draw_ext_flags::HAS_VIEWPORT | draw_ext_flags::HAS_DEPTH_RANGE) != 0) {
+                    let vp = if ext.flags & draw_ext_flags::HAS_VIEWPORT != 0 { ext.viewport_override } else { viewport };
+                    let dr = if ext.flags & draw_ext_flags::HAS_DEPTH_RANGE != 0 { ext.depth_range } else { [0.0, 1.0] };
+                    enc.set_viewport_depth(vp, dr);
+                }
+            } else if !viewed && (enc.viewport != viewport || enc.depth_range != [0.0, 1.0]) {
+                enc.set_viewport_depth(viewport, [0.0, 1.0]);
             }
             let scissor = (!d.scissor.iter().any(|v| v.is_nan())).then(|| {
                 let mut r = d.scissor;
@@ -1989,8 +2157,12 @@ impl Metal {
                 s.stats.skipped_draws += 1;
                 continue;
             }
-            enc.buffer(vb, 0, 0);
-            enc.buffer(instances.buffer, instances.offset, 1);
+            if vb != nil {
+                enc.buffer(vb, 0, 0);
+            }
+            if instances.buffer != nil || pipe.desc.instance_stride > 0 {
+                enc.buffer(instances.buffer, instances.offset, 1);
+            }
             let b = pipe.bindings.as_ref();
             let ntex = b.get(pipeline_binding::TEXTURES).copied().filter(|&n| n != pipeline_binding::NONE).unwrap_or(0) as usize;
             let (b, shapes) = if pipe.desc.flags & pipeline_flags::METAL_TEXTURE_SHAPES != 0 {
@@ -2017,9 +2189,13 @@ impl Metal {
                     enc.buffer(stream_loc.buffer, stream_loc.offset + u64::from(uniforms.off), index as u64);
                 }
             }
-            for i in 0..b.len().saturating_sub(pipeline_binding::BUFFERS).min(d.ubufs.len()) {
+            let extra_ubufs = ext.as_ref().map_or(Range::default(), |e| e.ubufs_extra);
+            for i in 0..b.len().saturating_sub(pipeline_binding::BUFFERS).min(8) {
                 let index = b[pipeline_binding::BUFFERS + i] as u64;
-                let id = d.ubufs[i];
+                if index == pipeline_binding::NONE as u64 {
+                    continue;
+                }
+                let id = if i < d.ubufs.len() { d.ubufs[i] } else { id_at(view.arena, extra_ubufs, i - d.ubufs.len()) };
                 let buffer = if id.is_none() {
                     None
                 } else {
@@ -2029,6 +2205,12 @@ impl Metal {
                     })
                 };
                 enc.buffer(buffer.unwrap_or(nil), 0, index);
+            }
+            if let Some(ext) = &ext {
+                for (si, sdesc) in read_samplers(view.arena, ext.samplers).enumerate() {
+                    let sampler = self.dev.sampler_state(sdesc);
+                    enc.sampler(sampler, si);
+                }
             }
 
             if crate::compute::validate_draw(s, d, view.arena, &pipe.storage).is_err() || d.storage_buffers.len as usize != pipe.storage.len() {
@@ -2107,7 +2289,7 @@ impl Metal {
 
             // touches: who was bound this frame (the ledger's last use)
             s.ledger.touch(Kind::Pipeline, d.pipeline.index, d.pipeline.gen, frame, now);
-            for id in [d.vb, d.ib, d.inst.id].into_iter().chain(d.ubufs).filter(|i| !i.is_none()) {
+            for id in [d.vb, d.ib, d.inst.id].into_iter().chain(d.ubufs).chain(read_ids(view.arena, extra_ubufs)).filter(|i| !i.is_none()) {
                 s.ledger.touch(Kind::Buffer, id.index, id.gen, frame, now);
             }
             let name = s.string(pipe.desc.name).unwrap_or("");
@@ -2117,6 +2299,8 @@ impl Metal {
             // the draw: the instance ranges (one draw each), or every instance
             let (index_type, width) = if d.flags & Draw::INDEX_U32 != 0 { (MTLIndexType::UInt32, 4u64) } else { (MTLIndexType::UInt16, 2u64) };
             let first = d.index[0] as u64 * width;
+            let prim_type: u64 = rs.map_or(3, |r| match r.topology { 0..=4 => r.topology as u64, _ => 3 });
+            let base_vertex: i64 = ext.as_ref().filter(|e| e.flags & draw_ext_flags::HAS_BASE_VERTEX != 0).map_or(0, |e| e.base_vertex as i64);
             let whole = (read_pairs(view.arena, d.inst_ranges).next().is_none()).then_some([0u32, d.inst.count]);
             if prof_key.is_some() {
                 let size = |id: Id| buf_map.as_deref().and_then(|m| m.get(id.index)).filter(|b| b.gen == id.gen).map_or(0, |b| b.size);
@@ -2152,17 +2336,28 @@ impl Metal {
                         continue;
                     }
                     unsafe {
-                        let _: () = msg_send![
-                            enc.id,
-                            drawIndexedPrimitives: MTLPrimitiveType::Triangle
-                            indexCount: index_count
-                            indexType: index_type
-                            indexBuffer: ib
-                            indexBufferOffset: first
-                            instanceCount: count
-                            baseVertex: 0u64
-                            baseInstance: start
-                        ];
+                        if non_indexed {
+                            let _: () = msg_send![
+                                enc.id,
+                                drawPrimitives: prim_type
+                                vertexStart: d.index[0] as u64
+                                vertexCount: index_count
+                                instanceCount: count
+                                baseInstance: start
+                            ];
+                        } else {
+                            let _: () = msg_send![
+                                enc.id,
+                                drawIndexedPrimitives: prim_type
+                                indexCount: index_count
+                                indexType: index_type
+                                indexBuffer: ib
+                                indexBufferOffset: first
+                                instanceCount: count
+                                baseVertex: base_vertex
+                                baseInstance: start
+                            ];
+                        }
                     }
                     drew = true;
                 }
@@ -2194,8 +2389,8 @@ impl Metal {
         // render targets with a mip chain: the levels again from what this pass drew into
         // level 0 (in order on this command buffer, so every later reader sees them)
         if !pick {
-            for (_, id, obj) in colors.iter() {
-                if id.is_none() || s.textures.get(sid, *id).map_or(true, |e| e.val.mips <= 1) {
+            for (slot_i, id, obj) in colors.iter() {
+                if id.is_none() || pass.color_mip[*slot_i] != 0 || s.textures.get(sid, *id).map_or(true, |e| e.val.mips <= 1) {
                     continue;
                 }
                 unsafe {

@@ -160,6 +160,7 @@ fn video_track<'a>(moov: &'a [u8]) -> Result<VideoTrack<'a>, VideoFileError> {
         let config_fourcc: &[u8; 4] = match codec {
             StreamVideoCodec::H264 => b"avcC",
             StreamVideoCodec::Hevc => b"hvcC",
+            StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => return Err(err("unsupported codec in mp4_first_frame")),
         };
         let config = find_box(children, config_fourcc)
             .ok_or_else(|| err("no codec configuration record"))?;
@@ -300,6 +301,9 @@ fn access_unit<'a>(moov: &[u8], read: impl FnOnce(usize, usize) -> Option<std::b
                 return Err(err("expected HEVC configuration"));
             };
             (makepad_mp4_index::parameter_sets_annex_b(&codec), usize::from(nal_length_size))
+        }
+        StreamVideoCodec::Vp9 | StreamVideoCodec::Av1 => {
+            return Err(err("unsupported codec in mp4_first_frame"));
         }
     };
     if annex_b.is_empty() {

@@ -252,10 +252,13 @@ impl Vulkan {
         source.device_ready(dev.clone())?;
         #[cfg(target_os = "linux")]
         let foreign_support = share::foreign_support(&dev);
-        let formats = (0..format::COUNT).fold(0, |bits, f| {
+        let mut formats = (0..format::COUNT).fold(0, |bits, f| {
             let properties = dev.formats[f as usize];
             if properties.optimal_tiling_features.contains(makepad_vulkan::vk::FormatFeatureFlags::SAMPLED_IMAGE) { bits | (1u64 << f) } else { bits }
         });
+        if resources::format_features(&dev, format::RGBA8_SRGB).contains(makepad_vulkan::vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            formats |= 1u64 << format::RGBA8_SRGB;
+        }
         let heap_bytes: u64 = dev.memory.memory_heaps[..dev.memory.memory_heap_count as usize].iter().enumerate()
             .filter(|(heap, _)| dev.memory.memory_types[..dev.memory.memory_type_count as usize].iter().any(|ty|
                 ty.heap_index as usize == *heap && ty.property_flags.contains(makepad_vulkan::vk::MemoryPropertyFlags::DEVICE_LOCAL)))
@@ -693,7 +696,7 @@ impl Backend for Vulkan {
             let is_window = kind & !target::FLAGS == target::WINDOW;
             'pass: for pass in &view.passes[passes] {
                 let samples = frame::pass_samples(pass, self.dev.msaa);
-                let mut key = PassKey { colors: [pipeline::ABSENT; 4], depth: pipeline::ABSENT, load: pass.load, views: frame::pass_views(pass), fdm: false,
+                let mut key = PassKey { colors: [pipeline::ABSENT; 4], depth: pipeline::ABSENT, load: pass.load, stencil_load: pass.effective_stencil_load(), views: frame::pass_views(pass), fdm: false,
                     samples, depth_kept: true, ms_kept: samples > 1 && exec::twins_kept(pass, view) };
                 for (i, id) in pass.color.iter().enumerate().filter(|(_, id)| !id.is_none()) {
                     let Some(format) = format_of(*id) else { continue 'pass };
@@ -892,7 +895,7 @@ impl Vulkan {
             // again: a program never fails for want of memory
             let mut tries = 0u64;
             let program = loop {
-                match pipeline::Program::new(dev.clone(), src.desc, src.code.clone(), src.bindings.clone(), src.stride, src.storage.clone(), None, &src.name) {
+                match pipeline::Program::new(dev.clone(), src.desc, src.render_state, src.code.clone(), src.bindings.clone(), src.stride, src.storage.clone(), None, &src.name) {
                     Err(e) if pipeline::out_of_memory(&e) && !dev.lost.load(Ordering::Acquire) => {
                         if tries == 0 { eprintln!("[hal-vulkan] pipeline: {e}; waiting for GPU memory"); }
                         tries += 1;
@@ -1332,6 +1335,85 @@ impl Gpu for Vulkan {
     }
     fn buffer_destroy(&mut self, sid: u32, id: Id) { if self.buf.get(sid, id.index).is_some_and(|b| b.gen <= id.gen) { self.buf.remove(sid, id.index); } }
     fn buffer_evictable(&mut self, sid: u32, id: Id) { if let Some(b) = self.buf.get_mut(sid, id.index).filter(|b| b.gen == id.gen) { b.evictable = true; } }
+    fn buffer_copy(&mut self, s: &mut Session, src: Id, dst: Id, src_off: u64, dst_off: u64, len: u64) {
+        use makepad_vulkan::vk;
+        if len == 0 { return; }
+        self.pay_zeroes();
+        let Some(sb) = self.buf.get(s.id, src.index).filter(|b| b.gen == src.gen).map(|b| b.buffer.clone()) else { s.bad(); return };
+        let Some(db) = self.buf.get(s.id, dst.index).filter(|b| b.gen == dst.gen).map(|b| b.buffer.clone()) else { s.bad(); return };
+        if src_off.checked_add(len).is_none_or(|e| e > sb.size) || dst_off.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        let Ok(batch) = self.upload_batch(s) else { s.bad(); return };
+        let region = vk::BufferCopy { src_offset: src_off, dst_offset: dst_off, size: len };
+        unsafe {
+            batch.dev.raw.cmd_copy_buffer(batch.cb, sb.buffer, db.buffer, &[region]);
+            batch.dev.raw.cmd_pipeline_barrier(batch.cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(), &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)], &[], &[]);
+        }
+        batch.buffers.push(sb);
+        batch.buffers.push(db);
+    }
+    fn buffer_clear(&mut self, s: &mut Session, id: Id, offset: u64, len: u64) {
+        use makepad_vulkan::vk;
+        if len == 0 { return; }
+        self.pay_zeroes();
+        let Some(db) = self.buf.get(s.id, id.index).filter(|b| b.gen == id.gen).map(|b| b.buffer.clone()) else { s.bad(); return };
+        if offset.checked_add(len).is_none_or(|e| e > db.size) { s.bad(); return; }
+        if offset % 4 == 0 && len % 4 == 0 {
+            let Ok(batch) = self.upload_batch(s) else { s.bad(); return };
+            unsafe {
+                batch.dev.raw.cmd_fill_buffer(batch.cb, db.buffer, offset, len, 0);
+                batch.dev.raw.cmd_pipeline_barrier(batch.cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(), &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)], &[], &[]);
+            }
+            batch.buffers.push(db);
+        } else {
+            let zeros = vec![0u8; len.min(65536) as usize];
+            let mut at = 0u64;
+            while at < len {
+                let n = (len - at).min(zeros.len() as u64) as usize;
+                if db.write(offset + at, &zeros[..n]).is_err() { s.bad(); return; }
+                at += n as u64;
+            }
+        }
+    }
+    fn texture_copy(&mut self, s: &mut Session, src: Id, dst: Id, p: &TextureCopyParams) {
+        use makepad_vulkan::vk;
+        if p.extent[0] == 0 || p.extent[1] == 0 { return; }
+        let (Some(si), Some(di)) = (self.resolve(s, src), self.resolve(s, dst)) else { s.bad(); return };
+        if si.desc.format != di.desc.format || p.src_mip >= si.desc.mips || p.dst_mip >= di.desc.mips
+            || p.src_layer >= si.desc.depth || p.dst_layer >= di.desc.depth { s.bad(); return; }
+        let Ok(batch) = self.upload_batch(s) else { s.bad(); return };
+        si.transition(batch.cb, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        di.transition(batch.cb, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let region = vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers { aspect_mask: si.aspect, mip_level: p.src_mip, base_array_layer: p.src_layer, layer_count: 1 },
+            src_offset: vk::Offset3D { x: p.src_origin[0] as i32, y: p.src_origin[1] as i32, z: 0 },
+            dst_subresource: vk::ImageSubresourceLayers { aspect_mask: di.aspect, mip_level: p.dst_mip, base_array_layer: p.dst_layer, layer_count: 1 },
+            dst_offset: vk::Offset3D { x: p.dst_origin[0] as i32, y: p.dst_origin[1] as i32, z: 0 },
+            extent: vk::Extent3D { width: p.extent[0], height: p.extent[1], depth: 1 },
+        };
+        unsafe {
+            batch.dev.raw.cmd_copy_image(batch.cb, si.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, di.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        }
+        si.transition(batch.cb, si.sampled_layout());
+        di.transition(batch.cb, di.sampled_layout());
+        batch.images.push(si);
+        batch.images.push(di);
+    }
+    fn texture_generate_mips(&mut self, s: &mut Session, id: Id) {
+        let Some(img) = self.resolve(s, id) else { s.bad(); return };
+        if img.desc.mips <= 1 || format::is_depth(img.desc.format) || format::is_block(img.desc.format) { return; }
+        if self.upload_batch(s).is_err() { s.bad(); return; }
+        let mut batch = self.batch.take().unwrap();
+        for layer in 0..img.desc.depth {
+            self.generate_mips(&img, layer, &mut batch);
+        }
+        img.transition(batch.cb, img.sampled_layout());
+        batch.images.push(img);
+        self.batch = Some(batch);
+    }
     fn pipeline_create(&mut self, s: &mut Session, id: Id, dialect: u32, blob: &PipelineBlob, _: Attr) -> PipeStatus {
         if dialect != self::dialect::SPIRV { return PipeStatus::Failed("Vulkan takes binary SPIR-V".into()); }
         if blob.desc.compute.len != 0 { return self.create_compute(s, id, blob); }
@@ -1341,6 +1423,7 @@ impl Gpu for Vulkan {
         }
         let mut key = blob.code.to_vec();
         key.extend_from_slice(crate::compute::bytes(blob.raw, blob.desc.storage_buffers).unwrap_or_default());
+        key.extend_from_slice(crate::compute::bytes(blob.raw, blob.desc.render_state).unwrap_or_default());
         key.extend_from_slice(&(blob.bindings.len() as u64).to_le_bytes());
         key.extend_from_slice(&(blob.vertex_layout.len() as u64).to_le_bytes());
         for v in blob.bindings.iter().chain(blob.vertex_layout.iter()).copied().chain([blob.desc.blend, blob.desc.instance_stride, blob.desc.outputs]) { key.extend_from_slice(&v.to_le_bytes()); }
@@ -1349,7 +1432,7 @@ impl Gpu for Vulkan {
             Some(state) => state,
             None => {
                 let stride = blob.vertex_layout.first().copied().unwrap_or(0);
-                let state = State::new(Arc::new(pipeline::Source { desc: blob.desc, name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), code, bindings: blob.bindings.clone(), storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(), stride, key: key.clone() }));
+                let state = State::new(Arc::new(pipeline::Source { desc: blob.desc, render_state: blob.render_state, name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), code, bindings: blob.bindings.clone(), storage: crate::compute::records(blob.raw, blob.desc.storage_buffers).unwrap_or_default(), stride, key: key.clone() }));
                 // registered before the compile is queued, so its answer cannot be missed
                 state.wait(s.id);
                 self.compile(&state);

@@ -141,6 +141,40 @@ struct Chunk {
     used_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DepthStencilKey {
+    depth_test: bool,
+    depth_write: bool,
+    depth_compare: u8,
+    stencil_test: bool,
+    stencil_read_mask: u8,
+    stencil_write_mask: u8,
+    stencil_front: [u8; 4],
+    stencil_back: [u8; 4],
+}
+
+fn mtl_stencil_op(op: u8) -> u64 {
+    match op {
+        0 => 0, // Keep
+        1 => 1, // Zero
+        2 => 2, // Replace
+        3 => 5, // Invert
+        4 => 3, // IncrementClamp
+        5 => 4, // DecrementClamp
+        6 => 6, // IncrementWrap
+        7 => 7, // DecrementWrap
+        _ => 0,
+    }
+}
+
+fn mtl_address_mode(mode: u8) -> u64 {
+    match mode {
+        1 => 2, // Repeat
+        2 => 3, // MirrorRepeat
+        _ => 0, // ClampToEdge
+    }
+}
+
 pub struct Device {
     pub device: ObjcId,
     pub queue: ObjcId,
@@ -179,6 +213,10 @@ pub struct Device {
     pub depth_no_write: RcObjcId,
     pub depth_greater_write: RcObjcId,
     pub depth_greater_no_write: RcObjcId,
+    /// Cached `MTLDepthStencilState` objects for extended 3D pipelines.
+    depth_stencil_cache: Mutex<std::collections::HashMap<DepthStencilKey, RcObjcId>>,
+    /// Cached dynamic `MTLSamplerState` objects keyed by `HalSamplerDesc`.
+    sampler_cache: Mutex<std::collections::HashMap<crate::types::HalSamplerDesc, RcObjcId>>,
     pub descriptor: RcObjcId,
     pub clock: Option<Option<Arc<PassClock>>>,
     chunks: Vec<Chunk>,
@@ -295,6 +333,8 @@ impl Device {
             depth_no_write,
             depth_greater_write,
             depth_greater_no_write,
+            depth_stencil_cache: Mutex::new(std::collections::HashMap::new()),
+            sampler_cache: Mutex::new(std::collections::HashMap::new()),
             descriptor,
             clock: None,
             chunks: Vec::new(),
@@ -323,6 +363,86 @@ impl Device {
             self.clock = Some(PassClock::new(self.device, self.pools.clone()));
         }
         self.clock.clone().flatten()
+    }
+
+    /// Cached `MTLDepthStencilState` for an extended 3D [`RenderStateDesc`].
+    pub fn depth_stencil_state(&self, rs: &crate::types::RenderStateDesc, has_depth: bool, has_stencil: bool) -> ObjcId {
+        let depth_test = has_depth && (rs.state_flags & crate::types::render_state_flags::DEPTH_TEST != 0);
+        let depth_write = has_depth && (rs.state_flags & crate::types::render_state_flags::DEPTH_WRITE != 0);
+        let stencil_test = has_stencil && (rs.state_flags & crate::types::render_state_flags::STENCIL_TEST != 0);
+        let key = DepthStencilKey {
+            depth_test,
+            depth_write,
+            depth_compare: if depth_test { rs.depth_compare.min(7) } else { 7 },
+            stencil_test,
+            stencil_read_mask: if stencil_test { rs.stencil_read_mask } else { 0 },
+            stencil_write_mask: if stencil_test { rs.stencil_write_mask } else { 0 },
+            stencil_front: if stencil_test { rs.stencil_front } else { [7, 0, 0, 0] },
+            stencil_back: if stencil_test { rs.stencil_back } else { [7, 0, 0, 0] },
+        };
+        let mut cache = self.depth_stencil_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = cache.get(&key) {
+            return state.as_id();
+        }
+        let created = unsafe {
+            let desc = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLDepthStencilDescriptor), new]).expect("MTLDepthStencilDescriptor"));
+            let _: () = msg_send![desc.as_id(), setDepthCompareFunction: key.depth_compare as u64];
+            let _: () = msg_send![desc.as_id(), setDepthWriteEnabled: key.depth_write];
+            if key.stencil_test {
+                let make_face = |face: [u8; 4]| {
+                    let s = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLStencilDescriptor), new]).expect("MTLStencilDescriptor"));
+                    let _: () = msg_send![s.as_id(), setStencilCompareFunction: face[0].min(7) as u64];
+                    let _: () = msg_send![s.as_id(), setStencilFailureOperation: mtl_stencil_op(face[1])];
+                    let _: () = msg_send![s.as_id(), setDepthFailureOperation: mtl_stencil_op(face[2])];
+                    let _: () = msg_send![s.as_id(), setDepthStencilPassOperation: mtl_stencil_op(face[3])];
+                    let _: () = msg_send![s.as_id(), setReadMask: key.stencil_read_mask as u32];
+                    let _: () = msg_send![s.as_id(), setWriteMask: key.stencil_write_mask as u32];
+                    s
+                };
+                let front = make_face(key.stencil_front);
+                let back = make_face(key.stencil_back);
+                let _: () = msg_send![desc.as_id(), setFrontFaceStencil: front.as_id()];
+                let _: () = msg_send![desc.as_id(), setBackFaceStencil: back.as_id()];
+            }
+            let obj: ObjcId = msg_send![self.device, newDepthStencilStateWithDescriptor: desc.as_id()];
+            RcObjcId::from_owned(NonNull::new(obj).expect("MTLDepthStencilState"))
+        };
+        let id = created.as_id();
+        cache.insert(key, created);
+        id
+    }
+
+    /// Cached dynamic `MTLSamplerState` keyed by [`HalSamplerDesc`].
+    pub fn sampler_state(&self, s: crate::types::HalSamplerDesc) -> ObjcId {
+        let mut cache = self.sampler_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = cache.get(&s) {
+            return state.as_id();
+        }
+        let created = unsafe {
+            let desc = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLSamplerDescriptor), new]).expect("MTLSamplerDescriptor"));
+            let mag: u64 = if s.filter_flags & 1 != 0 { 1 } else { 0 };
+            let min: u64 = if s.filter_flags & 2 != 0 { 1 } else { 0 };
+            let mip: u64 = if s.filter_flags & 4 != 0 { 2 } else { 1 };
+            let _: () = msg_send![desc.as_id(), setMagFilter: mag];
+            let _: () = msg_send![desc.as_id(), setMinFilter: min];
+            let _: () = msg_send![desc.as_id(), setMipFilter: mip];
+            let _: () = msg_send![desc.as_id(), setSAddressMode: mtl_address_mode(s.address_u)];
+            let _: () = msg_send![desc.as_id(), setTAddressMode: mtl_address_mode(s.address_v)];
+            let _: () = msg_send![desc.as_id(), setRAddressMode: mtl_address_mode(s.address_w)];
+            let _: () = msg_send![desc.as_id(), setMaxAnisotropy: (s.max_anisotropy.clamp(1, 16)) as u64];
+            let lod_min = s.lod_min_q4 as f32 / 16.0;
+            let lod_max = if s.lod_max_q2 == 255 { f32::MAX } else { (s.lod_max_q2 as f32 / 4.0).max(lod_min) };
+            let _: () = msg_send![desc.as_id(), setLodMinClamp: lod_min];
+            let _: () = msg_send![desc.as_id(), setLodMaxClamp: lod_max];
+            if s.filter_flags & 8 != 0 {
+                let _: () = msg_send![desc.as_id(), setCompareFunction: s.compare.min(7) as u64];
+            }
+            let obj: ObjcId = msg_send![self.device, newSamplerStateWithDescriptor: desc.as_id()];
+            RcObjcId::from_owned(NonNull::new(obj).expect("MTLSamplerState"))
+        };
+        let id = created.as_id();
+        cache.insert(s, created);
+        id
     }
 
     // ---- threads

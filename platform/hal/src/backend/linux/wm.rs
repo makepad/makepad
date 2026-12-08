@@ -991,7 +991,7 @@ impl App {
                 let flavours = self.clip_flavours.take().filter(|f| f.request == request_id && f.text == text).unwrap_or_default();
                 if let Some((sid, req)) = self.clip_reads.remove(&request_id) {
                     let (html, markdown) = (flavours.html, flavours.markdown);
-                    let bytes = crate::clipboard::ClipboardData { text, html, markdown, png, files: Vec::new() }.pack();
+                    let bytes = crate::clipboard::ClipboardData { text, html, markdown, png, files: Vec::new(), ..Default::default() }.pack();
                     self.state.shared.push((sid, Id::NONE), |q, _| q.clipboard(req, true, &bytes));
                 }
             }

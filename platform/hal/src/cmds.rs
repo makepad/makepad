@@ -269,6 +269,14 @@ hal_commands! {
     /// A frame wants this pipeline in the session's interned layout. The low byte of
     /// `samples_views` is samples per pixel and the high byte is the GPU view count.
     PipelineWantedIn = 64, pipeline_wanted_in { id: obj, layout: u32, window: id, colors: urect, depth: u32, samples_views: flags };
+    /// GPU-to-GPU buffer copy (`len` bytes from `src` at `src_off` into `dst` at `dst_off`).
+    BufferCopy = 178, buffer_copy { src: obj, dst: id, src_off: u64, dst_off: u64, len: u64 };
+    /// GPU zero-fill of `len` bytes of buffer `id` starting at `off`.
+    BufferClear = 179, buffer_clear { id: obj, off: u64, len: u64 };
+    /// GPU texture-to-texture subregion copy (`params` holds one wire `TextureCopyParams`).
+    TextureCopy = 180, texture_copy { src: obj, dst: id, params: rng };
+    /// Generate full mipmap chain for texture `id` from level 0 on the GPU.
+    TextureGenerateMips = 181, texture_generate_mips { id: obj };
 
     // ---- frames
     /// Render `packet` (index into `CmdBuf::frames`) to `target`; `kind` is `target::*`.

@@ -22,6 +22,10 @@ use crate::{
 use makepad_hal::{buffers::{read_domains, read_drag_items, read_items, read_strs}, domain_state, input, window_state, HalEvent, Id};
 use std::{cell::Cell, rc::Rc, sync::{Arc, Mutex}};
 
+#[path = "../os/hal/makepados_input.rs"]
+#[allow(dead_code)]
+pub(crate) mod makepados_input;
+
 /// Why every pass paints again ([`Cx::hal_repaint_all`]).
 #[derive(Clone, Copy)]
 pub(crate) enum RepaintAll {
@@ -503,7 +507,15 @@ impl Cx {
                         text: (!data.text.is_empty()).then_some(data.text),
                         html: (!data.html.is_empty()).then_some(data.html),
                         markdown: (!data.markdown.is_empty()).then_some(data.markdown),
-                        image: (!data.png.is_empty()).then_some(ClipboardImage::Png(Arc::new(data.png))),
+                        image: if !data.png.is_empty() {
+                            Some(ClipboardImage::Png(Arc::new(data.png)))
+                        } else {
+                            data.rgba.map(|(width, height, bytes)| ClipboardImage::Rgba {
+                                width,
+                                height,
+                                rgba: Arc::new(bytes),
+                            })
+                        },
                         files: data.files.into_iter().map(|(url, path)| ClipboardFile { url, path }).collect(),
                     },
                     _ => ClipboardContent::default(),
@@ -604,21 +616,29 @@ impl Cx {
                 let input = String::from_utf8_lossy(text).into_owned();
                 // a composition preview replaces the previous preview; a commit replaces it when
                 // it ends a composition or names a replaced range
-                let (input, replace_last) = match kind {
+                let (input, replace_last, composition) = match kind {
                     input::ime::START | input::ime::UPDATE => {
                         self.hal.composing = true;
-                        (input, true)
+                        let s = (start as usize).min(input.len());
+                        let e = (end as usize).clamp(s, input.len());
+                        (input, true, Some(s..e))
                     }
                     input::ime::CANCEL => {
                         self.hal.composing = false;
-                        (String::new(), true)
+                        (String::new(), true, None)
                     }
                     _ => {
                         self.hal.composing = false;
-                        (input, end != start)
+                        (input, end != start, None)
                     }
                 };
-                self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last, was_paste: false, ..Default::default() }));
+                self.call_event_handler(&Event::TextInput(TextInputEvent {
+                    input,
+                    replace_last,
+                    was_paste: false,
+                    composition,
+                    ..Default::default()
+                }));
             }
 
             // ---- windows
@@ -1697,5 +1717,71 @@ mod tests {
         assert_eq!(touch_state(99), TouchState::Move);
         assert_eq!(pinch_phase(input::pinch::BEGIN), PinchPhase::Begin);
         assert_eq!(pinch_phase(7), PinchPhase::Update);
+    }
+
+    #[test]
+    fn hal_intake_ime_propagates_composition_range() {
+        use std::cell::RefCell;
+
+        let seen = Rc::new(RefCell::new(Vec::<TextInputEvent>::new()));
+        let seen_clip = Rc::new(RefCell::new(None::<crate::clipboard_read::ClipboardImage>));
+        let sink = seen.clone();
+        let clip_sink = seen_clip.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| match event {
+            Event::TextInput(e) => sink.borrow_mut().push(e.clone()),
+            Event::Clipboard(e) => *clip_sink.borrow_mut() = e.content.image.clone(),
+            _ => {}
+        }));
+
+        // UPDATE with end=3 exceeding byte len of "é" (2 bytes) clamps cleanly to 0..2
+        cx.hal_intake(0, HalEvent::Ime {
+            window: Id::NONE,
+            kind: input::ime::UPDATE,
+            start: 0,
+            end: 3,
+            text: "é".as_bytes(),
+        });
+        // COMMIT clears composition range
+        cx.hal_intake(0, HalEvent::Ime {
+            window: Id::NONE,
+            kind: input::ime::COMMIT,
+            start: 0,
+            end: 2,
+            text: "é".as_bytes(),
+        });
+        // CANCEL emits empty replace_last with no composition
+        cx.hal_intake(0, HalEvent::Ime {
+            window: Id::NONE,
+            kind: input::ime::CANCEL,
+            start: 0,
+            end: 0,
+            text: &[],
+        });
+
+        let evs = seen.borrow();
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].input, "é");
+        assert!(evs[0].replace_last);
+        assert_eq!(evs[0].composition, Some(0..2));
+        assert_eq!(evs[1].input, "é");
+        assert!(evs[1].replace_last);
+        assert_eq!(evs[1].composition, None);
+        assert_eq!(evs[2].input, "");
+        assert!(evs[2].replace_last);
+        assert_eq!(evs[2].composition, None);
+
+        // Clipboard RGBA propagates to ClipboardImage::Rgba when png is empty
+        let packed = makepad_hal::clipboard::ClipboardData {
+            rgba: Some((2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255])),
+            ..Default::default()
+        }.pack();
+        cx.hal_intake(0, HalEvent::Clipboard { req: 7, supported: true, content: &packed });
+        let clip = seen_clip.borrow();
+        match &*clip {
+            Some(crate::clipboard_read::ClipboardImage::Rgba { width, height, rgba }) => {
+                assert_eq!((*width, *height, rgba.as_slice()), (2, 1, &[1, 2, 3, 255, 4, 5, 6, 255][..]));
+            }
+            other => panic!("expected ClipboardImage::Rgba, got {other:?}"),
+        }
     }
 }
