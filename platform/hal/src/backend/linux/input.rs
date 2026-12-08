@@ -55,6 +55,8 @@ pub(super) struct Keyboard {
     keymap: *mut c_void,
     state: *mut c_void,
     compose: *mut c_void,
+    /// The keys that are down, each with the `KeyCode` it went down with, see `code`.
+    down: Vec<(u32, KeyCode)>,
     pub mods: u32,
     pub repeat: Option<(u32, Instant)>,
     pub rate: i32,
@@ -85,6 +87,7 @@ impl Keyboard {
                 keymap: ptr::null_mut(),
                 state: ptr::null_mut(),
                 compose,
+                down: Vec::new(),
                 mods: 0,
                 repeat: None,
                 rate: 25,
@@ -147,7 +150,19 @@ impl Keyboard {
             unsafe { xkb_state_key_get_one_sym(self.state, key) }
         }
     }
+    /// The `KeyCode` for `key`'s events: the one it went down with, until it goes up. Its keysym
+    /// depends on the modifiers, which can change in between: Shift+Minus is `underscore`
+    /// (`KeyCode::Unknown`), but once Shift goes up, the Minus key is `minus` (`KeyCode::Minus`).
+    pub fn code(&self, key: u32) -> KeyCode {
+        match self.down.iter().find(|&&(k, _)| k == key) {
+            Some(&(_, code)) => code,
+            None => keycode(self.sym(key)),
+        }
+    }
     pub fn pressed(&mut self, key: u32) {
+        let code = keycode(self.sym(key));
+        self.down.retain(|&(k, _)| k != key);
+        self.down.push((key, code));
         if self.rate > 0
             && !self.keymap.is_null()
             && unsafe { xkb_keymap_key_repeats(self.keymap, key) } != 0
@@ -159,6 +174,7 @@ impl Keyboard {
         }
     }
     pub fn released(&mut self, key: u32) {
+        self.down.retain(|&(k, _)| k != key);
         if self.repeat.is_some_and(|(k, _)| k == key) {
             self.repeat = None;
         }
@@ -181,6 +197,7 @@ impl Keyboard {
     }
     pub fn reset(&mut self) {
         self.repeat = None;
+        self.down.clear();
         if !self.compose.is_null() {
             unsafe {
                 xkb_compose_state_reset(self.compose);
@@ -930,5 +947,41 @@ mod tests {
         assert!(!closes_caption_double(350, 0.0, 0.0), "350 ms is outside the time bound");
         assert!(!closes_caption_double(0, 5.0, 0.0), "5 points is outside the horizontal bound");
         assert!(!closes_caption_double(0, 0.0, -5.0), "-5 points is outside the vertical bound");
+    }
+
+    // Minus (evdev 12) and Shift_L (evdev 42), written like libs/xkb_keymap's keymap text.
+    const MINUS_SHIFT_KEYMAP: &str = concat!(
+        "xkb_keymap {\n",
+        "xkb_keycodes \"test\" {\n    minimum = 8;\n    maximum = 255;\n    <I20> = 20;\n    <I50> = 50;\n};\n",
+        "xkb_types \"test\" {\n",
+        "    type \"ONE_LEVEL\" {\n        modifiers = none;\n        map[none] = Level1;\n        level_name[Level1] = \"Any\";\n    };\n",
+        "    type \"TWO_LEVEL\" {\n        modifiers = Shift;\n        map[Shift] = Level2;\n        level_name[Level1] = \"Base\";\n        level_name[Level2] = \"Shift\";\n    };\n};\n",
+        "xkb_compatibility \"test\" {\n    interpret Shift_L { action = SetMods(modifiers = Shift); };\n};\n",
+        "xkb_symbols \"test\" {\n",
+        "    key <I20> { type = \"TWO_LEVEL\", symbols[Group1] = [ minus, underscore ] };\n",
+        "    key <I50> { type = \"ONE_LEVEL\", symbols[Group1] = [ Shift_L ] };\n",
+        "    modifier_map Shift { <I50> };\n};\n};\n",
+    );
+
+    #[test]
+    fn key_keeps_its_down_code_until_it_goes_up() {
+        const MINUS: u32 = 12 + 8;
+        const SHIFT: u32 = 1; // Shift's bit in a wl_keyboard modifiers mask
+        let mut keyboard = Keyboard::new().unwrap();
+        keyboard.keymap(MINUS_SHIFT_KEYMAP.as_bytes()).unwrap();
+        keyboard.mask(SHIFT, 0, 0, 0);
+        keyboard.pressed(MINUS);
+        assert_eq!(keyboard.sym(MINUS), 0x005f, "Shift+Minus is underscore");
+        assert_eq!(keyboard.code(MINUS), KeyCode::Unknown);
+        // Shift goes up before Minus does.
+        keyboard.mask(0, 0, 0, 0);
+        assert_eq!(keyboard.sym(MINUS), 0x002d, "Minus alone is minus");
+        assert_eq!(keyboard.code(MINUS), KeyCode::Unknown, "it keeps its code until it goes up");
+        keyboard.released(MINUS);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Minus, "the next press gets its own code");
+        keyboard.pressed(MINUS);
+        keyboard.reset();
+        keyboard.mask(SHIFT, 0, 0, 0);
+        assert_eq!(keyboard.code(MINUS), KeyCode::Unknown, "a reset forgets the keys that are down");
     }
 }
