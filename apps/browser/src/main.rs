@@ -40,6 +40,7 @@ mod native_backend;
 mod native_chrome_ux;
 mod omnibox_popup;
 mod remote_ai;
+mod scroll_coalesce;
 mod shortcuts;
 mod site_perms_ui;
 mod som_overlay;
@@ -579,6 +580,7 @@ impl MatchEvent for App {
                 }
                 WebViewAction::TabsChanged | WebViewAction::MediaPromptChanged
                     | WebViewAction::CaptureStateChanged => self.refresh_chrome(cx),
+                WebViewAction::HoverUrlChanged => self.refresh_hover_pill(cx),
                 WebViewAction::OpenUrl { source, url, new_tab, initiator } => {
                     self.with_webview(cx, |cx, wv| wv.open_from_page(cx, source, &url, new_tab, initiator));
                     self.refresh_chrome(cx);

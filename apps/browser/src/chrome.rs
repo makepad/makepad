@@ -408,15 +408,25 @@ impl ProfilePages {
 }
 
 impl crate::App {
-    /// The status line: the address under the pointer or what is loading, and
-    /// the engine with the page's numbers.
-    pub(crate) fn refresh_status(&mut self, cx: &mut Cx, info: &crate::webview::ActiveInfo) {
-        let hover = info.hovered_url.as_deref().map(crate::native_chrome_ux::hover_label).unwrap_or_default();
+    /// The pill with the address under the pointer, and nothing else of the chrome.
+    pub(crate) fn refresh_hover_pill(&mut self, cx: &mut Cx) {
+        let hovered = self.with_webview(cx, |_, wv| wv.active_hovered_url().map(str::to_owned)).flatten();
+        self.show_hover_label(cx, hovered.as_deref());
+    }
+
+    fn show_hover_label(&mut self, cx: &mut Cx, hovered: Option<&str>) {
+        let hover = hovered.map(crate::native_chrome_ux::hover_label).unwrap_or_default();
         if hover != self.last_hover_label {
             self.ui.view(cx, ids!(hover_pill)).set_visible(cx, !hover.is_empty());
             self.ui.label(cx, ids!(hover_url)).set_text(cx, &hover);
             self.last_hover_label = hover;
         }
+    }
+
+    /// The status line: the address under the pointer or what is loading, and
+    /// the engine with the page's numbers.
+    pub(crate) fn refresh_status(&mut self, cx: &mut Cx, info: &crate::webview::ActiveInfo) {
+        self.show_hover_label(cx, info.hovered_url.as_deref());
         let left = if info.loading {
             format!("Loading {}", self.shown_url.chars().take(300).collect::<String>()).trim_end().to_owned()
         } else { String::new() };

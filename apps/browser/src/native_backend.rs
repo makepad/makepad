@@ -125,6 +125,8 @@ pub struct NativeBackend {
     viewport: Option<(f32, f32, f32)>,
     /// Something the chrome shows is different since [`Self::take_changed`].
     changed: bool,
+    /// Only the address under the pointer changed: the hover pill, not the tabs.
+    hover_changed: bool,
     /// Which sites may use WebGL and WebGPU, and the GPU they get.
     pub(crate) web3d: Web3dSettings,
     /// Whether pages get WebAudio, and the sites granted it.
@@ -197,6 +199,7 @@ impl NativeBackend {
             web_audio: crate::media_perm::web_audio_from_process(),
             viewport: None,
             changed: false,
+            hover_changed: false,
             hubs: (makepad_web_runtime::BroadcastHub::new(), makepad_web_runtime::PortHub::new()),
             clipboard: Arc::default(), sw, rtc,
             #[cfg(feature = "rtc")]
@@ -218,7 +221,26 @@ impl NativeBackend {
     }
 
     pub fn take_changed(&mut self) -> bool {
+        self.hover_changed = false;
         std::mem::take(&mut self.changed)
+    }
+
+    /// Whether the address under the pointer changed since it was last taken.
+    pub fn has_hover_change(&self) -> bool {
+        self.hover_changed
+    }
+
+    pub fn take_hover_change(&mut self) -> bool {
+        std::mem::take(&mut self.hover_changed)
+    }
+
+    /// A trackpad scroll gesture on the shown page starts or ends: the page holds
+    /// its `:hover` until the end.
+    pub fn set_scroll_gesture_active(&mut self, cx: &mut Cx, surface: &mut WebSurface, active: bool) {
+        let Some(id) = self.active else { return };
+        let Some(tab) = self.tabs.get_mut(&id) else { return };
+        let events = tab.session.set_scroll_gesture_active(active, &mut surface.text_measurer(cx));
+        self.apply(cx, surface, id, events);
     }
 
     /// Record the current system font generation before opening tabs so the first
@@ -352,7 +374,7 @@ impl NativeBackend {
         tab.viewport = None;
         self.changed = true;
         if self.active != Some(id) { return; }
-        if let Some(list) = tab.surface_list() { surface.set_display_list(cx, list); }
+        if let Some(list) = tab.surface_list() { surface.set_display_list_with_gen(cx, list, tab.session.frame_structure_gen(), tab.zoom); }
         if let Some(raw) = self.viewport { self.tell_viewport(cx, surface, id, raw); }
     }
 
@@ -488,7 +510,7 @@ impl NativeBackend {
         std::mem::swap(surface.resources(), &mut tab.resources);
         surface.set_cursor(tab.cursor);
         match tab.surface_list() {
-            Some(list) => surface.set_display_list(cx, list),
+            Some(list) => surface.set_display_list_with_gen(cx, list, tab.session.frame_structure_gen(), tab.zoom),
             None => surface.clear_display_list(cx),
         }
         if let Some(new_id) = id {
@@ -784,7 +806,7 @@ impl NativeBackend {
                     }
                     tab.display_list = Some(Rc::new(list));
                     if let Some(list) = tab.surface_list().filter(|_| shown) {
-                        surface.set_display_list(cx, list);
+                        surface.set_display_list_with_gen(cx, list, tab.session.frame_structure_gen(), tab.zoom);
                     }
                 }
                 RuntimeEvent::Page(wt::PageEvent::CursorChanged(cursor)) => {
@@ -828,7 +850,7 @@ impl NativeBackend {
                 RuntimeEvent::Page(_) => self.changed = true,
                 RuntimeEvent::HoverUrlChanged(url) => {
                     tab.hovered_url = url.map(Rc::from);
-                    self.changed = true;
+                    self.hover_changed = true;
                 }
                 RuntimeEvent::StatsUpdated(stats) => {
                     tab.stats = stats;
@@ -884,3 +906,7 @@ impl NativeBackend {
         fonts_changed
     }
 }
+
+#[cfg(test)]
+#[path = "native_backend_tests.rs"]
+mod tests;
