@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The page area. One widget shows every tab's page; the active tab's page
 //! is what gets drawn and gets the input, background tabs are told they are
 //! hidden so they stop painting.
@@ -13,7 +14,9 @@ use crate::native_backend::NativeBackend;
 use crate::tabs::{TabId, TabModel, TabSummary};
 use makepad_browser_view::{BrowserViews, ViewOp};
 use makepad_web_renderer::{wt, WebSurface, WebSurfaceAction};
-use makepad_web_runtime::{NavigationInitiator, PageStats};
+use makepad_web_runtime::{
+    DevToolsBoxModel, DevToolsDomSnapshot, DevToolsStyleEntry, NavigationInitiator, PageStats,
+};
 use makepad_widgets::image::DrawImage;
 use makepad_widgets::*;
 
@@ -37,6 +40,12 @@ script_mod! {
                 return self.color
             }
         }
+        tooltip_text +: {color: #fff text_style: theme.font_code{font_size: 9.5}}
+        tooltip_bg +: {pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0)
+            return sdf.fill(#x202124ee)
+        }}
         draw_status +: {
             color: mod.theme.color_text_disabled
             text_style: theme.font_regular{
@@ -52,8 +61,16 @@ pub enum WebViewAction {
     None,
     /// Titles / URLs / loading state / favicons / the tab list changed.
     TabsChanged,
+    DevToolsChanged,
+    DevToolsElementPicked(u32),
+    DownloadRequested { url: String, filename: String, mime: String, bytes: std::sync::Arc<Vec<u8>> },
+    Visited { url: String, title: String },
     /// The page script asked to open a browsing context or navigate its own.
     OpenUrl { source: TabId, url: String, new_tab: bool, initiator: NavigationInitiator },
+    /// A tab's camera / microphone prompt appeared, grew or went away.
+    MediaPromptChanged,
+    /// A tab's live camera / microphone capture started or stopped.
+    CaptureStateChanged,
 }
 
 /// Which engine shows the pages.
@@ -73,13 +90,20 @@ pub struct ActiveInfo {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    pub nav_generation: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     /// The address under the pointer (native engine).
-    pub hovered_url: Option<String>,
+    pub hovered_url: Option<std::rc::Rc<str>>,
     pub engine_label: &'static str,
     /// The page's numbers (native engine).
     pub stats: Option<PageStats>,
+    /// What the page did with 3D graphics, once it asked for them (native engine).
+    pub web3d: Option<crate::gpu_permissions::Tab3d>,
+    /// Live capture, the waiting camera / microphone prompt and the tab's sound (native engine).
+    pub media: Option<crate::media_perm::TabMedia>,
+    /// The page zoom (native engine).
+    pub zoom: Option<f32>,
 }
 
 /// The profile the pages keep cookies and logins in: the one this app's
@@ -99,21 +123,40 @@ pub struct WebView {
     draw_bg: DrawImage,
     #[live]
     draw_empty: DrawQuad,
+    #[rust]
+    pub picker: crate::devtools_overlay::Picker,
+    #[live]
+    pub tooltip_bg: DrawQuad,
+    #[live]
+    pub tooltip_text: DrawText,
     #[live]
     draw_status: DrawText,
     #[live]
-    native_surface: WebSurface,
+    pub native_surface: WebSurface,
+    #[live]
+    mark_ink: DrawColor,
+    #[live]
+    capture_painter: makepad_web_renderer::DisplayListPainter,
+    /// The find-in-page highlight (`crate::find_bar`).
+    #[live]
+    pub find_ink: DrawColor,
+    #[rust]
+    pub find: crate::find_bar::FindState,
+    #[rust]
+    pub remote: crate::remote_ai::RemoteState,
     /// The native engine, once it is the one in use.
     #[rust]
-    native: Option<NativeBackend>,
+    pub native: Option<NativeBackend>,
     #[rust]
     native_frame: NextFrame,
     #[rust]
     native_timer: Timer,
     #[rust]
+    consumed_link_press: Option<MouseButton>,
+    #[rust]
     mode: EngineMode,
     #[rust]
-    tabs: TabModel,
+    pub tabs: TabModel,
     #[rust]
     views: Option<BrowserViews>,
     #[rust]
@@ -123,12 +166,16 @@ pub struct WebView {
 }
 
 impl WebView {
+    pub(crate) fn remember_profile_page(&mut self, data: &str, alias: &'static str) {
+        self.tabs.profile_pages.remember(data, alias);
+    }
+
     fn sync_page_appearance(&mut self, cx: &mut Cx) {
-        let palette = crate::palette();
-        let wanted = (palette.is_dark(), palette.page_background_argb());
+        let wanted = crate::palette_appearance();
         if self.page_appearance == Some(wanted) {
             return;
         }
+        let palette = crate::palette();
         let theme_changed = self.page_appearance.is_some();
         self.page_appearance = Some(wanted);
         // A tab with no frame yet shows the theme's ground, not white.
@@ -189,6 +236,7 @@ impl WebView {
             views.shutdown(cx);
         }
         let mut native = NativeBackend::new(self.uid, crate::palette().is_dark());
+        native.sync_font_generation(cx);
         for tab in &mut self.tabs.tabs {
             tab.view = None;
             tab.init_error = None;
@@ -202,11 +250,11 @@ impl WebView {
     }
 
     pub fn new_tab(&mut self, cx: &mut Cx, url: &str, activate: bool) -> TabId {
-        self.new_tab_from(cx, url, activate, None)
+        self.new_tab_from(cx, url, activate, None, None)
     }
 
-    fn new_tab_from(&mut self, cx: &mut Cx, url: &str, activate: bool, initiator: Option<NavigationInitiator>) -> TabId {
-        let id = self.tabs.insert(url, activate);
+    fn new_tab_from(&mut self, cx: &mut Cx, url: &str, activate: bool, opener: Option<TabId>, initiator: Option<NavigationInitiator>) -> TabId {
+        let id = self.tabs.insert(url, activate, opener);
         if let Some(native) = &mut self.native {
             native.open(cx, &mut self.native_surface, id, url, initiator);
         }
@@ -260,6 +308,22 @@ impl WebView {
         self.tabs.active_id()
     }
 
+    pub fn active_session(&self) -> Option<&makepad_web_runtime::PageSession> {
+        self.native.as_ref()?.session(self.active_id()?)
+    }
+
+    pub fn devtools_dom_snapshot(&self, max_nodes: usize) -> Option<DevToolsDomSnapshot> {
+        Some(self.active_session()?.devtools_dom_snapshot(max_nodes))
+    }
+
+    pub fn devtools_node_styles(&self, node: u32) -> (Vec<DevToolsStyleEntry>, Option<DevToolsBoxModel>) {
+        self.active_session().map(|page| page.devtools_node_styles(node)).unwrap_or_default()
+    }
+
+    pub fn active_hovered_url(&self) -> Option<&str> {
+        self.native.as_ref()?.active_hovered_url()
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
     }
@@ -268,14 +332,9 @@ impl WebView {
         self.tabs.summaries()
     }
 
-    /// Title, URL and active marker for the browser's AI `tabs` tool.
-    pub fn ai_tabs(&self) -> Vec<(String, String, bool)> {
-        self.tabs
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| (tab.display_title(), tab.url.clone(), index == self.tabs.active))
-            .collect()
+    pub fn has_cef_frame(&self) -> bool {
+        self.tabs.active().and_then(|tab| tab.view).and_then(|id| self.views.as_ref()?.frame(id))
+            .is_some_and(|frame| frame.info.width > 0 && frame.info.height > 0)
     }
 
     pub fn active_info(&self) -> ActiveInfo {
@@ -290,12 +349,87 @@ impl WebView {
             engine_label,
             stats,
             id: Some(tab.id),
-            url: tab.url.clone(),
+            url: tab.profile_address.unwrap_or(&tab.url).into(),
             title: tab.display_title(),
             loading: tab.loading,
+            nav_generation: tab.nav_generation,
             can_go_back: tab.can_go_back,
             can_go_forward: tab.can_go_forward,
+            web3d: self.native.as_ref().and_then(|native| native.web3d_status(tab.id)),
+            media: self.native.as_ref().and_then(|native| native.media_status(tab.id)),
+            zoom: self.native.as_ref().and_then(|native| native.zoom(tab.id)),
         }
+    }
+
+    /// Zooms the active tab in, out or back to 100% (native engine).
+    pub fn zoom_step(&mut self, cx: &mut Cx, step: crate::zoom::ZoomStep) {
+        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
+        let zoom = crate::zoom::step(native.zoom(id).unwrap_or(1.0), step);
+        native.set_zoom(cx, &mut self.native_surface, id, zoom);
+        self.after_native(cx);
+        self.redraw(cx);
+    }
+
+    /// The active tab's site permissions (native engine, a page with a real origin).
+    pub fn site_perms(&self) -> Option<crate::site_perms_ui::SitePerms> {
+        self.native.as_ref()?.site_perms(self.tabs.active_id()?)
+    }
+
+    pub fn site_perm_command(&mut self, cx: &mut Cx, command: crate::site_perms_ui::SitePermsCommand) {
+        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
+        native.site_perm_command(cx, &mut self.native_surface, id, command);
+        self.after_native(cx);
+        self.notify(cx);
+    }
+
+    /// App exit: the browser host's pages close, and the native engine's sessions end with their
+    /// captures, peer connections and workers; the camera and microphone close. Idempotent.
+    pub fn shutdown_all(&mut self, cx: &mut Cx) {
+        if let Some(mut views) = self.views.take() {
+            views.shutdown(cx);
+        }
+        cx.stop_timer(self.native_timer);
+        if let Some(mut native) = self.native.take() {
+            native.shutdown(cx);
+        }
+        self.tabs.tabs.clear();
+    }
+
+    /// A press on the prompt card, the red pill, the audio chip or their ⋮ entries, for the
+    /// active tab (native engine).
+    pub fn media_command(&mut self, cx: &mut Cx, command: crate::media_ui::MediaUiCommand) {
+        use crate::media_ui::MediaUiCommand as C;
+        let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) else { return };
+        let surface = &mut self.native_surface;
+        match command {
+            C::Prompt(choice) => native.respond_media_permission(cx, surface, id, choice),
+            C::StopCapture => native.revoke_media_capture(cx, surface, id),
+            C::ToggleWebAudio => native.toggle_web_audio(cx, surface, id),
+            C::ToggleMute => native.toggle_tab_mute(cx, surface, id),
+            C::ResetSite => native.reset_site_media(id),
+        }
+        self.after_native(cx);
+        self.notify(cx);
+    }
+
+    /// Mutes or unmutes any tab (its speaker in the strip).
+    pub fn toggle_tab_mute(&mut self, cx: &mut Cx, id: TabId) {
+        let Some(native) = &mut self.native else { return };
+        native.toggle_tab_mute(cx, &mut self.native_surface, id);
+        self.after_native(cx);
+        self.notify(cx);
+    }
+
+    /// Turns 3D graphics on or off for the active tab's site and reloads it (native engine).
+    pub fn toggle_web_3d(&mut self, cx: &mut Cx) {
+        if let (Some(native), Some(id)) = (&mut self.native, self.tabs.active_id()) {
+            native.toggle_web_3d(cx, &mut self.native_surface, id);
+        }
+    }
+
+    /// The native engine's `chrome://gpu` page; `None` under Chromium, which has its own.
+    pub fn gpu_status_url(&self, background: &str, foreground: &str) -> Option<String> {
+        self.native.as_ref().map(|native| native.gpu_status_url(background, foreground))
     }
 
     pub fn eval_js(&mut self,cx: &mut Cx,source: String) {
@@ -316,11 +450,13 @@ impl WebView {
     }
 
     pub fn navigate(&mut self, cx: &mut Cx, url: &str) {
-        if let Some(tab) = self.tabs.active_mut() {
-            tab.url = url.to_string();
+        cx.a11y.retire_parts(self.uid.0);
+        if let Some(tab) = self.tabs.tabs.get_mut(self.tabs.active) {
+            tab.set_url(url, &self.tabs.profile_pages);
             tab.title.clear();
             tab.favicon = None;
             tab.loading = true;
+            tab.nav_generation += 1;
             if let Some(native) = &mut self.native {
                 native.open(cx, &mut self.native_surface, tab.id, url, None);
             } else {
@@ -338,7 +474,7 @@ impl WebView {
     pub fn open_from_page(&mut self, cx: &mut Cx, source: TabId, url: &str, new_tab: bool, initiator: NavigationInitiator) {
         let Some(index) = self.tabs.index_of(source) else { return };
         if new_tab {
-            self.new_tab_from(cx, url, self.tabs.active == index, Some(initiator));
+            self.new_tab_from(cx, url, self.tabs.active == index, Some(source), Some(initiator));
         } else if let Some(native) = &mut self.native {
             native.open(cx, &mut self.native_surface, source, url, Some(initiator));
             self.after_native(cx);
@@ -354,16 +490,47 @@ impl WebView {
 
     /// A history or loading command, to whichever engine runs the active tab.
     fn page_command(&mut self, cx: &mut Cx, command: wt::PageCommand, op: ViewOp) {
+        let mut cef_changed = false;
         match &mut self.native {
             Some(native) => {
                 if let Some(id) = self.tabs.active_id() {
                     native.command(cx, &mut self.native_surface, id, command);
                 }
             }
-            None => self.send_active(op),
+            None => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    match op {
+                        ViewOp::Reload if tab.view.is_some() => {
+                            tab.loading = true;
+                            tab.nav_generation += 1;
+                            cef_changed = true;
+                        }
+                        ViewOp::Back if tab.can_go_back => {
+                            tab.loading = true;
+                            tab.nav_generation += 1;
+                            cef_changed = true;
+                        }
+                        ViewOp::Forward if tab.can_go_forward => {
+                            tab.loading = true;
+                            tab.nav_generation += 1;
+                            cef_changed = true;
+                        }
+                        ViewOp::Stop if tab.loading => {
+                            tab.loading = false;
+                            cef_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                self.send_active(op);
+            }
         }
         self.focus(cx);
-        self.after_native(cx);
+        if cef_changed {
+            self.notify(cx);
+        } else {
+            self.after_native(cx);
+        }
     }
 
     pub fn go_back(&mut self, cx: &mut Cx) {
@@ -396,12 +563,12 @@ impl WebView {
         if let Some(native) = &mut self.native {
             native.take_changed();
             for tab in &mut self.tabs.tabs {
-                native.sync_tab(tab);
+                native.sync_tab(tab, &self.tabs.profile_pages);
             }
-            self.native_surface.redraw(cx);
+        } else {
+            self.redraw(cx);
         }
         cx.widget_action(self.uid, WebViewAction::TabsChanged);
-        self.redraw(cx);
     }
 
     /// Tells the chrome when the native engine has news for it.
@@ -416,8 +583,11 @@ impl WebView {
         }
     }
 
-    fn after_native(&mut self, cx: &mut Cx) {
+    pub(crate) fn after_native(&mut self, cx: &mut Cx) {
         self.schedule_native_wakeup(cx);
+        if let Some(native)=self.native.as_mut().filter(|n| n.inspector.is_some()) {
+            if let Some(id)=self.tabs.active_id(){native.notify_inspector(cx,id);}
+        }
         if self.native.as_ref().is_some_and(NativeBackend::has_changes) {
             self.notify(cx);
         }
@@ -439,7 +609,41 @@ impl WebView {
     }
 
     fn handle_native_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.picker_event(cx, event) { return }
+        let area = self.native_surface.area();
+        if let Event::MouseDown(mouse) = event {
+            self.consumed_link_press = None;
+            if mouse.handled.get().is_empty() && area.is_valid(cx) && area.clipped_rect(cx).contains(mouse.abs)
+                && matches!(event.hits(cx, area), Hit::FingerDown(_))
+            {
+                cx.set_key_focus(self.native_surface.area());
+                let primary_mod = mouse.button.is_primary() && crate::shortcuts::command_key(&mouse.modifiers);
+                if let Some((url, activate)) = crate::native_chrome_ux::modifier_link_open(
+                    self.active_hovered_url(), mouse.button.is_middle(), primary_mod, mouse.modifiers.shift,
+                ) {
+                    self.consumed_link_press = Some(mouse.button);
+                    self.new_tab_from(cx, &url, activate, self.active_id(), None);
+                    return;
+                }
+            }
+        } else if let Event::MouseUp(mouse) = event {
+            if self.consumed_link_press == Some(mouse.button) {
+                self.consumed_link_press = None;
+                event.hits(cx, area);
+                return;
+            }
+        }
         let Some(native) = &mut self.native else { return };
+        // A page's clipboard read is answered on the session's next turn, taken right away.
+        if let Event::Clipboard(answer) = event {
+            if native.deliver_clipboard_read(answer) {
+                native.tick(cx, &mut self.native_surface, false);
+                self.after_native(cx);
+                return;
+            }
+        }
+        // Camera and microphone lists, OS permission answers and the capture handles' ops.
+        native.media_event(cx, &mut self.native_surface, event);
         let frame = self.native_frame.is_event(event).is_some();
         let mut touched = frame || matches!(event, Event::Signal) || self.native_timer.is_event(event).is_some();
         if touched {
@@ -498,7 +702,7 @@ impl WebView {
         let mut popups = Vec::new();
         for (i, tab) in self.tabs.tabs.iter_mut().enumerate() {
             let Some(view) = tab.view else { continue };
-            popups.extend(views.take_popups(view));
+            popups.extend(views.take_popups(view).into_iter().map(|url| (tab.id, url)));
             let Some(state) = views.state(view) else { continue };
             if let Some(error) = &state.error {
                 if tab.init_error.is_none() {
@@ -506,10 +710,16 @@ impl WebView {
                     changed = true;
                 }
             }
+            if !state.loading && state.error.is_none() && crate::history_store::browsable(&state.url)
+                && tab.last_cef_visit.as_ref().is_none_or(|(epoch, url)| *epoch != state.navigation_epoch || *url != state.url)
+            {
+                tab.last_cef_visit = Some((state.navigation_epoch, state.url.clone()));
+                crate::history_store::emit_visit(cx, self.uid, &state.url, &state.title);
+            }
             if !state.url.is_empty() && (tab.url != state.url || tab.title != state.title || tab.loading != state.loading
                 || tab.can_go_back != state.can_go_back || tab.can_go_forward != state.can_go_forward)
             {
-                tab.url = state.url.clone();
+                tab.set_url(&state.url, &self.tabs.profile_pages);
                 tab.title = state.title.clone();
                 tab.loading = state.loading;
                 tab.can_go_back = state.can_go_back;
@@ -521,8 +731,8 @@ impl WebView {
                 log!("browser: first page frame at {} ms", crate::uptime_ms());
             }
         }
-        for url in popups {
-            self.tabs.insert(&url, true);
+        for (source, url) in popups {
+            self.tabs.insert(&url, self.tabs.active_id() == Some(source), Some(source));
             changed = true;
         }
         if changed {
@@ -534,16 +744,34 @@ impl WebView {
 }
 
 impl Widget for WebView {
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        let info = self.active_info();
+        node.role = a11y_tree::Role::Document;
+        node.name = info.title;
+        node.description = info.url;
+        node.states.insert(a11y_tree::States::FOCUSABLE);
+    }
+
+    fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        self.publish_parts(cx, None, out);
+    }
+
+    fn semantics_lookup(&self, cx: &Cx, lookup: &SemanticLookup, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        self.publish_parts(cx, Some(lookup), out);
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            return if request.node == a11y_tree::NodeId::widget(self.uid.0) { a11y_tree::ActionResult::Unhandled }
+                else { a11y_tree::ActionResult::NoSuchNode };
+        };
+        self.handle_web_action(cx, key, request)
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.sync_page_appearance(cx);
         if let Event::Shutdown = event {
-            if let Some(views) = &mut self.views {
-                views.shutdown(cx);
-            }
-            cx.stop_timer(self.native_timer);
-            self.native = None;
-            self.tabs.tabs.clear();
-            return;
+            return self.shutdown_all(cx);
         }
         if self.native.is_some() {
             return self.handle_native_event(cx, event, scope);
@@ -576,13 +804,22 @@ impl Widget for WebView {
         if let Some(native) = &mut self.native {
             // Laid out for this size before it is drawn.
             native.sync_viewport(cx, &mut self.native_surface, rect.size, dpi);
+            if cx.a11y.on || self.remote.overlay {
+                native.prepare_parts(cx, &mut self.native_surface);
+            }
             let step = self.native_surface.draw_walk(cx, scope, walk);
+            if native.inspector.is_some() {
+                if let Some(id) = self.tabs.active_id() { native.record_draw(id, &self.native_surface); }
+            }
+            self.remote.draw(cx, native, &mut self.native_surface, &mut self.capture_painter, rect, self.tabs.active_id(), &mut self.mark_ink);
             // Fonts that arrived with this draw, and news for the chrome, are
             // taken up outside it.
             if (native.check_fonts(cx) || native.has_changes()) && !cx.next_frame_is_pending(self.native_frame) {
                 self.native_frame = cx.new_next_frame();
             }
             cx.add_nav_stop(self.native_surface.area(), NavRole::TextInput, Inset::default());
+            self.draw_find(cx, rect);
+            self.draw_devtools_overlay(cx, rect);
             return step;
         }
 
@@ -605,6 +842,7 @@ impl Widget for WebView {
                 self.draw_bg.opacity = 0.0;
             }
         }
+        self.remote.captures.draw_cef(cx,self.tabs.active_id(),rect.size,&mut self.draw_bg);
         self.draw_bg.draw_walk(cx, walk);
         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Inset::default());
         DrawStep::done()
@@ -612,37 +850,5 @@ impl Widget for WebView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_open_routes_actions_to_the_originating_tab() {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.init_cx_os();
-        let mut app = cx.with_vm(|vm| crate::App::from_script_mod(vm, <crate::App as AppMain>::script_mod));
-        let (opener, active) = app.with_webview(&mut cx, |cx, view| {
-            view.native = Some(NativeBackend::new_with_profile_dir(view.uid, false, None));
-            let opener = view.new_tab(cx, "about:blank", true);
-            view.native.as_mut().unwrap().command(cx, &mut view.native_surface, opener, wt::PageCommand::LoadHtml {
-                base_url: "https://example.org/page".into(), html: "<title>Opener</title>".into(),
-            });
-            let active = view.new_tab(cx, "about:blank", true);
-            (opener, active)
-        }).unwrap();
-        let actions = cx.capture_actions(|cx| {
-            app.with_webview(cx, |cx, view| {
-                view.native.as_mut().unwrap().eval_js(cx, &mut view.native_surface, opener,
-                    "window.open('data:text/html,popup', '_blank'); window.open('data:text/html,replaced', '_self')".into());
-            });
-        });
-        app.handle_actions(&mut cx, &actions);
-        app.with_webview(&mut cx, |_, view| {
-            assert_eq!(view.active_id(), Some(active), "a background opener keeps the foreground tab selected");
-            assert_eq!(view.active_info().url, "about:blank");
-            assert_eq!(view.tab_count(), 3);
-            let source = &view.tabs.tabs[view.tabs.index_of(opener).unwrap()];
-            assert_eq!(source.url, "data:text/html,replaced");
-            assert!(view.tabs.tabs.iter().any(|tab| tab.url == "data:text/html,popup" && tab.id != opener));
-        }).unwrap();
-    }
-}
+#[path = "webview_tests.rs"]
+mod tests;

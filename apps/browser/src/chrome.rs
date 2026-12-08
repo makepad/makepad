@@ -1,217 +1,231 @@
-//! The browser chrome: a custom-drawn Chrome-style tab strip (favicon +
-//! title tabs with a close x, a + for a new tab) and the toolbar
-//! (back / forward / reload, the omnibox with search icon and bookmark star,
-//! the menu button). Hard-square Omarchy look, colours from the active system theme.
+//! The browser toolbar: circular nav buttons, the recessed pill omnibox with
+//! its 2px focus ring, page-info chip and site chips (3D, audio, the red
+//! camera/microphone pill, the zoom badge), the bookmark star, the rounded ⋮
+//! popover menu, and the status bar. The tab strip above it is `crate::tab_strip`.
 
-use crate::tabs::{TabId, TabSummary};
-use makepad_widgets::image::DrawImage;
+pub use crate::console::{format_ops, ConsoleLogView};
+pub use crate::tab_strip::{TabStrip, TabStripAction};
 use makepad_widgets::*;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
 
-    mod.widgets.TabStripBase = #(TabStrip::register_widget(vm))
-
-    mod.widgets.TabStrip = set_type_default() do mod.widgets.TabStripBase{
-        width: Fill
-        height: 36
-
-        draw_bg +: {
-            color: uniform(mod.theme.color_bg_container)
-            pixel: fn() {
-                return self.color
-            }
-        }
-        draw_tab +: {
-            color: uniform(mod.theme.color_bg_container)
-            pixel: fn() {
-                return self.color
-            }
-        }
-        draw_tab_hover +: {
-            color: uniform(mod.theme.color_bg_container)
-            pixel: fn() {
-                return self.color
-            }
-        }
-        draw_tab_active +: {
-            color: uniform(mod.theme.color_bg_app)
-            pixel: fn() {
-                return self.color
-            }
-        }
-        draw_sep +: {
-            color: uniform(mod.theme.color_bevel_outset_2)
-            pixel: fn() {
-                return self.color
-            }
-        }
-        draw_text +: {
-            color: mod.theme.color_text
-            text_style: theme.font_regular{
-                font_size: 9.5
-            }
-        }
-        draw_text_dim +: {
-            color: mod.theme.color_text_disabled
-            text_style: theme.font_regular{
-                font_size: 9.5
-            }
-        }
-        draw_close +: {
-            svg: crate_resource("self:resources/icons/close.svg")
-            color: mod.theme.color_text_disabled
-        }
-        draw_close_active +: {
-            svg: crate_resource("self:resources/icons/close.svg")
-            color: mod.theme.color_text
-        }
-        draw_plus +: {
-            svg: crate_resource("self:resources/icons/plus.svg")
-            color: mod.theme.color_text
-        }
-        draw_globe +: {
-            svg: crate_resource("self:resources/icons/globe.svg")
-            color: mod.theme.color_text_disabled
-        }
-    }
-
-    // A square, flat icon button for the toolbar. A `let` so this block can
-    // instantiate it below (a `use mod.widgets.*` glob is a snapshot).
+    // Circular Chrome toolbar icon button (30x30 with smooth hover/press disc).
     let MpToolButton = ButtonFlatterIcon{
-        width: 32
-        height: 32
+        width: 30
+        height: 30
         padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
-        margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+        margin: Inset{left: 0 right: 0 top: 1 bottom: 0}
         align: Align{x: 0.5 y: 0.5}
         icon_walk: Walk{width: 16 height: 16}
         draw_icon +: {
-            color: mod.theme.color_text
+            color: mod.browser_theme.toolbar_icon
         }
         draw_bg +: {
-            border_radius: 0.0
+            border_radius: 15.0
             border_size: 0.0
             color: #00000000
-            color_hover: mod.theme.color_fg_app
-            color_down: mod.theme.color_bevel_outset_2
+            color_hover: mod.browser_theme.btn_hover
+            color_down: mod.browser_theme.btn_down
             color_focus: #00000000
         }
     }
 
     mod.widgets.MpToolButton = MpToolButton
 
-    // The line under the page: the address under the pointer or what is
-    // loading on the left, the engine and its numbers on the right.
+    mod.widgets.MpStarButton = MpToolButton{
+        width: 26
+        height: 26
+        margin: Inset{top: 3 bottom: 0 left: 0 right: 0}
+        icon_walk: Walk{width: 15 height: 15}
+        draw_bg +: {
+            border_radius: 13.0
+        }
+        draw_icon +: {
+            svg: crate_resource("self:resources/icons/star.svg")
+            color: mod.browser_theme.toolbar_icon_muted
+        }
+    }
+
+    // Subtle 1px divider for the ⋮ popover menu.
+    mod.widgets.MpMenuDivider = SolidView{
+        width: Fill
+        height: 9
+        draw_bg +: {
+            color: uniform(mod.browser_theme.menu_divider)
+            pixel: fn() {
+                let p = self.pos * self.rect_size
+                let cy = floor(self.rect_size.y * 0.5)
+                if p.y >= cy && p.y < cy + 1.0 {
+                    return Pal.premul(self.color)
+                }
+                return vec4(0.0, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+
+    mod.widgets.MpHoverLayer = View{
+        width: Fill height: Fill align: Align{x: 0.0 y: 1.0}
+        hover_pill := RoundedView{
+            visible: false width: Fit height: 22 align: Align{y: 0.5}
+            padding: Inset{left: 8 right: 8} margin: Inset{left: 4 bottom: 3}
+            draw_bg +: {color: mod.browser_theme.status_bg border_radius: 6}
+            hover_url := Label{
+                max_lines: 1 text_overflow: TextOverflow.Ellipsis
+                draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9}}
+            }
+        }
+    }
+
+    // Sleek Chrome-style bottom status bar with subtle top hairline.
     mod.widgets.MpStatusBar = SolidView{
         width: Fill
         height: 22
         flow: Right
         align: Align{x: 0.0 y: 0.5}
-        padding: Inset{left: 10 right: 10 top: 0 bottom: 0}
-        spacing: 12
+        padding: Inset{left: 10 right: 10 top: 1 bottom: 0}
+        spacing: 10
         draw_bg +: {
-            color: mod.theme.color_bg_app
+            color: uniform(mod.browser_theme.status_bg)
+            border_color: uniform(mod.browser_theme.status_border)
+            pixel: fn() {
+                let p = self.pos * self.rect_size
+                if p.y < 1.0 {
+                    return Pal.premul(self.border_color)
+                }
+                return Pal.premul(self.color)
+            }
         }
         status_left := Label{
             width: Fill
             height: Fit
-            padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
-            margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            padding: Inset{}
+            margin: Inset{}
             max_lines: 1
             text_overflow: TextOverflow.Ellipsis
             text: ""
             draw_text +: {
-                color: mod.theme.color_text_disabled
-                text_style: theme.font_regular{
-                    font_size: 8.5
-                }
+                color: mod.browser_theme.tab_text_inactive
+                text_style: theme.font_regular{font_size: 8.5}
             }
         }
-        console_btn := ButtonFlatter{text: "Console · 0 err" height: 22}
+        console_btn := ButtonFlatter{
+            text: "DevTools · 0 err"
+            height: 18
+            padding: Inset{left: 8 right: 8 top: 0 bottom: 0}
+            margin: Inset{}
+            draw_text +: {
+                color: mod.browser_theme.tab_text_inactive
+                color_hover: mod.browser_theme.tab_text
+                text_style: theme.font_regular{font_size: 8.5}
+            }
+            draw_bg +: {
+                border_radius: 9.0
+                border_size: 0.0
+                color: #00000000
+                color_hover: mod.browser_theme.btn_hover
+                color_down: mod.browser_theme.btn_down
+                color_focus: #00000000
+            }
+        }
         status_right := Label{
             width: Fit
             height: Fit
-            padding: Inset{left: 0 right: 0 top: 0 bottom: 0}
-            margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+            padding: Inset{}
+            margin: Inset{}
             text: ""
             draw_text +: {
-                color: mod.theme.color_text_disabled
-                text_style: theme.font_regular{
-                    font_size: 8.5
-                }
+                color: mod.browser_theme.tab_text_inactive
+                text_style: theme.font_regular{font_size: 8.5}
             }
         }
     }
 
-    let ConsoleLogView = set_type_default() do #(ConsoleLogView::register_widget(vm)){
-        width: Fill height: Fit flow: Down
-        padding: Inset{left: 8 right: 8}
-        draw_text +: {text_style: theme.font_code{font_size: 10} color: mod.theme.color_text}
-        draw_debug +: {text_style: theme.font_code{font_size: 10} color: mod.theme.color_text_disabled}
-        draw_warn +: {text_style: theme.font_code{font_size: 10} color: #b47719}
-        draw_error +: {text_style: theme.font_code{font_size: 10} color: #d54d52}
-        draw_echo +: {text_style: theme.font_code{font_size: 10} color: #548ad1}
-    }
-    mod.widgets.MpConsolePanel = SolidView{
-        visible: false width: Fill height: 200 flow: Down
-        padding: Inset{left: 10 right: 10 top: 3 bottom: 3}
-        draw_bg +: {color: mod.theme.color_bg_container}
-        View{width: Fill height: 27 flow: Right spacing: 8 align: Align{y: 0.5}
-            Label{text: "Console"}
-            console_summary := Label{width: Fill text: ""}
-            console_clear := ButtonFlatter{text: "Clear" height: 24}
-            console_close := ButtonFlatter{text: "×" width: 26 height: 24}
-        }
-        ScrollYView{width: Fill height: Fill flow: Down
-            scroll_bars +: {auto_tail: true}
-            console_log := ConsoleLogView{}
-        }
-        console_input := TextInputFlat{
-            width: Fill height: 28
-            margin: Inset{}
-            padding: Inset{left: 8 right: 8 top: 2 bottom: 2}
-            empty_text: "Evaluate JavaScript"
-        }
-    }
-
-    // A row of the ⋮ menu.
+    // A row of the Chrome ⋮ popover menu.
     mod.widgets.MpMenuItem = ButtonFlatter{
         width: Fill
-        height: 30
+        height: 32
         align: Align{x: 0.0 y: 0.5}
-        padding: Inset{left: 14 right: 14 top: 0 bottom: 0}
-        margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
+        padding: Inset{left: 16 right: 16 top: 0 bottom: 0}
+        margin: Inset{}
         draw_text +: {
-            color: mod.theme.color_text
-            color_hover: mod.theme.color_text_hover
-            text_style: theme.font_regular{
-                font_size: 10
-            }
+            color: mod.browser_theme.tab_text
+            color_hover: mod.browser_theme.tab_text
+            text_style: theme.font_regular{font_size: 9.8}
         }
         draw_bg +: {
             border_radius: 0.0
             border_size: 0.0
             color: #00000000
-            color_hover: mod.theme.color_fg_app
-            color_down: mod.theme.color_bevel_outset_2
+            color_hover: mod.browser_theme.menu_hover
+            color_down: mod.browser_theme.menu_down
+            color_focus: #00000000
         }
+    }
+
+    // The Chrome ⋮ popover menu card, anchored below the toolbar menu button by the app.
+    mod.widgets.MpMenuCard = RoundedShadowView{
+        visible: false
+        width: 248
+        height: Fit
+        flow: Down
+        padding: Inset{top: 6 bottom: 6 left: 0 right: 0}
+        draw_bg +: {
+            color: mod.browser_theme.menu_bg
+            border_radius: 5.0
+            border_size: 1.0
+            border_color: mod.browser_theme.menu_border
+            shadow_color: mod.browser_theme.menu_shadow
+            shadow_radius: 16.0
+            shadow_offset: vec2(0.0, 4.0)
+        }
+        menu_new_tab := MpMenuItem{text: "New tab"}
+        menu_close_tab := MpMenuItem{text: "Close tab"}
+        menu_reload := MpMenuItem{text: "Reload"}
+        menu_history := MpMenuItem{text: "History"}
+        menu_clear_history := MpMenuItem{text: "Clear browsing history" visible: false}
+        menu_downloads := MpMenuItem{text: "Downloads"}
+        menu_toggle_3d := MpMenuItem{text: "3D graphics" visible: false}
+        menu_toggle_audio := MpMenuItem{text: "WebAudio" visible: false}
+        menu_mute_tab := MpMenuItem{text: "Mute tab" visible: false}
+        menu_media_reset := MpMenuItem{text: "Reset camera & microphone" visible: false}
+        // The newest bookmarks, and a page with all of them (crate::bookmarks).
+        menu_bookmarks_divider := MpMenuDivider{visible: false}
+        bookmark_list := BookmarkList{}
+        menu_bookmarks_all := MpMenuItem{text: "All bookmarks" visible: false}
+        MpMenuDivider{}
+        menu_native_showcase := MpMenuItem{text: "Native test page"}
+        menu_console := MpMenuItem{text: "DevTools"}
+        menu_gpu := MpMenuItem{text: "chrome://gpu"}
+        MpMenuDivider{}
+        menu_about := MpMenuItem{text: "About browser"}
     }
 
     // No `align y: 0.5` anywhere on the omnibox's ancestry: Makepad applies
     // such alignment as a deferred shift that moves walked content (text)
     // but not `draw_abs` quads — the TextInput's caret and selection would
     // end up above the field and clipped. Heights and paddings centre
-    // everything explicitly instead.
+    // everything explicitly instead (all centres sit at y = 22px in this 44px bar).
     mod.widgets.MpToolbar = SolidView{
         width: Fill
-        height: 40
+        height: 44
         flow: Right
         align: Align{x: 0.0 y: 0.0}
-        padding: Inset{left: 6 right: 6 top: 4 bottom: 4}
+        padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
         spacing: 2
         draw_bg +: {
-            color: mod.theme.color_bg_app
+            color: uniform(mod.browser_theme.toolbar)
+            border_color: uniform(mod.browser_theme.toolbar_border)
+            pixel: fn() {
+                let p = self.pos * self.rect_size
+                if p.y >= self.rect_size.y - 1.0 {
+                    return Pal.premul(self.border_color)
+                }
+                return Pal.premul(self.color)
+            }
         }
 
         back_btn := MpToolButton{
@@ -223,27 +237,80 @@ script_mod! {
         reload_btn := MpToolButton{
             draw_icon.svg: crate_resource("self:resources/icons/reload.svg")
         }
+        stop_btn := MpToolButton{
+            visible: false
+            icon_walk: Walk{width: 14 height: 14}
+            draw_icon.svg: crate_resource("self:resources/icons/close.svg")
+        }
 
-        View{width: 4 height: Fit}
+        View{width: 6 height: Fit}
 
-        // The omnibox: a darker square well with the search glyph, the
-        // text field and the bookmark star.
+        // Chrome Refresh full-pill omnibox (32px tall, 16px pill radius,
+        // subtle hover tint, crisp 2px blue focus ring when focused).
         omnibox_frame := SolidView{
             width: Fill
             height: 32
             flow: Right
             align: Align{x: 0.0 y: 0.0}
-            padding: Inset{left: 10 right: 2 top: 0 bottom: 0}
-            spacing: 6
+            padding: Inset{left: 4 right: 4 top: 0 bottom: 0}
+            spacing: 4
             draw_bg +: {
-                color: mod.theme.color_bg_container
+                focused: instance(0.0)
+                hovered: instance(0.0)
+                color: uniform(mod.browser_theme.omnibox_bg)
+                color_hover: uniform(mod.browser_theme.omnibox_bg_hover)
+                color_focus: uniform(mod.browser_theme.omnibox_bg_focus)
+                border_color_focus: uniform(mod.browser_theme.omnibox_ring)
+                pixel: fn() {
+                    let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, 0.0)
+                    let w = self.rect_size.x
+                    let h = self.rect_size.y
+                    if self.focused > 0.5 {
+                        // Inset 1px with stroke half-width 1.0 -> exact 2px ring inside pill bounds.
+                        sdf.box(1.0, 1.0, w - 2.0, h - 2.0, (h - 2.0) * 0.25)
+                        sdf.fill_keep(self.color_focus)
+                        sdf.stroke(self.border_color_focus, 1.0)
+                    } else {
+                        let bg = mix(self.color, self.color_hover, self.hovered)
+                        sdf.box(0.0, 0.0, w, h, h * 0.25)
+                        sdf.fill(bg)
+                    }
+                    return sdf.result
+                }
             }
-            Icon{
-                margin: Inset{top: 9 bottom: 0 left: 0 right: 0}
-                icon_walk: Walk{width: 14 height: 14}
-                draw_icon +: {
-                    svg: crate_resource("self:resources/icons/search.svg")
-                    color: mod.theme.color_text_disabled
+            // Left circular page-info / search badge chip (24x24).
+            omnibox_badge := SolidView{
+                width: 24
+                height: 24
+                margin: Inset{top: 4 bottom: 0 left: 0 right: 2}
+                align: Align{x: 0.5 y: 0.5}
+                draw_bg +: {
+                    focused: instance(0.0)
+                    color: uniform(mod.browser_theme.omnibox_chip_bg)
+                    color_focus: uniform(mod.browser_theme.omnibox_chip_bg_focus)
+                    pixel: fn() {
+                        let sdf = Sdf2d.viewport_px(self.pos * self.rect_size, 0.0)
+                        let r = min(self.rect_size.x, self.rect_size.y) * 0.5
+                        sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, r)
+                        sdf.fill(mix(self.color, self.color_focus, self.focused))
+                        return sdf.result
+                    }
+                }
+                omnibox_icon_page := Icon{
+                    visible: false
+                    icon_walk: Walk{width: 14 height: 14}
+                    draw_icon +: {
+                        svg: crate_resource("self:resources/icons/tune.svg")
+                        color: mod.browser_theme.toolbar_icon
+                    }
+                }
+                omnibox_icon_search := Icon{
+                    visible: true
+                    icon_walk: Walk{width: 13 height: 13}
+                    draw_icon +: {
+                        svg: crate_resource("self:resources/icons/search.svg")
+                        color: mod.browser_theme.toolbar_icon_muted
+                    }
                 }
             }
             omnibox := TextInputFlat{
@@ -253,8 +320,8 @@ script_mod! {
                 // The line box is 16.8pt for this font size; text reads as
                 // centred by its x-height, not its full ink box, so 1pt
                 // less on top puts the x-height middle on the field's
-                // middle, level with the search glyph and the star.
-                padding: Inset{left: 4 right: 4 top: 6.6 bottom: 8.6}
+                // middle, level with the badge chip and the star.
+                padding: Inset{left: 2 right: 4 top: 6.6 bottom: 8.6}
                 margin: Inset{left: 0 right: 0 top: 0 bottom: 0}
                 draw_bg +: {
                     border_radius: 0.0
@@ -270,361 +337,129 @@ script_mod! {
                     border_color_down: #00000000
                     border_color_empty: #00000000
                 }
+                draw_selection +: {
+                    color: mod.browser_theme.omnibox_selection
+                    color_hover: mod.browser_theme.omnibox_selection
+                    color_focus: mod.browser_theme.omnibox_selection
+                    color_down: mod.browser_theme.omnibox_selection
+                }
                 draw_cursor +: {
-                    color: mod.theme.color_text_hover
+                    color: mod.browser_theme.omnibox_cursor
                 }
                 draw_text +: {
-                    color: mod.theme.color_text
-                    color_hover: mod.theme.color_text
-                    color_focus: mod.theme.color_text_hover
-                    color_empty: mod.theme.color_text_disabled
-                    color_empty_hover: mod.theme.color_text_disabled
+                    color: mod.browser_theme.omnibox_text
+                    color_hover: mod.browser_theme.omnibox_text
+                    color_focus: mod.browser_theme.omnibox_text
+                    color_empty: mod.browser_theme.omnibox_placeholder
+                    color_empty_hover: mod.browser_theme.omnibox_placeholder
                     text_style: theme.font_regular{
                         font_size: 10.5
                     }
                 }
             }
-            star_btn := MpToolButton{
-                width: 28
-                height: 28
-                margin: Inset{top: 2 bottom: 0 left: 0 right: 0}
-                icon_walk: Walk{width: 15 height: 15}
+            // The page's camera / microphone in use (red, with Stop) and its sound (crate::media_ui).
+            media_capture_pill := MediaCapturePill{}
+            audio_chip := MediaAudioChip{}
+            // The 3D pill: shown once the page asks for WebGL/WebGPU (crate::gpu_ui).
+            gpu_3d_chip := ButtonFlatter{visible: false width: Fit height: 22 margin: Inset{top: 5} padding: Inset{left: 9 right: 9} text: "3D off"
+                draw_text +: {color: mod.browser_theme.toolbar_icon color_hover: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 8.5}}
+                draw_bg +: {border_radius: 11.0 border_size: 0.0 color: mod.browser_theme.omnibox_chip_bg color_hover: mod.browser_theme.omnibox_chip_hover color_down: mod.browser_theme.omnibox_chip_hover color_focus: mod.browser_theme.omnibox_chip_bg}}
+            // The page zoom when it is not 100% (crate::zoom); a press resets it.
+            zoom_chip := ButtonFlatter{visible: false width: Fit height: 22 margin: Inset{top: 5} padding: Inset{left: 9 right: 9} text: "100%"
+                draw_text +: {color: mod.browser_theme.toolbar_icon color_hover: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 8.5}}
+                draw_bg +: {border_radius: 11.0 border_size: 0.0 color: mod.browser_theme.omnibox_chip_bg color_hover: mod.browser_theme.omnibox_chip_hover color_down: mod.browser_theme.omnibox_chip_hover color_focus: mod.browser_theme.omnibox_chip_bg}}
+            // The bookmark star: outlined, or filled in the accent while the page is bookmarked (crate::bookmarks).
+            star_btn := MpStarButton{}
+            star_on_btn := MpStarButton{
+                visible: false
                 draw_icon +: {
-                    svg: crate_resource("self:resources/icons/star.svg")
-                    color: mod.theme.color_text_disabled
+                    svg: crate_resource("self:resources/icons/star_filled.svg")
+                    color: mod.browser_theme.omnibox_ring
                 }
             }
         }
 
-        View{width: 4 height: Fit}
+        View{width: 6 height: Fit}
 
+        toolbar_downloads := ButtonFlatter{
+            text: "Downloads" height: 28 align: Align{y: 0.5}
+            draw_text +: {color: mod.browser_theme.tab_text text_style: theme.font_regular{font_size: 9.5}}
+        }
         menu_btn := MpToolButton{
             draw_icon.svg: crate_resource("self:resources/icons/menu.svg")
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum TabStripAction {
-    #[default]
-    None,
-    Activate(TabId),
-    Close(TabId),
-    New,
-}
+// Keep the friendly address across back/forward. Only documents generated by this
+// browser receive an alias. A fingerprint avoids retaining a copy of every old page.
+#[derive(Default)]
+pub(crate) struct ProfilePages(HashMap<u64, &'static str>);
 
-#[derive(Clone, Copy, Debug)]
-struct TabHit {
-    id: TabId,
-    rect: Rect,
-    close: Rect,
-}
-
-#[derive(Script, ScriptHook, Widget)]
-pub struct TabStrip {
-    #[uid]
-    uid: WidgetUid,
-    #[source]
-    source: ScriptObjectRef,
-    #[walk]
-    walk: Walk,
-    #[layout]
-    layout: Layout,
-    #[redraw]
-    #[live]
-    draw_bg: DrawQuad,
-    #[live]
-    draw_tab: DrawQuad,
-    #[live]
-    draw_tab_hover: DrawQuad,
-    #[live]
-    draw_tab_active: DrawQuad,
-    #[live]
-    draw_sep: DrawQuad,
-    #[live]
-    draw_text: DrawText,
-    #[live]
-    draw_text_dim: DrawText,
-    #[live]
-    draw_close: DrawSvg,
-    #[live]
-    draw_close_active: DrawSvg,
-    #[live]
-    draw_plus: DrawSvg,
-    #[live]
-    draw_globe: DrawSvg,
-    #[live]
-    draw_favicon: DrawImage,
-    #[rust]
-    tabs: Vec<TabSummary>,
-    #[rust]
-    hits: Vec<TabHit>,
-    #[rust]
-    plus_rect: Rect,
-    #[rust]
-    hover_tab: Option<TabId>,
-    #[rust]
-    hover_close: bool,
-    #[rust]
-    hover_plus: bool,
-}
-
-impl TabStrip {
-    const TAB_MAX_WIDTH: f64 = 240.0;
-    const TAB_MIN_WIDTH: f64 = 56.0;
-    const TOP_GAP: f64 = 6.0;
-    const LEFT_PAD: f64 = 8.0;
-    const PLUS_SIZE: f64 = 28.0;
-
-    pub fn set_tabs(&mut self, cx: &mut Cx, tabs: Vec<TabSummary>) {
-        self.tabs = tabs;
-        self.redraw(cx);
+impl ProfilePages {
+    pub(crate) fn remember(&mut self, data: &str, alias: &'static str) {
+        self.0.insert(self.0.hasher().hash_one(data), alias);
     }
 
-    fn hit_at(&self, pos: Vec2d) -> (Option<TabId>, bool, bool) {
-        if self.plus_rect.contains(pos) {
-            return (None, false, true);
-        }
-        for hit in &self.hits {
-            if hit.rect.contains(pos) {
-                return (Some(hit.id), hit.close.contains(pos), false);
-            }
-        }
-        (None, false, false)
-    }
-
-    fn update_hover(&mut self, cx: &mut Cx, pos: Option<Vec2d>) {
-        let (tab, close, plus) = pos.map(|p| self.hit_at(p)).unwrap_or((None, false, false));
-        if tab != self.hover_tab || close != self.hover_close || plus != self.hover_plus {
-            self.hover_tab = tab;
-            self.hover_close = close;
-            self.hover_plus = plus;
-            self.redraw(cx);
-        }
+    pub(crate) fn alias(&self, url: &str) -> Option<&'static str> {
+        if self.0.is_empty() || !url.starts_with(crate::history_store::PROFILE_DATA_PREFIX) { return None }
+        self.0.get(&self.0.hasher().hash_one(url)).copied()
     }
 }
 
-impl Widget for TabStrip {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        match event.hits(cx, self.draw_bg.area()) {
-            Hit::FingerDown(fe) => {
-                let (tab, close, plus) = self.hit_at(fe.abs);
-                let middle = fe.mouse_button().map(|b| b.is_middle()).unwrap_or(false);
-                if plus {
-                    cx.widget_action(self.uid, TabStripAction::New);
-                } else if let Some(id) = tab {
-                    if close || middle {
-                        cx.widget_action(self.uid, TabStripAction::Close(id));
-                    } else {
-                        cx.widget_action(self.uid, TabStripAction::Activate(id));
-                    }
-                }
-            }
-            Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
-                self.update_hover(cx, Some(fe.abs));
-            }
-            Hit::FingerMove(fe) => {
-                self.update_hover(cx, Some(fe.abs));
-            }
-            Hit::FingerHoverOut(_) => {
-                self.update_hover(cx, None);
-            }
-            _ => {}
+impl crate::App {
+    /// The status line: the address under the pointer or what is loading, and
+    /// the engine with the page's numbers.
+    pub(crate) fn refresh_status(&mut self, cx: &mut Cx, info: &crate::webview::ActiveInfo) {
+        let hover = info.hovered_url.as_deref().map(crate::native_chrome_ux::hover_label).unwrap_or_default();
+        if hover != self.last_hover_label {
+            self.ui.view(cx, ids!(hover_pill)).set_visible(cx, !hover.is_empty());
+            self.ui.label(cx, ids!(hover_url)).set_text(cx, &hover);
+            self.last_hover_label = hover;
         }
-    }
-
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.draw_bg.begin(cx, walk, self.layout);
-        let strip = cx.turtle().rect();
-        self.hits.clear();
-
-        let available = (strip.size.x - Self::LEFT_PAD - Self::PLUS_SIZE - 12.0).max(0.0);
-        // The one rule that makes a strip read as tabs is shared with the
-        // library's own strip rather than kept as a second copy here: this
-        // chrome is where it was written, and `tab_width_for` is where it
-        // now lives, with the tests.
-        let tab_width = tab_width_for(
-            self.tabs.len(),
-            available,
-            Self::TAB_MAX_WIDTH,
-            Self::TAB_MIN_WIDTH,
-        );
-        let tab_height = strip.size.y - Self::TOP_GAP;
-        let mut x = strip.pos.x + Self::LEFT_PAD;
-        let y = strip.pos.y + Self::TOP_GAP;
-
-        let tabs = self.tabs.clone();
-        for (i, tab) in tabs.iter().enumerate() {
-            let rect = Rect {
-                pos: dvec2(x, y),
-                size: dvec2(tab_width, tab_height),
-            };
-            let hovered = self.hover_tab == Some(tab.id);
-            if tab.active {
-                self.draw_tab_active.draw_abs(cx, rect);
-            } else if hovered {
-                self.draw_tab_hover.draw_abs(cx, rect);
-            } else {
-                self.draw_tab.draw_abs(cx, rect);
-                // Separator between neighbouring inactive tabs.
-                let next_active = tabs.get(i + 1).map(|t| t.active).unwrap_or(true);
-                let next_hovered = tabs
-                    .get(i + 1)
-                    .map(|t| self.hover_tab == Some(t.id))
-                    .unwrap_or(false);
-                if !next_active && !next_hovered {
-                    self.draw_sep.draw_abs(
-                        cx,
-                        Rect {
-                            pos: dvec2(x + tab_width - 0.5, y + 8.0),
-                            size: dvec2(1.0, tab_height - 16.0),
-                        },
-                    );
-                }
-            }
-
-            let wide = tab_width >= 96.0;
-            let show_close = tab.active || hovered || wide;
-            let icon_size = 16.0;
-            let icon_y = y + (tab_height - icon_size) * 0.5;
-            let mut text_x = x + 10.0;
-            if tab_width >= 72.0 {
-                let icon_rect = Rect {
-                    pos: dvec2(x + 10.0, icon_y),
-                    size: dvec2(icon_size, icon_size),
-                };
-                match &tab.favicon {
-                    Some(favicon) => {
-                        self.draw_favicon.draw_vars.set_texture(0, favicon);
-                        self.draw_favicon.draw_abs(cx, icon_rect);
-                    }
-                    None => {
-                        self.draw_globe.draw_abs(cx, icon_rect);
-                    }
-                }
-                text_x += icon_size + 8.0;
-            }
-
-            let close_size = 16.0;
-            let close_rect = Rect {
-                pos: dvec2(
-                    x + tab_width - close_size - 8.0,
-                    y + (tab_height - close_size) * 0.5,
-                ),
-                size: dvec2(close_size, close_size),
-            };
-            let text_right = if show_close {
-                close_rect.pos.x - 6.0
-            } else {
-                x + tab_width - 8.0
-            };
-            let text_width = (text_right - text_x).max(0.0);
-            if text_width > 4.0 {
-                let title = if tab.loading && tab.title.is_empty() {
-                    "Loading…".to_string()
-                } else {
-                    tab.title.clone()
-                };
-                cx.begin_turtle(
-                    Walk {
-                        abs_pos: Some(dvec2(text_x, y)),
-                        width: Size::Fixed(text_width),
-                        height: Size::Fixed(tab_height),
-                        ..Walk::default()
-                    },
-                    Layout {
-                        clip_x: true,
-                        clip_y: true,
-                        align: Align { x: 0.0, y: 0.5 },
-                        ..Layout::default()
-                    },
-                );
-                if tab.active {
-                    self.draw_text
-                        .draw_walk(cx, Walk::fit(), Align::default(), &title);
-                } else {
-                    self.draw_text_dim
-                        .draw_walk(cx, Walk::fit(), Align::default(), &title);
-                }
-                cx.end_turtle();
-            }
-
-            if show_close {
-                let glyph = Rect {
-                    pos: close_rect.pos + dvec2(3.0, 3.0),
-                    size: dvec2(close_size - 6.0, close_size - 6.0),
-                };
-                if tab.active || (hovered && self.hover_close) {
-                    self.draw_close_active.draw_abs(cx, glyph);
-                } else {
-                    self.draw_close.draw_abs(cx, glyph);
-                }
-            }
-
-            self.hits.push(TabHit {
-                id: tab.id,
-                rect,
-                close: if show_close { close_rect } else { Rect::default() },
-            });
-            x += tab_width;
-        }
-
-        // The new-tab "+" square.
-        let plus_rect = Rect {
-            pos: dvec2(x + 4.0, y + (tab_height - Self::PLUS_SIZE) * 0.5),
-            size: dvec2(Self::PLUS_SIZE, Self::PLUS_SIZE),
+        let left = if info.loading {
+            format!("Loading {}", self.shown_url.chars().take(300).collect::<String>()).trim_end().to_owned()
+        } else { String::new() };
+        let right = match info.stats {
+            Some(stats) => format!(
+                "{} · {} DOM · {} boxes · {} items · {} JS ops · {} err · {} ms",
+                info.engine_label, stats.dom_nodes, stats.layout_boxes, stats.display_items, format_ops(stats.js_ops), stats.js_errors, stats.load_ms
+            ),
+            None => info.engine_label.to_string(),
         };
-        if self.hover_plus {
-            self.draw_tab_hover.draw_abs(cx, plus_rect);
+        let native = info.stats.is_some();
+        if self.last_native_ui != Some(native) {
+            self.last_native_ui = Some(native);
+            self.ui.widget(cx, ids!(console_btn)).set_visible(cx, native);
+            self.ui.widget(cx, ids!(menu_console)).set_visible(cx, native);
         }
-        self.draw_plus.draw_abs(
-            cx,
-            Rect {
-                pos: plus_rect.pos + dvec2(7.0, 7.0),
-                size: dvec2(Self::PLUS_SIZE - 14.0, Self::PLUS_SIZE - 14.0),
-            },
-        );
-        self.plus_rect = plus_rect;
-
-        self.draw_bg.end(cx);
-        DrawStep::done()
-    }
-}
-
-pub fn format_ops(ops: u64) -> String {
-    if ops >= 1_000_000 {format!("{:.1}M",ops as f64/1e6)}
-    else if ops >= 1000 {format!("{:.1}k",ops as f64/1e3)} else {ops.to_string()}
-}
-
-#[derive(Script, ScriptHook, Widget)]
-pub struct ConsoleLogView {
-    #[uid] uid: WidgetUid,
-    #[source] source: ScriptObjectRef,
-    #[walk] walk: Walk,
-    #[layout] layout: Layout,
-    #[redraw] #[rust] area: Area,
-    #[live] draw_text: DrawText,
-    #[live] draw_debug: DrawText,
-    #[live] draw_warn: DrawText,
-    #[live] draw_error: DrawText,
-    #[live] draw_echo: DrawText,
-    #[rust] rows: Vec<crate::native_backend::ConsoleEntry>,
-}
-impl ConsoleLogView {
-    pub fn set_rows(&mut self,cx: &mut Cx,rows: Vec<crate::native_backend::ConsoleEntry>) {
-        self.rows=rows; self.redraw(cx);
-    }
-}
-impl Widget for ConsoleLogView {
-    fn handle_event(&mut self,_cx: &mut Cx,_event: &Event,_scope: &mut Scope) {}
-    fn draw_walk(&mut self,cx: &mut Cx2d,_scope: &mut Scope,walk: Walk) -> DrawStep {
-        cx.begin_turtle(walk,self.layout);
-        for row in &self.rows {
-            let draw=match row.level {0=>&mut self.draw_debug,2=>&mut self.draw_warn,3=>&mut self.draw_error,
-                4|5=>&mut self.draw_echo,_=>&mut self.draw_text};
-            draw.draw_walk(cx, Walk::fill_fit(), Align::default(), &row.text);
+        if let Some(stats) = info.stats {
+            let text = format!("DevTools · {} err", stats.js_errors);
+            if text != self.last_console_btn_text {
+                self.last_console_btn_text = text.clone();
+                self.ui.button(cx, ids!(console_btn)).set_text(cx, &text);
+            }
         }
-        cx.end_turtle_with_area(&mut self.area);
-        DrawStep::done()
+        if left != self.last_status_left {
+            self.last_status_left = left.clone();
+            self.ui.label(cx, ids!(status_left)).set_text(cx, &left);
+        }
+        if right != self.last_status_right {
+            self.last_status_right = right.clone();
+            self.ui.label(cx, ids!(status_right)).set_text(cx, &right);
+        }
+    }
+
+    pub(crate) fn resolve_profile_page(&self, cx: &mut Cx, url: String) -> String {
+        let address = url.trim_end_matches('/');
+        let (alias, data) = if address.eq_ignore_ascii_case(crate::history_store::HISTORY) {
+            let p = crate::palette();
+            (crate::history_store::HISTORY, self.history.page_url(&p.darker_background, &p.foreground))
+        } else if address.eq_ignore_ascii_case(crate::history_store::DOWNLOADS) {
+            let p = crate::palette();
+            (crate::history_store::DOWNLOADS, self.downloads.page_url(&p.darker_background, &p.foreground))
+        } else { return url };
+        self.with_webview(cx, |_, wv| wv.remember_profile_page(&data, alias));
+        data
     }
 }

@@ -2,6 +2,7 @@
 //! the view first knows its size) and the navigation state the host reports.
 
 use makepad_browser_view::ViewId;
+use makepad_web_renderer::wt::rtc::ActiveCaptureState;
 use makepad_widgets::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -9,6 +10,9 @@ pub struct TabId(pub u64);
 
 pub struct Tab {
     pub id: TabId,
+    pub opener: Option<TabId>,
+    pub profile_address: Option<&'static str>,
+    pub last_cef_visit: Option<(u64, String)>,
     /// Its page in the browser host; None until the view first draws (or
     /// when there is no browser host).
     pub view: Option<ViewId>,
@@ -17,25 +21,47 @@ pub struct Tab {
     pub title: String,
     pub url: String,
     pub loading: bool,
+    /// Monotonically increases whenever a new load begins in this tab, so the
+    /// loading bar restarts cleanly even if a prior load was still in flight.
+    pub nav_generation: u64,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub favicon: Option<Texture>,
     pub init_error: Option<String>,
+    /// The page's live camera / microphone capture (native engine).
+    pub capture: ActiveCaptureState,
+    /// The tab shows a speaker: its page makes sound now, or the tab is muted (native engine).
+    pub speaker: bool,
+    pub muted: bool,
 }
 
 impl Tab {
-    fn new(id: TabId, url: &str) -> Self {
+    fn new(id: TabId, url: &str, opener: Option<TabId>, profile_address: Option<&'static str>) -> Self {
         Self {
             id,
+            opener,
+            profile_address,
+            last_cef_visit: None,
             view: None,
             initial_url: url.to_string(),
             title: String::new(),
             url: url.to_string(),
             loading: true,
+            nav_generation: 1,
             can_go_back: false,
             can_go_forward: false,
             favicon: None,
             init_error: None,
+            capture: ActiveCaptureState::default(),
+            speaker: false,
+            muted: false,
+        }
+    }
+
+    pub fn set_url(&mut self, url: &str, pages: &crate::chrome::ProfilePages) {
+        if self.url != url {
+            url.clone_into(&mut self.url);
+            self.profile_address = pages.alias(url);
         }
     }
 
@@ -59,6 +85,11 @@ pub struct TabSummary {
     pub loading: bool,
     pub active: bool,
     pub favicon: Option<Texture>,
+    /// A red dot while the page uses the camera or microphone.
+    pub capture: ActiveCaptureState,
+    /// A speaker (crossed when `muted`) that mutes the tab when pressed.
+    pub speaker: bool,
+    pub muted: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +97,7 @@ pub struct TabModel {
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: u64,
+    pub profile_pages: crate::chrome::ProfilePages,
 }
 
 impl TabModel {
@@ -91,7 +123,7 @@ impl TabModel {
 
     /// Insert a tab right after the active one (Chrome's placement), or at
     /// the end when there is none.
-    pub fn insert(&mut self, url: &str, activate: bool) -> TabId {
+    pub fn insert(&mut self, url: &str, activate: bool, opener: Option<TabId>) -> TabId {
         self.next_id += 1;
         let id = TabId(self.next_id);
         let at = if self.tabs.is_empty() {
@@ -99,7 +131,7 @@ impl TabModel {
         } else {
             (self.active + 1).min(self.tabs.len())
         };
-        self.tabs.insert(at, Tab::new(id, url));
+        self.tabs.insert(at, Tab::new(id, url, opener, self.profile_pages.alias(url)));
         if activate || self.tabs.len() == 1 {
             self.active = at;
         } else if at <= self.active {
@@ -119,8 +151,8 @@ impl TabModel {
         } else if index < self.active {
             self.active -= 1;
         } else if was_active {
-            // Chrome activates the tab to the right, else the new last one.
-            self.active = index.min(self.tabs.len() - 1);
+            // Return to a live opener, falling back to the adjacent tab.
+            self.active = tab.opener.and_then(|id| self.index_of(id)).unwrap_or(index.min(self.tabs.len() - 1));
         }
         Some((tab, was_active))
     }
@@ -159,6 +191,9 @@ impl TabModel {
                 loading: t.loading,
                 active: i == self.active,
                 favicon: t.favicon.clone(),
+                capture: t.capture,
+                speaker: t.speaker,
+                muted: t.muted,
             })
             .collect()
     }
@@ -246,10 +281,10 @@ mod tests {
     #[test]
     fn model_insert_remove() {
         let mut m = TabModel::default();
-        let a = m.insert("a", true);
-        let b = m.insert("b", true);
+        let a = m.insert("a", true, None);
+        let b = m.insert("b", true, None);
         assert_eq!(m.active_id(), Some(b));
-        let c = m.insert("c", false);
+        let c = m.insert("c", false, None);
         assert_eq!(m.active_id(), Some(b));
         assert_eq!(m.index_of(c), Some(2));
         m.remove(b);
@@ -258,6 +293,23 @@ mod tests {
         assert_eq!(m.active_id(), Some(a));
         m.activate_offset(1);
         assert_eq!(m.active_id(), Some(a));
+    }
+
+    #[test]
+    fn tab_model_closing_child_returns_to_opener() {
+        let mut model = TabModel::default();
+        let opener = model.insert("a", true, None);
+        let child = model.insert("b", true, Some(opener));
+        let other = model.insert("c", true, None);
+        model.remove(child);
+        assert_eq!(model.active_id(), Some(other), "closing a background child preserves focus");
+        let child = model.insert("b", true, Some(opener));
+        model.remove(child);
+        assert_eq!(model.active_id(), Some(opener), "the opener can be several tabs away");
+        let child = model.insert("b", true, Some(opener));
+        model.remove(opener);
+        model.remove(child);
+        assert_eq!(model.active_id(), Some(other), "a closed opener falls back to the neighbour");
     }
 
     #[test]
