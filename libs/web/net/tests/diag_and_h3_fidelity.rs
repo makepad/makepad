@@ -134,7 +134,7 @@ fn h1_redirect() -> Vec<String> {
     })
 }
 
-fn h2_requests() -> Vec<String> {
+fn h2_requests(cases: &[(&str, &str, u16, &[u8])]) -> Vec<String> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let key = p256_key_from_secret(&[7; 32]).unwrap();
@@ -150,7 +150,8 @@ fn h2_requests() -> Vec<String> {
             tls.read_exact(&mut preface).unwrap();
             assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
             tls.write_all(&[0,0,0,4,0,0,0,0,0]).unwrap();
-            for id in [1u32, 3] {
+            for (i, &(_, _, _, block)) in cases.iter().enumerate() {
+                let id = 2 * i as u32 + 1;
                 loop {
                     let mut head = [0; 9];
                     tls.read_exact(&mut head).unwrap();
@@ -161,16 +162,21 @@ fn h2_requests() -> Vec<String> {
                         break;
                     }
                 }
-                tls.write_all(&[0,0,1,1,5,0,0,0,id as u8,0x88]).unwrap();
+                tls.write_all(&[0,0,block.len() as u8,1,5,0,0,0,id as u8]).unwrap();
+                tls.write_all(block).unwrap();
                 tls.flush().unwrap();
             }
         });
         let (_, lines) = capture(|| {
             let transport = TcpTransport::with_tls(move |_| TlsClientConfig::pinned(Some("localhost".into()), pin));
             let mut client = FetchClient::new(transport);
-            for path in ["first", "second"] {
+            for &(method, path, status, _) in cases {
                 let url = Url::parse(&format!("https://localhost:{port}/{path}")).unwrap();
-                assert_eq!(client.fetch(FetchRequest::get(url)).unwrap().status, 200);
+                let mut req = FetchRequest::get(url);
+                req.method = method.into();
+                let res = client.fetch(req).unwrap();
+                assert_eq!(res.status, status);
+                assert!(res.body.is_empty());
             }
         });
         server.join().unwrap();
@@ -181,7 +187,8 @@ fn h2_requests() -> Vec<String> {
 #[test]
 fn diag_loopback_h1_and_h2_reuse_conn_id_and_nav_headers() {
     let h1 = h1_redirect();
-    for (lines, proto, tls) in [(&h1, "http/1.1", "none/none"), (&h2_requests(), "h2", "TLS1.3/TLS_")] {
+    let h2 = h2_requests(&[("GET", "first", 200, &[0x88]), ("GET", "second", 200, &[0x88])]);
+    for (lines, proto, tls) in [(&h1, "http/1.1", "none/none"), (&h2, "h2", "TLS1.3/TLS_")] {
         let hops: Vec<_> = lines.iter().filter(|l| l.contains(" net dest=")).collect();
         assert_eq!(hops.len(), 2, "{lines:?}");
         let id = hops[0].split_once("conn=new#").unwrap().1.split_whitespace().next().unwrap();
@@ -225,4 +232,41 @@ fn quic_client_hello_remains_tls13_only() {
         }
     }
     panic!("QUIC ClientHello omitted supported_versions");
+}
+
+#[test]
+fn h1_and_h2_204_zero_content_length_and_304_nonzero_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            for (status, length) in [("204 No Content", 0), ("304 Not Modified", 42)] {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n").unwrap();
+            }
+        });
+        capture(|| {
+            let mut client = FetchClient::new(TcpTransport::default());
+            for (path, status) in [("gen_204", 204), ("cached", 304)] {
+                let url = Url::parse(&format!("http://{addr}/{path}")).unwrap();
+                let res = client.fetch(FetchRequest::get(url)).unwrap();
+                assert_eq!(res.status, status);
+                assert!(res.body.is_empty());
+            }
+        });
+        server.join().unwrap();
+    });
+    // Indexed :status, followed by a literal value for static field 28 (content-length).
+    h2_requests(&[
+        ("POST", "gen_204", 204, b"\x89\x0f\x0d\x010"),
+        ("GET", "cached", 304, b"\x8b\x0f\x0d\x0242"),
+    ]);
 }

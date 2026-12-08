@@ -15,6 +15,8 @@ mod fdt;
 pub mod hw;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_m4;
 
 pub use fdt::synthesize_apple_fdt;
 pub use hw::{AdtAnsNvme, AdtCpuWake, AdtPcie, AdtPciePort, PcieRangeSpec, MAX_PCIE_PORTS, MAX_PCIE_RANGES, MAX_USB_PORTS};
@@ -101,6 +103,8 @@ pub struct AdtHardwareSummary {
     pub die_count: u32,
     pub aic: Option<AicNode>,
     pub wdt: [Option<Region>; 2],
+    pub wdt_ap_deadline: Option<Region>,
+    pub wdt_ap_config: Option<Region>,
     pub s5l_uart: Option<Region>,
     pub dockchannel_uart: Option<Region>,
     pub pmgr: [Option<Region>; 4],
@@ -370,6 +374,27 @@ impl AdtView<'_> {
         (base != 0 && size != 0).then_some(Region { base, size })
     }
 
+    /// OS DRAM from the firmware carveout map, or full DRAM if no unique container is identifiable.
+    pub fn os_dram_region(&self) -> Option<Region> {
+        let full = self.dram_region()?;
+        let full_end = full.base + full.size;
+        let mut candidate = None;
+        let mut count = 0usize;
+        if let Some(map) = self.find_path("/chosen/carveout-memory-map") {
+            for (key, v) in map.properties() {
+                if !key.starts_with("region-id-") || v.len() != 16 { continue; }
+                let base = number(&v[..8])?;
+                let size = number(&v[8..])?;
+                let Some(end) = base.checked_add(size) else { continue };
+                if base >= full.base && end <= full_end && size > full.size / 2 {
+                    count += 1;
+                    candidate = Some(Region { base, size });
+                }
+            }
+        }
+        if count == 1 { candidate } else { Some(full) }
+    }
+
     pub fn summarize(&self) -> Result<AdtHardwareSummary> {
         let mut hw = self.hardware()?;
         hw.reserved = self.reservations(&[], None)?;
@@ -414,10 +439,32 @@ impl AdtView<'_> {
                         })
                         .ok_or(AdtError::InvalidProperty)?;
                     hw.die_count = n.u32("die-count").or(n.u32("apple,die-count")).unwrap_or(hw.die_count);
-                    let event = n.regs()?.nth(1).map(|r| translate(r, p)).transpose()?;
-                    hw.aic = Some(AicNode { gen, registers: reg(n, p, 0)?, event, die_count: hw.die_count });
+                    let registers = reg(n, p, 0)?;
+                    let mut event = n.regs()?.nth(1).map(|r| translate(r, p)).transpose()?;
+                    if event.is_none() {
+                        if let Some(v) = n.prop("aic-iack-offset") {
+                            if !matches!(v.len(), 4 | 8) { return Err(AdtError::InvalidProperty); }
+                            let off = number(v).ok_or(AdtError::InvalidProperty)?;
+                            if off & 3 != 0 || off.checked_add(4).is_none_or(|end| end > registers.size) {
+                                return Err(AdtError::InvalidRange);
+                            }
+                            let base = registers.base.checked_add(off).filter(|b| b & 3 == 0).ok_or(AdtError::InvalidRange)?;
+                            event = Some(Region { base, size: 4 });
+                        }
+                    }
+                    hw.aic = Some(AicNode { gen, registers, event, die_count: hw.die_count });
                 }
-                "wdt" | "wdt0" => hw.wdt[0] = Some(reg(n, p, 0)?),
+                "wdt" | "wdt0" => {
+                    hw.wdt[0] = Some(reg(n, p, 0)?);
+                    if n.u32("wdt-version").unwrap_or(0) >= 2 {
+                        let ap = |i| reg(n, p, i).ok().filter(|r| r.base != 0 && r.base & 3 == 0 && r.size >= 4);
+                        hw.wdt_ap_deadline = ap(2);
+                        hw.wdt_ap_config = ap(3);
+                    } else {
+                        hw.wdt_ap_deadline = None;
+                        hw.wdt_ap_config = None;
+                    }
+                }
                 name if name.starts_with("wdt") => hw.wdt[1] = Some(reg(n, p, 0)?),
                 "uart0" | "uart" => hw.s5l_uart = Some(reg(n, p, 0)?),
                 "dockchannel-uart" | "dockchannel-uart0" => hw.dockchannel_uart = Some(reg(n, p, 0)?),

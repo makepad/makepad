@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Grid-lane track sizing (CSS Grid 3 §§3.1.1, 3.4). Automatic items can
 //! contribute at multiple positions before their final tracks are known.
 
@@ -56,17 +57,11 @@ fn resolve_equal_flex(
     true
 }
 
-/// An automatic item without a template or implicit track list uses the
-/// implicit grid placement path. A definite placement establishes the lane count.
-pub(crate) fn prepare_tracks(ctx: &mut Ctx, tracks: &mut [Track], auto: &[TrackSize], axis: usize,
+/// Resolve equal flexible columns ahead of placement when their item minima fit.
+pub(crate) fn prepare_tracks(ctx: &mut Ctx, tracks: &mut [Track], _auto: &[TrackSize], axis: usize,
     available: [Option<f32>; 2], gap: f32, items: &[Item<'_>]) -> bool {
-    // A subgrid on the stacking axis requires the child's logical axes to
-    // be mapped to the parent's before selecting a waterfall direction.
-    if items.iter().any(|it| crate::grid_subgrid::template(it.node, 1-axis).is_some()
-        && crate::grid_subgrid::template(it.node, axis).is_none()) { return false; }
     let automatic = items.iter().any(|it| it.request[axis].start.is_none());
     if !automatic { return true; }
-    if tracks.is_empty() && auto.is_empty() { return false; }
     // Preserve the definite, equal-flex path. In indefinite space the
     // max-content flex fraction instead comes from all virtual placements.
     if axis == 0 && available[0].is_some() && tracks.first().is_some_and(|t| t.max.is_flex())
@@ -80,7 +75,7 @@ pub(crate) fn prepare_tracks(ctx: &mut Ctx, tracks: &mut [Track], auto: &[TrackS
 
 fn definite_breadth(s: &TrackSize, available: Option<f32>) -> Option<f32> {
     let size = |b: &TrackBreadth| match b {
-        TrackBreadth::Length(v) => v.resolve_opt(available),
+        TrackBreadth::Length(v) => crate::grid_size::lp_resolve_opt(v, available),
         _ => None,
     };
     match s {
@@ -126,22 +121,71 @@ pub(crate) fn contribution(
     } else {
         let w = available[0].unwrap_or_else(|| crate::bfc::outer_intrinsic_widths(ctx, node).1);
         let mut c = Constraint { cb_width: w, cb_height: None, width: WidthMode::FitContent, forced_height: None, independent: true };
-        crate::grid_wm::fit_vertical_lines(ctx, node, &mut c);
+        let vertical = crate::grid_wm::fit_vertical_lines(ctx, node, &mut c);
         let f = layout_box(ctx, node, &c);
-        baselines = [e.margin.top + f.first_baseline.unwrap_or(f.size.height),
-            e.margin.bottom + f.size.height - f.last_baseline.unwrap_or(f.size.height)];
+        baselines = [e.margin.top + crate::grid::baseline::row_baseline(&f, false),
+            e.margin.bottom + f.size.height - crate::grid::baseline::row_baseline(&f, true)];
         let h = f.size.height + e.margin.vertical();
-        (h, h, e.pb_height(), e.margin.vertical(), &s.height, &s.min_height, s.overflow_y)
+        let (min, max) = match vertical.filter(|_| s.height.is_auto()) {
+            Some(v) => {
+                let (lo, hi) = crate::bfc::min_max(&s.min_height, &s.max_height, None, e.pb_height(), s.box_sizing);
+                let outer = e.pb_height() + e.margin.vertical();
+                (crate::bfc::clamp(v.min_inline, lo, hi) + outer, crate::bfc::clamp(v.max_inline, lo, hi) + outer)
+            }
+            None => (h, h),
+        };
+        (min, max, e.pb_height(), e.margin.vertical(), &s.height, &s.min_height, s.overflow_y)
     };
     let outer_pb = pb + margin;
     let auto = min_size.is_auto() && !scrolls_axis(overflow);
-    let auto_min = if auto || content_size(size, None, pb, s.box_sizing).is_some() {
+    let definite = content_size(size, None, pb, s.box_sizing).is_some()
+        || matches!(size, makepad_web_css::LengthOrAuto::MinContent | makepad_web_css::LengthOrAuto::MaxContent);
+    let auto_min = if auto || definite {
         min
     } else {
         let mut intr = || ((min - outer_pb).max(0.0), (max - outer_pb).max(0.0));
         resolve_width_value(min_size, None, f32::INFINITY, pb, margin, s.box_sizing, &mut intr).unwrap_or(0.0) + outer_pb
     };
-    (Contribution { span: 0..1, min, max, auto_min, outer_pb, is_auto_min: auto }, baselines)
+    (Contribution { span: 0..1, min, max, auto_min, outer_pb, is_auto_min: auto && !definite }, baselines)
+}
+
+fn collect_repeat_groups(
+    ctx: &mut Ctx, container: &BoxNode<'_>, axis: usize, available: [Option<f32>; 2],
+    max_span: usize, outer: f32, largest: &mut usize, groups: &mut Groups,
+) -> bool {
+    let vertical = container.style.inherited.writing_space().inline_is_y();
+    let physical_axis = if vertical { 1 - axis } else { axis };
+    let physical = if vertical { [available[1], available[0]] } else { available };
+    let mut occupied = false;
+    for n in container.children.iter().filter(|n| !n.is_out_of_flow()) {
+        occupied = true;
+        let s = &n.style.box_style;
+        let span = item_span(s, axis).min(max_span);
+        *largest = (*largest).max(span);
+        let child_vertical = n.style.inherited.writing_space().inline_is_y();
+        let child_axis = if child_vertical { 1 - physical_axis } else { physical_axis };
+        if crate::grid_subgrid::template(n, child_axis).is_some() {
+            let e = box_edges(&n.style, available[0].unwrap_or(0.0));
+            let (edges, cross, pb) = if physical_axis == 0 {
+                (e.margin.horizontal() + e.pb_width(), &s.height, e.pb_height())
+            } else {
+                (e.margin.vertical() + e.pb_height(), &s.width, e.pb_width())
+            };
+            let mut child_available = if child_vertical == vertical { available } else { [available[1], available[0]] };
+            child_available[1 - child_axis] = content_size(cross, available[1 - axis], pb, s.box_sizing)
+                .or(available[1 - axis]);
+            let outer = outer + edges;
+            if !collect_repeat_groups(ctx, n, child_axis, child_available, span, outer, largest, groups) {
+                group(groups, span, Contribution { span: 0..span, min: outer, max: outer,
+                    auto_min: outer, outer_pb: outer, is_auto_min: false });
+            }
+        } else {
+            let (mut value, _) = contribution(ctx, n, physical_axis, physical);
+            value.add_outer(outer);
+            group(groups, span, value);
+        }
+    }
+    occupied
 }
 
 pub(crate) fn measure_repeat(
@@ -168,12 +212,7 @@ pub(crate) fn measure_repeat(
     // item contributes those maxima at every possible starting track.
     let mut groups = BTreeMap::new();
     let mut largest = 1;
-    for n in b.children.iter().filter(|n| !n.is_out_of_flow()) {
-        let span = item_span(&n.style.box_style, axis);
-        largest = largest.max(span);
-        let (value, _) = contribution(ctx, n, axis, available);
-        group(&mut groups, span, value);
-    }
+    collect_repeat_groups(ctx, b, axis, available, MAX_GRID_TRACKS, 0.0, &mut largest, &mut groups);
 
     // Include enough repetitions to see each possible phase of the largest
     // span, plus the non-repeating tracks on either side.

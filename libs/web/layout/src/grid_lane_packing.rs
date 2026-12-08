@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Track running positions, automatic placement and dense backfilling.
 use crate::bfc::EPS;
 use crate::grid_place::Request;
@@ -108,12 +109,13 @@ impl Packing {
         if let Some(holes) = &mut self.openings {
             holes.add(span.clone(), &self.ends, at);
         }
-        let end = at + outer.max(0.0);
-        self.extent = self.extent.max(end);
+        // The margin edge can precede the grid origin. Preserve the gutter after that edge.
+        let running_end = (at + outer).max(0.0) + self.gap;
+        self.extent = self.extent.max(at + outer.max(0.0));
         // Backfilling can span both a bounded hole and the open end of a
         // neighboring track. Only the latter advances its running position.
         for value in &mut self.ends[span.clone()] {
-            *value = value.max(end + self.gap);
+            *value = value.max(running_end);
         }
         (span, at)
     }
@@ -193,7 +195,9 @@ impl Openings {
                 continue;
             }
             let at = self.fit(span.clone(), size, ends);
-            if at < normal_at && ends[span.clone()].iter().any(|&end| at < end) {
+            let earlier_track = if flow.track_reverse { start > normal.start } else { start < normal.start };
+            if (at < normal_at || (at == normal_at && earlier_track))
+                && ends[span.clone()].iter().any(|&end| at < end) {
                 best = best.min(at);
                 candidates.push((span, at));
             }

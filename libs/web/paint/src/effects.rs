@@ -1,10 +1,11 @@
 //! Resolve CSS effects once per box, in its border-box coordinate space.
+#![forbid(unsafe_code)]
 
 use makepad_web_css::{
     resolve_transform_matrix, resolve_transform_matrix3d, BackgroundPosition, BoxStyle, ClipPath, Filter, PropId,
     ShapeRadius, TransformOp,
 };
-use makepad_web_layout::{PaintContent, PaintNode, PaintableTree, StickyClamp, StickyInsets};
+use makepad_web_layout::{PaintContent, PaintNode, PaintableTree, StickyClamp, StickyInsets, StickyScrollDep};
 use makepad_web_types::{BorderRadii, ClipShape, DisplayItem, FilterOp, Point, Rect, Size};
 
 /// Computes the visual sticky offset of `index`, skipping anonymous block wrappers around
@@ -19,37 +20,41 @@ pub(crate) fn sticky_offset(tree: &PaintableTree, index: usize) -> Point {
     if tree.nodes[parent].id.is_some() {
         return tree.sticky_offset(index);
     }
-    let (clamp, port_origin, _) = anon_sticky_clamp(tree, parent, n);
+    let (clamp, port_origin, _, _) = anon_sticky_clamp(tree, parent, n);
     clamp.offset_at(port_origin)
 }
 
-/// The scroll-independent clamp of the sticky box `index` when the root viewport alone moves
-/// it (no nested scroll container, viewport-fixed or sticky ancestor): its offset at viewport
-/// scroll `s` is then `clamp.offset_at(s)`, equal to [`sticky_offset`]. `None` otherwise.
-pub(crate) fn root_sticky_clamp(tree: &PaintableTree, index: usize) -> Option<StickyClamp> {
+/// Classifies the same sticky offset used by the full painter, including anonymous wrappers.
+pub(crate) fn sticky_scroll_dep(tree: &PaintableTree, index: usize) -> StickyScrollDep {
     let n = &tree.nodes[index];
-    let parent = n.parent?;
+    let Some(parent) = n.parent else { return StickyScrollDep::Constant(Point::ZERO) };
     if n.style.box_style.position != makepad_web_css::Position::Sticky {
-        return None;
+        return StickyScrollDep::Constant(Point::ZERO);
     }
     if tree.nodes[parent].id.is_some() {
-        return tree.root_sticky_clamp(index);
+        return tree.sticky_scroll_dep(index);
     }
-    let (clamp, _, root) = anon_sticky_clamp(tree, parent, n);
+    let (clamp, origin, uses_root_viewport, root) = anon_sticky_clamp(tree, parent, n);
+    if !uses_root_viewport {
+        return StickyScrollDep::Constant(clamp.offset_at(origin));
+    }
+    if !root {
+        return StickyScrollDep::Complex;
+    }
     let mut a = Some(parent);
     while let Some(i) = a {
         let an = &tree.nodes[i];
         if an.style.box_style.position == makepad_web_css::Position::Sticky && an.parent.is_some() {
-            return None;
+            return StickyScrollDep::Complex;
         }
         a = an.parent;
     }
-    root.then_some(clamp)
+    StickyScrollDep::RootAxis { clamp, const_offset: Point::ZERO }
 }
 
-/// The clamp of a sticky box `n` under an anonymous `parent`, the origin of its scrollport and
-/// whether that scrollport is the root viewport.
-fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (StickyClamp, Point, bool) {
+/// Clamp, port origin, whether the clamp uses the viewport, and whether every ancestor
+/// (including skipped wrappers) lets the root viewport move the box directly.
+fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (StickyClamp, Point, bool, bool) {
     let mut cb_idx = parent;
     while tree.nodes[cb_idx].id.is_none() {
         let Some(up) = tree.nodes[cb_idx].parent else { break };
@@ -62,6 +67,7 @@ fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (Sti
         tree.viewport.height,
     );
     let mut scrollport = None;
+    let mut uses_root_viewport = true;
     let mut ancestor = Some(cb_idx);
     while let Some(i) = ancestor {
         let a = &tree.nodes[i];
@@ -70,11 +76,13 @@ fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (Sti
             let s = crate::painter::effective_scroll_offset(a);
             port = Rect::new(a.padding_box.x + s.x, a.padding_box.y + s.y, a.padding_box.width, a.padding_box.height);
             scrollport = Some(i);
+            uses_root_viewport = false;
             break;
         }
         if crate::stacking::is_viewport_fixed(tree, i) {
             port.x = 0.0;
             port.y = 0.0;
+            uses_root_viewport = false;
             break;
         }
         ancestor = a.parent;
@@ -113,7 +121,7 @@ fn anon_sticky_clamp(tree: &PaintableTree, parent: usize, n: &PaintNode) -> (Sti
             end_wins_y: false,
         },
     };
-    (clamp, Point::new(port.x, port.y), root)
+    (clamp, Point::new(port.x, port.y), uses_root_viewport, root)
 }
 
 /// CSS Transforms 1 §13: reference box for `transform` percentages and `transform-origin`
@@ -293,6 +301,9 @@ pub(crate) fn outset_radius(r: f32, m: f32, min_side: f32) -> f32 {
 pub(crate) fn node_clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Option<DisplayItem> {
     let bs = &tree.nodes[i].style.box_style;
     let (reference, radii) = clip_reference_box(tree, i, rect);
+    if let Some(item) = crate::clip_path_fn::rounded_polygon_clip(bs, reference) {
+        return Some(item);
+    }
     if let Some(item) = clip_item(&bs.clip_path, reference) {
         return Some(item);
     }

@@ -86,6 +86,58 @@ pub(crate) fn readme(volume: &str, macho: bool) -> String {
     text
 }
 
+const UI_PREAMBLE: &str = r#"C_RST='' C_BOLD='' C_DIM='' C_RED='' C_GRN='' C_YEL='' C_BLU='' C_CYN='' C_BCYN=''
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    _ESC=$(printf '\033')
+    C_RST="${_ESC}[0m"
+    C_BOLD="${_ESC}[1m"
+    C_DIM="${_ESC}[2m"
+    C_RED="${_ESC}[1;31m"
+    C_GRN="${_ESC}[1;32m"
+    C_YEL="${_ESC}[1;33m"
+    C_BLU="${_ESC}[1;34m"
+    C_CYN="${_ESC}[36m"
+    C_BCYN="${_ESC}[1;36m"
+fi
+fail() { _r=''; _b=''; _n=''; if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then _e=$(printf '\033'); _r="${_e}[1;31m"; _b="${_e}[1m"; _n="${_e}[0m"; fi; printf '\n%s+==================================================================+%s\n%s|%s %s[ERROR]%s %s%s%s\n' "$_r" "$_n" "$_r" "$_n" "$_r" "$_n" "$_b" "${1:-Error}" "$_n" >&2; [ "$#" -eq 0 ] || shift; if [ "$#" -gt 0 ]; then printf '%s+------------------------------------------------------------------+%s\n' "$_r" "$_n" >&2; while [ "$#" -gt 0 ]; do printf '%s|%s %s\n' "$_r" "$_n" "$1" >&2; shift; done; fi; printf '%s+==================================================================+%s\n\n' "$_r" "$_n" >&2; exit 1; }
+ui_banner() {
+    _c=$C_CYN; _r=$C_RST
+    printf '\n%s+==================================================================+%s\n' "$_c" "$_r"
+    printf '%s|%s%66s%s|%s\n' "$_c" "$_r" '' "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '   __  __    _    _  __ _____ ____    _    ____   ' "$_r" "$C_BOLD" '  ___   ____    ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  |  \/  |  / \  | |/ /| ____|  _ \  / \  |  _ \  ' "$_r" "$C_BOLD" ' / _ \ / ___|   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  | |\/| | / _ \ |  <  |  _| | |_) |/ _ \ | | | | ' "$_r" "$C_BOLD" '| | | |\___ \   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  | |  | |/ ___ \| . \ | |___|  __// ___ \| |_| | ' "$_r" "$C_BOLD" '| |_| | ___) |  ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  |_|  |_/_/   \_\_|\_\|_____|_|  /_/   \_\____/  ' "$_r" "$C_BOLD" ' \___/ |____/   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%66s%s|%s\n' "$_c" "$_r" '' "$_c" "$_r"
+    printf '%s|%s           %s%s%s            %s|%s\n' "$_c" "$_r" "$C_BOLD" 'MakepadOS  -  Apple Silicon Boot Activation' "$_r" "$_c" "$_r"
+    printf '%s+==================================================================+%s\n' "$_c" "$_r"
+    printf '  %sTarget :%s %s%s%s\n' "$C_DIM" "$_r" "$C_BOLD" "$1" "$_r"
+    printf '  %sScope  :%s %s\n' "$C_DIM" "$_r" "$2"
+    printf '%s--------------------------------------------------------------------%s\n' "$C_DIM" "$_r"
+}
+ui_step() { printf '\n%s[%s/5]%s %s%s%s\n' "${C_BLU:-}" "$1" "${C_RST:-}" "${C_BOLD:-}" "$2" "${C_RST:-}"; }
+ui_ok() { printf '  %s[OK]%s %s\n' "${C_GRN:-}" "${C_RST:-}" "$1"; }
+ui_box() {
+    _c=$1; _h=$2; shift 2
+    printf '\n%s+------------------------------------------------------------------+%s\n' "$_c" "${C_RST:-}"
+    printf '%s|%s %s%s%s\n' "$_c" "${C_RST:-}" "${C_BOLD:-}" "$_h" "${C_RST:-}"
+    while [ "$#" -gt 0 ]; do
+        printf '%s|%s   %s\n' "$_c" "${C_RST:-}" "$1"
+        shift
+    done
+    printf '%s+------------------------------------------------------------------+%s\n' "$_c" "${C_RST:-}"
+}
+ui_done() {
+    printf '\n%s+==================================================================+%s\n' "${C_GRN:-}" "${C_RST:-}"
+    printf '%s|%s %s[OK]%s %sMakepadOS Boot Activation Complete!%s\n' "${C_GRN:-}" "${C_RST:-}" "${C_GRN:-}" "${C_RST:-}" "${C_BOLD:-}" "${C_RST:-}"
+    printf '%s+------------------------------------------------------------------+%s\n' "${C_GRN:-}" "${C_RST:-}"
+    printf '%s|%s %sVerified :%s Permissive Security + custom kernel hash (coih)\n' "${C_GRN:-}" "${C_RST:-}" "${C_DIM:-}" "${C_RST:-}"
+    printf '%s|%s %sTarget   :%s %s (main macOS volume untouched)\n' "${C_GRN:-}" "${C_RST:-}" "${C_DIM:-}" "${C_RST:-}" "$1"
+    printf '%s+==================================================================+%s\n\n' "${C_GRN:-}" "${C_RST:-}"
+}
+"#;
+
 pub(crate) fn script(
     volume: &str,
     raw_sha: &[u8; 32],
@@ -95,11 +147,11 @@ pub(crate) fn script(
     if check_volume_name(volume).is_err() || identity.is_some_and(|id| !id.valid()) {
         return "#!/bin/sh\necho 'Invalid or protected target identity' >&2\nexit 1\n".into();
     }
-    let mut out = format!(r#"#!/bin/sh
-set -eu
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
-VOL='/Volumes/{volume}'
-fail() {{ printf '%s\n' "$@" >&2; exit 1; }}
+    let mut out = format!(
+        "#!/bin/sh\nset -eu\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C\nVOL='/Volumes/{volume}'\n{UI_PREAMBLE}"
+    );
+    out += &format!(r#"ui_banner '{volume}' 'Dedicated MakepadOS volume only (macOS untouched)'
+ui_step 1 'Verifying target volume identity...'
 info() {{ diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }}
 [ "$(cd -P "$VOL" && pwd -P)" = "$VOL" ] &&
     [ "$(info "$VOL" MountPoint)" = "$VOL" ] &&
@@ -118,7 +170,9 @@ TARGET_VG_UUID=$(info "$VOL" APFSVolumeGroupID 2>/dev/null) || TARGET_VG_UUID=
 valid_uuid "$SYSTEM_UUID" && valid_uuid "$TARGET_VG_UUID" || fail 'Cannot identify the target volume.'
 "#;
     }
-    out += &format!(r#"usage() {{ echo 'usage: go.sh [raw|macho]' >&2; exit 2; }}
+    out += &format!(r#"ui_ok 'Target volume verified ({volume}).'
+ui_step 2 'Verifying Stage-1 boot payload (SHA-256)...'
+usage() {{ echo 'usage: go.sh [raw|macho]' >&2; exit 2; }}
 [ "$#" -le 1 ] || usage
 MODE=${{1:-raw}}
 case "$MODE" in
@@ -140,6 +194,8 @@ raw) IMG="$VOL/{STAGE1_BIN}"; SHA='{}' ;;
     fi
 }
 verify_sha256 "$IMG" "$SHA" 'Stage-1 SHA-256 mismatch.'
+ui_ok "Stage-1 payload verified ($MODE, SHA-256 OK)."
+ui_step 3 'Checking paired One True Recovery (1TR) environment...'
 ENV_POLICY=$(bputil -d 2>&1 || true)
 has_in() { printf '%s\n' "$1" | grep -Eiq "$2"; }
 if ! has_in "$ENV_POLICY" 'OS Pairing Status[[:space:]]*:[[:space:]]*Paired[[:space:]]*$' ||
@@ -148,9 +204,24 @@ if ! has_in "$ENV_POLICY" 'OS Pairing Status[[:space:]]*:[[:space:]]*Paired[[:sp
     TYPE=$(printf '%s\n' "$ENV_POLICY" | grep -Ei 'OS Type[[:space:]]*:' || true)
     fail 'Error: not booted in paired One True Recovery (1TR).' 'bputil -d reported:' \
         "  ${PAIR:-OS Pairing Status: (not reported)}" "  ${TYPE:-OS Type: (not reported)}" \
-        'Why: kmutil configure-boot requires paired One True Recovery (1TR); a warm Restart or post-panic boot enters Fallback RecoveryOS (or normal macOS) instead of 1TR.' \
-        'Steps:' '  1. Do a full Shut Down (NOT Restart) and wait ~2 seconds.' '  2. Hold Power until "Loading startup options..." appears.' '  3. Choose Options -> Utilities -> Terminal, then rerun this script.'
+        '' \
+        'Why: kmutil configure-boot requires paired One True Recovery (1TR);' \
+        '     a warm Restart or post-panic boot enters Fallback RecoveryOS' \
+        '     (or normal macOS) instead of 1TR.' \
+        '' \
+        'Steps:' \
+        '  1. Do a full Shut Down (NOT Restart) and wait ~2 seconds.' \
+        '  2. Hold Power until "Loading startup options..." appears.' \
+        '  3. Choose Options -> Utilities -> Terminal, then rerun this script.'
 fi
+ui_ok 'Paired One True Recovery (1TR) confirmed.'
+ui_step 4 'Configuring LocalPolicy & custom Stage-1 boot image...'
+ui_box "${C_YEL:-}" 'SECURITY NOTE -- PARTITION-ONLY CHANGE' \
+    'Apple Silicon stores boot security per OS volume/partition.' \
+    'Reduced / Permissive Security applies ONLY to the target' \
+    "MakepadOS volume (${VOL:-/Volumes/MakepadOS}). Your main macOS" \
+    'volume (Macintosh HD) is never modified and keeps its existing' \
+    'Full Security policy.'
 "#;
     out += &format!(r#"POLICY=$(bputil -d -v "$TARGET_VG_UUID" 2>/dev/null || true)
 if [ -n "$POLICY" ]; then
@@ -161,7 +232,11 @@ if [ -n "$POLICY" ]; then
         fail 'Unrecognized LocalPolicy security mode.'
     fi
 fi
-echo 'kmutil now asks for a Mac administrator: type its user name, then its password.'
+ui_ok 'LocalPolicy ready for custom boot configuration.'
+ui_box "${{C_YEL:-}}" 'ACTION REQUIRED -- ADMIN AUTHENTICATION' \
+    'kmutil now prompts for credentials to sign the boot policy:' \
+    'Mac administrator: type its user name, then its password.' \
+    '(Password characters are hidden as you type; press Return.)'
 "#);
     let raw = kmutil_raw(volume);
     if macho_sha.is_some() {
@@ -170,10 +245,14 @@ echo 'kmutil now asks for a Mac administrator: type its user name, then its pass
         out += &raw;
         out.push('\n');
     }
-    out += &format!(r#"POLICY=$(bputil -d -v "$TARGET_VG_UUID")
+    out += &format!(r#"ui_ok 'Custom boot image installed.'
+ui_step 5 'Verifying Permissive policy & kernel image hash (coih)...'
+POLICY=$(bputil -d -v "$TARGET_VG_UUID")
 has_in "$POLICY" 'Security Mode:[[:space:]]*Permissive([[:space:]]|$)' &&
     has_in "$POLICY" 'fuOS Image4 Hash[[:space:]]+\(coih\):[[:space:]]*[[:xdigit:]]{{96}}[[:space:]]*$' ||
     fail 'The permissive policy and custom boot image hash could not be verified.'
+ui_ok 'Permissive Security + custom kernel hash (coih) verified.'
+ui_done "${{VOL:-/Volumes/{volume}}}"
 STARTUP=$(bless --getBoot 2>/dev/null) || STARTUP=
 STARTUP_ID=
 if [ -n "$STARTUP" ]; then
@@ -181,13 +260,17 @@ if [ -n "$STARTUP" ]; then
     [ -n "$STARTUP_ID" ] || STARTUP_ID=$(info "$STARTUP" VolumeUUID 2>/dev/null) || STARTUP_ID=
 fi
 if [ -n "$STARTUP_ID" ] && [ "$STARTUP_ID" = "$TARGET_VG_UUID" ]; then
+printf '%s  ' "${{C_DIM:-}}"
 echo 'Hold Power at startup to choose macOS.'
+printf '%s%s  ' "${{C_RST:-}}" "${{C_GRN:-}}"
 echo 'MakepadOS is ready! Rebooting into MakepadOS in 3...'; sleep 1
+printf '  '
 echo '2...'; sleep 1
+printf '  '
 echo '1...'; sleep 1
 reboot
 else
-    echo 'MakepadOS is ready! Shut down, then hold Power at startup and choose "{volume}".'
+    printf '  %sMakepadOS is ready! Shut down, then hold Power at startup and choose "{volume}".%s\n\n' "${{C_GRN:-}}${{C_BOLD:-}}" "${{C_RST:-}}"
 fi
 "#);
     out
@@ -273,9 +356,11 @@ mod tests {
         }
 
         // Exercise the generated policy and startup-disk flow with shell stand-ins for every system operation.
+        let ui = &code[code.find("C_RST=").unwrap()..code.find("ui_banner '").unwrap()];
         let guard = &code[code.find("ENV_POLICY=").unwrap()..];
         let sh = format!(r#"set -eu
-{fail}
+{ui}
+VOL='/Volumes/{VOLUME}'
 TARGET_VG_UUID=target
 bputil() {{
     if [ "$#" = 1 ]; then printf 'OS Type: %s\nOS Pairing Status: Paired\n' "$ENV_TYPE"
@@ -299,10 +384,40 @@ reboot() {{ echo rebooted; }}
             let result = Command::new("/bin/sh").args(["-c", &sh]).env("ENV_TYPE", env_type)
                 .env("BEFORE", before).env("HASH", hash).env("STARTUP_UUID", startup).output().unwrap();
             let stdout = String::from_utf8(result.stdout).unwrap();
-            assert_eq!(result.status.code(), Some(if ok { 0 } else { 1 }), "{}", String::from_utf8_lossy(&result.stderr));
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(if ok { 0 } else { 1 }), "{stderr}");
+            assert!(!stdout.contains('\x1b') && !stderr.contains('\x1b'), "non-TTY output must not contain ANSI escapes");
             assert_eq!(stdout.lines().any(|line| line == "configured"), kmutil);
             assert_eq!(stdout.lines().any(|line| line == "rebooted"), reboot);
             assert_eq!(stdout.contains("Shut down, then hold Power"), ok && !reboot);
+            if ok {
+                assert!(stdout.contains("SECURITY NOTE -- PARTITION-ONLY CHANGE"));
+                assert!(stdout.contains("Reduced / Permissive Security applies ONLY to the target"));
+                assert!(stdout.contains("never modified") && stdout.contains("Full Security policy"));
+                assert!(stdout.contains("MakepadOS Boot Activation Complete!"));
+            }
         }
+    }
+
+    #[test]
+    fn apple_img_script_banner_is_68_cols_plain_in_non_tty_and_explains_partition_scope() {
+        let code = script(VOLUME, &[1; 32], Some(&[2; 32]), Some(ID));
+        let ui = &code[code.find("C_RST=").unwrap()..code.find("ui_banner '").unwrap()];
+        let render = format!(
+            "set -eu\n{ui}\nui_banner '{VOLUME}' 'Dedicated MakepadOS volume only (macOS untouched)'\n"
+        );
+        let out = Command::new("/bin/sh").args(["-c", &render]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains('\x1b'), "non-TTY banner must be plain text");
+        assert!(text.contains("MakepadOS  -  Apple Silicon Boot Activation"));
+        assert!(text.contains("Dedicated MakepadOS volume only"));
+        for line in text.lines() {
+            assert!(line.len() <= 68, "banner line exceeds 68 cols ({}): {line}", line.len());
+        }
+        assert!(code.contains("NO_COLOR") && code.contains("[ -t 1 ]") && code.contains("[ -t 2 ]"));
+        assert!(code.contains("SECURITY NOTE -- PARTITION-ONLY CHANGE"));
+        assert!(code.contains("Reduced / Permissive Security applies ONLY to the target"));
+        assert!(code.contains("never modified and keeps its existing"));
     }
 }

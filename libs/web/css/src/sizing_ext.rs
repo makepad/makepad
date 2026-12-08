@@ -6,6 +6,7 @@
 //! The cascade stores each as its computed CSS string (see `props_ext.rs`);
 //! the typed accessors here turn that string back into the value layout and
 //! paint use, so a box that never sets these properties pays nothing.
+#![forbid(unsafe_code)]
 
 use crate::calc::parse_length_percentage;
 use crate::cssom_serialize::{lp_computed, px};
@@ -340,6 +341,19 @@ impl BoxStyle {
         box_extra(self, PropId::ContentVisibility).is_some_and(|v| matches!(v, "auto" | "hidden"))
             || box_extra(self, PropId::Contain).is_some_and(|v|
                 v.split_ascii_whitespace().any(|w| matches!(w, "strict" | "content" | "paint")))
+    }
+
+    /// Layout containment (Containment 2 §3.2): `contain: layout | content |
+    /// strict`, or the layout containment `content-visibility: auto | hidden` adds.
+    pub fn has_layout_containment(&self) -> bool {
+        box_extra(self, PropId::ContentVisibility).is_some_and(|v| matches!(v, "auto" | "hidden"))
+            || box_extra(self, PropId::Contain).is_some_and(|v|
+                v.split_ascii_whitespace().any(|w| matches!(w, "strict" | "content" | "layout")))
+    }
+
+    /// `perspective` other than `none` (CSS Transforms 2 §5), a zero length included.
+    pub fn has_perspective(&self) -> bool {
+        box_extra(self, PropId::Perspective).is_some_and(|v| v != "none")
     }
 
     pub fn margin_trim(&self) -> MarginTrim {

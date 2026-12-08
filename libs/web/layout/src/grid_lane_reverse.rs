@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Grid-lanes flow direction and alignment in logical packing coordinates.
 use crate::align_util::{ContentAlign, ContentKw, SelfAlign, SelfKw};
 use makepad_web_css::{BoxStyle, GridAutoFlow, PropId};
@@ -27,7 +28,11 @@ pub(crate) fn parse_lane_flow(bs: &BoxStyle, font_size: f32, grid_axis_basis: f3
     let extra = |id| bs.ext.as_ref().and_then(|e| e.extra(id));
     let [track_reverse, fill_reverse] = reversed_axes(bs, 0);
     let length = |word: &str| -> Option<f32> {
-        if let Some(px) = word.strip_suffix("px") {
+        if word.parse::<f32>().ok() == Some(0.0) {
+            Some(0.0)
+        } else if let Some(em) = word.strip_suffix("em") {
+            Some(em.parse::<f32>().ok()? * font_size)
+        } else if let Some(px) = word.strip_suffix("px") {
             px.parse().ok()
         } else {
             Some(word.strip_suffix('%')?.parse::<f32>().ok()? * grid_axis_basis * 0.01)
@@ -66,10 +71,11 @@ pub(super) fn content(mut a: ContentAlign, reverse: bool) -> ContentAlign {
     a
 }
 
-pub(super) fn self_align(mut a: SelfAlign, reverse: bool) -> SelfAlign {
+pub(super) fn self_align(mut a: SelfAlign, reverse: bool, stacking_axis: bool) -> SelfAlign {
     if reverse {
         a.kw = match a.kw {
-            SelfKw::Normal | SelfKw::FlexStart | SelfKw::Stretch => SelfKw::End,
+            SelfKw::Normal | SelfKw::Stretch if stacking_axis => SelfKw::End,
+            SelfKw::FlexStart => SelfKw::End,
             SelfKw::FlexEnd => SelfKw::Start,
             other => other,
         };

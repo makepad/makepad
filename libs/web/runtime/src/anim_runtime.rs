@@ -1,5 +1,12 @@
+#![forbid(unsafe_code)]
 #[path = "anim_runtime_lists.rs"]
 mod lists;
+pub(crate) use lists::allows_discrete;
+#[path = "anim_timing.rs"]
+mod timing;
+pub(crate) use timing::AnimEventKind;
+use timing::{elapsed_ms, enqueue, sample_position, Queue, SamplePosition};
+use AnimEventKind::*;
 
 use crate::anim_composite::compose_property;
 use crate::anim_extra::{
@@ -7,60 +14,18 @@ use crate::anim_extra::{
     keyframe_composite, prop_differs_any,
     CompositeOp,
 };
-use crate::events_js::EventInit;
-use crate::session::{Events, PageSession};
 use crate::tree_build::Styles;
-use crate::anim_custom_interp::{apply_kf_custom_props, push_custom_stops, sample_custom_tracks, CustomTrack};
+use crate::anim_custom_interp::{apply_kf_custom_props, push_custom_stops, reconcile_custom_transitions, recompute_animated_custom_vars_tainted,
+    sample_custom_tracks, sample_custom_transitions, ActiveCustomTransition, CustomTrack};
 use crate::web_anim_engine::{ recompute_animated_custom_vars, AnimTarget};
 use makepad_web_css::{
-    eval_timing, keyframe_timing_function, AnimationDirection, AnimationFillMode,
-    AnimationIterationCount, AnimationPlayState, AnimationSpec, ComputedStyle, Declaration,
+    eval_timing, keyframe_timing_function, AnimationIterationCount, AnimationPlayState, AnimationSpec, ComputedStyle, Declaration,
     Display, PropId, StyleEngine, TimingFunction, TransitionSpec, ViewportCtx,
 };
 use makepad_web_dom::{Dom, NodeId};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AnimEventKind {
-    TransitionRun,
-    TransitionStart,
-    TransitionEnd,
-    TransitionCancel,
-    AnimationStart,
-    AnimationIteration,
-    AnimationEnd,
-    AnimationCancel,
-}
-use AnimEventKind::*;
-impl AnimEventKind {
-    fn name(self) -> &'static str {
-        match self {
-            TransitionRun => "transitionrun",
-            TransitionStart => "transitionstart",
-            TransitionEnd => "transitionend",
-            TransitionCancel => "transitioncancel",
-            AnimationStart => "animationstart",
-            AnimationEnd => "animationend",
-            AnimationIteration => "animationiteration",
-            AnimationCancel => "animationcancel",
-        }
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct PendingAnimEvent {
-    pub target: AnimTarget,
-    pub node: NodeId,
-    pub kind: AnimEventKind,
-    pub name: String,
-    pub elapsed_secs: f64,
-}
-type Queue = VecDeque<PendingAnimEvent>;
-fn enqueue(q: &mut Queue, node: NodeId, target: AnimTarget, kind: AnimEventKind, name: &str, elapsed: f64) {
-    if q.len() < 512 {
-        q.push_back(PendingAnimEvent { node, target, kind, name: name.into(), elapsed_secs: elapsed / 1000. });
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnimKind {
     CssAnimation,
@@ -97,7 +62,7 @@ pub(crate) struct ActiveTransition {
     pub node: NodeId,
     pub prop: PropId,
     from: ComputedStyle,
-    to: ComputedStyle,
+    pub(crate) to: ComputedStyle,
     reversing_start: ComputedStyle,
     pub start: f64,
     pub duration: f64,
@@ -109,11 +74,6 @@ pub(crate) struct ActiveTransition {
     pub hold_time: Option<f64>,
     pub paused: bool,
     pub canceled: bool,
-}
-// PageClock originates in Duration. Recover its nanosecond resolution after
-// subtracting floating-point timestamps so an exact boundary stays exact.
-fn elapsed_ms(now: f64, start: f64) -> f64 {
-    ((now - start) * 1_000_000.).round() / 1_000_000.
 }
 impl ActiveTransition {
     pub fn current_time(&self, now: f64) -> f64 {
@@ -133,7 +93,7 @@ impl ActiveTransition {
             (elapsed / self.duration).clamp(0., 1.) as f32
         }
     }
-    fn cancel(&self, q: &mut Queue, now: f64) {
+    pub(crate) fn cancel(&self, q: &mut Queue, now: f64) {
         enqueue(q, self.node, self.target, TransitionCancel, self.prop.name(), elapsed_ms(now, self.start).clamp(0., self.duration));
     }
 }
@@ -218,7 +178,7 @@ fn tracks(
         }
         let timing = keyframe_timing_function(&decls, base);
         let composite = keyframe_composite(&decls);
-        let kf_custom = apply_kf_custom_props(base, &decls);
+        let kf_custom = apply_kf_custom_props(dom, node, base, &decls);
         let effective_base = kf_custom.as_ref().map_or(base, |(b, _)| b);
         let (style, mut props) = engine.compute_keyframe_style(effective_base, parent, &decls, vp);
         for extra in extra_declared_props(&decls, effective_base) {
@@ -233,7 +193,7 @@ fn tracks(
             tracks[idx].stops.push(Stop { offset, style: style.clone(), timing, composite });
         }
         if let Some((_, resolved)) = kf_custom {
-            push_custom_stops(&mut custom_tracks, offset, resolved, timing, &style, engine);
+            push_custom_stops(&mut custom_tracks, offset, resolved, timing, composite, &style, engine);
         }
     }
     Some((tracks, custom_tracks))
@@ -273,7 +233,7 @@ pub(crate) fn js_tracks(
         let offset = off.unwrap_or(1.0).clamp(0.0, 1.0);
         let resolved_tc = crate::cssom_runtime::resolve_tree_counting_decls(dom, node, &kf.decls);
         let decls = resolved_tc.as_deref().unwrap_or(&kf.decls);
-        let kf_custom = apply_kf_custom_props(base, decls);
+        let kf_custom = apply_kf_custom_props(dom, node, base, decls);
         let effective_base = kf_custom.as_ref().map_or(base, |(b, _)| b);
         let (style, mut props) = engine.compute_keyframe_style(effective_base, parent, decls, vp);
         for extra in extra_declared_props(decls, effective_base) {
@@ -288,7 +248,7 @@ pub(crate) fn js_tracks(
             tracks[idx].stops.push(Stop { offset, style: style.clone(), timing: kf.timing, composite: kf.composite });
         }
         if let Some((_, resolved)) = kf_custom {
-            push_custom_stops(&mut custom_tracks, offset, resolved, kf.timing, &style, engine);
+            push_custom_stops(&mut custom_tracks, offset, resolved, kf.timing, kf.composite, &style, engine);
         }
     }
     for t in &mut tracks { t.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset)); }
@@ -332,43 +292,6 @@ fn apply_tracks(
             interpolate_any(track.property, &left.unwrap().style, &right.unwrap().style, progress, out);
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct SamplePosition {
-    iteration: f64,
-    value: f32,
-    before_flag: bool,
-    in_effect: bool,
-}
-
-fn sample_position(spec: &AnimationSpec, elapsed: f64, total: f64) -> SamplePosition {
-    let before = elapsed < 0.;
-    let after = elapsed >= total;
-    let mut cycles = if spec.duration_ms > 0. { elapsed.clamp(0., total) / spec.duration_ms } else { 0. };
-    if after {
-        if let AnimationIterationCount::Finite(n) = spec.iteration_count {
-            cycles = n.into();
-        }
-    }
-    let mut iteration = cycles.floor();
-    let mut value = cycles.fract() as f32;
-    if after && cycles > 0. && value == 0. {
-        iteration -= 1.;
-        value = 1.;
-    }
-    let reverse = match spec.direction {
-        AnimationDirection::Normal => false,
-        AnimationDirection::Reverse => true,
-        AnimationDirection::Alternate => iteration % 2. == 1.,
-        AnimationDirection::AlternateReverse => iteration % 2. == 0.,
-    };
-    if reverse {
-        value = 1. - value;
-    }
-    let in_effect = (!before || matches!(spec.fill_mode, AnimationFillMode::Backwards | AnimationFillMode::Both))
-        && (!after || matches!(spec.fill_mode, AnimationFillMode::Forwards | AnimationFillMode::Both));
-    SamplePosition { iteration, value, before_flag: before && !reverse || after && reverse, in_effect }
 }
 
 impl JsAnimation {
@@ -475,12 +398,13 @@ impl ActiveAnimation {
 pub(crate) struct AnimationEngine {
     next_id: u64,
     pub transitions: Vec<ActiveTransition>,
+    pub custom_transitions: Vec<ActiveCustomTransition>,
     pub animations: Vec<ActiveAnimation>,
     pub js_animations: Vec<JsAnimation>,
     pub last_sampled_ms: Option<f64>,
     pub animated_nodes: HashSet<NodeId>,
     pub pending_events: Queue,
-    pseudo_base: HashMap<(NodeId, AnimTarget), ComputedStyle>,
+    pub(crate) pseudo_base: HashMap<(NodeId, AnimTarget), ComputedStyle>,
     pub pending_ready: Vec<u64>,
     pub newly_finished: Vec<u64>,
 }
@@ -490,11 +414,13 @@ impl AnimationEngine {
         self.next_id
     }
     pub fn has_effects(&self) -> bool {
-        !self.transitions.is_empty() || !self.animations.is_empty() || self.js_animations.iter().any(|a| !a.canceled)
+        !self.transitions.is_empty() || !self.custom_transitions.is_empty() || !self.animations.is_empty()
+            || self.js_animations.iter().any(|a| !a.canceled)
     }
 
     pub fn has_active(&self) -> bool {
-        !self.pending_ready.is_empty() || self.transitions.iter().any(|t| !t.canceled && !t.paused && t.playback_rate != 0.0)
+        !self.pending_ready.is_empty() || !self.custom_transitions.is_empty()
+            || self.transitions.iter().any(|t| !t.canceled && !t.paused && t.playback_rate != 0.0)
             || self.animations.iter().any(|a| !a.canceled && !a.finished && a.paused_at.is_none() && a.playback_rate != 0.0)
             || self.js_animations.iter().any(|a| !a.canceled && !a.finished && !a.paused && a.playback_rate != 0.0)
     }
@@ -542,6 +468,7 @@ impl AnimationEngine {
         &mut self,
         dom: &Dom,
         old: &Styles,
+        old_fallback: &Styles,
         new: &Styles,
         current: &Styles,
         engine: &StyleEngine,
@@ -553,6 +480,7 @@ impl AnimationEngine {
     ) {
         let old_pseudos = std::mem::take(&mut self.pseudo_base);
         let mut prev_t: HashMap<_, _> = self.transitions.drain(..).map(|t| ((t.node, t.target, t.prop), t)).collect();
+        let mut prev_custom = std::mem::take(&mut self.custom_transitions);
         let mut prev_a: HashMap<(NodeId, AnimTarget, String), Vec<ActiveAnimation>> = HashMap::new();
         for a in self.animations.drain(..) {
             prev_a.entry((a.node, a.target, a.spec.name.clone())).or_default().push(a);
@@ -568,7 +496,7 @@ impl AnimationEngine {
         nodes.sort_unstable_by_key(|&(node, target, _)| (node.0, target));
         for (node, target, base) in nodes {
             let shown = target.styles(current).get(&node);
-            let prior = if target == AnimTarget::Element { old.elements.get(&node) }
+            let prior = if target == AnimTarget::Element { old.elements.get(&node).or_else(|| old_fallback.elements.get(&node)) }
                 else { old_pseudos.get(&(node, target)).or(shown) };
             if base.box_style.display == Display::None && !shown.is_some_and(|s| s.box_style.display != Display::None)
                 && !prior.is_some_and(|s| s.box_style.display != Display::None) { continue; }
@@ -616,6 +544,9 @@ impl AnimationEngine {
             let (Some(prior), Some(shown)) = (prior, shown) else { continue };
             if !allow_transitions || (prior.box_style.display == Display::None && shown.box_style.display == Display::None) {
                 continue;
+            }
+            if target == AnimTarget::Element {
+                reconcile_custom_transitions(&mut self.custom_transitions, &mut prev_custom, node, anim, prior, shown, base, engine, now);
             }
             let specs = anim.resolved_transitions();
             // While display itself transitions to none, the element still
@@ -678,7 +609,7 @@ impl AnimationEngine {
         }
         self.last_sampled_ms = None;
     }
-    fn make_transition(
+    pub(crate) fn make_transition(
         &mut self,
         node: NodeId,
         target: AnimTarget,
@@ -752,22 +683,28 @@ impl AnimationEngine {
         // cannot overwrite its independent transition or additive effect.
         let mut changed_custom = HashMap::new();
         let css = self.animations.iter().filter(|a| !a.canceled && !a.custom_tracks.is_empty())
-            .map(|a| (a.node, a.target, &a.custom_tracks, &a.spec, a.elapsed(now), a.duration()));
+            .map(|a| (a.node, a.target, &a.custom_tracks, &a.spec, a.composite, a.elapsed(now), a.duration()));
         let js = self.js_animations.iter().filter(|a| !a.custom_tracks.is_empty()).filter_map(|a| {
             let ct = a.current_time(now)?;
-            Some((a.node, AnimTarget::Element, &a.custom_tracks, &a.spec, ct - a.spec.delay_ms, a.duration()))
+            Some((a.node, AnimTarget::Element, &a.custom_tracks, &a.spec, a.composite, ct - a.spec.delay_ms, a.duration()))
         });
-        for (node, target, tracks, spec, elapsed, total) in css.chain(js) {
+        for (node, target, tracks, spec, composite, elapsed, total) in css.chain(js) {
             let position = sample_position(spec, elapsed, total);
             if !position.in_effect { continue; }
             let Some(style) = target.styles_mut(out).get_mut(&node) else { continue };
-            let overrides = sample_custom_tracks(spec, tracks, position.value, position.before_flag, style);
+            let overrides = sample_custom_tracks(spec, tracks, position.value, position.before_flag, composite, style);
             if target == AnimTarget::Element && !overrides.is_empty() {
                 changed_custom.entry(node).or_insert_with(Vec::new).extend(overrides);
             }
         }
-        if !changed_custom.is_empty() {
-            recompute_animated_custom_vars(dom, out, engine, vp, changed_custom, &mut self.animated_nodes);
+        sample_custom_transitions(&mut self.custom_transitions, now, out, &mut changed_custom);
+        if changed_custom.values().flatten().any(|(_, _, tainted)| *tainted) {
+            recompute_animated_custom_vars_tainted(dom, out, engine, vp, changed_custom, &mut self.animated_nodes);
+        } else if !changed_custom.is_empty() {
+            let plain = changed_custom.into_iter()
+                .map(|(node, list)| (node, list.into_iter().map(|(name, value, _)| (name, value)).collect()))
+                .collect();
+            recompute_animated_custom_vars(dom, out, engine, vp, plain, &mut self.animated_nodes);
         }
         for a in &mut self.animations {
             let Some(o) = a.target.styles_mut(out).get_mut(&a.node) else { continue };
@@ -876,12 +813,15 @@ impl AnimationEngine {
         mut anim: JsAnimation,
         dom: &Dom,
         base_styles: &Styles,
+        shown: &Styles,
         engine: &StyleEngine,
         vp: ViewportCtx,
         limit: usize,
     ) -> u64 {
-        if let Some(base) = base_styles.elements.get(&anim.node) {
-            let parent = dom.parent(anim.node).and_then(|n| base_styles.elements.get(&n));
+        // The base styles are sparse: an element without one shows its base style.
+        let base_of = |n: NodeId| base_styles.elements.get(&n).or_else(|| shown.elements.get(&n));
+        if let Some(base) = base_of(anim.node) {
+            let parent = dom.parent(anim.node).and_then(base_of);
             let (tracks, custom_tracks) = js_tracks(dom, anim.node, engine, &anim.keyframes, base, parent, vp);
             anim.tracks = tracks;
             anim.custom_tracks = custom_tracks;
@@ -895,39 +835,4 @@ impl AnimationEngine {
     }
 }
 
-impl PageSession {
-    pub(crate) fn step_animations(&mut self, events: &mut Events) {
-        self.host.update_animated_styles();
-        self.settle_ready_animations(events);
-        let finished_ids = std::mem::take(&mut self.host.animations.newly_finished);
-        if !finished_ids.is_empty() {
-            self.settle_web_animations(finished_ids, false, events);
-        }
-        let doc = self.document;
-        let queue = std::mem::take(&mut self.host.animations.pending_events);
-        for e in queue {
-            let (class, key) = match e.kind {
-                TransitionRun | TransitionStart | TransitionEnd | TransitionCancel => {
-                    ("TransitionEvent", "propertyName")
-                }
-                _ => ("AnimationEvent", "animationName"),
-            };
-            self.fire(
-                Some(e.node),
-                e.kind.name(),
-                class,
-                true,
-                false,
-                EventInit {
-                    strings: &[(key, &e.name), ("pseudoElement", e.target.pseudo().unwrap_or(""))],
-                    numbers: &[("elapsedTime", e.elapsed_secs)],
-                    ..Default::default()
-                },
-                events,
-            );
-            if self.document != doc {
-                break;
-            }
-        }
-    }
-}
+

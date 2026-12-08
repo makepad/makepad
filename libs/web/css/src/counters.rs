@@ -2,6 +2,7 @@
 //! and `counter-set` properties, `content` with `counter()` and
 //! `counters()`, counter scoping over a document-order walk, and the text of
 //! counters and list markers.
+#![forbid(unsafe_code)]
 
 use crate::effects::custom_ident;
 use crate::shorthand::{ident_in, ident_tok, set_inh, Builder, Longhand};
@@ -32,29 +33,50 @@ pub(crate) fn list_style_type(word: &str) -> Option<ListStyleType> {
 }
 
 pub(crate) fn expand_list_style(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
-    // A type, a position and an image, each at most once (Lists 3 §3).
-    let (mut kind, mut position, mut image, mut nones) = (0, 0, 0, 0);
+    // `<'list-style-position'> || <'list-style-image'> || <'list-style-type'>`
+    // (Lists 3 §3.4); `none` goes to whichever of image and type is otherwise unset.
+    let (mut kind, mut position, mut image, mut nones): (Option<&[Token]>, Option<&[Token]>, Option<&[Token]>, usize) =
+        (None, None, None, 0);
     for c in comps {
         if ident_in(c, &["none"]) {
             nones += 1;
-        } else if ident_in(c, &["inside", "outside"]) {
-            position += 1;
-        } else if crate::cascade::is_url(c) {
-            image += 1;
-        } else if comp_ident(c).and_then(list_style_type).is_some() {
-            kind += 1;
+        } else if ident_in(c, &["inside", "outside"]) && position.is_none() {
+            position = Some(c);
+        } else if crate::bg_parse::is_image(c) && image.is_none() {
+            image = Some(c);
+        } else if comp_ident(c).and_then(list_style_type).is_some() && kind.is_none() {
+            kind = Some(c);
         } else {
             return false;
         }
     }
-    if kind > 1 || position > 1 || image > 1 || kind + image + nones > 2 {
+    if usize::from(kind.is_some()) + usize::from(image.is_some()) + nones > 2 {
         return false;
     }
-    let kind = comps.iter().find(|c| {
-        comp_ident(c).is_some_and(|w| w.eq_ignore_ascii_case("none") || list_style_type(w).is_some())
-    });
-    out.push((PropId::ListStyleType, kind.map_or_else(|| ident_tok("initial"), |c| c.to_vec())));
+    let tok = |c: Option<&[Token]>, none: bool, initial: &str| match c {
+        Some(c) => c.to_vec(),
+        None => ident_tok(if none { "none" } else { initial }),
+    };
+    out.push((PropId::ListStyleType, tok(kind, nones > 0, "disc")));
+    out.push((PropId::ListStylePosition, tok(position, false, "outside")));
+    out.push((PropId::ListStyleImage, tok(image, nones > 0 && (kind.is_some() || nones == 2 || image.is_none()), "none")));
     true
+}
+
+/// `list-style` from its longhands, in `shorthand_longhands` order (type,
+/// position, image), initial values left out.
+pub(crate) fn format_list_style(kind: &str, position: &str, image: &str) -> String {
+    let mut parts = Vec::new();
+    if position != "outside" {
+        parts.push(position);
+    }
+    if image != "none" {
+        parts.push(image);
+    }
+    if kind != "disc" || (image == "none" && parts.is_empty()) {
+        parts.push(kind);
+    }
+    parts.join(" ")
 }
 
 /// One piece of a `content` value that uses a counter function.

@@ -1,8 +1,9 @@
 //! Apple external interrupt delivery and the independent per-CPU FIQ sources.
+use super::apple_boot::{apple_hw::Regs, apple_m0_contract::effective_aic_event, apple_wdt::fatal_fault};
+use super::RacyCell;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::apple_silicon::{fast_ipi_target, timer_fiq_pending, AicGen, AicLayout, AicNode};
-use makepad_os_core::dtb::DtbMemRegion;
 use makepad_os_core::hal::{HalError, IrqController};
 
 /// Kernel slot order is the order of this slice. Each online CPU owns one inbox. Repeated
@@ -28,49 +29,39 @@ impl IpiTarget {
 }
 
 pub struct AppleAic<'a> {
-    base: u64,
-    event: u64,
+    base: Regs,
+    event: Regs,
     gen: AicGen,
     pub layout: AicLayout,
     online: &'a [IpiTarget],
 }
 
-fn read(addr: u64) -> u32 {
-    // All callers use aligned offsets in windows validated by probe.
-    unsafe { (addr as *const u32).read_volatile() }
-}
-fn write(addr: u64, value: u32) {
-    unsafe { (addr as *mut u32).write_volatile(value) }
-}
-
 impl<'a> AppleAic<'a> {
-    /// The mapper must supply Device memory for each firmware register range. Slot zero is the boot CPU.
-    pub unsafe fn probe(node: AicNode, online: &'a [IpiTarget], mut map: impl FnMut(DtbMemRegion) -> Option<u64>) -> Option<Self> {
+    /// Slot zero is the boot CPU. All controller accesses use guarded Device mappings.
+    pub fn probe(node: AicNode, online: &'a [IpiTarget]) -> Option<Self> {
         if online.is_empty() || node.registers.base & 3 != 0 || node.registers.size < 0x18 {
             return None;
         }
-        let base = map(node.registers)?;
-        let info3 = if node.gen == AicGen::V1 { 0 } else { read(base + 0x0c) };
-        let layout = AicLayout::from_info(node.gen, read(base + 4), info3)?;
+        let reg_len = u32::try_from(node.registers.size).ok()?;
+        let base = Regs::map(node.registers.base, reg_len).ok()?;
+        let info1 = base.read(4).ok()?;
+        let info3 = if node.gen == AicGen::V1 { 0 } else { base.read(0x0c).ok()? };
+        let layout = AicLayout::from_info(node.gen, info1, info3)?;
         let last = (layout.die_count - 1) << 16 | (layout.lines - 1);
         if layout.mask_word(last, false)?.0 + 4 > node.registers.size {
             return None;
         }
-        let event = match node.gen {
-            AicGen::V1 => base + 0x2004,
-            _ => {
-                let r = node.event?;
-                if r.base & 3 != 0 || r.size < 4 {
-                    return None;
-                }
-                map(r)?
-            }
+        let ev = effective_aic_event(node)?;
+        let event = if ev.base >= node.registers.base && ev.base.checked_add(ev.size)? <= node.registers.base.checked_add(node.registers.size)? {
+            base.sub((ev.base - node.registers.base) as u32, 4)
+        } else {
+            Regs::map(ev.base, 4).ok()?
         };
         Some(Self { base, event, gen: node.gen, layout, online })
     }
     fn mask(&self, irq: u32, masked: bool) {
         if let Some((addr, bit)) = self.layout.mask_word(irq, masked) {
-            write(self.base + addr, bit);
+            let _ = self.base.write(addr as u32, bit);
         }
     }
 }
@@ -79,24 +70,26 @@ impl IrqController for AppleAic<'_> {
     unsafe fn init(&self) -> Result<(), HalError> {
         // The global mask and config banks are shared. A secondary must leave live IRQs enabled.
         if self.gen == AicGen::V1 {
-            write(self.base + 0x2024, 0x8000_0001); // use fast IPIs instead of the legacy IRQ doorbells
+            self.base.write(0x2024, 0x8000_0001).map_err(|_| HalError::Io)?; // use fast IPIs instead of the legacy IRQ doorbells
         }
         if current_mpidr() != self.online[0].mpidr {
+            super::vectors::register_fiq_handler(handle_fiq);
             return Ok(());
         }
         for die in 0..self.layout.die_count {
             for line in (0..self.layout.lines).step_by(32) {
                 let (off, _) = self.layout.mask_word(die << 16 | line, true).ok_or(HalError::Corrupt)?;
-                write(self.base + off, u32::MAX);
+                self.base.write(off as u32, u32::MAX).map_err(|_| HalError::Io)?;
             }
         }
-        let cfg = self.base + if self.gen == AicGen::V1 { 0x10 } else { 0x14 };
-        write(cfg, read(cfg) | 1);
+        let cfg = if self.gen == AicGen::V1 { 0x10 } else { 0x14 };
+        self.base.update(cfg, 1, 1).map_err(|_| HalError::Io)?;
         asm!("dsb sy", options(nostack));
+        super::vectors::register_fiq_handler(handle_fiq);
         Ok(())
     }
     fn ack(&self) -> Option<u32> {
-        self.layout.decode_event(read(self.event))
+        self.layout.decode_event(self.event.read(0).ok()?)
     }
     fn eoi(&self, irq: u32) {
         // Reading the event masked the line. The caller has now cleared its source.
@@ -105,9 +98,9 @@ impl IrqController for AppleAic<'_> {
     }
     fn enable(&self, irq: u32) {
         if self.gen == AicGen::V1 && irq < self.layout.lines {
-            let cpu = read(self.base + 0x2000);
+            let Ok(cpu) = self.base.read(0x2000) else { return };
             if let Some(target) = 1u32.checked_shl(cpu) {
-                write(self.base + 0x3000 + 4 * u64::from(irq), target);
+                if self.base.write(0x3000 + 4 * irq, target).is_err() { return; }
             }
         }
         self.mask(irq, false)
@@ -176,6 +169,24 @@ pub fn take_fiq(fast_ipi: bool) -> FiqSources {
     }
 }
 
+/// Full-kernel FIQ dispatcher registered with `vectors.rs` when `AppleAic::init` runs.
+/// Drains pending Apple timer & fast-IPI FIQ sources and hands off to `sched_arm64::after_irq`.
+fn handle_fiq(frame: &mut super::vectors::TrapFrame) {
+    let sources = take_fiq(true);
+    if sources.ipi {
+        super::sched_arm64::request_resched();
+    }
+    if sources.physical_timer {
+        super::timer::on_tick();
+    }
+    super::sched_arm64::after_irq(frame);
+}
+
+#[repr(C, align(16))]
+struct FaultStack([u8; 16384]);
+static APPLE_FAULT_STACK: RacyCell<FaultStack> = RacyCell::new(FaultStack([0; 16384]));
+static FAULT_STACK_CLAIMED: AtomicU32 = AtomicU32::new(0);
+
 // During early boot Rust always runs with IRQ and FIQ masked. The only interruption
 // point is this leaf wait function. An IRQ or FIQ returns to its caller with the vector
 // kind in x0 and DAIF masked again. An interrupt that was already pending skips WFI.
@@ -186,19 +197,39 @@ core::arch::global_asm!(
     .balign 2048
     .global mkp_apple_vectors
 mkp_apple_vectors:
-    .rept 4
-        b .Lapple_fault
+    .irp slot,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         .balign 128
+        .if (\slot % 4) == 1
         b .Lapple_irq
-        .balign 128
+        .elseif (\slot % 4) == 2
         b .Lapple_fiq
-        .balign 128
-        b .Lapple_fault
-        .balign 128
+        .else
+        mov x4, #\slot
+        b mkp_apple_fault
+        .endif
     .endr
-.Lapple_fault:
-    wfe
-    b .Lapple_fault
+    .balign 128
+    .global mkp_apple_fault
+mkp_apple_fault:
+    msr daifset, #0xf
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    mrs x2, far_el1
+    mrs x3, spsr_el1
+    // Claim the emergency stack before calling Rust, even on a nested or simultaneous fault.
+    adrp x6, {claimed}
+    add x6, x6, :lo12:{claimed}
+2:  ldaxr w7, [x6]
+    cbnz w7, 1f
+    mov w7, #1
+    stxr w8, w7, [x6]
+    cbnz w8, 2b
+    ldr x5, ={fault_stack}
+    add x5, x5, #16384
+    mov sp, x5
+    bl {fatal_fault}
+1:  wfe
+    b 1b
 .Lapple_irq:
     mov w0, #1
     b .Lapple_return
@@ -220,7 +251,9 @@ mkp_apple_wait_event:
     mov w0, #0
 .Lwait_return:
     ret
-"#
+    .ltorg
+"#,
+    claimed = sym FAULT_STACK_CLAIMED, fault_stack = sym APPLE_FAULT_STACK, fatal_fault = sym fatal_fault,
 );
 
 extern "C" {

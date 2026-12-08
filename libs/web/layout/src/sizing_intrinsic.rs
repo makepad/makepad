@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Contained dimensions and intrinsic contributions at a known cross size.
 
 use super::{
@@ -8,6 +9,51 @@ use super::{
 use crate::bfc::Ctx;
 use crate::box_tree::{BoxKind, BoxNode, Replaced};
 use makepad_web_css::{BoxStyle, ContainIntrinsicAxis, LengthOrAuto};
+
+/// CSS Sizing 3 §5.1. A text control's explicit max-content size measures
+/// its value and placeholder. Its automatic size still comes from the UA.
+pub(super) fn text_control_max_content(
+    ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced,
+) -> [Option<f32>; 2] {
+    use crate::box_tree::InlineItem;
+    use crate::paintable::PaintContent;
+    use makepad_web_types::FormControlKind;
+    let PaintContent::Form(FormControlKind::TextInput { value, placeholder, password, .. }) = &r.content
+        else { return [None; 2] };
+    let bs = &b.style.box_style;
+    let vertical = b.style.inherited.writing_mode().is_vertical();
+    let (inline, block) = if vertical { (&bs.height, &bs.width) } else { (&bs.width, &bs.height) };
+    let whitespace = b.style.inherited.white_space;
+    let measure_inline = matches!(inline, LengthOrAuto::MaxContent)
+        && crate::sizing_l4::contained_axis(bs, !vertical, true).is_none();
+    // With soft wrapping disabled the line count is independent of the used
+    // inline size. A wrapping control also needs its inner editing viewport.
+    let measure_block = matches!(block, LengthOrAuto::MaxContent)
+        && !whitespace.wraps() && crate::sizing_l4::contained_axis(bs, vertical, false).is_none();
+    if !measure_inline && !measure_block { return [None; 2]; }
+    let mask;
+    let value = if *password {
+        mask = "•".repeat(value.chars().count());
+        mask.as_str()
+    } else { value.as_str() };
+    let mut width = 0.0f32;
+    let mut lines = 1;
+    for text in [value, placeholder.as_str()].into_iter().filter(|s| !s.is_empty()) {
+        if measure_inline {
+            let mut view = BoxNode::new(BoxKind::Block, b.style.clone(), None, b.order, false);
+            view.inline_content = true;
+            view.inline.push(InlineItem::Text { text, style: b.style.clone(), node: None, decoration: Default::default() });
+            width = width.max(crate::inline_segs::intrinsic_inline(ctx, &view).1);
+        }
+        if measure_block && whitespace.preserves_newlines() { lines = lines.max(text.split('\n').count()); }
+    }
+    let inline = measure_inline.then_some(width);
+    let block = measure_block.then(|| {
+        let metrics = ctx.measurer.font_metrics(&b.style.inherited.font());
+        lines as f32 * b.style.inherited.line_height_px(metrics.line_height)
+    });
+    if vertical { [block, inline] } else { [inline, block] }
+}
 
 /// Physical content sizes that stand in for contained content. The cascade
 /// has already mapped logical overrides to the element's physical axes.
@@ -24,11 +70,9 @@ pub(crate) fn contained_size_with_ratio(
         return [None; 2];
     }
     let vertical = b.style.inherited.writing_mode().is_vertical();
-    // A skipped auto override is supplied by the rendering lifecycle. When
-    // the style helper defers it, leave the existing measurement in charge.
     let mut sizes = [
-        bs.contained_intrinsic_size(true, !vertical),
-        bs.contained_intrinsic_size(false, vertical),
+        crate::sizing_l4::contained_axis(bs, true, !vertical),
+        crate::sizing_l4::contained_axis(bs, false, vertical),
     ];
     // A replaced box may have just one substitute natural dimension.
     // Transfer a preferred ratio from that dimension when the opposite
@@ -113,11 +157,12 @@ pub(crate) fn replaced_min_max_w(bs: &BoxStyle, pb: f32, intr_w: f32) -> (f32, f
 /// Content-box contributions when a percentage inline size depends on
 /// the container being measured. The minimum uses a zero percentage basis,
 /// preserving an absolute term in calc(), while the maximum treats it as auto.
-pub(crate) fn replaced_intrinsic_widths_percent(
-    ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb_height: Option<f32>,
+fn replaced_intrinsic_widths_percent(
+    ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb_height: Option<f32>, e: super::BoxEdges,
 ) -> (f32, f32) {
-    let used = super::replaced_used_size_in(ctx, b, r, None, cb_height).width;
-    let pb = box_edges(&b.style, 0.0).pb_width();
+    let cb = [None, cb_height];
+    let used = super::replaced_size_with_edges(ctx, b, r, cb, cb, e, [None; 2], false).width;
+    let pb = e.pb_width();
     let min = cyclic_min_width(b, pb, used);
     (min, used)
 }
@@ -126,11 +171,17 @@ fn cyclic_min_width(b: &BoxNode<'_>, pb: f32, width: f32) -> f32 {
     // Only the inline-axis contribution is compressible (CSS Sizing 3 §5.2.2).
     if b.style.inherited.writing_mode().is_vertical() { return width; }
     let bs = &b.style.box_style;
-    let zero = |prop| content_size(prop, Some(0.0), pb, bs.box_sizing).unwrap_or(0.0);
-    let mut min = width;
-    if bs.width.has_percent() { min = zero(&bs.width); }
-    if bs.max_width.has_percent() { min = min.min(zero(&bs.max_width)); }
-    min
+    cyclic_min_size(&bs.width, &bs.max_width, bs.box_sizing, pb, width)
+}
+
+/// Cyclic percentage inline sizes of replaced elements resolve against zero
+/// for their minimum contribution, preserving any fixed term in a calculation.
+pub(crate) fn cyclic_min_size(
+    preferred: &LengthOrAuto, maximum: &LengthOrAuto, sizing: makepad_web_css::BoxSizing, pb: f32, intrinsic: f32,
+) -> f32 {
+    let zero = |prop| content_size(prop, Some(0.0), pb, sizing).unwrap_or(0.0);
+    let min = if preferred.has_percent() { zero(preferred) } else { intrinsic };
+    if maximum.has_percent() { min.min(zero(maximum)) } else { min }
 }
 
 /// Outer intrinsic widths of `b` given its containing block's definite height
@@ -142,11 +193,58 @@ pub(crate) fn outer_intrinsic_widths_with_height(
     cb_h: Option<f32>,
     forced_own_h: Option<f32>,
 ) -> (f32, f32) {
-    if cb_h.is_none() && forced_own_h.is_none() && !matches!(b.kind, BoxKind::Replaced(_)) {
+    outer_intrinsic_widths_in(ctx, b, cb_h, forced_own_h, 0.0)
+}
+
+/// For an orthogonal container the basis of percentage edges can be definite
+/// even while measuring its content-dependent physical width.
+pub(crate) fn outer_intrinsic_widths_in(
+    ctx: &mut Ctx, b: &BoxNode<'_>, cb_h: Option<f32>, forced_own_h: Option<f32>, inline_basis: f32,
+) -> (f32, f32) {
+    use makepad_web_css::PropId as P;
+    let bs = &b.style.box_style;
+    if [P::Width, P::Height, P::MinWidth, P::MaxWidth].into_iter().any(|id|
+        bs.ext.as_deref().and_then(|e| e.extra(id)).is_some_and(|css| css.starts_with("calc-size("))) {
+        let edges = box_edges(&b.style, inline_basis);
+        let pb = edges.pb_width();
+        let margins = edges.margin.horizontal();
+        let pb_axes = [pb, edges.pb_height()];
+        let natural = match &b.kind {
+            BoxKind::Replaced(r) => natural_ratio(r, natural_size(ctx, b, r)),
+            _ => None,
+        };
+        let ratio = effective_ratio(&bs.aspect_ratio, natural);
+        let calculated = crate::sizing_l4::definite_calc_sizes(bs, [None, cb_h], pb_axes, [None, forced_own_h], ratio);
+        let own_h = forced_own_h.or(calculated[1]).or_else(|| content_size(&bs.height, cb_h, pb_axes[1], bs.box_sizing));
+        let widths = match &b.kind {
+            BoxKind::Replaced(r) => replaced_intrinsic_widths_percent(ctx, b, r, cb_h, edges),
+            _ => match own_h {
+                Some(h) => intrinsic_content_widths_with_own_h(ctx, b, h),
+                None => intrinsic_content_widths(ctx, b),
+            },
+        };
+        let contribution = |auto: f32| {
+            let value = |id, prop: &LengthOrAuto, fallback| {
+                crate::sizing_l4::calc_with_intrinsics(bs, id, None, pb, auto, fallback, || widths)
+                    .or_else(|| resolve_width_value(prop, None, auto, pb, margins, bs.box_sizing, &mut || widths))
+                    .unwrap_or(fallback)
+            };
+            let transferred = ratio.zip(own_h).map(|(r, h)| ratio_w(h, r, pb, pb_axes[1], ratio_box(bs)));
+            let automatic_min = if transferred.is_some() && !axis_scrolls(bs.overflow_x) { widths.0 } else { 0.0 };
+            let min = crate::sizing_l4::calc_size_with_ratio(bs, P::MinWidth, None, pb_axes, own_h, ratio,
+                |keyword| match keyword { makepad_web_css::CalcSizeBasis::Auto => Some(automatic_min), _ => None })
+                .unwrap_or_else(|| value(P::MinWidth, &bs.min_width, 0.0));
+            let preferred = calculated[0].unwrap_or_else(|| value(P::Width, &bs.width, transferred.unwrap_or(auto)));
+            clamp(preferred, min,
+                value(P::MaxWidth, &bs.max_width, f32::INFINITY)) + pb + margins
+        };
+        return (contribution(widths.0), contribution(widths.1));
+    }
+    if inline_basis == 0.0 && cb_h.is_none() && forced_own_h.is_none() && !matches!(b.kind, BoxKind::Replaced(_)) {
         return crate::bfc::outer_intrinsic_widths(ctx, b);
     }
     let bs = &b.style.box_style;
-    let e = box_edges(&b.style, 0.0);
+    let e = box_edges(&b.style, inline_basis);
     let (pb_w, pb_h) = (e.pb_width(), e.pb_height());
     let (lo, hi, min_w, max_w) = if let BoxKind::Replaced(r) = &b.kind {
         let (lo, w) = if let Some(h) = forced_own_h {
@@ -161,9 +259,12 @@ pub(crate) fn outer_intrinsic_widths_with_height(
             };
             (cyclic_min_width(b, pb_w, w), w)
         } else {
-            replaced_intrinsic_widths_percent(ctx, b, r, cb_h)
+            replaced_intrinsic_widths_percent(ctx, b, r, cb_h, e)
         };
         let (min_w, max_w) = replaced_min_max_w(bs, pb_w, w);
+        let min_w = if matches!(bs.min_width, LengthOrAuto::MinContent) && super::compressible_control(r) {
+            lo
+        } else { min_w };
         (lo, w, min_w, max_w)
     } else {
         let (min_h, max_h) = min_max(&bs.min_height, &bs.max_height, cb_h, pb_h, bs.box_sizing);
@@ -250,4 +351,61 @@ pub(crate) fn outer_intrinsic_widths_with_height(
     };
     let outer = pb_w + e.margin.horizontal();
     (clamp(lo, min_w, max_w) + outer, clamp(hi, min_w, max_w) + outer)
+}
+
+/// Content-box main size of a replaced flex item ignoring its main-axis size
+/// and min/max properties (Flexbox §9.2.3.E and §4.5 content size suggestion).
+pub(crate) fn replaced_flex_main(
+    ctx: &mut Ctx,
+    child: &BoxNode<'_>,
+    r: &Replaced,
+    main_x: bool,
+    pb_main: f32,
+    pb_cross: f32,
+    m_cross: f32,
+    cross_base: Option<f32>,
+    definite_cross: Option<f32>,
+) -> f32 {
+    let cs = &child.style.box_style;
+    let natural = natural_size(ctx, child, r);
+    let nr = natural_ratio(r, natural);
+    let ratio = crate::sizing::effective_ratio(&cs.aspect_ratio, nr);
+    let (min_c_prop, max_c_prop) = if main_x { (&cs.min_height, &cs.max_height) } else { (&cs.min_width, &cs.max_width) };
+    let (min_c, max_c) = crate::sizing_l4::stretch_min_max(min_c_prop, max_c_prop, cross_base, m_cross, pb_cross, cs.box_sizing);
+    let rbox = crate::sizing::ratio_box(cs);
+    let transfer = |c: f32, rat: f32| {
+        if main_x {
+            ratio_w(c, rat, pb_main, pb_cross, rbox)
+        } else {
+            ratio_h(c, rat, pb_cross, pb_main, rbox)
+        }
+    };
+    if let (Some(c), Some(rat)) = (definite_cross, ratio) {
+        return transfer(clamp(c, min_c, max_c), rat);
+    }
+    let nat_main = if main_x { natural.width } else { natural.height };
+    let nat_cross = if main_x { natural.height } else { natural.width };
+    if let Some(rat) = ratio {
+        let clamped_c = clamp(nat_cross, min_c, max_c);
+        if clamped_c != nat_cross {
+            return transfer(clamped_c, rat);
+        }
+    }
+    nat_main
+}
+
+/// Resolve both physical dimensions before the shared replaced-box layout
+/// constructs a fragment with edges relative to the containing inline size.
+pub(crate) fn replaced_flex_constraint(
+    ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, c: crate::bfc::Constraint, e: super::BoxEdges,
+    cb_inline: f32,
+) -> crate::bfc::Constraint {
+    let cb = [Some(c.cb_width), c.cb_height];
+    let pb = [e.pb_width(), e.pb_height()];
+    let forced_w = match c.width { crate::bfc::WidthMode::Forced(w) => Some(w), _ => None };
+    let forced = [forced_w.map(|w| (w - pb[0]).max(0.0)), c.forced_height.map(|h| (h - pb[1]).max(0.0))];
+    let size = super::replaced_size_with_edges(ctx, b, r, cb, cb, e, forced, true);
+    let width = size.width + pb[0];
+    let height = size.height + pb[1];
+    crate::bfc::Constraint { cb_width: cb_inline, width: crate::bfc::WidthMode::Forced(width), forced_height: Some(height), ..c }
 }

@@ -55,6 +55,12 @@ fn assign_op(p: P) -> Option<Option<BinOp>> {
     })
 }
 
+enum AssignFrame {
+    Cond { line: u32, test: ExprId, then: ExprId },
+    Assign { line: u32, op: Option<BinOp>, target: ExprId },
+    LogicalAssign { line: u32, op: LogOp, target: ExprId },
+}
+
 impl Parser<'_> {
     /// Expression: assignments separated by commas.
     pub(super) fn expression(&mut self) -> PResult<ExprId> {
@@ -78,74 +84,94 @@ impl Parser<'_> {
     }
 
     fn assign_inner(&mut self) -> PResult<ExprId> {
-        let line = self.tok.line;
-        if self.is_contextual(Atom::YIELD) && self.ctx().is_generator {
-            if self.ctx().in_params {
-                return self.err("yield in generator parameters");
-            }
-            self.advance()?;
-            let bare = self.tok.nl_before
-                || matches!(
-                    self.tok.tok,
-                    Tok::Eof | Tok::Punct(P::Semi | P::Comma | P::RParen | P::RBracket | P::RBrace | P::Colon)
-                );
-            let star = !bare && self.eat_p(P::Star)?;
-            let value = if bare { None } else { Some(self.assign()?) };
-            return Ok(self.ast.add_expr(Expr::Yield(value, star), line));
-        }
-        // `x => body`
-        if let Tok::Ident(name) = self.tok.tok {
-            if matches!(self.peek()?.tok, Tok::Punct(P::Arrow)) {
-                let start = self.tok.start;
-                self.check_ident_ref(name, self.tok.escaped, line)?;
-                if name == Atom::AWAIT {
-                    self.ctx().await_idents += 1;
+        let mut frames = Vec::new();
+        let mut rhs = loop {
+            let line = self.tok.line;
+            if self.is_contextual(Atom::YIELD) && self.ctx().is_generator {
+                if self.ctx().in_params {
+                    return self.err("yield in generator parameters");
                 }
                 self.advance()?;
-                return self.arrow(vec![Pattern::Name(name)], false, line, start);
+                let bare = self.tok.nl_before
+                    || matches!(
+                        self.tok.tok,
+                        Tok::Eof | Tok::Punct(P::Semi | P::Comma | P::RParen | P::RBracket | P::RBrace | P::Colon)
+                    );
+                let star = !bare && self.eat_p(P::Star)?;
+                let value = if bare { None } else { Some(self.assign()?) };
+                break self.ast.add_expr(Expr::Yield(value, star), line);
             }
-        }
-        let target = self.conditional()?;
-        let Tok::Punct(p) = self.tok.tok else { return Ok(target) };
-        let logical = match p {
-            P::AndAssign => Some(LogOp::And),
-            P::OrAssign => Some(LogOp::Or),
-            P::NullishAssign => Some(LogOp::Nullish),
-            _ => None,
-        };
-        let op = match assign_op(p) {
-            Some(op) => op,
-            None if logical.is_some() => None,
-            None => return Ok(target),
-        };
-        if p == P::Assign
-            && !self.ast.parenthesized.contains(&target.0)
-            && matches!(self.ast.expr(target), Expr::Array(_) | Expr::Object(_))
-        {
-            let pat = self.expr_to_pattern(target, false)?;
+            // `x => body`
+            if let Tok::Ident(name) = self.tok.tok {
+                if matches!(self.peek()?.tok, Tok::Punct(P::Arrow)) {
+                    let start = self.tok.start;
+                    self.check_ident_ref(name, self.tok.escaped, line)?;
+                    if name == Atom::AWAIT {
+                        self.ctx().await_idents += 1;
+                    }
+                    self.advance()?;
+                    break self.arrow(vec![Pattern::Name(name)], false, line, start)?;
+                }
+            }
+            let target = self.binary(0)?;
+            if self.eat_p(P::Question)? {
+                let saved_no_in = std::mem::replace(&mut self.no_in, false);
+                let then = self.assign();
+                self.no_in = saved_no_in;
+                let then = then?;
+                self.expect_p(P::Colon)?;
+                frames.push(AssignFrame::Cond { line, test: target, then });
+                continue;
+            }
+            let Tok::Punct(p) = self.tok.tok else { break target };
+            let logical = match p {
+                P::AndAssign => Some(LogOp::And),
+                P::OrAssign => Some(LogOp::Or),
+                P::NullishAssign => Some(LogOp::Nullish),
+                _ => None,
+            };
+            let op = match assign_op(p) {
+                Some(op) => op,
+                None if logical.is_some() => None,
+                None => break target,
+            };
+            if p == P::Assign
+                && !self.ast.parenthesized.contains(&target.0)
+                && matches!(self.ast.expr(target), Expr::Array(_) | Expr::Object(_))
+            {
+                let pat = self.expr_to_pattern(target, false)?;
+                self.advance()?;
+                let rhs = self.assign()?;
+                break self.ast.add_expr(Expr::PatternAssign(Box::new(pat), rhs), line);
+            }
+            if !matches!(
+                self.ast.expr(target),
+                Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_)
+            ) && !(logical.is_none()
+                && !self.funcs.last().is_some_and(|f| f.strict)
+                && matches!(self.ast.expr(target), Expr::Call(..)))
+            {
+                return self.err("Invalid left-hand side in assignment");
+            }
+            if let Expr::Ident(n) = self.ast.expr(target) {
+                self.check_simple_target(*n)?;
+            }
             self.advance()?;
-            let rhs = self.assign()?;
-            return Ok(self.ast.add_expr(Expr::PatternAssign(Box::new(pat), rhs), line));
-        }
-        if !matches!(
-            self.ast.expr(target),
-            Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_)
-        ) && !(logical.is_none()
-            && !self.funcs.last().is_some_and(|f| f.strict)
-            && matches!(self.ast.expr(target), Expr::Call(..)))
-        {
-            return self.err("Invalid left-hand side in assignment");
-        }
-        if let Expr::Ident(n) = self.ast.expr(target) {
-            self.check_simple_target(*n)?;
-        }
-        self.advance()?;
-        let value = self.assign()?;
-        let expr = match logical {
-            Some(op) => Expr::LogicalAssign(op, target, value),
-            None => Expr::Assign(op, target, value),
+            frames.push(match logical {
+                Some(op) => AssignFrame::LogicalAssign { line, op, target },
+                None => AssignFrame::Assign { line, op, target },
+            });
         };
-        Ok(self.ast.add_expr(expr, line))
+        while let Some(frame) = frames.pop() {
+            rhs = match frame {
+                AssignFrame::Cond { line, test, then } => self.ast.add_expr(Expr::Cond(test, then, rhs), line),
+                AssignFrame::Assign { line, op, target } => self.ast.add_expr(Expr::Assign(op, target, rhs), line),
+                AssignFrame::LogicalAssign { line, op, target } => {
+                    self.ast.add_expr(Expr::LogicalAssign(op, target, rhs), line)
+                }
+            };
+        }
+        Ok(rhs)
     }
 
     /// Strict code may not assign `eval` or `arguments`.
@@ -192,20 +218,6 @@ impl Parser<'_> {
         Ok(self.ast.add_expr(Expr::Function(f), line))
     }
 
-    fn conditional(&mut self) -> PResult<ExprId> {
-        let line = self.tok.line;
-        let test = self.binary(0)?;
-        if !self.eat_p(P::Question)? {
-            return Ok(test);
-        }
-        let saved_no_in = std::mem::replace(&mut self.no_in, false);
-        let then = self.assign()?;
-        self.no_in = saved_no_in;
-        self.expect_p(P::Colon)?;
-        let other = self.assign()?;
-        Ok(self.ast.add_expr(Expr::Cond(test, then, other), line))
-    }
-
     fn binary(&mut self, min_prec: u8) -> PResult<ExprId> {
         let line = self.tok.line;
         let parenthesized = self.is_p(P::LParen);
@@ -228,12 +240,33 @@ impl Parser<'_> {
                 break;
             }
             self.advance()?;
-            if op == Ok(BinOp::Pow) && !parenthesized && matches!(self.ast.expr(left), Expr::Unary(..) | Expr::Await(_))
-            {
-                return self.err("Unary expression on the left of exponentiation");
+            if op == Ok(BinOp::Pow) {
+                if !parenthesized && matches!(self.ast.expr(left), Expr::Unary(..) | Expr::Await(_)) {
+                    return self.err("Unary expression on the left of exponentiation");
+                }
+                let mut operands = vec![(line, left)];
+                loop {
+                    let op_line = self.tok.line;
+                    let rhs_paren = self.is_p(P::LParen);
+                    let rhs = self.unary()?;
+                    if self.is_p(P::StarStar) {
+                        if !rhs_paren && matches!(self.ast.expr(rhs), Expr::Unary(..) | Expr::Await(_)) {
+                            return self.err("Unary expression on the left of exponentiation");
+                        }
+                        self.advance()?;
+                        operands.push((op_line, rhs));
+                    } else {
+                        let mut acc = rhs;
+                        while let Some((op_line, lhs)) = operands.pop() {
+                            acc = self.ast.add_expr(Expr::Binary(BinOp::Pow, lhs, acc), op_line);
+                        }
+                        left = acc;
+                        break;
+                    }
+                }
+                continue;
             }
-            // `**` is right-associative; everything else binds to the left.
-            let right = if op == Ok(BinOp::Pow) { self.binary(prec)? } else { self.binary(prec + 1)? };
+            let right = self.binary(prec + 1)?;
             if let Err(current) = op {
                 for child in [left, right] {
                     if let Expr::Logical(other, ..) = self.ast.expr(child) {

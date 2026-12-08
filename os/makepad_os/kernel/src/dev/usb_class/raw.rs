@@ -43,13 +43,13 @@ unsafe fn one<'a, T>(ptr: *const T) -> Option<&'a T> {
 }
 
 macro_rules! lister {
-    ($($name:ident: $t:ty => $f:path;)*) => {$(
+    ($($name:ident: $t:ty => $f:ident;)*) => {$(
         /// # Safety
         /// `out` is null or valid for `cap` records.
-        pub unsafe fn $name(out: *mut $t, cap: usize) -> usize {
+        pub unsafe fn $name<P: Platform>(out: *mut $t, cap: usize) -> usize {
             // Safety: the caller's contract.
             match unsafe { self::out(out, cap) } {
-                Some(out) => $f(out),
+                Some(out) => reg::$f::<P>(out),
                 None => 0,
             }
         }
@@ -57,12 +57,12 @@ macro_rules! lister {
 }
 
 lister! {
-    audio_list: UsbAudioDeviceInfo => reg::audio_list;
-    midi_list: UsbMidiPortInfo => reg::midi_list;
-    video_list: UsbVideoDeviceInfo => reg::video_list;
-    blk_list: UsbBlkDeviceInfo => reg::blk_list;
-    serial_list: UsbSerialPortInfo => reg::serial_list;
-    device_list: UsbDeviceSummary => reg::device_list;
+    audio_list: UsbAudioDeviceInfo => audio_list;
+    midi_list: UsbMidiPortInfo => midi_list;
+    video_list: UsbVideoDeviceInfo => video_list;
+    blk_list: UsbBlkDeviceInfo => blk_list;
+    serial_list: UsbSerialPortInfo => serial_list;
+    device_list: UsbDeviceSummary => device_list;
 }
 
 /// # Safety
@@ -75,7 +75,7 @@ pub unsafe fn audio_open<P: Platform>(dev_id: u32, cfg: *const UsbAudioStreamCfg
 /// # Safety
 /// `buf` is null or valid for `frames` frames of the stream's channels.
 pub unsafe fn audio_io<P: Platform>(handle: u32, buf: *mut f32, frames: usize, timeout_ns: i64) -> i64 {
-    let channels = match reg::audio_channels(handle) {
+    let channels = match reg::audio_channels::<P>(handle) {
         Ok(c) => usize::from(c),
         Err(e) => return i64::from(e),
     };

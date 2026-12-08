@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure-Rust software SVG 2 scene traversal over `makepad_svg::SvgDocument` with `SvgBudget`
 //! cycle/Billion-Laughs protection carried through every sub-`Raster`.
 
@@ -26,6 +27,9 @@ use makepad_web_types::{
     ellipse_mask, BorderRadii, FilterOp, Point, Rect, Size, SvgHandle, TextMeasurer,
 };
 use std::sync::Arc;
+
+#[path = "software_svg_foreign.rs"]
+mod foreign;
 
 const INLINE_SVG_HANDLE_BIT: u64 = 1 << 63;
 const MAX_FLATTEN_VERTS: usize = 262_144;
@@ -75,6 +79,7 @@ pub fn rasterize_svg_document_with_measurer(
         frames: Vec::new(),
         hidden: 0,
         res: &res,
+        pixelated: false,
     };
     let mut budget = SvgBudget::default();
     r.render_svg_viewport(doc, Rect::new(0.0, 0.0, w as f32, h as f32), is_inline, &mut budget, measurer);
@@ -164,7 +169,7 @@ impl Raster<'_> {
             clip: Clip { bounds, shapes: Vec::new() },
             frames: Vec::new(),
             hidden: 0,
-            res: self.res,
+            res: self.res, pixelated: self.pixelated,
         };
         sub.render_svg_viewport(doc, Rect::new(0.0, 0.0, w, h), false, budget, measurer);
         sub.layers.pop().map_or_else(Vec::new, |l| l.px)
@@ -237,7 +242,7 @@ impl Raster<'_> {
             let target = intersect(self.clip.bounds, self.layers.last().expect("layer").domain);
             let filtered = self.apply_svg_filters(
                 doc, &doc.root_filter, Rect::new(0.0, 0.0, basis.0, basis.1), basis,
-                (0.0, 0.0, 0.0, 1.0), content, target, budget, measurer,
+                (0.0, 0.0, 0.0, 1.0), content, false, target, budget, measurer,
             );
             if !filtered.px.is_empty() {
                 self.blit(filtered.bounds, &|x, y| filtered.pixel(x.floor() as i32, y.floor() as i32));
@@ -330,7 +335,7 @@ impl Raster<'_> {
                 let target = intersect(self.clip.bounds, self.layers.last().expect("layer").domain);
                 content = self.apply_svg_filters(
                     effect_doc, &node.style.filter_steps, bbox, basis, node.style.color,
-                    content, target, budget, measurer,
+                    content, false, target, budget, measurer,
                 );
             }
             if !content.px.is_empty() {
@@ -515,7 +520,18 @@ impl Raster<'_> {
             SvgSceneKind::Text { x, y, dx, dy, text, spans } => {
                 if node.style.visible { self.render_svg_text(*x, *y, *dx, *dy, text, spans, &node.style, basis, measurer); }
             }
-            SvgSceneKind::Image { .. } | SvgSceneKind::ForeignObject { .. } => {}
+            SvgSceneKind::ForeignObject { x, y, width, height, markup, overflow_visible } => {
+                if node.style.visible {
+                    let r = Rect::new(x.resolve_ctx(ctx(vw)), y.resolve_ctx(ctx(vh)), width.resolve_ctx(ctx(vw)), height.resolve_ctx(ctx(vh)));
+                    self.draw_foreign_object(r, markup, &doc.style_css, !*overflow_visible, measurer);
+                }
+            }
+            SvgSceneKind::Image { href, x, y, width, height, preserve_aspect_ratio } => {
+                if node.style.visible {
+                    let r = Rect::new(x.resolve_ctx(ctx(vw)), y.resolve_ctx(ctx(vh)), width.resolve_ctx(ctx(vw)), height.resolve_ctx(ctx(vh)));
+                    self.draw_svg_image(r, href, *preserve_aspect_ratio, budget, measurer);
+                }
+            }
         }
     }
 

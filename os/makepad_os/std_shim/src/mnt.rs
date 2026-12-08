@@ -1,13 +1,14 @@
 //! Read-only `/mnt/<name>` VFS mount table with atomic detachment and in-flight drain barrier
 //! (mirrors `net_sock.rs` for zero-deadlock, zero-UAF sudden USB hot-unplug).
 
-use crate::{pal, Lock, EEXIST, EINVAL, ENODEV, ENOENT, ENOSPC};
+use crate::sync::{DrainBarrier, DrainGuard, RawFutexMutex};
+use crate::{Lock, EEXIST, EINVAL, ENODEV, ENOENT, ENOSPC};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub const MAX_MOUNTS: usize = 32;
 pub const VFS_KIND_REGULAR: u8 = 1;
@@ -104,86 +105,33 @@ pub struct MountedFsOps {
     pub unmount: extern "C" fn(ctx: *mut u8) -> i32,
 }
 
-/// Per-mount futex mutex serializing `&mut self` calls into a single mounted volume.
-/// Never masks signals or holds `FS.lock()` across I/O.
-pub(super) struct MountIoLock {
-    state: AtomicU32,
-}
-
-pub(super) struct MountIoGuard<'a> {
-    lock: &'a MountIoLock,
-}
-
-impl MountIoLock {
-    pub(super) const fn new() -> Self {
-        Self { state: AtomicU32::new(0) }
-    }
-
-    pub(super) fn lock(&self) -> MountIoGuard<'_> {
-        if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            self.lock_slow();
-        }
-        MountIoGuard { lock: self }
-    }
-
-    #[cold]
-    fn lock_slow(&self) {
-        for _ in 0..crate::LOCK_SPIN_LIMIT {
-            core::hint::spin_loop();
-            if self.state.load(Ordering::Relaxed) == 0
-                && self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
-            {
-                return;
-            }
-        }
-        while self.state.swap(2, Ordering::Acquire) != 0 {
-            if crate::pthread::futex_wait(self.state.as_ptr(), 2, -1) == -EINVAL {
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
-
-impl Drop for MountIoGuard<'_> {
-    fn drop(&mut self) {
-        if self.lock.state.swap(0, Ordering::Release) == 2 {
-            crate::pthread::futex_wake(self.lock.state.as_ptr(), 1);
-        }
-    }
-}
-
 pub struct MountSlot {
     id: u32,
     name: Vec<u8>,
     read_only: bool,
     ops: AtomicPtr<MountedFsOps>,
-    inflight: AtomicU32,
-    io_lock: MountIoLock,
+    drain: DrainBarrier,
+    /// Serializes the `&mut self` calls into the volume. Never masks signals; `MOUNTS` is
+    /// never held across its I/O.
+    io_lock: RawFutexMutex,
 }
 
 struct MountGuard<'a> {
-    slot: &'a MountSlot,
     ops: &'a MountedFsOps,
+    _drain: DrainGuard<'a>,
 }
 
 impl<'a> MountGuard<'a> {
     fn acquire(slot: &'a MountSlot) -> Option<Self> {
-        slot.inflight.fetch_add(1, Ordering::SeqCst);
-        let ptr = slot.ops.load(Ordering::SeqCst);
+        let drain = slot.drain.enter()?;
+        let ptr = slot.ops.load(Ordering::Acquire);
         if ptr.is_null() {
-            slot.inflight.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
         Some(Self {
-            slot,
             ops: unsafe { &*ptr },
+            _drain: drain,
         })
-    }
-}
-
-impl Drop for MountGuard<'_> {
-    fn drop(&mut self) {
-        self.slot.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -341,9 +289,7 @@ fn detach_slot(slot: &MountSlot) {
     if saved_ptr.is_null() {
         return;
     }
-    while slot.inflight.load(Ordering::SeqCst) != 0 {
-        (pal().thread_yield)();
-    }
+    slot.drain.close_and_drain();
     let saved_ops = unsafe { Box::from_raw(saved_ptr) };
     let _ = (saved_ops.unmount)(saved_ops.ctx);
 }
@@ -392,8 +338,8 @@ pub unsafe fn mount_vfs(name: &str, read_only: bool, ops: *const MountedFsOps) -
         name: name.as_bytes().to_vec(),
         read_only,
         ops: AtomicPtr::new(copied),
-        inflight: AtomicU32::new(0),
-        io_lock: MountIoLock::new(),
+        drain: DrainBarrier::new(),
+        io_lock: RawFutexMutex::new(),
     });
     reg.mounts.push(slot);
     Ok(id)
@@ -446,5 +392,127 @@ pub(crate) fn clear_all_mounts() {
     };
     for slot in drained {
         detach_slot(&slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_store::test_env::{await_parked, pal_counts, TEST_SERIAL};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::Barrier;
+
+    /// A volume whose `stat_ino` holds its caller until released.
+    struct Probe {
+        entered: Barrier,
+        release: Barrier,
+        unmounts: AtomicU32,
+    }
+
+    fn probe<'a>(ctx: *mut u8) -> &'a Probe {
+        unsafe { &*(ctx as *const Probe) }
+    }
+
+    extern "C" fn p_resolve(_: *mut u8, _: *const u8, _: usize, _: u32, _: *mut VfsStat) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_stat_ino(ctx: *mut u8, ino: u64, out: *mut VfsStat) -> i32 {
+        let p = probe(ctx);
+        p.entered.wait();
+        p.release.wait();
+        unsafe { out.write(VfsStat { ino, kind: VFS_KIND_REGULAR, ..VfsStat::default() }) };
+        0
+    }
+    extern "C" fn p_read_dir(_: *mut u8, _: u64, _: u64, _: usize, _: *mut u8, _: usize, _: *mut usize, _: *mut u64) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_open_file(_: *mut u8, _: u64, _: *mut u64) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_read_file(_: *mut u8, _: u64, _: u64, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_close_file(_: *mut u8, _: u64) -> i32 {
+        0
+    }
+    extern "C" fn p_read_link(_: *mut u8, _: u64, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_statfs(_: *mut u8, _: *mut VfsStatVfs) -> i32 {
+        -ENOENT
+    }
+    extern "C" fn p_unmount(ctx: *mut u8) -> i32 {
+        probe(ctx).unmounts.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn test_mnt_detach_drains_via_futex_not_yield() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let probe = Probe { entered: Barrier::new(2), release: Barrier::new(2), unmounts: AtomicU32::new(0) };
+        let ops = MountedFsOps {
+            ctx: &probe as *const Probe as *mut u8,
+            resolve: p_resolve,
+            stat_ino: p_stat_ino,
+            read_dir: p_read_dir,
+            open_file: p_open_file,
+            read_file: p_read_file,
+            close_file: p_close_file,
+            read_link: p_read_link,
+            statfs: p_statfs,
+            unmount: p_unmount,
+        };
+        let id = unsafe { mount_vfs("drain_probe", true, &ops) }.expect("mount");
+        let slot = lookup_mount(b"drain_probe").expect("mounted");
+        let before = pal_counts();
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| slot.stat_ino(7).map(|st| st.ino));
+            probe.entered.wait();
+            let unmounter = s.spawn(|| unmount_vfs(id));
+            // The detach sleeps on the barrier's futex while the call is in flight.
+            await_parked(1);
+            assert_eq!(probe.unmounts.load(Ordering::SeqCst), 0, "unmount ran under an in-flight call");
+            probe.release.wait();
+            assert_eq!(reader.join().unwrap(), Ok(7), "the in-flight call completes");
+            assert_eq!(unmounter.join().unwrap(), Ok(()));
+        });
+        let after = pal_counts();
+        assert_eq!(probe.unmounts.load(Ordering::SeqCst), 1, "unmount runs exactly once");
+        assert!(after[0] > before[0], "detach must sleep in futex_wait");
+        assert!(after[1] > before[1], "the last in-flight call must futex_wake the detach");
+        assert_eq!(after[2], before[2], "detach must not call thread_yield");
+        assert_eq!(slot.stat_ino(7).map(|st| st.ino), Err(ENODEV), "a detached slot refuses calls");
+    }
+
+    #[test]
+    fn test_drain_barrier_reopen_cycle_uses_futex() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let barrier = DrainBarrier::new_closed();
+        assert!(barrier.enter().is_none(), "a barrier made closed admits nobody");
+        barrier.reopen();
+        let before = pal_counts();
+        let drained = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let a = barrier.enter().expect("a reopened barrier admits a call");
+            let b = barrier.enter().expect("and a second one");
+            let closer = s.spawn(|| {
+                barrier.close_and_drain();
+                drained.store(true, Ordering::Release);
+            });
+            await_parked(1);
+            assert!(barrier.enter().is_none(), "no call is admitted while closing");
+            drop(a);
+            assert!(!drained.load(Ordering::Acquire), "the drain waits for every admitted call");
+            drop(b);
+            closer.join().unwrap();
+        });
+        let after = pal_counts();
+        assert!(drained.load(Ordering::Acquire));
+        assert!(barrier.enter().is_none(), "a drained barrier stays closed");
+        barrier.reopen();
+        assert!(barrier.enter().is_some(), "reopen admits calls again");
+        assert!(after[0] > before[0], "the drain must sleep in futex_wait");
+        assert!(after[1] > before[1], "the last call out must futex_wake the drain");
+        assert_eq!(after[2], before[2], "the drain must not call thread_yield");
     }
 }

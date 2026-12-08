@@ -1,5 +1,6 @@
 //! CSSOM keeps grouping and nested style rules in their authored tree.
 //! The cascade desugars selectors, so its flattened style rules cannot supply selectorText.
+#![forbid(unsafe_code)]
 
 use super::{layer_name, parse_declaration, scope_prelude_in, scope_bounds, trim_ws};
 use crate::tokenizer::{block_end, serialize, tokenize, Token};
@@ -90,8 +91,10 @@ fn import_rule(p: &[Token]) -> Option<(RuleKind, String)> {
     let (parsed, _) = super::import_condition(p)?;
     let end = if matches!(p.first(), Some(Token::Function(_))) { block_end(p, 0) + 1 } else { 1 };
     let mut rest = trim_ws(p.get(end..)?);
-    let url = serialize(&[Token::String(parsed.url)]);
-    let mut text = format!("@import url({url})");
+    let mut text = match &parsed.request {
+        Some(request) => format!("@import {}", request.css()),
+        None => format!("@import url({})", serialize(&[Token::String(parsed.url)])),
+    };
     let name = parsed.layer.map(|v| v.iter().map(|s| crate::cssom::css_escape(s)).collect::<Vec<_>>().join("."));
     if let Some(name) = &name {
         text.push_str(" layer");
@@ -214,7 +217,9 @@ fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool
                         value = crate::cssom_serialize::color(color);
                     }
                 }
-                declarations.push(format!("{}: {}{};", d.name, value, if d.important { " !important" } else { "" }));
+                // A block the end of input closed (CSS Syntax 3 §5.4.9) would swallow a `;`.
+                let sep = if ends_open(tokens) { "" } else { ";" };
+                declarations.push(format!("{}: {}{}{sep}", d.name, value, if d.important { " !important" } else { "" }));
                 continue;
             }
         }
@@ -225,6 +230,18 @@ fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool
     }
     flush(&mut declarations, &mut rules, &mut leading);
     (leading, rules)
+}
+
+/// True when a `(`, `[` or `{` in `tokens` is never closed.
+fn ends_open(tokens: &[Token]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_open() && block_end(tokens, i) >= tokens.len() {
+            return true;
+        }
+        i = if tokens[i].is_open() { block_end(tokens, i) + 1 } else { i + 1 };
+    }
+    false
 }
 
 pub fn cssom_rules(css: &str, ctx: RuleContext, constructed: bool) -> Vec<CssomRule> {

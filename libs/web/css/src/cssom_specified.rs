@@ -2,6 +2,7 @@
 //! (`get_inline_property`). Handles canonical unit/keyword/order normalization
 //! across sizing, inset/margin/padding, display, flex, overflow, backgrounds,
 //! images, masking, transforms, grid, text, and filter-effects properties.
+#![forbid(unsafe_code)]
 
 use crate::calc_serialize::{canonicalize_math_in_tokens, serialize_math_fn};
 use crate::color_serialize::serialize_specified_color;
@@ -59,6 +60,7 @@ pub(crate) fn serialize_specified_property(canon: &str, toks: &[Token]) -> Optio
         "background-repeat" | "mask-repeat" => ser_repeat_list(toks),
         "background-size" | "mask-size" => ser_bg_size_list(toks),
         "background-position" => ser_position_list(toks, true),
+        "background-position-x" | "background-position-y" => crate::cssom_specified_fx::ser_position_axis(toks),
         "mask-position" => ser_position_list(toks, false),
         "object-position" => ser_position(&split_components(toks), false),
         "background-clip" => ser_bg_clip(toks),
@@ -78,7 +80,7 @@ pub(crate) fn serialize_specified_property(canon: &str, toks: &[Token]) -> Optio
         "grid-template-columns" | "grid-template-rows" | "grid-auto-columns" | "grid-auto-rows" => {
             ser_grid_template_tracks(toks)
         }
-        "grid-template" | "grid" => crate::grid_shorthand::serialize_grid_shorthand(canon, toks),
+        "grid-template" | "grid" | "grid-lanes" => crate::grid_shorthand::serialize_grid_shorthand(canon, toks),
         "align-content" | "justify-content" | "align-items" | "justify-items"
         | "align-self" | "justify-self" | "place-content" | "place-items" | "place-self" => {
             crate::align::serialize_specified_align(canon, toks)
@@ -89,6 +91,7 @@ pub(crate) fn serialize_specified_property(canon: &str, toks: &[Token]) -> Optio
                 .or_else(|| Some(if kind == crate::TextOverflow::Clip { "clip" } else { "ellipsis" }.to_owned()))
         }
         "text-indent" => ser_text_indent(toks),
+        "line-clamp" => crate::overflow_props::serialize_specified_line_clamp(toks),
         "text-transform" => ser_text_transform(toks),
         "background-image" | "mask-image" => crate::cssom_specified_fx::ser_image_list(toks),
         "clip-path" => crate::cssom_specified_fx::ser_clip_path(toks),

@@ -65,7 +65,7 @@ struct Pool {
     free_slots: Vec<(u64, u8)>,
 }
 
-static POOL: KMutex<Pool> = KMutex::new(Pool { live: Vec::new(), free_slots: Vec::new() });
+static POOL: KMutex<Pool, { makepad_os_core::lockdep::rank::KMUTEX_DMA }> = KMutex::new(Pool { live: Vec::new(), free_slots: Vec::new() });
 pub const DOMAIN: IommuDomain = IommuDomain::Identity;
 
 fn order_of(bytes: usize) -> Option<usize> {

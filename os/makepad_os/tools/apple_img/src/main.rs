@@ -294,11 +294,9 @@ fn run(args: &[OsString], out: &mut impl Write) -> Result<()> {
         [cmd, file, dest] if cmd == "adt-to-fdt" => {
             let (src, bytes) = input(Path::new(file))?;
             let adt = AdtView::parse(&bytes).map_err(|e| format!("invalid ADT: {e:?}"))?;
-            let chosen = adt.find_path("/chosen").ok_or("missing /chosen")?;
-            let dram = |key| chosen.prop(key).and_then(|v| v.try_into().ok()).map(u64::from_le_bytes)
-                .ok_or_else(|| format!("missing or invalid /chosen/{key}"));
+            let dram = adt.os_dram_region().ok_or("missing or invalid /chosen/dram-base or dram-size")?;
             let mut tree = vec![0; MAX_FDT_SIZE];
-            let n = synthesize_apple_fdt(&adt, None, dram("dram-base")?, dram("dram-size")?, &[], &mut tree)
+            let n = synthesize_apple_fdt(&adt, None, dram.base, dram.size, &[], &mut tree)
                 .map_err(|e| format!("FDT synthesis: {e:?}"))?;
             output(Path::new(dest), &[src], &tree[..n])
         }
@@ -522,5 +520,53 @@ mod tests {
         assert!(run(&convert, &mut Vec::new()).is_err());
         assert_eq!(fs::read(&dest).unwrap(), converted);
 
+        let words = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let os = makepad_os_core::dtb::DtbMemRegion { base: 0x100_0135_4000, size: 0x3_df63_8000 };
+        let map = node(b"carveout-memory-map", &[("region-id-24", &words(&[os.base, os.size]))], &[]);
+        let chosen = node(b"chosen", &[
+            ("chip-id", &0x8132u32.to_le_bytes()), ("dram-base", &0x100_0000_0000u64.to_le_bytes()),
+            ("dram-size", &0x4_0000_0000u64.to_le_bytes()),
+        ], &[map]);
+        let aic = node(b"aic", &[
+            ("compatible", b"aic,3\0"), ("reg", &words(&[0x3_8100_0000, 0x1cc000])),
+            ("aic-iack-offset", &0x40000u64.to_le_bytes()),
+        ], &[]);
+        let wdt = node(b"wdt", &[("wdt-version", &2u32.to_le_bytes()), ("reg", &words(&[
+            0x3_882b_0000, 0x4000, 0x3_882b_c224, 4, 0x3_882b_8008, 4, 0x3_882b_802c, 4,
+        ]))], &[]);
+        let mapper = node(b"mapper-usb0", &[("reg", &1u32.to_le_bytes())], &[]);
+        let dart = node(b"dart-usb0", &[
+            ("reg", &words(&[0x4_02f0_0000, 0xc000, 0x4_02f8_0000, 0xc000])),
+            ("remap", &[0, 1, 0, 0]), ("vm-base", &0x100_0000_4000u64.to_le_bytes()),
+        ], &[mapper]);
+        let usb = node(b"usb-drd0", &[("reg", &words(&[0x4_0228_0000, 0x11800]))], &[]);
+        let sart = node(b"sart-ans", &[("compatible", b"sart,coastguard\0"),
+            ("sart-version", &3u32.to_le_bytes()), ("reg", &words(&[0x4_85c5_0000, 0xc000]))], &[]);
+        let ans = node(b"ans", &[("reg", &words(&[0x4_8160_0000, 0x88000, 0, 0, 0, 0, 0x4_85cc_0000, 0x60000]))], &[]);
+        let io = node(b"arm-io", &[("ranges", &[])], &[aic, wdt, usb, dart, ans, sart]);
+        fs::write(&adt_path, node(b"device-tree", &[], &[chosen, io])).unwrap();
+        run(&convert, &mut Vec::new()).unwrap();
+        let bytes = fs::read(&dest).unwrap();
+        let tree = DtbView::parse(&bytes).unwrap();
+        assert_eq!(&bytes[20..24], &17u32.to_be_bytes());
+        assert_eq!(tree.total_size(), bytes.len());
+        assert_eq!(tree.memory_regions().as_slice(), [os]);
+        let aic = tree.find_by_compatible("apple,aic3").unwrap();
+        assert_eq!(aic.reg_by_name("core"), Some((0x3_8100_0000, 0x1cc000)));
+        assert_eq!(aic.reg_by_name("event"), Some((0x3_8104_0000, 4)));
+        let wdt = tree.find_by_compatible("apple,wdt").unwrap();
+        assert_eq!(wdt.reg_by_name("wdt"), Some((0x3_882b_0000, 0x4000)));
+        assert_eq!(wdt.reg_by_name("ap-deadline"), Some((0x3_882b_8008, 4)));
+        assert_eq!(wdt.reg_by_name("ap-config"), Some((0x3_882b_802c, 4)));
+        let usb = tree.find_by_compatible("makepad,apple-usb-drd").unwrap();
+        assert_eq!(usb.reg_by_name("dwc3"), Some((0x4_0228_0000, 0x11800)));
+        assert_eq!(usb.reg_by_name("dart"), Some((0x4_02f0_0000, 0xc000)));
+        assert_eq!(usb.reg_by_name("dart-blk"), Some((0x4_02f8_0000, 0xc000)));
+        assert_eq!(usb.prop("apple,dart-sid").unwrap().as_u32(), Some(1));
+        assert_eq!(usb.prop("apple,dart-sid-mask").unwrap().as_u32(), Some(3));
+        assert_eq!(usb.prop("apple,dart-vm-base").unwrap().as_u64(), Some(0x100_0000_4000));
+        let nvme = tree.find_by_compatible("apple,nvme-ans2").unwrap();
+        assert_eq!(nvme.reg_by_name("sart"), Some((0x4_85c5_0000, 0xc000)));
+        assert_eq!(nvme.prop("apple,sart-version").unwrap().as_u32(), Some(3));
     }
 }

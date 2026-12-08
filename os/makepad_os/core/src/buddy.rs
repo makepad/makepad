@@ -39,6 +39,7 @@ pub struct BuddyAllocator<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> {
     /// Per frame: `0..MAX_ORDER` = head of a free block of that order, `STATE_ALLOC` = head of
     /// an allocated block, `STATE_TAIL` = anything else (block interior, never seeded).
     frame_state: &'a mut [u8],
+    base_pfn: u64,
     total_pfns: usize,
     free_frames: usize,
     total_usable: usize,
@@ -49,10 +50,19 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
     /// `frame_state` holds one byte per frame from physical address 0; frames beyond it do not
     /// exist for this allocator. Nothing below `min_usable_phys` is ever seeded.
     pub fn new(frame_state: &'a mut [u8], min_usable_phys: u64) -> Self {
+        Self::with_base_pfn(frame_state, 0, min_usable_phys)
+    }
+
+    /// List links index the state slice. Only physical memory accesses add the aligned base PFN.
+    pub fn with_base_pfn(frame_state: &'a mut [u8], base_pfn: u64, min_usable_phys: u64) -> Self {
         const { assert!((PAGE_SIZE == 4096 || PAGE_SIZE == 16384) && MAX_ORDER >= 1 && MAX_ORDER <= 32) };
-        frame_state.fill(STATE_TAIL);
+        assert_eq!(base_pfn & ((1u64 << (MAX_ORDER - 1)) - 1), 0, "base_pfn must be aligned to max block order");
         let total_pfns = frame_state.len().min(NONE_PFN as usize);
+        assert!(base_pfn.checked_add(total_pfns as u64).and_then(|e| e.checked_mul(PAGE_SIZE as u64)).is_some(),
+            "buddy physical address range overflow");
+        frame_state.fill(STATE_TAIL);
         Self {
+            base_pfn,
             free_heads: [NONE_PFN; MAX_ORDER],
             free_bitmap: 0,
             frame_state,
@@ -61,6 +71,18 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
             total_usable: 0,
             min_usable_phys,
         }
+    }
+
+    pub fn base_pfn(&self) -> u64 { self.base_pfn }
+
+    fn abs_pfn(&self, idx: usize) -> usize { (self.base_pfn + idx as u64) as usize }
+
+    fn phys_addr(&self, idx: usize) -> PhysAddr { PhysAddr((self.base_pfn + idx as u64) * PAGE_SIZE as u64) }
+
+    fn phys_to_idx(&self, phys: PhysAddr) -> Option<usize> {
+        if phys.0 % PAGE_SIZE as u64 != 0 { return None; }
+        let rel = (phys.0 / PAGE_SIZE as u64).checked_sub(self.base_pfn)?;
+        (rel < self.total_pfns as u64).then_some(rel as usize)
     }
 
     pub fn free_frames(&self) -> usize {
@@ -78,7 +100,7 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
         let mut pfn = self.free_heads[order];
         while pfn != NONE_PFN {
             n += 1;
-            pfn = unsafe { access.read_node(pfn as usize, PAGE_SIZE) }.next;
+            pfn = unsafe { access.read_node(self.abs_pfn(pfn as usize), PAGE_SIZE) }.next;
         }
         n
     }
@@ -90,11 +112,11 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
     fn push_free(&mut self, access: &impl PhysNodeAccess, pfn: usize, order: usize) {
         let head = self.free_heads[order];
         unsafe {
-            access.write_node(pfn, PAGE_SIZE, BuddyNode { prev: NONE_PFN, next: head });
+            access.write_node(self.abs_pfn(pfn), PAGE_SIZE, BuddyNode { prev: NONE_PFN, next: head });
             if head != NONE_PFN {
-                let mut h = access.read_node(head as usize, PAGE_SIZE);
+                let mut h = access.read_node(self.abs_pfn(head as usize), PAGE_SIZE);
                 h.prev = pfn as u32;
-                access.write_node(head as usize, PAGE_SIZE, h);
+                access.write_node(self.abs_pfn(head as usize), PAGE_SIZE, h);
             }
         }
         self.free_heads[order] = pfn as u32;
@@ -104,18 +126,18 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
 
     fn unlink(&mut self, access: &impl PhysNodeAccess, pfn: usize, order: usize) {
         unsafe {
-            let node = access.read_node(pfn, PAGE_SIZE);
+            let node = access.read_node(self.abs_pfn(pfn), PAGE_SIZE);
             if node.prev != NONE_PFN {
-                let mut p = access.read_node(node.prev as usize, PAGE_SIZE);
+                let mut p = access.read_node(self.abs_pfn(node.prev as usize), PAGE_SIZE);
                 p.next = node.next;
-                access.write_node(node.prev as usize, PAGE_SIZE, p);
+                access.write_node(self.abs_pfn(node.prev as usize), PAGE_SIZE, p);
             } else {
                 self.free_heads[order] = node.next;
             }
             if node.next != NONE_PFN {
-                let mut n = access.read_node(node.next as usize, PAGE_SIZE);
+                let mut n = access.read_node(self.abs_pfn(node.next as usize), PAGE_SIZE);
                 n.prev = node.prev;
-                access.write_node(node.next as usize, PAGE_SIZE, n);
+                access.write_node(self.abs_pfn(node.next as usize), PAGE_SIZE, n);
             }
         }
         if self.free_heads[order] == NONE_PFN {
@@ -144,7 +166,7 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
         let pfn = self.free_heads[k] as usize;
         self.unlink(access, pfn, k);
         self.split_to(access, pfn, k, order);
-        Some(PhysAddr((pfn * PAGE_SIZE) as u64))
+        Some(self.phys_addr(pfn))
     }
 
     /// Like `alloc_order`, but the block ends at or below `limit_phys` (page tables a 32-bit
@@ -158,12 +180,12 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
             while pfn != NONE_PFN {
                 let p = pfn as usize;
                 // Splitting keeps the low half, so the low end of this block is what counts.
-                if ((p + (1 << order)) * PAGE_SIZE) as u64 <= limit_phys {
+                if (self.base_pfn + p as u64 + (1u64 << order)).checked_mul(PAGE_SIZE as u64).is_some_and(|e| e <= limit_phys) {
                     self.unlink(access, p, k);
                     self.split_to(access, p, k, order);
-                    return Some(PhysAddr((p * PAGE_SIZE) as u64));
+                    return Some(self.phys_addr(p));
                 }
-                pfn = unsafe { access.read_node(p, PAGE_SIZE) }.next;
+                pfn = unsafe { access.read_node(self.abs_pfn(p), PAGE_SIZE) }.next;
             }
         }
         None
@@ -176,18 +198,19 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
         if frames == 0 {
             return None;
         }
-        let order = frames.next_power_of_two().trailing_zeros() as usize;
+        let order = frames.checked_next_power_of_two()?.trailing_zeros() as usize;
         let base = self.alloc_order(access, order)?;
-        let pfn = base.0 as usize / PAGE_SIZE;
+        let pfn = self.phys_to_idx(base)?;
         for f in pfn..pfn + frames {
             self.frame_state[f] = STATE_ALLOC;
         }
         let end = pfn + (1 << order);
         let mut cur = pfn + frames;
         while cur < end {
-            let o = (cur.trailing_zeros() as usize).min((end - cur).ilog2() as usize).min(MAX_ORDER - 1);
+            let align_order = if cur == 0 { MAX_ORDER - 1 } else { cur.trailing_zeros() as usize };
+            let o = align_order.min((end - cur).ilog2() as usize).min(MAX_ORDER - 1);
             self.frame_state[cur] = STATE_ALLOC;
-            let _ = self.free_order(access, PhysAddr((cur * PAGE_SIZE) as u64), o);
+            let _ = self.free_order(access, self.phys_addr(cur), o);
             cur += 1 << o;
         }
         Some(base)
@@ -200,8 +223,8 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
         if phys.0 % ((PAGE_SIZE as u64) << order) != 0 {
             return Err(HalError::UnalignedAddress);
         }
-        let mut pfn = (phys.0 / PAGE_SIZE as u64) as usize;
-        if pfn + (1 << order) > self.total_pfns {
+        let mut pfn = self.phys_to_idx(phys).ok_or(HalError::InvalidArg)?;
+        if pfn.checked_add(1 << order).is_none_or(|e| e > self.total_pfns) {
             return Err(HalError::InvalidArg);
         }
         if self.frame_state[pfn] != STATE_ALLOC {
@@ -229,13 +252,14 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
     /// `(start, end)` in `reserved`. Returns the number of frames added.
     pub fn seed_usable_regions(&mut self, access: &impl PhysNodeAccess, regions: &[PhysMemRegion], reserved: &[(u64, u64)]) -> usize {
         let page = PAGE_SIZE as u64;
-        let limit = self.total_pfns as u64 * page;
+        let base_phys = self.base_pfn * page;
+        let limit = (self.base_pfn + self.total_pfns as u64) * page;
         let mut added = 0usize;
         for region in regions {
             if region.kind != PhysMemKind::Usable as u32 {
                 continue;
             }
-            let lo = region.base.max(self.min_usable_phys).div_ceil(page) * page;
+            let lo = region.base.max(self.min_usable_phys).max(base_phys).min(limit).next_multiple_of(page);
             let hi = (region.base.saturating_add(region.len).min(limit) / page) * page;
             let mut cur = lo;
             while cur < hi {
@@ -243,7 +267,7 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
                 let mut skipped = false;
                 for &(rs, re) in reserved {
                     let rs = (rs / page) * page;
-                    let re = re.div_ceil(page) * page;
+                    let re = re.min(limit).next_multiple_of(page);
                     if rs <= cur && cur < re {
                         cur = re;
                         skipped = true;
@@ -261,13 +285,13 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
                         stop = rs;
                     }
                 }
-                let mut pfn = (cur / page) as usize;
-                let end_pfn = (stop / page) as usize;
+                let mut pfn = ((cur - base_phys) / page) as usize;
+                let end_pfn = ((stop - base_phys) / page) as usize;
                 while pfn < end_pfn {
                     let align_order = if pfn == 0 { MAX_ORDER - 1 } else { pfn.trailing_zeros() as usize };
                     let order = align_order.min((end_pfn - pfn).ilog2() as usize).min(MAX_ORDER - 1);
                     self.frame_state[pfn] = STATE_ALLOC;
-                    if self.free_order(access, PhysAddr(pfn as u64 * page), order).is_ok() {
+                    if self.free_order(access, self.phys_addr(pfn), order).is_ok() {
                         added += 1 << order;
                     }
                     pfn += 1 << order;
@@ -285,7 +309,7 @@ impl<'a, const PAGE_SIZE: usize, const MAX_ORDER: usize> BuddyAllocator<'a, PAGE
 
     pub fn alloc_zeroed_frame(&mut self, access: &impl PhysNodeAccess) -> Option<PhysAddr> {
         let pa = self.alloc_order(access, 0)?;
-        unsafe { access.zero_frames(pa.0 as usize / PAGE_SIZE, 1, PAGE_SIZE) };
+        unsafe { access.zero_frames((pa.0 / PAGE_SIZE as u64) as usize, 1, PAGE_SIZE) };
         Some(pa)
     }
 
@@ -443,5 +467,45 @@ mod tests {
         }
         assert_eq!(buddy.free_frames(), seeded, "all frames are back");
         assert_eq!(buddy.total_usable_frames(), seeded);
+    }
+
+    #[test]
+    fn m1_buddy_with_base_pfn_1tib_16k_alloc_coalesce_and_metadata_size() {
+        const PAGE: usize = 16384;
+        let base = 0x100_0000_0000;
+        let end = 0x103_e000_0000;
+        let spans = [(0x100_6240_0000, 0x100_b400_0000), (0x100_c230_0000, 0x101_0000_0000), (0x101_091a_0000, end)];
+        let regions = spans.map(|(lo, hi)| PhysMemRegion::new(lo, hi - lo, PhysMemKind::Usable));
+        let mut state = vec![0; ((end - base) / PAGE as u64) as usize];
+        assert_eq!(state.len(), 992 * 1024);
+        assert!(state.len() < 1 << 20);
+        let mut b = BuddyAllocator::<PAGE, 15>::with_base_pfn(&mut state, base / PAGE as u64, base);
+        assert_eq!(b.base_pfn(), 0x400_0000);
+        let access = MockAccess::default();
+        let seeded = b.seed_usable_regions(&access, &regions, &[]);
+        assert_eq!(seeded as u64, spans.iter().map(|(lo, hi)| (hi - lo) / PAGE as u64).sum::<u64>());
+        let counts = |b: &BuddyAllocator<PAGE, 15>| core::array::from_fn::<_, 15, _>(|o| b.free_blocks_of_order(&access, o));
+        let before = counts(&b);
+        let in_span = |pa: PhysAddr, bytes| spans.iter().any(|&(lo, hi)| lo <= pa.0 && pa.0 + bytes <= hi);
+        let mut held = Vec::new();
+        for order in 0..15 {
+            let pa = b.alloc_order(&access, order).unwrap();
+            let bytes = (PAGE as u64) << order;
+            assert_eq!(pa.0 % bytes, 0);
+            assert!(in_span(pa, bytes));
+            held.push((pa, order));
+        }
+        let run = b.alloc_contiguous(&access, 7).unwrap();
+        assert!(in_span(run, 7 * PAGE as u64));
+        assert!(b.alloc_order_below(&access, 0, spans[0].0).is_none());
+        let low = b.alloc_order_below(&access, 1, spans[0].1).unwrap();
+        assert!(low.0 >= spans[0].0 && low.0 + 2 * PAGE as u64 <= spans[0].1);
+        held.push((low, 1));
+        assert_eq!(b.free_order(&access, PhysAddr(base - PAGE as u64), 0), Err(HalError::InvalidArg));
+        assert_eq!(b.free_order(&access, PhysAddr(base - 1), 0), Err(HalError::UnalignedAddress));
+        for (pa, o) in held { b.free_order(&access, pa, o).unwrap(); }
+        for i in 0..7 { b.free_order(&access, PhysAddr(run.0 + i * PAGE as u64), 0).unwrap(); }
+        assert_eq!((b.free_frames(), counts(&b)), (seeded, before));
+        assert!(access.nodes.borrow().keys().all(|pfn| in_span(PhysAddr(*pfn as u64 * PAGE as u64), PAGE as u64)));
     }
 }

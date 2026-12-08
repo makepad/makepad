@@ -610,3 +610,70 @@ fn validate_vertex_and_instance_bounds(
     }
     Ok(())
 }
+
+/// Self-contained zero-initialized CPU buffer store for `HalBackendMode::Headless` sessions,
+/// keeping explicit headless sessions decoupled from the single process-wide `Hal::global()`.
+#[derive(Default)]
+pub(crate) struct HeadlessBufferStore {
+    buffers: HashMap<HalId, Vec<u8>>,
+}
+
+impl HeadlessBufferStore {
+    pub(crate) fn create(&mut self, id: HalId, size: u64) {
+        let Ok(len) = usize::try_from(size.max(4)) else { return };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_ok() {
+            bytes.resize(len, 0);
+            self.buffers.insert(id, bytes);
+        }
+    }
+
+    pub(crate) fn update(&mut self, id: HalId, offset: u64, data: &[u8]) {
+        let (Ok(off), Some(buf)) = (usize::try_from(offset), self.buffers.get_mut(&id)) else { return };
+        if let Some(dst) = off.checked_add(data.len()).and_then(|end| buf.get_mut(off..end)) {
+            dst.copy_from_slice(data);
+        }
+    }
+
+    pub(crate) fn clear(&mut self, id: HalId, offset: u64, len: u64) {
+        let (Ok(off), Ok(n), Some(buf)) = (usize::try_from(offset), usize::try_from(len), self.buffers.get_mut(&id)) else { return };
+        if let Some(dst) = off.checked_add(n).and_then(|end| buf.get_mut(off..end)) {
+            dst.fill(0);
+        }
+    }
+
+    pub(crate) fn copy(&mut self, src: HalId, dst: HalId, src_off: u64, dst_off: u64, len: u64) {
+        let (Ok(so), Ok(doff), Ok(n)) = (usize::try_from(src_off), usize::try_from(dst_off), usize::try_from(len)) else { return };
+        let Some(data) = self
+            .buffers
+            .get(&src)
+            .and_then(|b| so.checked_add(n).and_then(|end| b.get(so..end)))
+            .map(|sl| sl.to_vec())
+        else {
+            return;
+        };
+        if let Some(target) = self.buffers.get_mut(&dst) {
+            if let Some(slice) = doff.checked_add(n).and_then(|end| target.get_mut(doff..end)) {
+                slice.copy_from_slice(&data);
+            }
+        }
+    }
+
+    pub(crate) fn destroy(&mut self, id: HalId) {
+        self.buffers.remove(&id);
+    }
+
+    pub(crate) fn read(&self, id: HalId, offset: u64, len: u64) -> Result<Vec<u8>, GpuError> {
+        let (Ok(off), Ok(n)) = (usize::try_from(offset), usize::try_from(len)) else {
+            return Err(GpuError::Validation("headless buffer readback range overflow".into()));
+        };
+        let Some(slice) = self
+            .buffers
+            .get(&id)
+            .and_then(|b| off.checked_add(n).and_then(|end| b.get(off..end)))
+        else {
+            return Err(GpuError::Validation("HAL buffer readback failed (headless)".into()));
+        };
+        Ok(slice.to_vec())
+    }
+}

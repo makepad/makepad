@@ -42,7 +42,22 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
     if let Some(id) = frag.id {
         tree.index.entry(id).or_insert(index);
     }
+    let content_origin = Point::new(content_box.x, content_box.y);
+    let shift_edge = |mut edge: CollapsedSeg| {
+        edge.rect = shift(edge.rect, content_origin);
+        edge
+    };
+    let (grid_all_tracks, grid_explicit_range) = frag.grid_abspos
+        .map(|info| (info.used_all_tracks, info.used_explicit_range)).unzip();
     tree.nodes.push(PaintNode {
+        grid_all_tracks,
+        grid_explicit_range,
+        marker_image: frag.marker_image.map(|(image, rect)| (image, shift(rect, at))),
+        trimmed_margins: frag.trimmed_margins,
+        fragment_index: frag.fragment_index,
+        fragment_count: frag.fragment_count,
+        column_rules: frag.column_rules.into_iter().map(shift_edge).collect(),
+        column_boxes: frag.column_boxes.into_iter().map(|r| shift(r, content_origin)).collect(),
         id: frag.id,
         parent,
         children: Vec::new(),
@@ -59,10 +74,7 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
         stacking_parent: None,
         intrinsic_size: frag.intrinsic_size,
         grid_tracks: frag.grid_tracks,
-        collapsed_edges: frag.collapsed_edges.into_iter().map(|mut edge| {
-            edge.rect = shift(edge.rect, Point::new(content_box.x, content_box.y));
-            edge
-        }).collect(),
+        collapsed_edges: frag.collapsed_edges.into_iter().map(shift_edge).collect(),
         is_ib_wrapper: frag.is_ib_rel_wrapper,
         non_viewport_fixed: frag.non_viewport_fixed,
     });
@@ -312,10 +324,12 @@ pub(crate) fn flatten(root: Frag<'_>, viewport: Size, font_table: Vec<FontSpec>)
     }
     if let Some(root) = tree.nodes.first() {
         let extent = union(root.border_box, root.overflow_rect);
-        tree.content_size = Size::new(
-            extent.right().max(root.border_box.right() + margin.right).max(0.0),
-            extent.bottom().max(root.border_box.bottom() + margin.bottom).max(0.0),
-        );
+        let (neg_x, neg_y) = scroll_overflow_neg(&root.style);
+        let width = if neg_x { viewport.width - extent.x.min(root.border_box.x - margin.left).min(0.0) }
+            else { extent.right().max(root.border_box.right() + margin.right) };
+        let height = if neg_y { viewport.height - extent.y.min(root.border_box.y - margin.top).min(0.0) }
+            else { extent.bottom().max(root.border_box.bottom() + margin.bottom) };
+        tree.content_size = Size::new(width.max(0.0), height.max(0.0));
     }
     tree
 }
@@ -324,6 +338,27 @@ pub(crate) fn flatten(root: Frag<'_>, viewport: Size, font_table: Vec<FontSpec>)
 mod tests {
     use super::*;
     use makepad_web_css::Overflow;
+
+    #[test]
+    fn fragment_marker_and_columns_use_their_own_origins() {
+        use makepad_web_types::{BorderStyle, ImageHandle, PictureRef};
+        let mut f = Frag::bare(None, 0, Default::default());
+        f.pos = Point::new(13., 17.);
+        f.border.left = 2.;
+        f.border.top = 3.;
+        f.padding.left = 5.;
+        f.padding.top = 7.;
+        let rect = Rect::new(-1., 4., 8., 9.);
+        let image = PictureRef::Image(ImageHandle(1));
+        f.marker_image = Some((image, rect));
+        f.column_boxes.push(rect);
+        f.column_rules.push(CollapsedSeg { rect, horizontal: false, style: BorderStyle::Solid, color: Color::BLACK });
+        let tree = flatten(f, Size::ZERO, vec![]);
+        let node = &tree.nodes[0];
+        assert_eq!(node.marker_image, Some((image, Rect::new(12., 21., 8., 9.))));
+        assert_eq!(node.column_boxes, [Rect::new(19., 31., 8., 9.)]);
+        assert_eq!(node.column_rules[0].rect, node.column_boxes[0]);
+    }
 
     #[test]
     fn overflow_propagates_on_each_visible_axis() {

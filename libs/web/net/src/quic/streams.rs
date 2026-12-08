@@ -290,7 +290,7 @@ impl Streams {
     }
     pub fn reset(&mut self, id: u64, code: u64) -> Result<Option<Frame>> {
         let s = self.entry(id, true)?;
-        if s.reset_sent {
+        if s.reset_sent || s.tx_done {
             return Ok(None);
         }
         s.tx.clear();

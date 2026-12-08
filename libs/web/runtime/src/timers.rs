@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
 use crate::js_host::{accessor,arg,internal,method,prop,with_host,HostClass,WebHost};
 use crate::session::{Events,PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer,JsContext,JsException,JsValue,ObjId};
+use makepad_web_dom::NodeId;
 use std::cell::Cell;
 use std::collections::{BTreeMap,BTreeSet,HashMap};
 use std::rc::Rc;
@@ -65,6 +67,8 @@ enum TimerAction {
 #[derive(Clone)]
 struct Timer {
     action: TimerAction, delay: u64, due: u64, interval: bool, nesting: u32, consecutive_aborts: u8,
+    /// The child frame whose Window scheduled it (`None` = top-level) and that frame's load then.
+    frame: Option<NodeId>, load_id: u64,
 }
 
 #[derive(Default)]
@@ -82,6 +86,8 @@ pub(crate) struct TimerQueue {
 struct IdleCallback {
     callback: ObjId,
     timeout_at: Option<u64>,
+    frame: Option<NodeId>,
+    load_id: u64,
 }
 
 impl TimerQueue {
@@ -114,17 +120,31 @@ impl TimerQueue {
         let due = now.max(0.) as u64;
         self.entries.insert(id, Timer {
             action: TimerAction::PostMessage { target_win, data, origin, source_win, ports },
-            delay: 0, due, interval: false, nesting: 0, consecutive_aborts: 0,
+            delay: 0, due, interval: false, nesting: 0, consecutive_aborts: 0, frame: None, load_id: 0,
         });
         self.order.insert((due, id));
     }
     fn remove(&mut self,id: u32) {
         if let Some(t) = self.entries.remove(&id) { self.order.remove(&(t.due,id)); }
     }
-    fn remove_idle(&mut self, id: u32) -> Option<ObjId> {
+    fn remove_idle(&mut self, id: u32) -> Option<IdleCallback> {
         let idle = self.idle.remove(&id)?;
         if let Some(due) = idle.timeout_at { self.idle_timeouts.remove(&(due, id)); }
-        Some(idle.callback)
+        Some(idle)
+    }
+}
+
+/// The frame `t` schedules for, and that frame's current load (`0` for the top-level).
+fn scheduling_frame(vm: &Vm, h: &WebHost, t: JsValue) -> (Option<NodeId>, u64) {
+    let frame = crate::frames::window_receiver_frame(vm, h, t);
+    (frame, frame.and_then(|f| h.frames.by_iframe.get(&f).map(|st| st.load_id)).unwrap_or(0))
+}
+
+impl WebHost {
+    /// Whether a callback scheduled by `frame` at `load_id` still has its document.
+    fn timer_frame_live(&self, frame: Option<NodeId>, load_id: u64) -> bool {
+        frame.is_none_or(|f| self.frames.by_iframe.get(&f).is_some_and(|st| st.active && st.load_id == load_id)
+            && self.is_in_active_doc(f))
     }
 }
 
@@ -145,7 +165,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     method(vm, proto, "timeRemaining", 0, |cx, t, _| idle_deadline(cx, t, false));
     // queueMicrotask and Promise jobs already share the engine's FIFO queue.
 }
-fn request_idle(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn request_idle(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let callback = arg(a, 0);
     if !cx.vm.is_callable(callback) { return Err(cx.vm.type_error("Expected an idle callback")); }
     let options = arg(a, 1);
@@ -163,8 +183,10 @@ fn request_idle(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
         }
         let id = q.next_idle;
         let timeout_at = (timeout > 0).then(|| (h.clock.now() + f64::from(timeout)).ceil() as u64);
+        let (frame, load_id) = scheduling_frame(vm, h, t);
+        let q = &mut h.timers;
         if let Some(due) = timeout_at { q.idle_timeouts.insert((due, id)); }
-        q.idle.insert(id, IdleCallback { callback: callback.as_obj().unwrap(), timeout_at });
+        q.idle.insert(id, IdleCallback { callback: callback.as_obj().unwrap(), timeout_at, frame, load_id });
         Ok(JsValue::number(f64::from(id)))
     })
 }
@@ -177,7 +199,7 @@ fn idle_deadline(cx: &mut JsContext, receiver: JsValue, did_timeout: bool) -> Js
            else { JsValue::number((end - h.clock.now()).max(0.)) })
     })
 }
-fn schedule<const INTERVAL: bool>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+fn schedule<const INTERVAL: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let cb = arg(a,0);
     let action = if cx.vm.is_callable(cb) {
         TimerAction::Callback(cb.as_obj().unwrap(), a.get(2..).unwrap_or_default().to_vec())
@@ -186,6 +208,7 @@ fn schedule<const INTERVAL: bool>(cx: &mut JsContext, _: JsValue, a: &[JsValue])
     };
     let delay = cx.to_integer(arg(a,1))?.clamp(0.0, f64::from(i32::MAX)) as u64;
     with_host(cx,|vm,h| {
+        let (frame, load_id) = scheduling_frame(vm, h, t);
         let q = &mut h.timers;
         if q.entries.len() >= h.config.max_timers { return Err(vm.range_error("Timer limit exceeded")); }
         let delay = if q.nesting >= 5 { delay.max(4) } else { delay };
@@ -195,7 +218,7 @@ fn schedule<const INTERVAL: bool>(cx: &mut JsContext, _: JsValue, a: &[JsValue])
             if !q.entries.contains_key(&q.next_id) {break;}
         }
         let id = q.next_id;
-        q.entries.insert(id,Timer { action, delay, due, interval:INTERVAL, nesting:q.nesting.saturating_add(1), consecutive_aborts:0 });
+        q.entries.insert(id,Timer { action, delay, due, interval:INTERVAL, nesting:q.nesting.saturating_add(1), consecutive_aborts:0, frame, load_id });
         q.order.insert((due,id));
         Ok(JsValue::number(f64::from(id)))
     })
@@ -220,15 +243,17 @@ impl PageSession {
             if end <= now { return false; }
             (*q.idle.first_key_value().unwrap().0, end)
         };
-        let cb = q.remove_idle(id).unwrap();
+        let idle = q.remove_idle(id).unwrap();
+        // A callback of a frame whose document is gone never runs.
+        if !self.host.timer_frame_live(idle.frame, idle.load_id) { return false; }
         self.set_fuel(self.config.turn_ops_budget);
         let Some(js) = &mut self.js else { return false };
         let result = js.with_context(Some(&mut self.host), |cx| {
             let mark = cx.root_mark();
-            let cb = cx.root(JsValue::from_obj(cb));
+            let cb = cx.root(JsValue::from_obj(idle.callback));
             let result = with_host(cx, |vm, h| {
                 Ok(h.alloc(vm, HostClass::IdleDeadline, 0, vec![JsValue::number(end)]))
-            }).and_then(|deadline| cx.call(cb, JsValue::UNDEFINED, &[deadline]));
+            }).and_then(|deadline| crate::frames::with_frame(cx, idle.frame.map(Some), |cx| cx.call(cb, JsValue::UNDEFINED, &[deadline])));
             cx.root_reset(mark);
             result
         });
@@ -248,6 +273,13 @@ impl PageSession {
             if due > now { break; }
             let timer = q.entries[&id].clone();
             q.order.remove(&(due,id));
+            // A timer of a frame whose document is gone is dropped, so no dead interval spins.
+            if !self.host.timer_frame_live(timer.frame, timer.load_id) {
+                self.host.timers.entries.remove(&id);
+                self.host.timers.nesting = 0;
+                continue;
+            }
+            let q = &mut self.host.timers;
             if timer.interval {
                 let t = q.entries.get_mut(&id).unwrap();
                 t.nesting = t.nesting.saturating_add(1);
@@ -260,12 +292,22 @@ impl PageSession {
             self.set_fuel(self.config.turn_ops_budget);
             let Some(js) = &mut self.js else { break };
             let url = self.url.clone();
+            let frame = timer.frame;
             let result = match &timer.action {
+                // A frame's callback runs with that frame's Window as the global and `this`.
                 TimerAction::Callback(func, args) => js.with_context(Some(&mut self.host),|cx| {
-                    let window = JsValue::from_obj(cx.vm.global);
-                    cx.call(JsValue::from_obj(*func),window,args)
-                }),
-                TimerAction::Code(code) => js.eval_with_host(code, &url, &mut self.host),
+                    crate::frames::with_frame(cx, frame.map(Some), |cx| {
+                        let window = JsValue::from_obj(cx.vm.global);
+                        cx.call(JsValue::from_obj(*func),window,args)
+                    })
+                }).map(|_| ()),
+                TimerAction::Code(code) => match frame {
+                    Some(f) => {
+                        let frame_url = self.host.frames.by_iframe.get(&f).map_or_else(String::new, |st| st.url.to_string());
+                        js.with_context(Some(&mut self.host), |cx| crate::frames::eval_in_frame(cx, f, code, &frame_url))
+                    }
+                    None => js.eval_with_host(code, &url, &mut self.host).map(|_| ()),
+                },
                 TimerAction::PostMessage { target_win, data, origin, source_win, ports } => {
                     self.deliver_post_message(*target_win, *data, *origin, *source_win, ports, events);
                     self.after_turn(events);

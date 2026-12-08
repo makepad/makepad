@@ -362,6 +362,9 @@ pub(crate) fn flat_kids<'a>(
 
 pub(crate) use crate::style_parallel::compute_styles;
 
+#[path = "tree_build_images.rs"]
+pub(crate) mod build_images;
+
 // ----- layout input -----
 
 /// A picture an `<img>` names, by URL.
@@ -383,6 +386,8 @@ pub(crate) struct Pictures {
     pub images: HashMap<NodeId, usize>,
     /// Decoded RGBA pixels by image index (bounded; used by `CanvasRenderingContext2D.drawImage`).
     pub raster_rgba: HashMap<usize, (u32, u32, Vec<u8>)>,
+    /// The markup of entries that decoded as SVG, for SVG sources that inline them.
+    pub svg_text: HashMap<usize, String>,
     /// Inline `<svg>` elements, registered when the document was read.
     pub svgs: HashMap<NodeId, (SvgHandle, Size)>,
     /// Live `<video>` elements with a presented frame handle and natural size.
@@ -391,9 +396,45 @@ pub(crate) struct Pictures {
     /// content size of a `frame-sizing` `<iframe>`, and last remembered content-box sizes.
     pub frame_natural: HashMap<NodeId, Size>,
     pub remembered: HashMap<NodeId, Size>,
+    /// The density of the `srcset` candidate an `<img>` selected, when it is not `1x`.
+    pub densities: HashMap<NodeId, f32>,
+    /// The EXIF orientation (2-8) a raster picture was turned upright from, by entry.
+    pub exif: HashMap<usize, u8>,
+    /// The pixels of those pictures as stored, unturned, for `image-orientation: none`.
+    pub unoriented: HashMap<usize, ImageHandle>,
+    /// Whether some style asks for `image-orientation: none`.
+    pub wants_unoriented: bool,
 }
 
 impl Pictures {
+    /// Records the density of the candidate `img` selected (`1x` is not stored).
+    pub(crate) fn set_density(&mut self, img: NodeId, density: f32) {
+        if density > 0.0 && density.is_finite() && density != 1.0 {
+            self.densities.insert(img, density);
+        } else {
+            self.densities.remove(&img);
+        }
+    }
+
+    /// Raster entry `idx` as a box with `image-orientation: none` shows it: the handle of its
+    /// unturned pixels and their size, once they are uploaded. An image document never comes
+    /// here (its `<img>` has `from-image`).
+    pub(crate) fn raster_for(&self, idx: usize, handle: ImageHandle, size: Size, style: &ComputedStyle) -> (ImageHandle, Size) {
+        if style.inherited.image_orientation() != makepad_web_css::ImageOrientation::None {
+            return (handle, size);
+        }
+        match (self.exif.get(&idx), self.unoriented.get(&idx)) {
+            (Some(5..=8), Some(&h)) => (h, Size::new(size.height, size.width)),
+            (Some(_), Some(&h)) => (h, size),
+            _ => (handle, size),
+        }
+    }
+
+    /// A picture's natural `size` as `img` shows it: divided by its candidate's density.
+    pub(crate) fn density_scaled(&self, img: NodeId, size: Size) -> Size {
+        build_images::scale_by_density(size, self.densities.get(&img).copied().unwrap_or(1.0))
+    }
+
     fn resolve_svg_bg_sizes(&self, images: &[BackgroundImage], sizes: &mut Vec<BackgroundSize>) {
         let mut adjusted = false;
         let mut next: Vec<BackgroundSize> = Vec::new();
@@ -442,15 +483,24 @@ impl Pictures {
         let has_url = |images: &[BackgroundImage]| images.iter().any(|img| matches!(img, BackgroundImage::Url(_)));
         let picture = |img: &BackgroundImage| {
             let BackgroundImage::Url(url) = img else { return None };
-            let (picture, natural) = match self.states[*self.background_urls.get(url)?] {
-                ImageState::Raster { handle, size } => (PictureRef::Image(handle), size),
+            let idx = *self.background_urls.get(url)?;
+            let (picture, natural) = match self.states[idx] {
+                ImageState::Raster { handle, size } => {
+                    let (handle, size) = self.raster_for(idx, handle, size, style);
+                    (PictureRef::Image(handle), size)
+                }
                 ImageState::Svg { handle, size, .. } => (PictureRef::Svg(handle), size),
                 ImageState::Pending | ImageState::Failed => return None,
             };
             Some(BgPicture { picture, natural })
         };
         if has_url(&bs.background_images) {
+            let densities = build_images::background_densities(bs);
             bs.background_pictures = bs.background_images.iter().map(picture).collect();
+            for (pic, d) in bs.background_pictures.iter_mut().zip(densities.iter().flatten()) {
+                if let Some(pic) = pic { pic.natural = build_images::scale_by_density(pic.natural, *d); }
+            }
+            self.resolve_image_fallbacks(bs, style);
             self.resolve_svg_bg_sizes(&bs.background_images, &mut bs.background_sizes);
         }
         // Mask layers are images like background layers and share their table.
@@ -458,6 +508,13 @@ impl Pictures {
             let mask = std::sync::Arc::make_mut(mask);
             mask.pictures = mask.images.iter().map(picture).collect();
             self.resolve_svg_bg_sizes(&mask.images, &mut mask.sizes);
+            self.resolve_remote_svg_masks(mask);
+        }
+        self.resolve_remote_svg_clip(bs);
+        self.resolve_remote_svg_filter(bs);
+        // `::first-letter` keeps its own style on the block's: its layers resolve the same way.
+        if let Some(letter) = bs.first_letter.clone().filter(|l| has_url(&l.box_style.background_images)) {
+            bs.first_letter = Some(std::sync::Arc::new(self.used_style(&letter)));
         }
         used
     }
@@ -492,6 +549,12 @@ pub(crate) fn build_input(dom_doc: NodeId, cx: BuildContext<'_>) -> BuiltTree {
     let mut builder = Builder { cx, counters: CounterState::default(), owners: HashMap::new(), generated: 0 };
     let root = root.and_then(|root| builder.element(root, 0));
     BuiltTree { root, owners: builder.owners }
+}
+
+/// The layout input of `node`'s subtree alone: no counters reach it from outside.
+pub(crate) fn build_subtree_input(node: NodeId, cx: BuildContext<'_>) -> BuiltTree {
+    let mut builder = Builder { cx, counters: CounterState::default(), owners: HashMap::new(), generated: 0 };
+    BuiltTree { root: builder.element(node, 0), owners: builder.owners }
 }
 
 #[derive(Default)]
@@ -538,9 +601,25 @@ impl Builder<'_> {
         self.counters.enter(depth, style, list_item);
         let marker = if list_item { self.marker(style, None) } else { None };
         let id = self.generated_id(owner);
+        if let Some(replacement) = self.content_replacement(style) {
+            return Some(element_node(id, tag, self.cx.pictures.used_style(style), vec![], replacement, marker));
+        }
         let text = self.content_text(&style.box_style.content).unwrap_or_default();
         let text = LayoutInputNode::Text { id: self.generated_id(owner), text };
         Some(element_node(id, tag, self.cx.pictures.used_style(style), vec![text], Replacement::default(), marker))
+    }
+
+    /// A box whose `content` is an image (CSS Content 3 §2) shows that picture in place of its
+    /// contents, as a replaced box of the picture's size at its density.
+    fn content_replacement(&self, style: &ComputedStyle) -> Option<Replacement> {
+        let source = build_images::content_image(&style.box_style)?;
+        let mut r = Replacement::default();
+        match build_images::css_image(self.cx.pictures, &source, style)? {
+            build_images::CssImage::Raster(handle, size) => (r.image, r.intrinsic_size) = (Some(handle), Some(size)),
+            build_images::CssImage::Svg(handle, size) => (r.svg, r.intrinsic_size) = (Some(handle), Some(size)),
+            build_images::CssImage::Pending => r.intrinsic_size = Some(Size::ZERO),
+        }
+        Some(r)
     }
 
     fn element(&mut self, node: NodeId, depth: usize) -> Option<LayoutInputNode> {
@@ -575,6 +654,8 @@ impl Builder<'_> {
         if !replaced && data.is_html("object") {
             match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                 Some(ImageState::Raster { handle, size }) => {
+                    let idx = self.cx.pictures.images[&node];
+                    let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
                     replacement.image = Some(handle);
                     replacement.intrinsic_size = Some(size);
                     replaced = true;
@@ -622,19 +703,20 @@ impl Builder<'_> {
                         (None, None, None) => Size::new(300.0, 150.0),
                     });
                 }
-                (_, "img") => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
-                    Some(ImageState::Raster { handle, size }) => {
+                (_, "img") => match self.cx.pictures.images.get(&node).map(|&i| (i, self.cx.pictures.states[i])) {
+                    Some((idx, ImageState::Raster { handle, size })) => {
+                        let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
                         replacement.image = Some(handle);
-                        replacement.intrinsic_size = Some(size);
+                        replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
                     }
-                    Some(ImageState::Svg { handle, size, intrinsic }) => {
+                    Some((_, ImageState::Svg { handle, size, intrinsic })) => {
                         replacement.svg = Some(handle);
-                        replacement.intrinsic_size = Some(size);
+                        replacement.intrinsic_size = Some(self.cx.pictures.density_scaled(node, size));
                         svg_intr = Some(intrinsic);
                     }
-                    Some(ImageState::Pending) => replacement.intrinsic_size = Some(Size::ZERO),
+                    Some((_, ImageState::Pending)) => replacement.intrinsic_size = Some(Size::ZERO),
                     // A picture that never comes reads as its alternative text.
-                    Some(ImageState::Failed) | None => match data.attr("alt").filter(|alt| !alt.is_empty()) {
+                    Some((_, ImageState::Failed)) | None => match data.attr("alt").filter(|alt| !alt.is_empty()) {
                         Some(alt) => {
                             let id = self.generated_id(node);
                             children.push(LayoutInputNode::Text { id, text: alt.to_string() });
@@ -644,6 +726,8 @@ impl Builder<'_> {
                 },
                 (_, "embed") => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                     Some(ImageState::Raster { handle, size }) => {
+                        let idx = self.cx.pictures.images[&node];
+                        let (handle, size) = self.cx.pictures.raster_for(idx, handle, size, style);
                         replacement.image = Some(handle);
                         replacement.intrinsic_size = Some(size);
                     }
@@ -707,6 +791,15 @@ impl Builder<'_> {
                     self.cx.pictures.frame_natural.get(&node).copied())),
             }
         }
+        let has_picture = replacement.image.is_some() || replacement.canvas.is_some() || replacement.video.is_some()
+            || (replacement.svg.is_some() && replacement.intrinsic_size != Some(Size::new(300.0, 150.0)));
+        let view_natural = replacement.intrinsic_size.filter(|_| has_picture);
+        if !replaced {
+            if let Some(content) = self.content_replacement(style) {
+                replacement = Replacement { table_span: replacement.table_span, ..content };
+                replaced = true;
+            }
+        }
         let list_item = style.box_style.display == Display::ListItem;
         self.counters.enter(depth as u32, style, list_item);
         let marker = if list_item { self.marker(style, styles.marker.get(&node)) } else { None };
@@ -729,6 +822,9 @@ impl Builder<'_> {
         }
         self.counters.leave(depth as u32);
         let mut used = self.cx.pictures.used_style(style);
+        if let Some(view) = build_images::apply_view_box(&mut used.box_style, view_natural) {
+            replacement.intrinsic_size = Some(view);
+        }
         if let Some(&size) = self.cx.pictures.remembered.get(&node) { crate::observers_js::apply_remembered(&mut used, size); }
         if !replaced && data.is_html("button") && used.box_style.display == Display::Flex && used.box_style.width == LengthOrAuto::Auto {
             used.box_style.width = LengthOrAuto::MaxContent;

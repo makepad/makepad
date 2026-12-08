@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! YouTube player platform APIs (Slice 4):
 //! - `Performance`: `timeOrigin`, `now()`, `mark()`, `measure()`, `getEntries()`,
 //!   `getEntriesByName()`, `getEntriesByType()`, `clearMarks()`, `clearMeasures()`
@@ -298,7 +299,11 @@ fn request_fullscreen(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult
         if !h.page.dom.is_connected(h.page.doc, n) {
             return Err(h.dom_exception(vm, "TypeError", "Element is not connected"));
         }
-        h.media_playback.yt.fullscreen_element = Some(n);
+        if h.media_playback.yt.fullscreen_element.replace(n) != Some(n) {
+            h.dirty.style = true;
+            h.dirty.layout = true;
+            h.dirty.paint = true;
+        }
         h.media_playback.pending_node_events.push_back((h.page.doc, "fullscreenchange"));
         Ok(JsValue::UNDEFINED)
     });
@@ -309,6 +314,9 @@ fn exit_fullscreen(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<Js
     let cap = Capability::new(cx)?;
     let res = with_host(cx, |_, h| {
         if h.media_playback.yt.fullscreen_element.take().is_some() {
+            h.dirty.style = true;
+            h.dirty.layout = true;
+            h.dirty.paint = true;
             h.media_playback.pending_node_events.push_back((h.page.doc, "fullscreenchange"));
         }
         Ok(JsValue::UNDEFINED)

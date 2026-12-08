@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::{
-    error::{self, with_code, MESSAGE_ERROR},
+    error::{self, headers_too_large, message_error, with_code, StreamAbort},
     frame::{self, *},
     headers::validate,
     qpack,
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     quic::{invalid, Connection, Event, Result},
-    Headers, NetLimits,
+    Headers, NetError, NetLimits,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -25,6 +25,10 @@ pub enum H3Event {
     Goaway(u64),
     CancelPush(u64),
     MaxPushId(u64),
+    /// Local HTTP/3 message validation failure on a request stream.
+    MessageError { id: u64, reason: &'static str },
+    /// Received field section exceeded a local header limit.
+    HeadersTooLarge(u64),
     Reset(u64, u64),
     Stopped(u64, u64),
     Closed(u64),
@@ -175,7 +179,8 @@ impl H3Connection {
         if c.is_server() || self.goaway.is_some() {
             return Err(invalid("HTTP/3 connection cannot open requests"));
         }
-        let desc = validate(fields, true, false)?;
+        let desc = validate(fields, true, false)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, NetError::InvalidHttp(reason)))?;
         if desc.wt && (!self.wt_enabled() || fin) {
             return Err(invalid("WebTransport CONNECT unavailable"));
         }
@@ -209,7 +214,7 @@ impl H3Connection {
         }
         let mut section = vec![(":status".into(), status.to_string())];
         section.extend(fields.iter().cloned());
-        let desc = validate(&section, false, false)?;
+        let desc = validate(&section, false, false).map_err(invalid)?;
         if status < 200 && fin {
             return Err(invalid("informational response cannot finish a stream"));
         }
@@ -220,7 +225,7 @@ impl H3Connection {
             return Err(invalid("WebTransport response cannot establish session"));
         }
         let remaining =
-            if self.head_requests.contains(&id) || matches!(status, 204 | 304) { Some(0) } else { desc.length };
+            if self.head_requests.contains(&id) || matches!(status, 204 | 205 | 304) { Some(0) } else { desc.length };
         if fin && remaining.is_some_and(|n| n != 0) {
             return Err(invalid("incomplete response body"));
         }
@@ -257,6 +262,17 @@ impl H3Connection {
         tx.done = fin;
         self.release_request(id);
         Ok(())
+    }
+    pub(super) fn cancel_stream(&mut self, c: &mut Connection, id: u64, code: u64) {
+        let _ = c.reset_stream(id, code);
+        let _ = c.stop_sending(id, code);
+        self.requests.remove(&id);
+        self.head_requests.remove(&id);
+        if let Some(s) = self.incoming.get_mut(&id) {
+            s.kind = Kind::Ignore;
+            s.buf.clear();
+            s.body.clear();
+        }
     }
     fn release_request(&mut self, id: u64) {
         if self.requests.get(&id).is_some_and(|r| r.done && r.peer_done) {
@@ -376,19 +392,26 @@ impl H3Connection {
                     stream.fin = fin;
                     stream.buf.extend(data);
                     if let Err(e) = self.receive(c.is_server(), id, &mut stream, fin) {
-                        if error::code(&e) != MESSAGE_ERROR {
-                            return Err(e);
+                        let Some(abort) = error::stream_abort(&e) else { return Err(e) };
+                        // Message validation and field limits apply only to this exchange.
+                        let wire = abort.wire_code();
+                        c.reset_stream(id, wire)?;
+                        c.stop_sending(id, wire)?;
+                        match abort {
+                            StreamAbort::MessageError(reason) => {
+                                self.events.push_back(H3Event::MessageError { id, reason });
+                                self.finish_session(id, wire as u32, reason.to_owned());
+                            }
+                            StreamAbort::HeadersTooLarge => {
+                                self.events.push_back(H3Event::HeadersTooLarge(id));
+                                self.finish_session(id, wire as u32, "HTTP/3 headers too large".to_owned());
+                            }
                         }
-                        // A malformed HTTP message resets its request stream. Other
-                        // multiplexed exchanges retain their connection and state.
-                        c.reset_stream(id, MESSAGE_ERROR)?;
-                        c.stop_sending(id, MESSAGE_ERROR)?;
-                        self.events.push_back(H3Event::Reset(id, MESSAGE_ERROR));
                         self.requests.remove(&id);
                         self.head_requests.remove(&id);
-                        self.finish_session(id, MESSAGE_ERROR as u32, String::new());
                         stream.kind = Kind::Ignore;
                         stream.buf.clear();
+                        stream.body.clear();
                     }
                     let waiting = matches!(stream.kind,Kind::WebTransport(session) if !self.ended.contains(&session) && !self.sessions.contains(&session));
                     if !waiting {
@@ -404,6 +427,8 @@ impl H3Connection {
                         return Err(with_code(0x104, invalid("HTTP/3 critical stream closed")));
                     }
                     if matches!(e, Event::Reset { .. }) {
+                        self.requests.remove(&id);
+                        self.head_requests.remove(&id);
                         c.consumed(id, 0, true);
                         if let Some(s) = self.incoming.remove(&id) {
                             if let Kind::WebTransport(session) = s.kind {
@@ -416,6 +441,8 @@ impl H3Connection {
                         self.dispatch_sessions(c)?;
                         self.events.push_back(H3Event::Reset(id, code));
                     } else {
+                        if let Some(tx) = self.requests.get_mut(&id) { tx.done = true; }
+                        self.release_request(id);
                         self.events.push_back(H3Event::Stopped(id, code));
                     }
                 }
@@ -505,7 +532,7 @@ impl H3Connection {
                         s.length =
                             s.length.checked_add(n as u64).ok_or_else(|| invalid("body length overflow"))?;
                         if s.expected.is_some_and(|v| s.length > v) {
-                            return Err(with_code(MESSAGE_ERROR, invalid("HTTP/3 body exceeds content-length")));
+                            return Err(message_error("HTTP/3 body exceeds content-length"));
                         }
                         if self.sessions.contains(&id) {
                             self.capsule(id, bytes)?;
@@ -532,7 +559,7 @@ impl H3Connection {
                         || s.expected.is_some_and(|v| v != s.length)
                         || self.capsules.get(&id).is_some_and(|v| !v.is_empty())
                     {
-                        return Err(with_code(MESSAGE_ERROR, invalid("incomplete HTTP/3 message")));
+                        return Err(message_error("incomplete HTTP/3 message"));
                     }
                     self.finish_session(id, 0, String::new());
                     if let Some(tx) = self.requests.get_mut(&id) {
@@ -562,7 +589,10 @@ impl H3Connection {
         {
             return Err(invalid("unexpected request stream frame"));
         }
-        if matches!(k, HEADERS | SETTINGS) && len > self.limits.max_head_bytes as u64
+        if k == HEADERS && len > self.limits.max_head_bytes as u64 {
+            return Err(headers_too_large());
+        }
+        if k == SETTINGS && len > self.limits.max_head_bytes as u64
             || matches!(k, GOAWAY | CANCEL_PUSH | MAX_PUSH_ID) && len > 8
         {
             return Err(invalid("HTTP/3 frame too large"));
@@ -581,15 +611,17 @@ impl H3Connection {
                 self.events.push_back(H3Event::Settings);
             }
             HEADERS => {
-                let fields =
-                    qpack::decode(&body, &self.limits).map_err(|e| with_code(0x200, std::io::Error::other(e)))?;
-                let desc = validate(&fields, server, s.headers).map_err(|e| with_code(MESSAGE_ERROR, e))?;
+                let fields = qpack::decode(&body, &self.limits).map_err(|e| match e {
+                    NetError::HeadersTooLarge => headers_too_large(),
+                    other => with_code(0x200, std::io::Error::other(other)),
+                })?;
+                let desc = validate(&fields, server, s.headers).map_err(message_error)?;
                 if s.headers {
                     s.trailers = true;
                 } else if desc.status.is_none_or(|n| n >= 200) {
                     s.headers = true;
                     s.expected = desc.length;
-                    if !server && (self.head_requests.contains(&id) || matches!(desc.status, Some(204 | 304))) {
+                    if !server && (self.head_requests.contains(&id) || matches!(desc.status, Some(204 | 205 | 304))) {
                         s.expected = Some(0);
                     }
                     if server {

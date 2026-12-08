@@ -1,9 +1,9 @@
+#![forbid(unsafe_code)]
 //! The browser end to end against a mock network, the way a search home page uses it: iframe
 //! navigations with `Sec-Fetch-Dest: iframe` and SameSite cookie rules, per-document
 //! `document.cookie` (and its refusal in an opaque origin), responsive iframes sized to their
 //! content (`frame-sizing`), tree-counting functions after DOM changes, computed values of the
 //! newer properties, and a full home page -> autocomplete -> search -> results flow.
-#![forbid(unsafe_code)]
 
 use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
 use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent, SharedCookieJar};
@@ -159,12 +159,18 @@ fn responsive_iframe_frame_sizing_resizes_to_child_content() {
     assert_eq!(tab.eval("[a.offsetWidth, b.offsetHeight, c.offsetHeight, d.offsetHeight].join()"), "300,150,400,150",
         "only documents whose allow-origins admit the embedder are sized; the width keeps its 300px");
     tab.eval("a.contentDocument.querySelector('div').style.height = '520px'");
+    tab.idle();
+    assert_eq!(tab.eval("a.offsetHeight"), "400", "child mutations require a resize request");
+    tab.eval("a.contentWindow.requestResize()");
     tab.until("a.offsetHeight === 520");
     tab.eval("a.contentDocument.querySelector('meta').remove()");
-    tab.until("a.offsetHeight === 150");
+    tab.idle();
+    assert_eq!(tab.eval("a.offsetHeight"), "520", "removing the meta preserves opt-in");
     tab.eval("a.style.frameSizing = 'auto'; var m = b.contentDocument.createElement('meta'); m.name = 'responsive-embedded-sizing'; \
         m.setAttribute('content', 'allow-origins=*'); b.contentDocument.head.append(m)");
-    tab.until("b.offsetHeight === 400");
+    assert_eq!(tab.eval("try { b.contentWindow.requestResize(); 'ok' } catch (e) { e.name }"), "NotAllowedError");
+    tab.idle();
+    assert_eq!(tab.eval("b.offsetHeight"), "150", "post-body meta cannot opt in");
     assert_eq!(tab.eval("a.offsetHeight + ',' + getComputedStyle(b).frameSizing"), "150,content-height");
 }
 

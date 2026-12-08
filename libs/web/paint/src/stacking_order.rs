@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stacking predicates and document paint order (CSS 2.1 Appendix E, Flexbox 1 §5.4):
 //! which boxes form stacking contexts or are hoisted into one, their z-order keys, and
 //! the `order`-modified document order that breaks z-index ties.
@@ -62,11 +64,17 @@ pub(crate) fn is_viewport_fixed(tree: &PaintableTree, i: usize) -> bool {
     if n.style.box_style.position != Position::Fixed {
         return false;
     }
+    // A fixed box that layout resolved against an inline containing block (its
+    // `non_viewport_fixed` mark, which the tree's own test reads) does not follow the viewport.
+    let parent_cb = n.parent.is_some_and(|p| tree.nodes[p].style.box_style.establishes_abs_cb());
+    if !parent_cb && !tree.is_viewport_fixed(i) {
+        return false;
+    }
     match n.parent {
         None => true,
         Some(0) => {
             let root = &tree.nodes[0].style.box_style;
-            !(root.has_transform() || !root.backdrop_filter.is_empty() || root.will_change(true))
+            !(root.has_transform() || crate::software::svg_defs_bridge::has_backdrop_filter(root) || root.will_change(true))
         }
         Some(p) => !tree.nodes[p].style.box_style.establishes_abs_cb(),
     }
@@ -91,7 +99,7 @@ pub(crate) fn has_inline_effects(bs: &makepad_web_css::BoxStyle) -> bool {
 pub(crate) fn creates_backdrop_root(bs: &makepad_web_css::BoxStyle) -> bool {
     bs.opacity < 1.0
         || !bs.filter.is_empty()
-        || !bs.backdrop_filter.is_empty()
+        || crate::software::svg_defs_bridge::has_backdrop_filter(bs)
         || bs.mix_blend_mode != makepad_web_types::BlendMode::Normal
         || crate::software::svg_defs_bridge::has_clip(bs)
         || crate::software::svg_defs_bridge::svg_filter(bs).is_some()

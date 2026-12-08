@@ -18,10 +18,11 @@
 //! Cost per element: the bucketed rules of its own engine, plus every
 //! `:host` rule of the hosted tree and every `::slotted()` rule of the
 //! assigning tree when those contexts are given.
+#![forbid(unsafe_code)]
 
 use crate::engine::{RuleSet, StyleEngine};
 use crate::scratch::{with_scratch, Sources, StyleScratch, Value};
-use crate::AncestorBloom;
+use crate::{AncestorBloom, PseudoElemState};
 use crate::container::ContainerScope;
 use crate::parser::Declaration;
 use crate::selector::{PseudoElement, SelectorElement};
@@ -162,6 +163,16 @@ impl StyleEngine {
         ))
     }
 
+    /// `compute_style`, with the custom properties in `extra_tainted` (values an animation or a
+    /// transition derived from `attr()`) kept `attr()`-tainted where their declaration wins, so
+    /// their dependents fail the URL check like the originals (CSS Values 5 §7.7).
+    pub fn compute_style_with_custom_taint<E: SelectorElement>(
+        &self, el: E, parent: Option<&ComputedStyle>, inline: &[Declaration], vp: ViewportCtx, extra_tainted: &[String],
+    ) -> ComputedStyle {
+        let _taint = crate::attr::ExtraTaintGuard::push(extra_tainted);
+        self.compute_style(el, parent, inline, vp)
+    }
+
     /// Computes a scoped style with a worker's reusable buffers and optional strict-ancestor bloom.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_style_scoped_cq_bloom_with_scratch<E: SelectorElement>(
@@ -170,12 +181,18 @@ impl StyleEngine {
         bloom: Option<&AncestorBloom>, scratch: &mut StyleScratch,
     ) -> ComputedStyle {
         let inline = (!inline.is_empty()).then(|| prepare_block(inline));
+        let _style_queries = self.style_queries(el, parent, vp);
         let flags = self.collect_cascade(el, None, vp, inline.as_ref(), hints, &shadow, containers, bloom.copied(), scratch)
             .expect("an ordinary element always has a computed style");
         let mut style = self.compute(el, None, parent, inline.as_ref(), vp, hints, &shadow, containers, flags, scratch);
         if self.has_scoped_pseudo(PseudoElement::FirstLetter, &shadow) {
             let letter = self.matched_pseudo(el, PseudoElement::FirstLetter, &style, vp, &shadow, containers, bloom, scratch);
             style.box_style.first_letter = letter.map(Arc::new);
+        }
+        if self.has_scoped_pseudo(PseudoElement::FirstLine, &shadow) {
+            if let Some(line) = self.matched_pseudo(el, PseudoElement::FirstLine, &style, vp, &shadow, containers, bloom, scratch) {
+                style.box_style.ext.get_or_insert_with(Default::default).first_line = Some(Arc::new(line));
+            }
         }
         style
     }
@@ -208,7 +225,7 @@ impl StyleEngine {
     /// Whether this engine contains rules for the pseudo in any of its selector buckets.
     pub fn has_pseudo_rules(&self, pseudo: PseudoElement) -> bool {
         if pseudo == PseudoElement::Other { self.rules.has_other_pseudo }
-        else { self.rules.pseudo_mask & pseudo.mask() != 0 }
+        else { self.rules.pseudo_mask & (pseudo.mask() | crate::carousel_props::alias_mask(pseudo, u32::MAX)) != 0 }
     }
 
     fn has_scoped_pseudo<E: SelectorElement>(&self, pseudo: PseudoElement, shadow: &ShadowStyleCtx<'_, E>) -> bool {
@@ -233,12 +250,39 @@ impl StyleEngine {
         shadow: &ShadowStyleCtx<'_, E>, containers: ContainerScope<'_>,
         bloom: Option<&AncestorBloom>, scratch: &mut StyleScratch,
     ) -> Option<ComputedStyle> {
-        let flags = self.collect_cascade(el, Some(pseudo), vp, None, None, shadow, containers, bloom.copied(), scratch)?;
-        Some(self.compute(el, Some(pseudo), Some(element_style), None, vp, None, shadow, containers, flags, scratch))
+        scratch.pseudo_alias_mask = pseudo.scroll_button_aliases(&element_style.inherited).iter().fold(0, |m, p| m | p.mask());
+        let flags = self.collect_cascade(el, Some(pseudo), vp, None, None, shadow, containers, bloom.copied(), scratch);
+        let style = flags.map(|flags| self.compute(el, Some(pseudo), Some(element_style), None, vp, None, shadow, containers, flags, scratch));
+        scratch.pseudo_alias_mask = 0;
+        style
+    }
+
+    /// `compute_pseudo_style`, with the pseudo-classes written after the
+    /// pseudo-element (`::scroll-marker:target-current`,
+    /// `::scroll-button(up):disabled`, `::before:hover`) tested against `state`.
+    pub fn compute_pseudo_style_with_state<E: SelectorElement>(
+        &self, el: E, pseudo: PseudoElement, element_style: &ComputedStyle, vp: ViewportCtx, state: PseudoElemState,
+    ) -> Option<ComputedStyle> {
+        with_scratch(|scratch| self.compute_pseudo_style_scoped_cq_bloom_with_state_and_scratch(
+            el, pseudo, element_style, vp, ShadowStyleCtx::default(), ContainerScope::EMPTY, None, state, scratch,
+        ))
+    }
+
+    /// `compute_pseudo_style_scoped_cq_bloom_with_scratch` with the pseudo-element's `state`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_pseudo_style_scoped_cq_bloom_with_state_and_scratch<E: SelectorElement>(
+        &self, el: E, pseudo: PseudoElement, element_style: &ComputedStyle, vp: ViewportCtx,
+        shadow: ShadowStyleCtx<'_, E>, containers: ContainerScope<'_>,
+        bloom: Option<&AncestorBloom>, state: PseudoElemState, scratch: &mut StyleScratch,
+    ) -> Option<ComputedStyle> {
+        scratch.pseudo_state = state;
+        let style = self.compute_pseudo_style_scoped_cq_bloom_with_scratch(el, pseudo, element_style, vp, shadow, containers, bloom, scratch);
+        scratch.pseudo_state = PseudoElemState::default();
+        style
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute<E: SelectorElement>(
+    pub(crate) fn compute<E: SelectorElement>(
         &self,
         el: E,
         pseudo: Option<PseudoElement>,
@@ -281,6 +325,7 @@ impl StyleEngine {
             cq_height,
             sibling_index,
             sibling_count,
+            random_element: needs_sibling.then(|| crate::random_fn::element_key(el)),
             vertical: parent_style.inherited.writing_mode().is_vertical(),
         };
         let _extras_guard = crate::values::UnitExtrasGuard::push(extras);
@@ -387,6 +432,7 @@ impl StyleEngine {
                         dir_entries.push((Value::Specified(entry.0), st));
                     }
                     Prepared::WithVar(name, tokens) if canonical_property(name) == early_id.name() => {
+                        let _scope = crate::random_fn::scope_for(name, tokens);
                         let sub = crate::attr::substitute_property_tokens(tokens, &custom, &taint_map, if_env, &get_attr);
                         match sub {
                             Some(t) if !trim(&t).is_empty() && Builder::for_validation().apply_checked(early_id, trim(&t)) => {
@@ -436,6 +482,7 @@ impl StyleEngine {
                 Prepared::WithVar(name, _) if matches!(canonical_property(name), "direction" | "writing-mode") => {}
                 Prepared::WithVar(name, tokens) => {
                     expanded.clear();
+                    let _scope = crate::random_fn::scope_for(name, tokens);
                     let cyclic_vars = if matches!(canonical_property(name), "font-size" | "font") {
                         font_rel_reg.as_slice()
                     } else { &[] };
@@ -523,6 +570,7 @@ impl StyleEngine {
                             continue;
                         }
                         expanded.clear();
+                        let _scope = crate::random_fn::scope_for(name, tokens);
                         if crate::attr::substitute_property_tokens(tokens, &custom, &taint_map, if_env, &get_attr)
                             .is_some_and(|t| {
                                 let t = trim(&t);
@@ -589,6 +637,12 @@ impl StyleEngine {
                 if let Some(bit) = FACE_PROPERTIES.iter().position(|face| face == id) {
                     author = author & !(1 << bit) | u16::from(st.origin == 1) << bit;
                 }
+                // CSS Position 4 §4.2: only the UA's top-layer rules set `overlay`; an author's
+                // value computes to `none`.
+                if *id == PropId::Overlay && st.origin == 0 {
+                    let auto = crate::shorthand::ident_in(v.tokens(&sources, *st), &["auto"]);
+                    builder.bx.ext.get_or_insert_with(Default::default).set_extra(PropId::Overlay, auto.then(|| "auto".to_owned()));
+                }
             }
         }
         builder.bx.author_face = author != 0;
@@ -632,6 +686,16 @@ impl StyleEngine {
                         ext.display_css = None;
                     }
                 }
+            }
+        }
+        // HTML §3.2.6.2: the content language, the element's own or inherited, else the document's.
+        if pseudo.is_none() {
+            let own = el.lang().or_else(|| el.attr("xml:lang")).or_else(|| el.attr("lang"));
+            let lang = own.or_else(|| builder.inherited.lang().is_none().then(|| el.document_language()).flatten());
+            if let Some(lang) = lang.filter(|l| builder.inherited.lang() != Some(*l)) {
+                let mut e = builder.inherited.ext.as_deref().cloned().unwrap_or_default();
+                e.lang = Some(Arc::from(lang));
+                Arc::make_mut(&mut builder.inherited).ext = Some(Arc::new(e));
             }
         }
         let mut style = builder.finish_element(custom, is_root, is_doc_root);

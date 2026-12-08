@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use makepad_web_css::tokenizer::serialize;
 use makepad_web_css::{
     parse_color_str, parse_inline_style, parse_selector_str, parse_stylesheet, BackgroundImage, BoxSizing,
@@ -593,7 +594,7 @@ fn nesting_overflow_clip_outline_and_background_layers() {
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Clip, Overflow::Visible), "visible beside clip stays visible");
     assert!(!b.is_scroll_container() && b.clips_overflow() && b.clip_axes() == (true, false));
     let b = s("overflow-x: clip; overflow-y: scroll");
-    assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Scroll), "clip beside a scroller becomes hidden");
+    assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Clip, Overflow::Scroll), "clip beside a scroller stays clip (CSSWG #5572)");
     let b = s("overflow-inline: hidden");
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Auto), "a logical alias");
 

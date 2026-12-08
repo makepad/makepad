@@ -8,7 +8,7 @@ use super::hw::cpu_impl_reg;
 use super::*;
 use core::fmt::{self, Write};
 
-const STRINGS: &[u8] = b"compatible\0#address-cells\0#size-cells\0device_type\0reg\0ranges\0no-map\0model\0format\0width\0height\0stride\0reg-names\0apple,die-count\0apple,cluster-type\0interrupt-controller\0#interrupt-cells\0apple,dart-sid\0apple,pmgr-ps-reg\0apple,sart-version\0apple,msi-range\0apple,port-macs\0apple,cpu-impl-reg\0";
+const STRINGS: &[u8] = b"compatible\0#address-cells\0#size-cells\0device_type\0reg\0ranges\0no-map\0model\0format\0width\0height\0stride\0reg-names\0apple,die-count\0apple,cluster-type\0interrupt-controller\0#interrupt-cells\0apple,dart-sid\0apple,dart-sid-mask\0apple,dart-vm-base\0apple,pmgr-ps-reg\0apple,sart-version\0apple,msi-range\0apple,port-macs\0apple,cpu-impl-reg\0";
 struct FdtWriter<'a> {
     out: &'a mut [u8],
     pos: usize,
@@ -217,26 +217,21 @@ pub fn synthesize_apple_fdt(
     if let Some(r) = hw.wdt[0] {
         w.node("watchdog", Some(r.base))?;
         w.prop("compatible", b"apple,wdt\0")?;
-        w.regs([r])?;
+        if let (Some(deadline), Some(config)) = (hw.wdt_ap_deadline, hw.wdt_ap_config) {
+            w.regs([r, deadline, config])?;
+            w.prop("reg-names", b"wdt\0ap-deadline\0ap-config\0")?;
+        } else {
+            w.regs([r])?;
+        }
         w.tag(2)?;
     }
     if let Some((port, dart)) = hw.usb_dfu.and_then(|p| Some((p, p.dart?))) {
-        w.node("usb", Some(port.dwc3.base))?;
-        w.prop("compatible", b"makepad,apple-usb-drd\0")?;
-        w.regs([port.dwc3, dart])?;
-        w.prop("reg-names", b"dwc3\0dart\0")?;
-        w.prop("apple,dart-sid", &port.dart_sid.to_be_bytes())?;
-        w.tag(2)?;
+        usb_node(&mut w, b"makepad,apple-usb-drd\0", &port, dart, None)?;
     }
     for port in hw.usb_hosts.iter().flatten() {
         let Some(dart) = port.dart else { continue };
-        w.node("usb", Some(port.dwc3.base))?;
-        w.prop("compatible", b"makepad,apple-usb-host\0")?;
-        w.regs([port.dwc3, dart])?;
-        w.prop("reg-names", b"dwc3\0dart\0")?;
-        w.prop("apple,dart-sid", &port.dart_sid.to_be_bytes())?;
-        if let Some(pa) = port.pmgr_dev_id.and_then(|id| adt.resolve_pmgr_ps_reg(id)) { w.prop("apple,pmgr-ps-reg", &pa.to_be_bytes())?; }
-        w.tag(2)?;
+        let ps_reg = port.pmgr_dev_id.and_then(|id| adt.resolve_pmgr_ps_reg(id));
+        usb_node(&mut w, b"makepad,apple-usb-host\0", port, dart, ps_reg)?;
     }
     if let Some(pcie) = adt.pcie()? { pcie_node(&mut w, &pcie, hw.chip_id)?; }
     if let Some(ans) = adt.ans_nvme()? {
@@ -263,6 +258,20 @@ pub fn synthesize_apple_fdt(
         dst.copy_from_slice(&v.to_be_bytes());
     }
     Ok(w.pos)
+}
+
+fn usb_node(w: &mut FdtWriter, compat: &[u8], port: &AdtUsbPort, dart: Region, pmgr_ps_reg: Option<u64>) -> Result<()> {
+    w.node("usb", Some(port.dwc3.base))?;
+    w.prop("compatible", compat)?;
+    w.regs([port.dwc3, dart].into_iter().chain(port.dart_blk))?;
+    w.prop("reg-names", if port.dart_blk.is_some() { b"dwc3\0dart\0dart-blk\0" } else { b"dwc3\0dart\0" })?;
+    w.prop("apple,dart-sid", &port.dart_sid.to_be_bytes())?;
+    if port.dart_sid_mask != 0 && port.dart_sid_mask != 1u32.checked_shl(port.dart_sid).unwrap_or(0) {
+        w.prop("apple,dart-sid-mask", &port.dart_sid_mask.to_be_bytes())?;
+    }
+    if port.dart_vm_base != 0 { w.prop("apple,dart-vm-base", &port.dart_vm_base.to_be_bytes())?; }
+    if let Some(pa) = pmgr_ps_reg { w.prop("apple,pmgr-ps-reg", &pa.to_be_bytes())?; }
+    w.tag(2)
 }
 
 /// `apple,pcie`: `reg` = ECAM, root-complex core, one block per port, then each port's DART;

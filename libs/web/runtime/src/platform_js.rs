@@ -241,6 +241,22 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     let win = h.protos["Window"];
     method(vm, win, "open", 0, crate::session::navigation::window_open);
     method(vm, win, "postMessage", 2, post_message);
+    accessor(vm, win, "name", Some(|cx, t, _| with_host(cx, |vm, h| {
+        let name = match window_name_frame(vm, h, t)? {
+            Some(f) => h.frames.by_iframe.get(&f).map_or("", |st| st.name.as_str()),
+            None => h.frames.root_window_name.as_str(),
+        };
+        Ok(vm.new_string(name))
+    })), Some(|cx, t, a| {
+        let value = cx.to_string(arg(a, 0))?.to_string();
+        with_host(cx, |vm, h| {
+            match window_name_frame(vm, h, t)? {
+                Some(f) => if let Some(st) = h.frames.by_iframe.get_mut(&f) { st.name = value; },
+                None => h.frames.root_window_name = value,
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }));
     live!(win, "screenX", "screenLeft", "screenY", "screenTop", "outerWidth", "outerHeight", "pageXOffset", "pageYOffset");
     let origin = h.page.origin.to_string();
     strings(vm, global, &[("origin", origin.as_str())]);
@@ -306,6 +322,13 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     method(vm, doc, "getElementsByName", 1, |cx, t, a| { let s = cx.to_string(arg(a, 0))?; elements_by(cx, t, Lookup::Name, &s) });
 }
 
+/// The child frame whose Window `t` is (`None` = the top-level Window); any other receiver is illegal.
+fn window_name_frame(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<Option<NodeId>> {
+    if let Some(&f) = t.as_obj().and_then(|o| h.frames.by_window.get(&o)) { return Ok(Some(f)); }
+    if t.is_undefined() || t.as_obj() == Some(h.frames.root_global_or(vm)) { return Ok(None); }
+    Err(vm.type_error("Illegal invocation"))
+}
+
 /// `window.postMessage(message, targetOrigin, transfer)`.
 fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if a.is_empty() { return Err(cx.vm.type_error("postMessage requires at least 1 argument")); }
@@ -342,21 +365,20 @@ fn post_message(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
         } else {
             h.frames.by_window.get(&source_win).and_then(|f| h.frames.by_iframe.get(f)).map_or(h.page.doc, |st| st.doc)
         };
-        let target_url = h.document_url(target_doc);
-        let source_url = h.document_url(source_doc);
-        let target_orig = target_url.origin().to_string();
-        let source_orig = source_url.origin().to_string();
+        // Origins compare as origins: two opaque (sandboxed) documents never match as "null".
+        let target_o = h.document_origin(target_doc);
+        let source_o = h.document_origin(source_doc);
         let allowed = if target_origin == "*" {
             true
         } else if target_origin == "/" {
-            target_orig == source_orig
+            target_doc == source_doc || target_o.same_origin(&source_o)
         } else if let Ok(parsed) = Url::parse(&target_origin) {
-            parsed.origin().to_string() == target_orig
+            parsed.origin().same_origin(&target_o)
         } else {
             return Err(h.dom_exception(vm, "SyntaxError", "Invalid targetOrigin"));
         };
         if !allowed { return Ok(JsValue::UNDEFINED); }
-        let origin_str = vm.new_string(&source_orig);
+        let origin_str = vm.new_string(&source_o.to_string());
         let now = h.clock.now();
         h.timers.schedule_post_message(now, target_win, cloned, origin_str, source_win, ports);
         Ok(JsValue::UNDEFINED)

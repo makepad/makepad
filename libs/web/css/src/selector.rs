@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Selectors Level 4: grammar, specificity and a right-to-left matcher.
 
 use crate::tokenizer::{block_end, serialize, tokenize, Token};
@@ -54,6 +55,34 @@ pub trait SelectorElement: Copy {
     /// True when the element matches `:target` (the document URL fragment).
     fn is_target(&self) -> bool {
         false
+    }
+    /// True for a modal `<dialog>` in the top layer (`:modal`, HTML §4.16.3).
+    fn is_modal(self) -> bool {
+        false
+    }
+    /// True for a `popover` element whose popover is showing (`:popover-open`).
+    fn is_popover_open(self) -> bool {
+        false
+    }
+    /// The element's own language from a source other than its `lang` /
+    /// `xml:lang` attributes (`None` to read those).
+    fn lang(&self) -> Option<&str> {
+        None
+    }
+    /// The document's language (HTTP `Content-Language`, `<meta http-equiv>`),
+    /// used when no ancestor declares one (HTML §3.2.6.2).
+    fn document_language(&self) -> Option<&str> {
+        None
+    }
+    /// True for the fullscreen element (`:fullscreen`, Fullscreen API §4.1).
+    fn is_fullscreen(self) -> bool {
+        false
+    }
+    /// The element's directionality (HTML §3.2.6.4), when the document knows
+    /// it; `None` lets `:dir()` follow the `dir` attributes of the element
+    /// and its ancestors, `dir=auto` resolving left to right.
+    fn directionality(self) -> Option<crate::style::Direction> {
+        None
     }
 }
 
@@ -124,22 +153,62 @@ pub enum PseudoElement {
     Backdrop,
     Selection,
     Marker,
-    /// A valid pseudo-element this engine never generates.
+    /// `::scroll-marker-group` (CSS Overflow 5 §3).
+    ScrollMarkerGroup,
+    /// `::scroll-marker`.
+    ScrollMarker,
+    /// `::scroll-button(*)`, whose rules apply to every scroll button.
+    ScrollButtonAny,
+    ScrollButtonUp,
+    ScrollButtonDown,
+    ScrollButtonLeft,
+    ScrollButtonRight,
+    ScrollButtonBlockStart,
+    ScrollButtonBlockEnd,
+    ScrollButtonInlineStart,
+    ScrollButtonInlineEnd,
+    /// `::column` (CSS Multicol 2).
+    Column,
+    /// `::column::scroll-marker`: two chained pseudo-elements.
+    ColumnScrollMarker,
+    /// A valid pseudo-element this engine never generates. Stays last: the
+    /// rule set indexes its pseudo buckets by `pseudo as usize`.
     Other,
 }
 
 impl PseudoElement {
-    pub(crate) fn mask(self) -> u8 {
+    pub(crate) fn mask(self) -> u32 {
         match self {
-            Self::Before => 1,
-            Self::After => 1 << 1,
-            Self::Marker => 1 << 2,
-            Self::FirstLetter => 1 << 3,
-            Self::FirstLine => 1 << 4,
-            Self::Backdrop => 1 << 5,
-            Self::Selection => 1 << 6,
-            Self::Placeholder => 1 << 7,
             Self::Other => 0,
+            other => 1 << other as u32,
+        }
+    }
+
+    /// The pseudo-element as written in a selector (`::scroll-button(up)`).
+    pub fn css_name(self) -> &'static str {
+        match self {
+            Self::Before => "::before",
+            Self::After => "::after",
+            Self::FirstLine => "::first-line",
+            Self::FirstLetter => "::first-letter",
+            Self::Placeholder => "::placeholder",
+            Self::Backdrop => "::backdrop",
+            Self::Selection => "::selection",
+            Self::Marker => "::marker",
+            Self::ScrollMarkerGroup => "::scroll-marker-group",
+            Self::ScrollMarker => "::scroll-marker",
+            Self::ScrollButtonAny => "::scroll-button(*)",
+            Self::ScrollButtonUp => "::scroll-button(up)",
+            Self::ScrollButtonDown => "::scroll-button(down)",
+            Self::ScrollButtonLeft => "::scroll-button(left)",
+            Self::ScrollButtonRight => "::scroll-button(right)",
+            Self::ScrollButtonBlockStart => "::scroll-button(block-start)",
+            Self::ScrollButtonBlockEnd => "::scroll-button(block-end)",
+            Self::ScrollButtonInlineStart => "::scroll-button(inline-start)",
+            Self::ScrollButtonInlineEnd => "::scroll-button(inline-end)",
+            Self::Column => "::column",
+            Self::ColumnScrollMarker => "::column::scroll-marker",
+            Self::Other => "::-untracked",
         }
     }
 }
@@ -182,6 +251,10 @@ pub enum SimpleSelector {
     Class(String),
     Attr { ns: NsPrefix, name: String, op: AttrOp, value: String, case: AttrCase },
     Pseudo(PseudoClass),
+    /// A pseudo-class written after the selector's pseudo-element
+    /// (`::scroll-marker:target-current`): it tests the pseudo-element's
+    /// state, never the originating element. Kept in the subject compound.
+    PostPseudo(PseudoClass),
 }
 
 /// One argument of `:has()`: a selector anchored at the `:has()` element
@@ -226,6 +299,10 @@ pub enum PseudoClass {
     Root,
     Scope,
     Target,
+    /// `:modal`: a modal dialog in the top layer.
+    Modal,
+    /// `:popover-open`: a showing popover.
+    PopoverOpen,
     Empty,
     /// `:host` and `:host(<compound>)`.
     Host(Option<Compound>),
@@ -233,6 +310,15 @@ pub enum PseudoClass {
     Has(Vec<RelativeSelector>),
     /// `:lang(<language-range>#)`.
     Lang(Vec<String>),
+    /// `:dir(ltr | rtl)`.
+    Dir(crate::style::Direction),
+    /// `:fullscreen`.
+    Fullscreen,
+    /// `:target-current`, `:target-before`, `:target-after` (CSS Overflow 5 §5):
+    /// a scroll marker's position relative to its group's current target.
+    TargetCurrent,
+    TargetBefore,
+    TargetAfter,
     Defined,
     /// A valid pseudo-class whose state this engine does not track.
     Never,
@@ -260,23 +346,23 @@ pub(crate) fn parse_selector_list_forgiving(tokens: &[Token]) -> SelectorList {
     p.parse_list(true).unwrap_or_default()
 }
 
-struct SelParser<'a> {
-    t: &'a [Token],
-    pos: usize,
+pub(crate) struct SelParser<'a> {
+    pub(crate) t: &'a [Token],
+    pub(crate) pos: usize,
     /// Inside `:has()`, which does not nest.
-    in_has: bool,
+    pub(crate) in_has: bool,
 }
 
 impl<'a> SelParser<'a> {
-    fn error(&self) -> CssError {
+    pub(crate) fn error(&self) -> CssError {
         CssError::InvalidSelector(serialize(self.t))
     }
 
-    fn peek(&self) -> Option<&'a Token> {
+    pub(crate) fn peek(&self) -> Option<&'a Token> {
         self.t.get(self.pos)
     }
 
-    fn skip_ws(&mut self) -> bool {
+    pub(crate) fn skip_ws(&mut self) -> bool {
         let start = self.pos;
         while let Some(Token::Whitespace) = self.peek() {
             self.pos += 1;
@@ -285,11 +371,16 @@ impl<'a> SelParser<'a> {
     }
 
     /// `forgiving`: an invalid selector is dropped instead of failing the list.
-    fn parse_list(&mut self, forgiving: bool) -> Result<SelectorList, CssError> {
+    pub(crate) fn parse_list(&mut self, forgiving: bool) -> Result<SelectorList, CssError> {
         let mut selectors = Vec::new();
+        let mut after_comma = false;
         loop {
             self.skip_ws();
             if self.peek().is_none() {
+                // A trailing comma leaves an empty selector, which only a forgiving list drops.
+                if after_comma && !forgiving {
+                    return Err(self.error());
+                }
                 break;
             }
             let start = self.pos;
@@ -314,14 +405,17 @@ impl<'a> SelParser<'a> {
             self.skip_ws();
             match self.peek() {
                 None => break,
-                Some(Token::Comma) => self.pos += 1,
+                Some(Token::Comma) => {
+                    self.pos += 1;
+                    after_comma = true;
+                }
                 Some(_) => return Err(self.error()),
             }
         }
         Ok(SelectorList { selectors })
     }
 
-    fn parse_complex(&mut self) -> Result<ComplexSelector, CssError> {
+    pub(crate) fn parse_complex(&mut self) -> Result<ComplexSelector, CssError> {
         let mut pseudo_element = None;
         let mut slotted = None;
         let mut parts: Vec<Compound> = Vec::new();
@@ -357,8 +451,10 @@ impl<'a> SelParser<'a> {
                 specificity = specificity.add(simple_specificity(s));
             }
         }
-        if pseudo_element.is_some() {
-            specificity.2 += 1;
+        match pseudo_element {
+            Some(PseudoElement::ColumnScrollMarker) => specificity.2 += 2,
+            Some(_) => specificity.2 += 1,
+            None => {}
         }
         if let Some(c) = &slotted {
             specificity = specificity.add(Specificity(0, 0, 1)).add(compound_specificity(c));
@@ -368,7 +464,7 @@ impl<'a> SelParser<'a> {
 
     /// A compound standing alone in `:host()` or `::slotted()`: no
     /// combinator, list or pseudo-element.
-    fn parse_lone_compound(&self, args: &[Token]) -> Result<Compound, CssError> {
+    pub(crate) fn parse_lone_compound(&self, args: &[Token]) -> Result<Compound, CssError> {
         let start = args.iter().position(|t| *t != Token::Whitespace).unwrap_or(args.len());
         let end = args.iter().rposition(|t| *t != Token::Whitespace).map_or(start, |i| i + 1);
         let args = &args[start..end];
@@ -381,7 +477,7 @@ impl<'a> SelParser<'a> {
         Ok(Compound { simples, combinator: Combinator::Descendant })
     }
 
-    fn parse_compound(
+    pub(crate) fn parse_compound(
         &mut self,
         pseudo_element: &mut Option<PseudoElement>,
         slotted: &mut Option<Compound>,
@@ -450,7 +546,8 @@ impl<'a> SelParser<'a> {
                     simples.push(parse_attr(inner).ok_or_else(|| self.error())?);
                     self.pos = (end + 1).min(self.t.len());
                 }
-                Some(Token::Colon) if pseudo_element.is_none() => {
+                Some(Token::Colon) if pseudo_element.is_some() => self.parse_after_pseudo(&mut simples, pseudo_element)?,
+                Some(Token::Colon) => {
                     self.pos += 1;
                     if let Some(Token::Colon) = self.peek() {
                         self.pos += 1;
@@ -479,150 +576,10 @@ impl<'a> SelParser<'a> {
         }
         Ok(simples)
     }
-
-    fn parse_pseudo_element(&mut self) -> Result<PseudoElement, CssError> {
-        match self.peek() {
-            Some(Token::Ident(name)) => {
-                self.pos += 1;
-                pseudo_element_named(&name.to_ascii_lowercase(), true).ok_or_else(|| self.error())
-            }
-            // Other functional pseudo-elements (`::part()`) never match here.
-            Some(Token::Function(_)) => {
-                self.pos = (block_end(self.t, self.pos) + 1).min(self.t.len());
-                Ok(PseudoElement::Other)
-            }
-            _ => Err(self.error()),
-        }
-    }
-
-    fn parse_pseudo_class(
-        &mut self,
-        simples: &mut Vec<SimpleSelector>,
-        pseudo_element: &mut Option<PseudoElement>,
-    ) -> Result<(), CssError> {
-        use PseudoClass as P;
-        match self.peek() {
-            Some(Token::Ident(name)) => {
-                self.pos += 1;
-                let name = name.to_ascii_lowercase();
-                let pc = match name.as_str() {
-                    "first-child" => P::FirstChild,
-                    "last-child" => P::LastChild,
-                    "only-child" => P::OnlyChild,
-                    "first-of-type" => P::FirstOfType,
-                    "last-of-type" => P::LastOfType,
-                    "only-of-type" => P::OnlyOfType,
-                    "hover" => P::Hover,
-                    "active" => P::Active,
-                    "focus" | "focus-visible" => P::Focus,
-                    "focus-within" => P::FocusWithin,
-                    "checked" => P::Checked,
-                    "disabled" => P::Disabled,
-                    "enabled" => P::Enabled,
-                    "required" => P::Required,
-                    "optional" => P::Optional,
-                    "read-only" => P::ReadOnly,
-                    "read-write" => P::ReadWrite,
-                    "link" => P::Link,
-                    "visited" => P::Visited,
-                    "any-link" => P::AnyLink,
-                    "root" => P::Root,
-                    "scope" => P::Scope,
-                    "target" => P::Target,
-                    "valid" => P::Valid,
-                    "invalid" => P::Invalid,
-                    "empty" => P::Empty,
-                    "host" => P::Host(None),
-                    "defined" => P::Defined,
-                    "indeterminate" | "placeholder-shown" | "default"
-                    | "in-range" | "out-of-range" | "fullscreen" | "modal" | "popover-open"
-                    | "autofill" | "user-invalid" | "user-valid"
-                    | "target-within" | "picture-in-picture" | "playing" | "paused" => P::Never,
-                    // CSS 2 pseudo-elements written with one colon.
-                    "before" | "after" | "first-line" | "first-letter" => {
-                        *pseudo_element = pseudo_element_named(&name, false);
-                        return Ok(());
-                    }
-                    n if n.starts_with("-webkit-") || n.starts_with("-moz-") || n.starts_with("-ms-") => {
-                        P::Never
-                    }
-                    _ => return Err(self.error()),
-                };
-                simples.push(SimpleSelector::Pseudo(pc));
-                Ok(())
-            }
-            Some(Token::Function(name)) => {
-                let end = block_end(self.t, self.pos);
-                let args = &self.t[self.pos + 1..end];
-                self.pos = (end + 1).min(self.t.len());
-                let name = name.to_ascii_lowercase();
-                let in_has = self.in_has;
-                // Pseudo-elements never match inside these arguments (Selectors 4 §3.6.3):
-                // a forgiving list drops such a selector, an unforgiving one is invalid.
-                let sub = |t: &[Token], forgiving: bool| -> Result<SelectorList, CssError> {
-                    let mut list = SelParser { t, pos: 0, in_has }.parse_list(forgiving)?;
-                    let n = list.selectors.len();
-                    list.selectors.retain(|s| s.pseudo_element.is_none() && s.slotted.is_none());
-                    if !forgiving && (list.selectors.len() != n || n == 0) {
-                        return Err(CssError::InvalidSelector(serialize(t)));
-                    }
-                    Ok(list)
-                };
-                let pc = match name.as_str() {
-                    "not" => P::Not(sub(args, false)?),
-                    "is" | "matches" | "-webkit-any" | "-moz-any" => P::Is(sub(args, true)?),
-                    "where" => P::Where(sub(args, true)?),
-                    "has" if !in_has => P::Has(parse_relative_list(args).ok_or_else(|| self.error())?),
-                    "nth-child" | "nth-last-child" => {
-                        let of_at = args
-                            .iter()
-                            .position(|t| matches!(t, Token::Ident(n) if n.eq_ignore_ascii_case("of")));
-                        let (anb, of) = match of_at {
-                            Some(i) => (&args[..i], Some(sub(&args[i + 1..], false)?)),
-                            None => (args, None),
-                        };
-                        let (a, b) = parse_an_plus_b(anb).ok_or_else(|| self.error())?;
-                        if name == "nth-child" {
-                            P::NthChild { a, b, of }
-                        } else {
-                            P::NthLastChild { a, b, of }
-                        }
-                    }
-                    "nth-of-type" | "nth-last-of-type" => {
-                        let (a, b) = parse_an_plus_b(args).ok_or_else(|| self.error())?;
-                        if name == "nth-of-type" {
-                            P::NthOfType { a, b }
-                        } else {
-                            P::NthLastOfType { a, b }
-                        }
-                    }
-                    "host" => P::Host(Some(self.parse_lone_compound(args)?)),
-                    "lang" => {
-                        let mut langs = Vec::new();
-                        for part in crate::values::split_commas(args) {
-                            match crate::shorthand::trim(part) {
-                                [Token::Ident(s) | Token::String(s)] if !s.is_empty() => langs.push(s.to_ascii_lowercase()),
-                                _ => return Err(self.error()),
-                            }
-                        }
-                        if langs.is_empty() {
-                            return Err(self.error());
-                        }
-                        P::Lang(langs)
-                    }
-                    "dir" | "host-context" | "state" => P::Never,
-                    _ => return Err(self.error()),
-                };
-                simples.push(SimpleSelector::Pseudo(pc));
-                Ok(())
-            }
-            _ => Err(self.error()),
-        }
-    }
 }
 
 /// `<relative-selector-list>`, unforgiving, without pseudo-elements or `:has()`.
-fn parse_relative_list(args: &[Token]) -> Option<Vec<RelativeSelector>> {
+pub(crate) fn parse_relative_list(args: &[Token]) -> Option<Vec<RelativeSelector>> {
     let mut out = Vec::new();
     for part in crate::values::split_commas(args) {
         let part = crate::shorthand::trim(part);
@@ -643,26 +600,8 @@ fn parse_relative_list(args: &[Token]) -> Option<Vec<RelativeSelector>> {
     Some(out)
 }
 
-fn pseudo_element_named(name: &str, allow_unknown_vendor: bool) -> Option<PseudoElement> {
-    Some(match name {
-        "before" => PseudoElement::Before,
-        "after" => PseudoElement::After,
-        "first-line" => PseudoElement::FirstLine,
-        "first-letter" => PseudoElement::FirstLetter,
-        "placeholder" => PseudoElement::Placeholder,
-        "selection" => PseudoElement::Selection,
-        "marker" => PseudoElement::Marker,
-        "backdrop" => PseudoElement::Backdrop,
-        "file-selector-button" | "cue" | "target-text" | "spelling-error"
-        | "grammar-error" => PseudoElement::Other,
-        n if allow_unknown_vendor && (n.starts_with("-webkit-") || n.starts_with("-moz-") || n.starts_with("-ms-")) => {
-            PseudoElement::Other
-        }
-        _ => return None,
-    })
-}
 
-fn parse_attr(inner: &[Token]) -> Option<SimpleSelector> {
+pub(crate) fn parse_attr(inner: &[Token]) -> Option<SimpleSelector> {
     let s = crate::shorthand::trim(inner);
     let (ns, name, rest) = match s {
         [Token::Delim('|'), Token::Ident(name), rest @ ..] => (NsPrefix::None, name.to_ascii_lowercase(), rest),
@@ -718,7 +657,7 @@ fn parse_attr(inner: &[Token]) -> Option<SimpleSelector> {
 /// Parses the `An+B` microsyntax over tokens (CSS Syntax 3 §6): `odd`,
 /// `even`, `3`, `2n`, `-n+3`, `2n - 1`, `2n + 1`. Whitespace may surround the
 /// sign between the parts only (`2 n`, `- n`, `2n + -1` are invalid).
-fn parse_an_plus_b(tokens: &[Token]) -> Option<(i32, i32)> {
+pub(crate) fn parse_an_plus_b(tokens: &[Token]) -> Option<(i32, i32)> {
     let t: &[Token] = crate::shorthand::trim(tokens);
     let int = |v: f32| (v.fract() == 0.0 && v.abs() < 1e9).then_some(v as i32);
     // `n` dimensions and idents: `2n`, `-n`, `n-3` (`-` ends the name), `2n-`.
@@ -776,7 +715,7 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
         SimpleSelector::Type(_, _) => Specificity(0, 0, 1),
         SimpleSelector::Id(_) => Specificity(1, 0, 0),
         SimpleSelector::Class(_) | SimpleSelector::Attr { .. } => Specificity(0, 1, 0),
-        SimpleSelector::Pseudo(p) => match p {
+        SimpleSelector::Pseudo(p) | SimpleSelector::PostPseudo(p) => match p {
             PseudoClass::Where(_) => Specificity(0, 0, 0),
             PseudoClass::Is(list) | PseudoClass::Not(list) => list_specificity(list),
             PseudoClass::NthChild { of: Some(list), .. }

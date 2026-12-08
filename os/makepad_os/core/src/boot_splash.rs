@@ -407,6 +407,14 @@ const GATE_DRAWING: u32 = 1;
 const GATE_CLOSED: u32 = 2;
 const GATE_CLOSING: u32 = 3;
 
+/// Blocking wait/wake backend for [`DirectFbGate`] (e.g. kernel futexes in `jit_host`).
+pub trait GateWait {
+    /// Sleeps while `word.load(Ordering::Acquire) == expected`.
+    fn wait(&self, word: &AtomicU32, expected: u32);
+    /// Wakes all threads sleeping on `word`.
+    fn wake_all(&self, word: &AtomicU32);
+}
+
 /// Exclusive CPU access before the first app frame takes ownership of scanout.
 #[derive(Default)]
 pub struct DirectFbGate {
@@ -423,8 +431,15 @@ impl DirectFbGate {
         self.state.load(Ordering::Acquire) >= GATE_CLOSED
     }
 
-    /// The exit barrier runs before ownership is released, including while unwinding.
-    pub fn with_exclusive(&self, draw: impl FnOnce(), on_exit: impl FnOnce()) -> bool {
+    /// Runs `draw` with exclusive access, sleeping on `waiter` while another drawer holds the
+    /// gate. `None` once the gate is closing or closed. `on_exit` runs before ownership is
+    /// released, including while unwinding; every release wakes the gate's sleepers.
+    pub fn with_exclusive_wait<R>(
+        &self,
+        waiter: &impl GateWait,
+        draw: impl FnOnce() -> R,
+        on_exit: impl FnOnce(),
+    ) -> Option<R> {
         loop {
             match self.state.compare_exchange(
                 GATE_OPEN,
@@ -433,16 +448,18 @@ impl DirectFbGate {
                 Ordering::Acquire,
             ) {
                 Ok(_) => break,
-                Err(GATE_OPEN | GATE_DRAWING) => core::hint::spin_loop(),
-                Err(GATE_CLOSED | GATE_CLOSING) => return false,
+                Err(GATE_DRAWING) => waiter.wait(&self.state, GATE_DRAWING),
+                Err(GATE_OPEN) => {}
+                Err(GATE_CLOSED | GATE_CLOSING) => return None,
                 Err(_) => unreachable!(),
             }
         }
-        struct Guard<'a, B: FnOnce()> {
+        struct Guard<'a, W: GateWait, B: FnOnce()> {
             state: &'a AtomicU32,
+            waiter: &'a W,
             barrier: Option<B>,
         }
-        impl<B: FnOnce()> Drop for Guard<'_, B> {
+        impl<W: GateWait, B: FnOnce()> Drop for Guard<'_, W, B> {
             fn drop(&mut self) {
                 if let Some(barrier) = self.barrier.take() {
                     barrier();
@@ -459,17 +476,21 @@ impl DirectFbGate {
                 {
                     self.state.store(GATE_CLOSED, Ordering::Release);
                 }
+                // Drawers sleep on `GATE_DRAWING`, a closer on `GATE_CLOSING`: both left.
+                self.waiter.wake_all(self.state);
             }
         }
         let _guard = Guard {
             state: &self.state,
+            waiter,
             barrier: Some(on_exit),
         };
-        draw();
-        true
+        Some(draw())
     }
 
-    pub fn close(&self) {
+    /// Closes the gate for good, sleeping on `waiter` until an in-flight drawer has run its
+    /// exit barrier and released.
+    pub fn close_wait(&self, waiter: &impl GateWait) {
         loop {
             match self.state.compare_exchange(
                 GATE_OPEN,
@@ -477,6 +498,7 @@ impl DirectFbGate {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
+                // Nobody sleeps on `GATE_OPEN`: nothing to wake.
                 Ok(_) | Err(GATE_CLOSED) => return,
                 Err(GATE_DRAWING) => {
                     if self
@@ -497,7 +519,7 @@ impl DirectFbGate {
                 Err(_) => unreachable!(),
             }
             while self.state.load(Ordering::Acquire) != GATE_CLOSED {
-                core::hint::spin_loop();
+                waiter.wait(&self.state, GATE_CLOSING);
             }
             return;
         }
@@ -696,17 +718,22 @@ mod tests {
     fn direct_fb_gate_close_blocks_future_writers_and_drains_inflight() {
         use std::sync::atomic::AtomicBool;
         let gate = DirectFbGate::new();
+        let waiter = MockGateWait::default();
         let active = AtomicBool::new(false);
         thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
                     for _ in 0..128 {
-                        assert!(gate.with_exclusive(
-                            || assert!(!active.swap(true, Ordering::Relaxed)),
-                            || {
-                                assert!(active.swap(false, Ordering::Relaxed));
-                            }
-                        ));
+                        assert_eq!(
+                            gate.with_exclusive_wait(
+                                &waiter,
+                                || assert!(!active.swap(true, Ordering::Relaxed)),
+                                || {
+                                    assert!(active.swap(false, Ordering::Relaxed));
+                                }
+                            ),
+                            Some(())
+                        );
                     }
                 });
             }
@@ -717,7 +744,8 @@ mod tests {
         thread::scope(|s| {
             let writer = s.spawn(|| {
                 std::panic::catch_unwind(|| {
-                    gate.with_exclusive(
+                    gate.with_exclusive_wait(
+                        &waiter,
                         || {
                             entered.store(true, Ordering::Release);
                             while !release.load(Ordering::Acquire) {
@@ -733,7 +761,7 @@ mod tests {
                 thread::yield_now();
             }
             let closer = s.spawn(|| {
-                gate.close();
+                gate.close_wait(&waiter);
                 assert!(
                     barrier_done.load(Ordering::Acquire),
                     "barrier must finish before close returns"
@@ -742,15 +770,141 @@ mod tests {
             while !gate.is_closed() {
                 thread::yield_now();
             }
-            assert!(
-                !gate.with_exclusive(|| panic!("writer while closing"), || panic!("unowned exit"))
+            assert_eq!(
+                gate.with_exclusive_wait(&waiter, || panic!("writer while closing"), || panic!("unowned exit")),
+                None::<()>
             );
             release.store(true, Ordering::Release);
             assert!(writer.join().unwrap().is_err());
             closer.join().unwrap();
         });
-        gate.close();
-        assert!(!gate.with_exclusive(|| panic!("writer after close"), || panic!("unowned exit")));
+        gate.close_wait(&waiter);
+        assert_eq!(
+            gate.with_exclusive_wait(&waiter, || panic!("writer after close"), || panic!("unowned exit")),
+            None::<()>
+        );
+    }
+
+    /// A futex stand-in: `wait` checks the word under the mutex `wake_all` takes before
+    /// notifying, so no wake is lost; it counts its calls.
+    #[derive(Default)]
+    struct MockGateWait {
+        lock: std::sync::Mutex<()>,
+        cv: std::sync::Condvar,
+        wait_calls: std::sync::atomic::AtomicUsize,
+        wake_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GateWait for MockGateWait {
+        fn wait(&self, word: &AtomicU32, expected: u32) {
+            self.wait_calls.fetch_add(1, Ordering::SeqCst);
+            let mut g = self.lock.lock().unwrap();
+            while word.load(Ordering::Acquire) == expected {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        fn wake_all(&self, _word: &AtomicU32) {
+            self.wake_calls.fetch_add(1, Ordering::SeqCst);
+            let _g = self.lock.lock().unwrap();
+            self.cv.notify_all();
+        }
+    }
+
+    impl MockGateWait {
+        fn until_wait_calls(&self, n: usize) {
+            while self.wait_calls.load(Ordering::SeqCst) < n {
+                thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn test_direct_fb_gate_close_blocks_on_futex_not_spin() {
+        use std::sync::atomic::AtomicBool;
+        let gate = DirectFbGate::new();
+        let waiter = MockGateWait::default();
+        let entered = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let barrier_done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let drawer = s.spawn(|| {
+                gate.with_exclusive_wait(
+                    &waiter,
+                    || {
+                        entered.store(true, Ordering::Release);
+                        while !release.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    },
+                    || barrier_done.store(true, Ordering::Release),
+                )
+            });
+            while !entered.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let closer = s.spawn(|| {
+                gate.close_wait(&waiter);
+                assert!(barrier_done.load(Ordering::Acquire), "on_exit must run before close_wait returns");
+            });
+            waiter.until_wait_calls(1);
+            assert!(gate.is_closed(), "gate reads closed while closing");
+            release.store(true, Ordering::Release);
+            assert_eq!(drawer.join().unwrap(), Some(()));
+            closer.join().unwrap();
+        });
+        assert_eq!(waiter.wait_calls.load(Ordering::SeqCst), 1, "closer slept once, never spun");
+        assert_eq!(waiter.wake_calls.load(Ordering::SeqCst), 1, "the drawer's release woke the closer");
+        assert!(gate.is_closed());
+        assert_eq!(gate.with_exclusive_wait(&waiter, || panic!("writer after close"), || panic!("unowned exit")), None::<()>);
+        gate.close_wait(&waiter);
+        assert_eq!(waiter.wait_calls.load(Ordering::SeqCst), 1, "a closed gate neither waits");
+        assert_eq!(waiter.wake_calls.load(Ordering::SeqCst), 1, "nor wakes");
+    }
+
+    #[test]
+    fn test_direct_fb_gate_concurrent_drawer_waits_and_wakes() {
+        use std::sync::atomic::AtomicBool;
+        let gate = DirectFbGate::new();
+        let waiter = MockGateWait::default();
+        let entered = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let active = AtomicBool::new(false);
+        thread::scope(|s| {
+            let first = s.spawn(|| {
+                gate.with_exclusive_wait(
+                    &waiter,
+                    || {
+                        assert!(!active.swap(true, Ordering::SeqCst));
+                        entered.store(true, Ordering::Release);
+                        while !release.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                        7
+                    },
+                    || assert!(active.swap(false, Ordering::SeqCst)),
+                )
+            });
+            while !entered.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let second = s.spawn(|| {
+                gate.with_exclusive_wait(
+                    &waiter,
+                    || {
+                        assert!(!active.swap(true, Ordering::SeqCst), "second drawer ran while the first held the gate");
+                        42
+                    },
+                    || assert!(active.swap(false, Ordering::SeqCst)),
+                )
+            });
+            waiter.until_wait_calls(1);
+            release.store(true, Ordering::Release);
+            assert_eq!(first.join().unwrap(), Some(7));
+            assert_eq!(second.join().unwrap(), Some(42), "the waiting drawer woke and drew");
+        });
+        assert_eq!(waiter.wait_calls.load(Ordering::SeqCst), 1, "the second drawer slept once");
+        assert_eq!(waiter.wake_calls.load(Ordering::SeqCst), 2, "one wake per draw release");
+        assert!(!gate.is_closed());
     }
 
     #[test]

@@ -131,20 +131,43 @@ impl<'a> AppleBootArgs<'a> {
         })
     }
 
-    /// Physical address of the ADT: `device_tree_va - virt_base + phys_base`, checked.
+    /// Actual RAM size, or usable RAM rounded up to cover top-of-DRAM carveouts such as the
+    /// framebuffer. The 1 TiB cap rejects large offsets from VAs just below `virt_base`.
+    pub fn linear_span(&self) -> u64 {
+        const MAX_LINEAR_SPAN: u64 = 1 << 40; // 1 TiB: covers DRAM banks, stays below XNU's ~2 TiB gap to 2^64
+        let raw = if self.mem_size_actual >= self.mem_size && self.mem_size_actual != 0 {
+            self.mem_size_actual
+        } else if self.mem_size != 0 {
+            self.mem_size.checked_next_power_of_two().unwrap_or(MAX_LINEAR_SPAN)
+        } else {
+            return 0;
+        };
+        raw.min(MAX_LINEAR_SPAN)
+    }
+
+    /// Physical address of the ADT: `device_tree_va.wrapping_sub(virt_base) + phys_base`, checked
+    /// over `[off, off + device_tree_len)` within [`Self::linear_span`].
     pub fn device_tree_pa(&self) -> Option<u64> {
-        if self.device_tree_va == 0 {
+        if self.device_tree_va == 0 || self.device_tree_len == 0 {
             return None;
         }
-        self.va_to_pa(self.device_tree_va)
+        let off = self.device_tree_va.wrapping_sub(self.virt_base);
+        let end = off.checked_add(u64::from(self.device_tree_len))?;
+        if end > self.linear_span() {
+            return None;
+        }
+        self.phys_base.checked_add(end)?;
+        self.phys_base.checked_add(off)
     }
 
     pub fn pa_to_va(&self, pa: u64) -> Option<u64> {
-        pa.checked_sub(self.phys_base)?.checked_add(self.virt_base)
+        let off = pa.checked_sub(self.phys_base)?;
+        (off < self.linear_span()).then(|| self.virt_base.wrapping_add(off))
     }
 
     pub fn va_to_pa(&self, va: u64) -> Option<u64> {
-        va.checked_sub(self.virt_base)?.checked_add(self.phys_base)
+        let off = va.wrapping_sub(self.virt_base);
+        (off < self.linear_span()).then(|| self.phys_base.checked_add(off)).flatten()
     }
 
     /// Returns the active boot framebuffer. Its base and stride must be pixel-aligned and
@@ -253,6 +276,73 @@ mod tests {
         let mut bad_utf8 = raw;
         put(&mut bad_utf8, 0x6C, b"ok\xff\xfe\0");
         assert_eq!(AppleBootArgs::parse(&bad_utf8).unwrap().command_line, "ok", "valid UTF-8 prefix kept");
+    }
+
+    fn wrapped_m4() -> [u8; BOOT_ARGS_MIN_LEN] {
+        let mut b = m4();
+        put(&mut b, 0x08, &0xffff_ffff_ff35_4000u64.to_le_bytes());
+        put(&mut b, 0x10, &0x100_0135_4000u64.to_le_bytes());
+        put(&mut b, 0x18, &0x3_df63_8000u64.to_le_bytes());
+        put(&mut b, 0x28, &0x103_e530_4000u64.to_le_bytes());
+        put(&mut b, 0x60, &0x19a_4000u64.to_le_bytes());
+        put(&mut b, 0x68, &0x7_0000u32.to_le_bytes());
+        put(&mut b, 0x2D8, &0u64.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn translates_wrapped_virt_base_m4_live_v12() {
+        let raw = wrapped_m4();
+        let a = AppleBootArgs::parse(&raw).unwrap();
+        assert_eq!(a.linear_span(), 0x4_0000_0000);
+        assert_eq!(a.device_tree_pa(), Some(0x100_039a_4000));
+        assert_eq!(a.pa_to_va(0x100_039a_4000), Some(0x19a_4000));
+        assert_eq!(a.pa_to_va(a.video.base_addr), Some(0x3_e330_4000));
+        assert_eq!(a.va_to_pa(0x3_e330_4000), Some(0x103_e530_4000));
+        assert_eq!(a.pa_to_va(0x100_0200_0000), Some(0));
+        assert_eq!(a.va_to_pa(0), Some(0x100_0200_0000));
+        assert_eq!(a.va_to_pa(a.virt_base.wrapping_sub(1)), None);
+        assert_eq!(a.pa_to_va(a.phys_base - 1), None);
+        assert_eq!(a.pa_to_va(0x3_882b_0000), None, "MMIO outside DRAM");
+        assert_eq!(a.pa_to_va(a.phys_base + 0x4_0000_0000), None);
+        assert_eq!(a.va_to_pa(a.virt_base.wrapping_add(0x4_0000_0000)), None);
+    }
+
+    #[test]
+    fn rejects_null_zero_len_or_out_of_span_adt_and_zero_ram() {
+        let raw = wrapped_m4();
+        let mut a = AppleBootArgs::parse(&raw).unwrap();
+        a.device_tree_va = 0;
+        assert_eq!(a.device_tree_pa(), None, "null ADT");
+        let off = a.linear_span() - 0x1000;
+        a.device_tree_va = a.virt_base.wrapping_add(off);
+        a.device_tree_len = 0;
+        assert_eq!(a.device_tree_pa(), None, "empty ADT");
+        a.device_tree_len = 0x2000;
+        assert_eq!(a.device_tree_pa(), None, "ADT crosses the span end");
+        a.device_tree_len = 0x1000;
+        assert_eq!(a.device_tree_pa(), Some(a.phys_base + off), "ADT ends exactly at the span end");
+
+        a.phys_base = u64::MAX - off;
+        assert_eq!(a.device_tree_pa(), None, "physical ADT start fits but its end overflows");
+
+        let mut empty = AppleBootArgs::parse(&raw).unwrap();
+        empty.mem_size = 0;
+        assert_eq!(empty.linear_span(), 0);
+        assert_eq!(empty.va_to_pa(empty.virt_base), None);
+        assert_eq!(empty.pa_to_va(empty.phys_base), None);
+        assert_eq!(empty.device_tree_pa(), None);
+
+        let raw = m4();
+        let mut a = AppleBootArgs::parse(&raw).unwrap();
+        assert_eq!(a.va_to_pa(0x1000), None);
+        assert_eq!(a.pa_to_va(u64::MAX), None);
+        a.mem_size = u64::MAX;
+        for actual in [0, u64::MAX] {
+            a.mem_size_actual = actual;
+            assert_eq!(a.va_to_pa(0x1000), None, "low VA with mem_size_actual={actual}");
+            assert_eq!(a.pa_to_va(u64::MAX), None, "high PA with mem_size_actual={actual}");
+        }
     }
 
     #[test]

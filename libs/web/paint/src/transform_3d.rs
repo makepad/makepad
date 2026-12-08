@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Transforms 2 in 3D: projective 4×4 transforms, `perspective`, 3D rendering contexts
 //! (`transform-style: preserve-3d`) and `backface-visibility`.
 //!
@@ -20,6 +21,10 @@ pub(crate) type Mat4 = [f64; 16];
 pub(crate) const IDENTITY4: Mat4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
 /// Points closer to the viewer's plane than this `w` are clipped away.
 const NEAR_W: f64 = 1e-4;
+
+#[path = "transform_3d_bsp.rs"]
+mod bsp;
+use bsp::{bilinear, bounding_box, bsp, clip_polygon_w_positive, corners, plane_scale, visible_polygon, Poly};
 
 pub(crate) fn mul4(a: &Mat4, b: &Mat4) -> Mat4 {
     std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[(i / 4) * 4 + k]).sum())
@@ -53,6 +58,24 @@ fn projects_plane(m: &Mat4) -> bool {
 /// projected edges on the final grid. Identity planes share the ordinary fill grid.
 fn snap_projected_edges(m: &Mat4) -> bool {
     m[3] == 0.0 && m[7] == 0.0 && m[1] == 0.0 && m[4] == 0.0 && (m[15] != 1.0 || m[0] < 0.0 || m[5] < 0.0)
+}
+
+/// A plane the matrix only moves and mirrors (no scale, no rotation, no perspective) keeps its
+/// layer pixels on the device pixels, so drawing it through the layer resamples nothing: the
+/// origin is the local point under a device pixel corner at or before the plane's top left.
+fn device_aligned_origin(m: &Mat4, k: f64, local: Rect) -> Option<(f64, f64)> {
+    let near = |v: f64, t: f64| (v - t).abs() <= 1e-9;
+    let unit = |v: f64| near(v.abs(), 1.0);
+    let flat = near(m[3], 0.0) && near(m[7], 0.0) && near(m[15], 1.0) && near(m[1], 0.0) && near(m[4], 0.0);
+    if k != 1.0 || !flat || !unit(m[0]) || !unit(m[5]) {
+        return None;
+    }
+    // Device x = m0 * x + m12, so local x - origin is whole at every device pixel corner.
+    let axis = |scale: f64, offset: f64, start: f32| {
+        let phase = (-offset / scale).rem_euclid(1.0);
+        phase + (f64::from(start) - phase).floor()
+    };
+    Some((axis(m[0], m[12], local.x), axis(m[5], m[13], local.y)))
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -150,7 +173,12 @@ pub(crate) fn has_3d_style(n: &PaintNode) -> bool {
 
 /// CSS Transforms 2 §8: grouping properties force a flat `transform-style`.
 fn forces_flat_grouping(bs: &BoxStyle) -> bool {
+    let layout_contained = bs.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Contain))
+        .is_some_and(|v| v.split_ascii_whitespace().any(|t| t == "layout"));
     bs.is_scroll_container()
+        || crate::painter_box::clips_contents(bs)
+        || layout_contained
+        || super::svg_defs_bridge::has_backdrop_filter(bs)
         || bs.has_paint_containment()
         || bs.opacity < 1.0
         || super::svg_defs_bridge::has_filter(bs)
@@ -219,7 +247,7 @@ pub(crate) fn node_transform_4x4(n: &PaintNode) -> Option<Mat4> {
 }
 
 fn parent_perspective(tree: &PaintableTree, n: &PaintNode) -> Option<Mat4> {
-    let pi = n.parent?;
+    let pi = context_parent(tree, n)?;
     let p = &tree.nodes[pi];
     let distance = specified_3d(p).0?;
     is_box_child(tree, pi, n).then(|| perspective_matrix(distance, node_style_3d(p).perspective_origin))
@@ -276,8 +304,27 @@ fn is_box_child(tree: &PaintableTree, p: usize, n: &PaintNode) -> bool {
     true
 }
 
+/// A child of a `preserve-3d` box paints as a plane of its context only when it has a plane of
+/// its own: a transform, its own 3D style, or a face to hide. Any other child paints flat into
+/// its parent's plane in CSS 2.1 paint order, and its positioned descendants keep stacking in
+/// the parent's context (the preserve3d-and-flattening z-order cases).
+fn takes_own_plane(n: &PaintNode) -> bool {
+    let bs = &n.style.box_style;
+    bs.has_transform() || has_3d_style(n) || bs.backface_hidden || bs.will_change(true)
+}
+
+/// The box whose 3D context and `perspective` reach `n`: its paint parent, past anonymous boxes
+/// (table wrappers, rows, anonymous blocks), which have no style of their own to flatten it.
+fn context_parent(tree: &PaintableTree, n: &PaintNode) -> Option<usize> {
+    let mut p = n.parent?;
+    while tree.nodes[p].id.is_none() {
+        p = tree.nodes[p].parent?;
+    }
+    Some(p)
+}
+
 fn in_parent_context(tree: &PaintableTree, n: &PaintNode) -> bool {
-    n.parent.is_some_and(|p| specified_3d(&tree.nodes[p]).1
+    context_parent(tree, n).is_some_and(|p| takes_own_plane(n) && specified_3d(&tree.nodes[p]).1
         && !forces_flat_grouping(&tree.nodes[p].style.box_style) && is_box_child(tree, p, n))
 }
 
@@ -320,7 +367,7 @@ pub(crate) fn plane_matrix(tree: &PaintableTree, i: usize) -> Mat4 {
         if !in_parent_context(tree, &tree.nodes[k]) {
             break;
         }
-        chain.push(tree.nodes[k].parent.expect("in a context"));
+        chain.push(context_parent(tree, &tree.nodes[k]).expect("in a context"));
     }
     chain.iter().rev().fold(IDENTITY4, |acc, &k| {
         let n = &tree.nodes[k];
@@ -414,182 +461,6 @@ impl Frame3d {
     }
 }
 
-struct Poly {
-    id: usize,
-    pts: Vec<[f64; 3]>,
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// The polygon's unit normal (Newell) and offset, or `None` when it has no area.
-fn plane_of(pts: &[[f64; 3]]) -> Option<([f64; 3], f64)> {
-    let (mut n, mut c) = ([0.0; 3], [0.0; 3]);
-    for (i, a) in pts.iter().enumerate() {
-        let b = pts[(i + 1) % pts.len()];
-        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
-        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
-        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
-        (0..3).for_each(|k| c[k] += a[k]);
-    }
-    let len = dot(n, n).sqrt();
-    if !(len > 1e-9) {
-        return None;
-    }
-    let n = n.map(|v| v / len);
-    Some((n, -dot(n, c.map(|v| v / pts.len() as f64))))
-}
-
-/// Splits a polygon spanning a plane at signed distances `dist` into its front and back parts.
-fn split(p: &Poly, dist: &[f64]) -> (Poly, Poly) {
-    let (mut front, mut back) = (Vec::new(), Vec::new());
-    for i in 0..p.pts.len() {
-        let j = (i + 1) % p.pts.len();
-        let (a, da, b, db) = (p.pts[i], dist[i], p.pts[j], dist[j]);
-        if da >= 0.0 {
-            front.push(a);
-        }
-        if da <= 0.0 {
-            back.push(a);
-        }
-        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
-            let t = da / (da - db);
-            let x = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
-            front.push(x);
-            back.push(x);
-        }
-    }
-    (Poly { id: p.id, pts: front }, Poly { id: p.id, pts: back })
-}
-
-/// Appends `polys` to `out` back to front for a viewer at +z, splitting the ones that
-/// intersect. Coplanar polygons keep their paint order.
-fn bsp(polys: Vec<Poly>, out: &mut Vec<Poly>) {
-    let mut rest = polys.into_iter();
-    let Some(first) = rest.next() else { return };
-    let Some((n, d)) = plane_of(&first.pts) else { return bsp(rest.collect(), out) };
-    let (mut front, mut back, mut on) = (Vec::new(), Vec::new(), vec![first]);
-    for p in rest {
-        let dist: Vec<f64> = p.pts.iter().map(|&v| {
-            let distance = dot(n, v) + d;
-            // The display list stores the composed matrices as f32. Cancel their rounding noise for coplanar vertices, while preserving small,
-            // representable z translations (also when the scene is far from the origin).
-            let error = 4.0 * f64::from(f32::EPSILON) * (dot(n.map(f64::abs), v.map(f64::abs)) + d.abs()).max(1.0);
-            if distance.abs() <= error { 0.0 } else { distance }
-        }).collect();
-        match (dist.iter().any(|&s| s > 0.0), dist.iter().any(|&s| s < 0.0)) {
-            (false, false) => on.push(p),
-            (true, false) => front.push(p),
-            (false, true) => back.push(p),
-            (true, true) => {
-                let (f, b) = split(&p, &dist);
-                front.push(f);
-                back.push(b);
-            }
-        }
-    }
-    let (far, near) = if n[2] >= 0.0 { (back, front) } else { (front, back) };
-    bsp(far, out);
-    out.extend(on);
-    bsp(near, out);
-}
-
-/// Sutherland–Hodgman clip of a homogeneous polygon to `w > NEAR_W`.
-fn clip_near(poly: &[[f64; 4]]) -> Vec<[f64; 4]> {
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    for (i, &a) in poly.iter().enumerate() {
-        let b = poly[(i + 1) % poly.len()];
-        let (ia, ib) = (a[3] > NEAR_W, b[3] > NEAR_W);
-        if ia {
-            out.push(a);
-        }
-        if ia != ib {
-            let t = (NEAR_W - a[3]) / (b[3] - a[3]);
-            out.push(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
-        }
-    }
-    out
-}
-
-fn corners(r: Rect) -> [(f64, f64); 4] {
-    let (x0, y0, x1, y1) = (f64::from(r.x), f64::from(r.y), f64::from(r.right()), f64::from(r.bottom()));
-    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-}
-
-/// Layer pixels per local unit: the largest magnification of the plane's edges, as a whole
-/// number up to 4, lowered when the layer would outgrow the raster limit; and whether it was.
-fn plane_scale(m: &Mat4, r: Rect) -> (f64, bool) {
-    let c = corners(r);
-    let mut k = 1.0f64;
-    for i in 0..4 {
-        let (a, b) = (c[i], c[(i + 1) % 4]);
-        let (pa, pb) = (project(m, a.0, a.1), project(m, b.0, b.1));
-        let local = (a.0 - b.0).hypot(a.1 - b.1);
-        if pa[3] > NEAR_W && pb[3] > NEAR_W && local > 0.0 {
-            let device = (pa[0] / pa[3] - pb[0] / pb[3]).hypot(pa[1] / pa[3] - pb[1] / pb[3]);
-            k = k.max(device / local);
-        }
-    }
-    let k = (k - 1e-6).ceil().clamp(1.0, 4.0);
-    let area = (f64::from(r.width) + 1.0) * (f64::from(r.height) + 1.0);
-    if area * k * k <= MAX_RASTER_PIXELS as f64 {
-        return (k, false);
-    }
-    // Capped: a whole number of layer pixels per local pixel keeps local edges on the grid.
-    let fit = (MAX_RASTER_PIXELS as f64 / area).sqrt();
-    (if fit >= 1.0 { fit.floor() } else { fit }, true)
-}
-
-/// The part of local rectangle `r` that `m` maps in front of the viewer and inside the device
-/// rectangle `clip`, as a convex polygon. Each condition is a half-plane in local space
-/// (`w > NEAR_W`, `x0·w <= X <= x1·w`, `y0·w <= Y <= y1·w`), so the part is `r` cut by five
-/// lines, even when the plane's horizon crosses the clip. Empty when nothing is left.
-fn visible_polygon(m: &Mat4, r: Rect, clip: [f64; 4]) -> Vec<(f64, f64)> {
-    let [x0, y0, x1, y1] = clip;
-    // `a·u + b·v + c >= 0`, from rows X (0), Y (1) and W (3) of `m`.
-    let row = |i: usize, k: f64, j: usize| [m[i] - k * m[j], m[4 + i] - k * m[4 + j], m[12 + i] - k * m[12 + j]];
-    let neg = |p: [f64; 3]| p.map(|v| -v);
-    let lines = [[m[3], m[7], m[15] - NEAR_W], row(0, x0, 3), neg(row(0, x1, 3)), row(1, y0, 3), neg(row(1, y1, 3))];
-    let mut poly: Vec<(f64, f64)> = corners(r).to_vec();
-    for [a, b, c] in lines {
-        let side = |p: (f64, f64)| a * p.0 + b * p.1 + c;
-        let mut out = Vec::with_capacity(poly.len() + 1);
-        for (i, &p) in poly.iter().enumerate() {
-            let q = poly[(i + 1) % poly.len()];
-            let (sp, sq) = (side(p), side(q));
-            if sp >= 0.0 {
-                out.push(p);
-            }
-            if (sp >= 0.0) != (sq >= 0.0) {
-                let t = sp / (sp - sq);
-                out.push((p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1)));
-            }
-        }
-        poly = out;
-        if poly.is_empty() {
-            break;
-        }
-    }
-    poly
-}
-
-fn bounding_box(points: impl Iterator<Item = (f64, f64)>) -> Option<Rect> {
-    let (lo, hi) = points.fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), p| {
-        ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1)))
-    });
-    (lo.0 <= hi.0 && lo.1 <= hi.1).then(|| Rect::new(lo.0 as f32, lo.1 as f32, (hi.0 - lo.0) as f32, (hi.1 - lo.1) as f32))
-}
-
-fn bilinear(layer: &Layer, x: f64, y: f64) -> Px {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
-    let (ix, iy) = (x0 as i32, y0 as i32);
-    let mix = |a: Px, b: Px, t: f32| -> Px { std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t) };
-    let row = |dy: i32| mix(layer.pixel(ix, iy + dy), layer.pixel(ix + 1, iy + dy), fx);
-    mix(row(0), row(1), fy)
-}
-
 impl Raster<'_> {
     pub(super) fn item_3d(&mut self, item: &DisplayItem) {
         match item {
@@ -674,7 +545,9 @@ impl Raster<'_> {
             local = bounding_box(visible_polygon(&m, local, self.clip.bounds.map(f64::from)).into_iter()).unwrap_or_default();
             k = plane_scale(&m, local).0;
         }
-        let origin = if snap_projected_edges(&m) {
+        let origin = if let Some(o) = device_aligned_origin(&m, k, local) {
+            o
+        } else if snap_projected_edges(&m) {
             (f64::from(local.x), f64::from(local.y))
         } else {
             (f64::from(local.x).floor(), f64::from(local.y).floor())
@@ -721,10 +594,52 @@ impl Raster<'_> {
                     Some(planes) => {
                         let slot = plane.scene_slot.expect("plane reserved a slot in this scene");
                         planes[slot] = Some(plane);
+                        self.continue_parent_plane();
                     }
                     None => self.composite(vec![plane]),
                 }
             }
+        }
+    }
+
+    /// After a child plane closes, the flat content its parent plane paints next lies in front
+    /// of it when the two are coplanar (CSS 2.1 paint order inside the context): the parent's
+    /// layer so far keeps its slot, and the parent goes on in a fresh layer with a slot after
+    /// the child. Only when the parent's layer is the top one; under an open group or clip the
+    /// parent keeps one layer.
+    fn continue_parent_plane(&mut self) {
+        let Some(Frame::Space3d(Frame3d::Plane { plane: parent, alone: false, .. })) = self.frames.last() else { return };
+        let index = parent.layer_index;
+        if index + 1 != self.layers.len() || self.layers[index].px.is_empty() {
+            return;
+        }
+        let Some(new_slot) = self.frames.iter_mut().rev().find_map(|f| match f {
+            Frame::Space3d(Frame3d::Scene { planes, .. }) => {
+                planes.push(None);
+                Some(planes.len() - 1)
+            }
+            _ => None,
+        }) else { return };
+        let domain = self.layers[index].domain;
+        let mut fresh = Layer::new([0; 4], [0.0; 4], 1.0);
+        fresh.domain = domain;
+        let layer = std::mem::replace(self.layers.last_mut().expect("parent layer"), fresh);
+        let Some(Frame::Space3d(Frame3d::Plane { plane: parent, .. })) = self.frames.last_mut() else { return };
+        let old_slot = parent.scene_slot.replace(new_slot);
+        let done = Plane {
+            layer,
+            m: parent.m,
+            k: parent.k,
+            origin: parent.origin,
+            backface_hidden: parent.backface_hidden,
+            layer_index: parent.layer_index,
+            scene_slot: old_slot,
+        };
+        if let (Some(slot), Some(planes)) = (old_slot, self.frames.iter_mut().rev().find_map(|f| match f {
+            Frame::Space3d(Frame3d::Scene { planes, .. }) => Some(planes),
+            _ => None,
+        })) {
+            planes[slot] = Some(done);
         }
     }
 
@@ -743,7 +658,7 @@ impl Raster<'_> {
             let at = |v: f64, o: f64| o + v / p.k;
             let quad = [(l, t), (r, t), (r, b), (l, b)].map(|(x, y)| (at(x, p.origin.0), at(y, p.origin.1)));
             let hom = quad.map(|(x, y)| project(&p.m, x, y));
-            let near = clip_near(&hom);
+            let near = clip_polygon_w_positive(&hom, NEAR_W);
             if near.len() >= 3 {
                 polys.push(Poly { id, pts: near.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect() });
             }

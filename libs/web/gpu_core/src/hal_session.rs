@@ -4,18 +4,18 @@
 //! synchronous pipeline/frame/readback/share waits, and `HalEvent::DeviceLost` propagation.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use makepad_hal::buffers::{CmdWriter, EventStore};
 use makepad_hal::codec::ArenaSink;
 use makepad_hal::events::HalEvent;
 use makepad_hal::types::{
-    backend_id, buffer_kind, dialect as hal_dialect, open_flags, readback, target, Attr,
-    BufferReadRange, Dispatch, Draw, FrameMeta, HalSamplerDesc, Id as HalId, Inst, OpenReq, Pass,
-    Range, StrId, TextureCopyParams,
+    backend_id, buffer_kind, dialect as hal_dialect, format as hal_fmt, info_flags, open_flags,
+    readback, target, Attr, BufferReadRange, Dispatch, Draw, FrameMeta, HalSamplerDesc,
+    Id as HalId, Inst, OpenReq, Pass, Range, StrId, TextureCopyParams,
 };
-use makepad_hal::{Hal, HalInfo};
+use makepad_hal::{hal_open, hal_submit, HalInfo};
 use makepad_web_types::{
     GpuBufferId, GpuBufferUsage, GpuComputePassCmd, GpuComputePipelineId, GpuDeviceEvent,
     GpuError, GpuIndexFormat, GpuLimits, GpuPrimitiveTopology, GpuRenderPassCmd,
@@ -24,6 +24,7 @@ use makepad_web_types::{
 
 use crate::buffer::{
     validate_draw_bounds, validate_draw_indexed_bounds, BoundVertexBuffer, BufferEntry,
+    HeadlessBufferStore,
 };
 use crate::pipeline::{
     build_draw_ext, map_sampler_desc, ComputePipelineEntry, PendingDispatch, PreparedDraw,
@@ -42,65 +43,99 @@ pub enum HalBackendMode {
     Headless,
 }
 
+const AUX_FLAGS: u32 = open_flags::OFFSCREEN_WINDOWS | open_flags::AUXILIARY;
+
+fn open_aux(backend: u32) -> HalInfo {
+    hal_open(&OpenReq { backend, flags: AUX_FLAGS, app_key: 0, dpi_hint: 0.0, parent: 0 })
+}
+
+fn close_global_session(sid: u32) {
+    if sid != 0 {
+        let mut w = CmdWriter::new(sid);
+        w.quit();
+        hal_submit(&w.buf());
+    }
+}
+
+fn headless_hal_info() -> HalInfo {
+    const MAX_TEX: u32 = 16_384;
+    HalInfo {
+        backend: backend_id::HEADLESS,
+        dialect: hal_dialect::NONE,
+        flags: info_flags::WINDOW_BADGES,
+        formats: ((1u64 << hal_fmt::COUNT) - 1) | (1u64 << hal_fmt::RGBA8_SRGB),
+        msaa: 1,
+        dpi: 1.0,
+        max_texture: MAX_TEX,
+        max_window: [MAX_TEX, MAX_TEX],
+        uniform_align: 256,
+        max_uniform_block: 65_536,
+        ..Default::default()
+    }
+}
+
+fn backend_name_for(id: u32) -> &'static str {
+    match id {
+        backend_id::METAL => "hal-metal",
+        backend_id::VULKAN => "hal-vulkan",
+        backend_id::D3D11 => "hal-d3d11",
+        backend_id::GL => "hal-gl",
+        _ => "hal-headless",
+    }
+}
+
 /// Process-wide HAL handle shared across all `HalGpuDevice` sessions.
 pub struct HalHost {
-    hal: Arc<Hal>,
     backend_id: u32,
     info: HalInfo,
     backend_name: &'static str,
+    in_process_headless: bool,
+    parked_session: Mutex<Option<HalInfo>>,
 }
 
 impl HalHost {
+    fn new_headless() -> Self {
+        Self {
+            backend_id: backend_id::HEADLESS,
+            info: headless_hal_info(),
+            backend_name: "hal-headless",
+            in_process_headless: true,
+            parked_session: Mutex::new(None),
+        }
+    }
+
     pub fn new(mode: HalBackendMode) -> Self {
-        let hal = Hal::new();
-        let wanted = match mode {
-            HalBackendMode::Headless => backend_id::HEADLESS,
-            HalBackendMode::Auto => {
-                #[cfg(target_vendor = "apple")]
-                {
-                    backend_id::METAL
-                }
-                #[cfg(windows)]
-                {
-                    backend_id::D3D11
-                }
-                #[cfg(not(any(target_vendor = "apple", windows)))]
-                {
-                    backend_id::VULKAN
-                }
-            }
+        if mode == HalBackendMode::Headless
+            || std::env::var("MAKEPAD_HAL_BACKEND").as_deref() == Ok("headless")
+        {
+            return Self::new_headless();
+        }
+        #[cfg(target_vendor = "apple")]
+        let info = {
+            let info = open_aux(backend_id::AUTO);
+            if info.session == 0 { open_aux(backend_id::METAL) } else { info }
         };
-        let flags = if wanted == backend_id::HEADLESS {
-            0
-        } else {
-            open_flags::OFFSCREEN_WINDOWS
+        #[cfg(windows)]
+        let info = {
+            let info = open_aux(backend_id::AUTO);
+            if info.session == 0 { open_aux(backend_id::D3D11) } else { info }
         };
-        let info = hal.open(&OpenReq {
-            backend: wanted,
-            flags,
-            app_key: 0,
-            ..Default::default()
-        });
-        if info.session != 0 {
-            let _ = hal.close(info.session);
+        #[cfg(not(any(target_vendor = "apple", windows)))]
+        let info = open_aux(backend_id::AUTO);
+        if info.session == 0 {
+            return Self::new_headless();
         }
         let actual_backend = if info.backend == 0 {
             backend_id::HEADLESS
         } else {
             info.backend
         };
-        let backend_name = match actual_backend {
-            backend_id::METAL => "hal-metal",
-            backend_id::VULKAN => "hal-vulkan",
-            backend_id::D3D11 => "hal-d3d11",
-            backend_id::GL => "hal-gl",
-            _ => "hal-headless",
-        };
         Self {
-            hal,
             backend_id: actual_backend,
             info,
-            backend_name,
+            backend_name: backend_name_for(actual_backend),
+            in_process_headless: false,
+            parked_session: Mutex::new(Some(info)),
         }
     }
 
@@ -121,33 +156,40 @@ impl HalHost {
     }
 
     pub fn open_session(&self) -> Result<HalSession, GpuError> {
-        let flags = if self.backend_id == backend_id::HEADLESS {
-            0
-        } else {
-            open_flags::OFFSCREEN_WINDOWS
-        };
-        let info = self.hal.open(&OpenReq {
-            backend: self.backend_id,
-            flags,
-            app_key: 0,
-            ..Default::default()
-        });
+        if self.in_process_headless {
+            return Ok(HalSession::new_headless(self.info));
+        }
+        if let Some(info) = self.parked_session.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(HalSession::new_global(info));
+        }
+        let info = open_aux(backend_id::AUTO);
         if info.session == 0 {
             return Err(GpuError::ContextLost(
                 "failed to open makepad-hal session".into(),
             ));
         }
-        Ok(HalSession::new(Arc::clone(&self.hal), info))
+        Ok(HalSession::new_global(info))
     }
+}
+
+impl Drop for HalHost {
+    fn drop(&mut self) {
+        if let Some(info) = self.parked_session.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            close_global_session(info.session);
+        }
+    }
+}
+
+enum SessionTransport {
+    GlobalHal(EventStore),
+    Headless(HeadlessBufferStore),
 }
 
 /// One isolated HAL session belonging to a `HalGpuDevice`.
 pub struct HalSession {
-    hal: Arc<Hal>,
-    sid: u32,
     info: HalInfo,
     pub writer: CmdWriter,
-    events: EventStore,
+    transport: SessionTransport,
     next_buf: u32,
     next_tex: u32,
     next_pipe: u32,
@@ -163,14 +205,11 @@ pub struct HalSession {
 }
 
 impl HalSession {
-    fn new(hal: Arc<Hal>, info: HalInfo) -> Self {
-        let sid = info.session;
+    fn with_transport(info: HalInfo, transport: SessionTransport) -> Self {
         Self {
-            hal,
-            sid,
             info,
-            writer: CmdWriter::new(sid),
-            events: EventStore::new(sid, 256, 256 * 1024),
+            writer: CmdWriter::new(info.session),
+            transport,
             next_buf: 1,
             next_tex: 1,
             next_pipe: 1,
@@ -184,6 +223,15 @@ impl HalSession {
             readbacks: HashMap::new(),
             buffer_reads: HashMap::new(),
         }
+    }
+
+    fn new_global(info: HalInfo) -> Self {
+        let store = EventStore::new(info.session, 256, 256 * 1024);
+        Self::with_transport(info, SessionTransport::GlobalHal(store))
+    }
+
+    fn new_headless(info: HalInfo) -> Self {
+        Self::with_transport(info, SessionTransport::Headless(HeadlessBufferStore::default()))
     }
 
     pub fn info(&self) -> HalInfo {
@@ -226,14 +274,17 @@ impl HalSession {
 
     pub fn flush(&mut self) {
         if !self.writer.is_empty() {
-            let buf = self.writer.buf();
-            self.hal.submit(&buf);
+            if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+                let buf = self.writer.buf();
+                hal_submit(&buf);
+            }
             self.writer.clear();
         }
     }
 
     /// Drains all available HAL events non-blockingly (or with `timeout_ns`).
     pub fn pump(&mut self, timeout_ns: u64) {
+        let SessionTransport::GlobalHal(events) = &mut self.transport else { return };
         let device_lost = &mut self.device_lost;
         let pending_events = &mut self.pending_events;
         let ready_pipelines = &mut self.ready_pipelines;
@@ -242,27 +293,18 @@ impl HalSession {
         let readbacks = &mut self.readbacks;
         let buffer_reads = &mut self.buffer_reads;
 
-        self.events.pump_events(&self.hal, timeout_ns, |_, ev, held| match ev {
-            HalEvent::PipelineReady { pipeline } => {
-                ready_pipelines.insert(pipeline, Ok(()));
-            }
+        events.pump_hal_events(timeout_ns, |_, ev, held| match ev {
+            HalEvent::PipelineReady { pipeline } => { ready_pipelines.insert(pipeline, Ok(())); }
             HalEvent::PipelineFailed { pipeline, log } => {
-                ready_pipelines.insert(
-                    pipeline,
-                    Err(String::from_utf8_lossy(log).into_owned()),
-                );
+                ready_pipelines.insert(pipeline, Err(String::from_utf8_lossy(log).into_owned()));
             }
             HalEvent::PipelineLayoutFailed { log, .. } => {
                 pending_events.push(GpuDeviceEvent::ValidationError(
                     String::from_utf8_lossy(log).into_owned(),
                 ));
             }
-            HalEvent::FrameDone { frame, .. } => {
-                completed_frames.insert(frame, ());
-            }
-            HalEvent::TextureShared { texture, handle } => {
-                shared_textures.insert(texture, handle);
-            }
+            HalEvent::FrameDone { frame, .. } => { completed_frames.insert(frame, ()); }
+            HalEvent::TextureShared { texture, handle } => { shared_textures.insert(texture, handle); }
             HalEvent::Readback { req, status, .. } => {
                 let bytes = held.first().map(|h| h.to_vec()).unwrap_or_default();
                 readbacks.insert(req, (status, bytes));
@@ -292,9 +334,7 @@ impl HalSession {
                 return Ok(val);
             }
             if Instant::now() >= deadline {
-                return Err(GpuError::ContextLost(format!(
-                    "timed out waiting for HAL {label}"
-                )));
+                return Err(GpuError::ContextLost(format!("timed out waiting for HAL {label}")));
             }
             self.pump(2_000_000);
         }
@@ -302,84 +342,87 @@ impl HalSession {
 
     pub fn create_buffer(&mut self, kind: u16, size: u64) -> HalId {
         let id = self.alloc_buffer_id();
-        self.writer
-            .buffer_create(id, kind, size.max(4), Attr::default());
+        match &mut self.transport {
+            SessionTransport::GlobalHal(_) => {
+                self.writer.buffer_create(id, kind, size.max(4), Attr::default());
+            }
+            SessionTransport::Headless(store) => store.create(id, size),
+        }
         id
     }
 
     pub fn update_buffer(&mut self, id: HalId, offset: u64, data: &[u8]) {
         if !data.is_empty() {
-            self.writer.buffer_update(id, offset, data);
+            match &mut self.transport {
+                SessionTransport::GlobalHal(_) => self.writer.buffer_update(id, offset, data),
+                SessionTransport::Headless(store) => store.update(id, offset, data),
+            }
         }
     }
 
     pub fn clear_buffer(&mut self, id: HalId, offset: u64, len: u64) {
         if len > 0 {
-            self.writer.buffer_clear(id, offset, len);
+            match &mut self.transport {
+                SessionTransport::GlobalHal(_) => self.writer.buffer_clear(id, offset, len),
+                SessionTransport::Headless(store) => store.clear(id, offset, len),
+            }
         }
     }
 
     pub fn copy_buffer(&mut self, src: HalId, dst: HalId, src_off: u64, dst_off: u64, len: u64) {
         if len > 0 {
-            self.writer.buffer_copy(src, dst, src_off, dst_off, len);
+            match &mut self.transport {
+                SessionTransport::GlobalHal(_) => self.writer.buffer_copy(src, dst, src_off, dst_off, len),
+                SessionTransport::Headless(store) => store.copy(src, dst, src_off, dst_off, len),
+            }
         }
     }
 
     pub fn destroy_buffer(&mut self, id: HalId) {
-        self.writer.buffer_destroy(id);
+        match &mut self.transport {
+            SessionTransport::GlobalHal(_) => self.writer.buffer_destroy(id),
+            SessionTransport::Headless(store) => store.destroy(id),
+        }
     }
 
-    pub fn create_texture(
-        &mut self,
-        usage: u16,
-        format: u32,
-        w: u32,
-        h: u32,
-        depth: u32,
-        mips: u32,
-    ) -> HalId {
+    pub fn create_texture(&mut self, usage: u16, format: u32, w: u32, h: u32, depth: u32, mips: u32) -> HalId {
         let id = self.alloc_texture_id();
-        self.writer.texture_create(
-            id,
-            usage,
-            format,
-            w,
-            h,
-            [depth as u16, mips as u16],
-            Attr::default(),
-        );
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.texture_create(id, usage, format, w, h, [depth as u16, mips as u16], Attr::default());
+        }
         id
     }
 
-    pub fn update_texture(
-        &mut self,
-        id: HalId,
-        mip: u16,
-        rect: [u32; 4],
-        layer: u32,
-        data: &[u8],
-    ) {
-        if !data.is_empty() {
+    pub fn update_texture(&mut self, id: HalId, mip: u16, rect: [u32; 4], layer: u32, data: &[u8]) {
+        if !data.is_empty() && matches!(self.transport, SessionTransport::GlobalHal(_)) {
             self.writer.texture_update(id, mip, rect, layer, data);
         }
     }
 
     pub fn copy_texture(&mut self, src: HalId, dst: HalId, params: TextureCopyParams) {
-        self.writer.texture_copy_params(src, dst, params);
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.texture_copy_params(src, dst, params);
+        }
     }
 
     pub fn generate_mips(&mut self, id: HalId) {
-        self.writer.texture_generate_mips(id);
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.texture_generate_mips(id);
+        }
     }
 
     pub fn destroy_texture(&mut self, id: HalId) {
-        self.writer.texture_destroy(id);
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.texture_destroy(id);
+        }
     }
 
     pub fn create_pipeline_sync(&mut self, dialect: u32, blob: &[u8]) -> Result<HalId, GpuError> {
         let id = self.alloc_pipeline_id();
-        self.writer
-            .pipeline_create(id, dialect, Attr::default(), blob);
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok(id);
+        }
+        self.writer.pipeline_create(id, dialect, Attr::default(), blob);
         self.flush();
         let res = self.wait_until("pipeline compile", |s| s.ready_pipelines.remove(&id))?;
         match res {
@@ -389,21 +432,32 @@ impl HalSession {
     }
 
     pub fn destroy_pipeline(&mut self, id: HalId) {
-        self.writer.pipeline_destroy(id);
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.pipeline_destroy(id);
+        }
     }
 
     pub fn wait_frame(&mut self, frame_id: u64) -> Result<(), GpuError> {
         self.flush();
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok(());
+        }
         self.wait_until("frame completion", |s| s.completed_frames.remove(&frame_id))
     }
 
     pub fn share_texture(&mut self, id: HalId) -> Result<u64, GpuError> {
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok(0);
+        }
         self.writer.texture_share(id);
         self.flush();
         self.wait_until("texture share", |s| s.shared_textures.remove(&id))
     }
 
     pub fn readback_texture(&mut self, id: HalId, rect: [u32; 4]) -> Result<(u32, Vec<u8>), GpuError> {
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            return Ok((readback::NO_RASTER, Vec::new()));
+        }
         let req = self.next_req_id();
         self.writer.texture_readback(id, req, rect);
         self.flush();
@@ -418,19 +472,18 @@ impl HalSession {
         if len == 0 {
             return Ok(Vec::new());
         }
+        if let SessionTransport::Headless(store) = &self.transport {
+            return store.read(id, offset, len);
+        }
         let req = self.next_req_id();
-        self.writer
-            .read_buffers(req, &[BufferReadRange { id, offset, len }]);
+        self.writer.read_buffers(req, &[BufferReadRange { id, offset, len }]);
         self.flush();
-        let (status, mut slices) =
-            self.wait_until("buffer readback", |s| s.buffer_reads.remove(&req))?;
+        let (status, mut slices) = self.wait_until("buffer readback", |s| s.buffer_reads.remove(&req))?;
         if status == readback::DEVICE_LOST {
             return Err(GpuError::ContextLost("device lost during buffer readback".into()));
         }
         if status != readback::OK || slices.is_empty() {
-            return Err(GpuError::Validation(format!(
-                "HAL buffer readback failed (status {status})"
-            )));
+            return Err(GpuError::Validation(format!("HAL buffer readback failed (status {status})")));
         }
         Ok(slices.remove(0))
     }
@@ -442,6 +495,10 @@ impl HalSession {
         primary_target: HalId,
         prepared: Vec<PreparedDraw>,
     ) -> Result<(), GpuError> {
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            self.writer.clear();
+            return Ok(());
+        }
         let frame_id = self.next_frame_id();
         self.writer.frame_begin(frame_id, FrameMeta::default());
         self.writer.pass(pass);
@@ -479,6 +536,10 @@ impl HalSession {
         dispatches: Vec<PendingDispatch>,
     ) -> Result<(), GpuError> {
         if dispatches.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.transport, SessionTransport::Headless(_)) {
+            self.writer.clear();
             return Ok(());
         }
         let frame_id = self.next_frame_id();
@@ -873,7 +934,9 @@ impl HalSession {
 
 impl Drop for HalSession {
     fn drop(&mut self) {
-        self.flush();
-        let _ = self.hal.close(self.sid);
+        if matches!(self.transport, SessionTransport::GlobalHal(_)) && self.info.session != 0 {
+            self.writer.quit();
+            self.flush();
+        }
     }
 }

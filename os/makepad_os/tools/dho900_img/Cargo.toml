@@ -20,3 +20,4 @@ path = "src/main.rs"
 # Zero external crates, by rule.
 [dependencies]
 makepad-os-core = { path = "../../core" }
+makepad-os-rk3399-soc = { path = "../../drivers/rk3399_soc" }

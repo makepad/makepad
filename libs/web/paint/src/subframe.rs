@@ -10,6 +10,7 @@
 
 use crate::background::{content_radii_of, radii};
 use crate::painter::{build_display_list_at_depth, root_wraps_canvas, visible};
+use crate::painter_box::own_overflow_clip_is;
 use makepad_web_layout::{PaintNode, PaintableTree};
 use makepad_web_types::{BorderRadii, DisplayItem, Rect, ScrollId, Size};
 
@@ -38,7 +39,11 @@ pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree,
         return;
     }
     let content_radii = content_radii_of(radii(&parent_node.style, parent_node.border_box), parent_node.border_box, cb);
-    out.push(DisplayItem::PushClip { rect: cb, radii: content_radii });
+    // The iframe's own `overflow: clip` at its content box is already open around this slot.
+    let clip = !own_overflow_clip_is(parent_node, cb, content_radii);
+    if clip {
+        out.push(DisplayItem::PushClip { rect: cb, radii: content_radii });
+    }
     out.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, cb.x, cb.y]));
     let list = build_display_list_at_depth(child_tree, Size::new(cb.width, cb.height), depth + 1);
     let bg = child_tree.canvas_background;
@@ -55,7 +60,9 @@ pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree,
         });
     }
     out.push(DisplayItem::PopTransform);
-    out.push(DisplayItem::PopClip);
+    if clip {
+        out.push(DisplayItem::PopClip);
+    }
 }
 
 /// Paints the child document of box `index`, when it is an `<iframe>` with one laid out.
@@ -114,5 +121,34 @@ mod tests {
         tree.subframes.insert(LayoutNodeId(2), child_doc(Color::TRANSPARENT));
         let fb = rasterize_display_list(&build_display_list(&tree, tree.viewport), &Default::default());
         assert_eq!(fb.pixel(30, 30), Color::WHITE, "a child without a background shows its parent through");
+    }
+
+    /// An iframe that clips its own overflow to the same rounded content box the child document
+    /// is clipped to pushes that clip once, and still clips the child's corners.
+    #[test]
+    fn subframe_deduplicates_identical_overflow_clip_content_box_radii() {
+        use makepad_web_css::{LengthPercentage, Overflow};
+        let frame = |overflow: Overflow| {
+            let mut bs = BoxStyle { display: Display::Block, width: LengthOrAuto::px(40.0), height: LengthOrAuto::px(30.0),
+                overflow_x: overflow, overflow_y: overflow, ..Default::default() };
+            bs.border_width = EdgeSizes::all(5.0);
+            bs.border_style = [makepad_web_types::BorderStyle::Solid; 4];
+            bs.border_color = [Color::BLACK; 4];
+            bs.border_radius = std::array::from_fn(|_| LengthPercentage::Px(15.0));
+            let mut iframe = LayoutInputNode::element(2, "iframe", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
+            if let LayoutInputNode::Element { intrinsic_size, .. } = &mut iframe { *intrinsic_size = Some(Size::new(300.0, 150.0)); }
+            let mut tree = compute_layout(&block(1, 100.0, 100.0, Color::WHITE, vec![iframe]), Size::new(100.0, 100.0), &mut FixedTextMeasurer);
+            tree.subframes.insert(LayoutNodeId(2), child_doc(Color::rgb(0, 128, 0)));
+            build_display_list(&tree, tree.viewport)
+        };
+        let content = makepad_web_types::Rect::new(5.0, 5.0, 40.0, 30.0);
+        let clips = |list: &makepad_web_types::DisplayList| list.items.iter().filter(|i| matches!(i,
+            DisplayItem::PushClip { rect, radii } if *rect == content && *radii != makepad_web_types::BorderRadii::ZERO)).count();
+        let hidden = frame(Overflow::Hidden);
+        assert_eq!(clips(&hidden), 1, "overflow: hidden and the child document share one rounded content-box clip");
+        assert_eq!(clips(&frame(Overflow::Visible)), 1, "a visible iframe still clips its child document");
+        let fb = rasterize_display_list(&hidden, &Default::default());
+        assert_eq!(fb.pixel(25, 20), Color::rgb(0, 128, 0), "the child fills the content box");
+        assert_ne!(fb.pixel(6, 6), Color::rgb(0, 128, 0), "the rounded corner still clips the child");
     }
 }

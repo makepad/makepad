@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! A deterministic software rasterizer for `DisplayList`s, the W3C Ahem test
 //! font, WPT `<meta name="fuzzy">` matching and pixel diffs.
 //!
@@ -19,14 +20,18 @@ pub use crate::software_diff::{
 use makepad_web_css::mul_affine;
 use makepad_web_types::{
     media::VideoFrameSurface,
-    BlendMode, BorderRadii, BorderStyle, CanvasHandle, Color, CoverageMask, DisplayItem, DisplayList, EdgeSizes,
+    BlendMode, BorderRadii, BorderStyle, CanvasHandle, Color, DisplayItem, DisplayList, EdgeSizes,
     FilterOp, FontSpec, FormControlKind, ImageHandle, PictureRef, Point, Rect, SvgHandle, TextDecoration, VideoHandle,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 
 #[path = "software_fx.rs"]
-mod software_fx;
+pub(crate) mod software_fx;
+#[path = "software_image.rs"]
+mod image_draw;
+#[path = "software_shadow.rs"]
+mod software_shadow;
 #[path = "software_ellipse.rs"]
 mod software_ellipse;
 #[path = "software_layer.rs"]
@@ -80,22 +85,6 @@ impl RgbaFramebuffer {
     pub fn new(width: u32, height: u32, fill: Color) -> Self {
         let rgba = [fill.r, fill.g, fill.b, fill.a].repeat(width as usize * height as usize);
         Self { width, height, rgba }
-    }
-
-    fn sample_tile(&self, u: Point, tile: Rect) -> Px {
-        let axis = |u: f32, size: f32, pixels: u32| {
-            let s = (u / size * pixels as f32 - 0.5).clamp(0.0, (pixels - 1) as f32);
-            (s as usize, (s.ceil() as usize).min(pixels as usize - 1), s.fract())
-        };
-        let (x0, x1, fx) = axis(u.x, tile.width, self.width);
-        let (y0, y1, fy) = axis(u.y, tile.height, self.height);
-        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        let row = |y: usize, k: usize| {
-            let at = |x: usize| self.rgba[(y * self.width as usize + x) * 4 + k] as f32;
-            mix(at(x0), at(x1), fx)
-        };
-        let c: Px = std::array::from_fn(|k| mix(row(y0, k), row(y1, k), fy) / 255.0);
-        [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> Color {
@@ -217,7 +206,7 @@ enum Kind {
 
 enum Frame {
     Clip(Clip),
-    Shape { outer_clip: Clip, mask: CoverageMask },
+    Shape { outer_clip: Clip, mask: software_fx::ShapeMask },
     Transform([f32; 6]),
     Opacity { layered: bool, hidden: bool },
     Filter { outer_clip: Clip, ops: Vec<FilterOp> },
@@ -260,6 +249,8 @@ struct Raster<'a> {
     frames: Vec<Frame>,
     hidden: usize,
     res: &'a SoftwareResources,
+    /// `image-rendering: pixelated | crisp-edges` for the pictures drawn next: nearest neighbour.
+    pixelated: bool,
 }
 
 impl Raster<'_> {
@@ -417,6 +408,7 @@ impl Raster<'_> {
                 }
             }
             DisplayItem::PopOpacity => self.pop(Kind::Opacity),
+            DisplayItem::SetImageRendering { pixelated } => self.pixelated = *pixelated,
             DisplayItem::PushTransform(m) => {
                 if self.saturated(Kind::Transform) {
                     return;
@@ -455,9 +447,7 @@ impl Raster<'_> {
             DisplayItem::TextRun { pos, max_width, text, font, color, decoration } =>
                 self.text(*pos, *max_width, text, font, *color, *decoration),
             DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Image(id) } => {
-                if let Some(fb) = self.res.images.get(id).filter(|fb| fb.width > 0 && fb.height > 0 && !fb.rgba.is_empty()) {
-                    self.fill_tiled(*rect, *radii, *tile, *pitch, |u, size| fb.sample_tile(u, Rect::new(0.0, 0.0, size.width, size.height)));
-                }
+                self.fill_image(*rect, *radii, *tile, *pitch, *id)
             }
             DisplayItem::DrawImage { rect, image } => self.picture(*rect, self.res.images.get(image)),
             DisplayItem::DrawCanvas { rect, canvas } => self.picture(*rect, self.res.canvases.get(canvas)),
@@ -504,95 +494,11 @@ fn lerp_stops(stops: &[(f32, Px)], t: f32) -> Px {
     stops.last().expect("non-empty").1
 }
 
-/// Separable box blur of a `w x h` mask, `passes` times, edges reading zero.
-fn box_blur(mask: &mut [f32], w: usize, h: usize, r: usize, passes: usize) {
-    if r == 0 {
-        return;
-    }
-    let mut line = Vec::new();
-    let div = (2 * r + 1) as f32;
-    for _ in 0..passes {
-        for (len, count, step, stride) in [(w, h, 1, w), (h, w, w, 1)] {
-            for j in 0..count {
-                let base = j * stride;
-                line.clear();
-                line.extend((0..len).map(|i| mask[base + i * step]));
-                let mut sum: f32 = line.iter().take(r + 1).sum();
-                for i in 0..len {
-                    mask[base + i * step] = sum / div;
-                    if i + r + 1 < len {
-                        sum += line[i + r + 1];
-                    }
-                    if i >= r {
-                        sum -= line[i - r];
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn inset_rect(r: Rect, e: EdgeSizes) -> Rect {
     Rect::new(r.x + e.left, r.y + e.top, (r.width - e.horizontal()).max(0.0), (r.height - e.vertical()).max(0.0))
 }
 
 impl Raster<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn shadow(&mut self, rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, radii: BorderRadii, inset: bool) {
-        let Some(sp) = self.space() else { return };
-        if color.a == 0 || (inset && (rect.width <= 0.0 || rect.height <= 0.0)) {
-            return;
-        }
-        let r = (blur.max(0.0) * 0.5).round().min(MAX_SHADOW_BLUR_RADIUS as f32) as usize;
-        // CSS Backgrounds 3 §7.1.1 / CSSWG #7103: cubic spread corner adjustment when
-        // expanding small radii, while preserving full circular/pill arcs (`2*r >= min(w, h)`).
-        let min_side = rect.width.min(rect.height);
-        let grow = |v: f32, d: f32| {
-            if v <= 0.0 {
-                0.0
-            } else if d > 0.0 && v < d && !(min_side > 0.0 && v * 2.0 >= min_side - 1e-3) {
-                v + d * (1.0 + (v / d - 1.0).powi(3))
-            } else {
-                (v + d).max(0.0)
-            }
-        };
-        let d = if inset { -spread } else { spread };
-        let shape = Rect::new(rect.x + offset.x - d, rect.y + offset.y - d, rect.width + 2.0 * d, rect.height + 2.0 * d);
-        if !inset && (shape.width <= 0.0 || shape.height <= 0.0) {
-            return;
-        }
-        let shape_radii = BorderRadii { tl: grow(radii.tl, d), tr: grow(radii.tr, d), br: grow(radii.br, d), bl: grow(radii.bl, d) };
-        let area = if inset { rect } else { shape };
-        let bounds = intersect(
-            pixel_bounds(sp.device_rect(area), 1.0 + 3.0 * r as f32),
-            intersect(self.clip.bounds, self.layers.last().expect("base layer").domain),
-        );
-        let (w, h) = ((bounds[2] - bounds[0]).max(0) as usize, (bounds[3] - bounds[1]).max(0) as usize);
-        if w == 0 || h == 0 {
-            return;
-        }
-        // Blur needs the mask beyond the visible bounds, as far as it reaches.
-        let pad = 3 * r as i32;
-        let (mw, mh) = (w + 2 * pad as usize, h + 2 * pad as usize);
-        let mut mask = vec![0.0f32; mw * mh];
-        for y in 0..mh {
-            for x in 0..mw {
-                let (cx, cy) = ((bounds[0] - pad + x as i32) as f32 + 0.5, (bounds[1] - pad + y as i32) as f32 + 0.5);
-                let cov = sp.coverage(shape, shape_radii, cx, cy);
-                mask[y * mw + x] = if inset { 1.0 - cov } else { cov };
-            }
-        }
-        box_blur(&mut mask, mw, mh, r, 3);
-        let c = premul(color);
-        let origin = (bounds[0] - pad, bounds[1] - pad);
-        self.blit(bounds, &|x, y| {
-            let (ix, iy) = ((x - 0.5) as i32 - origin.0, (y - 0.5) as i32 - origin.1);
-            let m = mask[iy as usize * mw + ix as usize];
-            let body = sp.coverage(rect, radii, x, y);
-            scale(c, m * if inset { body } else { 1.0 - body })
-        });
-    }
-
     fn border(&mut self, rect: Rect, w: EdgeSizes, colors: &[Color; 4], styles: &[BorderStyle; 4], radii: BorderRadii) {
         let Some(sp) = self.space() else { return };
         let inner = inset_rect(rect, w);
@@ -663,27 +569,6 @@ impl Raster<'_> {
         });
     }
 
-    fn picture(&mut self, rect: Rect, fb: Option<&RgbaFramebuffer>) {
-        let Some(fb) = fb else { return };
-        let Some(sp) = self.space() else { return };
-        if fb.width == 0 || fb.height == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-        let rect = sp.snapped_local(rect);
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-        self.blit(pixel_bounds(sp.device_rect(rect), 1.0), &|x, y| {
-            let cov = sp.coverage(rect, BorderRadii::ZERO, x, y);
-            if cov <= 0.0 {
-                return [0.0; 4];
-            }
-            let p = sp.local(x, y);
-            let u = Point::new(p.x - rect.x, p.y - rect.y);
-            scale(fb.sample_tile(u, rect), cov)
-        });
-    }
-
     /// A form control. Without its `face` it is only its text, in `ink`: the box is its CSS box.
     fn control(&mut self, rect: Rect, kind: &FormControlKind, font_size: f32, (face, accent, ink): (bool, Option<Color>, Color)) {
         let gray = Color::rgb(118, 118, 118);
@@ -730,6 +615,7 @@ fn opaque_border_inset(items: &[DisplayItem], idx: usize, rect: Rect, radii: Bor
             DisplayItem::FillRect { .. }
             | DisplayItem::FillImage { .. }
             | DisplayItem::FillGradient { .. }
+            | DisplayItem::SetImageRendering { .. }
             | DisplayItem::BoxShadow { inset: true, .. } => continue,
             _ => break,
         }
@@ -763,6 +649,7 @@ pub fn rasterize_display_list(list: &DisplayList, resources: &SoftwareResources)
         frames: Vec::new(),
         hidden: 0,
         res: resources,
+        pixelated: false,
     };
     for (idx, item) in list.items.iter().enumerate() {
         match item {
@@ -780,7 +667,8 @@ pub fn rasterize_display_list(list: &DisplayList, resources: &SoftwareResources)
                 if let Some(fb) = r.res.images.get(id).filter(|fb| fb.width > 0 && fb.height > 0 && !fb.rgba.is_empty()) {
                     let ins = opaque_border_inset(&list.items, idx, *rect, *radii);
                     let (rect, radii) = if ins > 0.0 { inset_rounded(*rect, *radii, ins) } else { (*rect, *radii) };
-                    r.fill_tiled(rect, radii, *tile, *pitch, |u, size| fb.sample_tile(u, Rect::new(0.0, 0.0, size.width, size.height)));
+                    let nearest = r.pixelated;
+                    r.fill_tiled(rect, radii, *tile, *pitch, |u, size| fb.sample_tile(u, Rect::new(0.0, 0.0, size.width, size.height), nearest));
                 }
             }
             DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Svg(id) } => {

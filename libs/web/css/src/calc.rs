@@ -1,4 +1,5 @@
 //! `calc()` and the CSS Values 4/5 math functions.
+#![forbid(unsafe_code)]
 
 pub use crate::calc_types::{CalcNode, MathFn, RoundStrategy};
 pub(crate) use crate::calc_types::{
@@ -6,12 +7,17 @@ pub(crate) use crate::calc_types::{
 };
 
 use crate::tokenizer::Token;
-use crate::values::{unit_extras, unit_to_px, unit_to_px_f64, LengthCtx, LengthPercentage};
-use std::sync::Arc;
+use crate::values::{unit_extras, unit_to_px_f64, LengthCtx};
+
+pub(crate) use crate::calc_parse_units::{
+    angle_degrees_f64, parse_angle, parse_angle_ctx, parse_angle_percentage, parse_flex, parse_integer, parse_length,
+    parse_length_percentage, parse_number, parse_number_or_percentage, parse_number_with_pct_base, parse_resolution,
+    parse_time, resolution_dppx_f64, time_seconds_f64,
+};
 
 pub(crate) const MAX_CALC_DEPTH: usize = 32;
 
-fn clean_f64(v: f32) -> f64 {
+pub(crate) fn clean_f64(v: f32) -> f64 {
     if v.is_finite() {
         format!("{v}").parse::<f64>().unwrap_or(f64::from(v))
     } else {
@@ -319,6 +325,15 @@ impl<'a> CalcParser<'a> {
                     _ => "calc".to_owned(),
                 };
                 self.depth += 1;
+                if name == "random" {
+                    let fn_at = self.pos - 1;
+                    self.skip_ws();
+                    let sharing = crate::random_fn::take_sharing(self.t, fn_at, &mut self.pos)?;
+                    let args = self.parse_args()?;
+                    self.depth -= 1;
+                    let anon = || format!("ua-anon-{}", crate::tokenizer::serialize(&self.t[fn_at..self.pos]));
+                    return random_expr(args, &sharing, anon);
+                }
                 self.skip_ws();
                 if matches!(name.as_str(), "sibling-index" | "sibling-count") {
                     if matches!(self.t.get(self.pos), Some(Token::RightParen)) {
@@ -389,6 +404,28 @@ impl<'a> CalcParser<'a> {
             _ => None,
         }
     }
+}
+
+/// `random( <random-value-sharing>?, min, max, step? )` (CSS Values 5 §10.6).
+fn random_expr(mut args: Vec<Expr>, sharing: &crate::random_fn::RandomSharing, anon: impl FnOnce() -> String) -> Option<Expr> {
+    if !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let ty = args.iter().try_fold(args[0].ty, |u, a| u.combine(a.ty))?;
+    ty.to_unit()?;
+    let ua = matches!(sharing.scope, crate::random_fn::RandomScope::Auto | crate::random_fn::RandomScope::Property
+        | crate::random_fn::RandomScope::PropertyIndex).then(anon);
+    let u = crate::random_fn::base_value(sharing, unit_extras().random_element, ua.as_deref());
+    let step = if args.len() == 3 { args.pop() } else { None };
+    let (hi, lo) = (args.pop()?, args.pop()?);
+    let step_mag = step.as_ref().map(Expr::magnitude);
+    if let (Some(a), Some(b), false) = (lo.magnitude(), hi.magnitude(), matches!(step_mag, Some(None))) {
+        return Some(Expr::scalar(crate::random_fn::random_value(a, b, step_mag.flatten(), u), ty));
+    }
+    // Unresolved percentages: interpolate the typed sums (a step needs the used value).
+    let mut out = lo.scale(1.0 - u).add(hi.scale(u), 1.0)?;
+    out.ty = ty;
+    Some(out)
 }
 
 fn aggregate(name: &str, mut args: Vec<Expr>) -> Option<Expr> {
@@ -463,7 +500,7 @@ fn eval_calc_mix(items: Vec<(Expr, Option<f64>)>) -> Option<Expr> {
 pub(crate) fn is_math_function(name: &str) -> bool {
     const NAMES: &[&str] = &["calc", "-webkit-calc", "-moz-calc", "calc-mix", "min", "max", "clamp", "hypot", "abs", "sign", "round", "mod",
         "rem", "sqrt", "pow", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "progress",
-        "sibling-index", "sibling-count"];
+        "sibling-index", "sibling-count", "random"];
     NAMES.iter().any(|k| name.eq_ignore_ascii_case(k))
 }
 
@@ -591,187 +628,6 @@ pub(crate) fn parse_calc(c: &[Token], ctx: &LengthCtx) -> Option<CalcVal> {
         return None;
     }
     v.finish()
-}
-
-pub(crate) fn parse_length_percentage(c: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    match c {
-        [Token::Number { value, .. }] if *value == 0.0 => Some(LengthPercentage::Px(0.0)),
-        [Token::Dimension { value, unit, .. }] => {
-            unit_to_px(*value, unit, ctx).map(LengthPercentage::Px)
-        }
-        [Token::Percentage(v)] => Some(LengthPercentage::Percent(*v)),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Length, val, .. } => Some(LengthPercentage::Px(val)),
-            CalcVal::Lin { unit: CalcUnit::Percent, pct, .. } => Some(LengthPercentage::Percent(pct)),
-            CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct, .. } if val == 0.0 && pct != 0.0 =>
-                Some(LengthPercentage::Percent(pct)),
-            CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct, .. } =>
-                Some(LengthPercentage::Calc(Arc::new(CalcNode::Value { px: val, percent: pct }))),
-            CalcVal::Node(n, CalcUnit::Length | CalcUnit::Percent | CalcUnit::LengthPercent, _) =>
-                Some(LengthPercentage::Calc(Arc::new(n))),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A length without a percentage part, in pixels.
-pub(crate) fn parse_length(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Number { value, .. }] if *value == 0.0 => Some(0.0),
-        [Token::Dimension { value, unit, .. }] => unit_to_px(*value, unit, ctx),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Length, val, pct_used: false, .. } => Some(val),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_number(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Number { value, .. }] => Some(*value),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { val, unit: CalcUnit::Number, pct_used: false, .. } => Some(val),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `<number>` that may also resolve `%` against `pct_base` (e.g. `line-height: calc(10% / 1px)`).
-pub(crate) fn parse_number_with_pct_base(c: &[Token], ctx: &LengthCtx, pct_base: f32) -> Option<f32> {
-    match c {
-        [Token::Number { value, .. }] => Some(*value),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { val, unit: CalcUnit::Number, .. } => Some(val),
-            CalcVal::Node(n, CalcUnit::Number, _) => Some(n.resolve(pct_base)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `<number> | <percentage>` (as a 0..1-based number; e.g. `50%` -> `0.5`).
-pub(crate) fn parse_number_or_percentage(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Number { value, .. }] => Some(*value),
-        [Token::Percentage(p)] => Some(*p / 100.0),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { val, unit: CalcUnit::Number, .. } => Some(val),
-            CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } => Some(pct / 100.0),
-            CalcVal::Node(n, CalcUnit::Percent, _) => Some(n.resolve(100.0) / 100.0),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// `<integer>`: rejects literal decimals/scinot (`10.1`, `1e1`), accepts `calc()`
-/// rounding half toward `+∞` (CSS Values 4 §10.9).
-pub(crate) fn parse_integer(c: &[Token], ctx: &LengthCtx) -> Option<i32> {
-    match c {
-        [Token::Number { value, is_integer: true, .. }] => Some(*value as i32),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { val, unit: CalcUnit::Number, pct_used: false, .. } => {
-                if val.is_nan() {
-                    Some(0)
-                } else if val == f32::INFINITY {
-                    Some(i32::MAX)
-                } else if val == f32::NEG_INFINITY {
-                    Some(i32::MIN)
-                } else {
-                    Some((f64::from(val) + 0.5).floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
-                }
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(crate) fn angle_degrees_f64(value: f64, unit: &str) -> Option<f64> {
-    match unit.to_ascii_lowercase().as_str() {
-        "deg" => Some(value), "rad" => Some(value.to_degrees()), "grad" => Some(value * 0.9), "turn" => Some(value * 360.0), _ => None,
-    }
-}
-pub(crate) fn time_seconds_f64(value: f64, unit: &str) -> Option<f64> {
-    match unit.to_ascii_lowercase().as_str() { "s" => Some(value), "ms" => Some(value / 1000.0), _ => None }
-}
-pub(crate) fn resolution_dppx_f64(value: f64, unit: &str) -> Option<f64> {
-    match unit.to_ascii_lowercase().as_str() {
-        "x" | "dppx" => Some(value), "dpi" => Some(value / 96.0), "dpcm" => Some(value * 2.54 / 96.0), _ => None,
-    }
-}
-
-/// An angle in degrees, using `ctx` for relative length units inside math functions.
-pub(crate) fn parse_angle_ctx(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Dimension { value, unit, .. }] => angle_degrees_f64(clean_f64(*value), unit).map(|v| v as f32),
-        [Token::Number { value, .. }] if *value == 0.0 => Some(0.0),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Angle, val, pct_used: false, .. } => Some(val), _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// An angle in degrees with the default length context.
-pub(crate) fn parse_angle(c: &[Token]) -> Option<f32> {
-    parse_angle_ctx(c, &LengthCtx::default())
-}
-
-/// An `<angle-percentage>`: angles stored as `Px(deg)`, percentages as `Percent(pct)`
-/// (resolved against a 360deg turn in conic gradients).
-pub(crate) fn parse_angle_percentage(c: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    match c {
-        [Token::Percentage(p)] => Some(LengthPercentage::Percent(*p)),
-        [Token::Dimension { value, unit, .. }] => angle_degrees_f64(clean_f64(*value), unit).map(|d| LengthPercentage::Px(d as f32)),
-        [Token::Number { value, .. }] if *value == 0.0 => Some(LengthPercentage::Px(0.0)),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Angle, val, .. } => Some(LengthPercentage::Px(val)),
-            CalcVal::Lin { unit: CalcUnit::Percent, pct, .. } => Some(LengthPercentage::Percent(pct)),
-            CalcVal::Lin { unit: CalcUnit::AnglePercent, val, pct, .. } => Some(LengthPercentage::Percent(val / 3.6 + pct)),
-            CalcVal::Node(n, CalcUnit::Angle, _) => Some(LengthPercentage::Px(n.resolve(360.0))),
-            CalcVal::Node(n, CalcUnit::Percent | CalcUnit::AnglePercent, _) =>
-                Some(LengthPercentage::Percent(n.resolve(360.0) / 3.6)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A `<resolution>` in `dppx`.
-pub(crate) fn parse_resolution(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Dimension { value, unit, .. }] => resolution_dppx_f64(clean_f64(*value), unit).map(|v| v as f32),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Resolution, val, pct_used: false, .. } => Some(val), _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A `<time>` in seconds.
-pub(crate) fn parse_time(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Dimension { value, unit, .. }] => time_seconds_f64(clean_f64(*value), unit).map(|v| v as f32),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Time, val, pct_used: false, .. } => Some(val), _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// A `<flex>` in `fr`.
-pub(crate) fn parse_flex(c: &[Token], ctx: &LengthCtx) -> Option<f32> {
-    match c {
-        [Token::Dimension { value, unit, .. }] if unit.eq_ignore_ascii_case("fr") => Some(*value),
-        [Token::Function(_), ..] => match parse_calc(c, ctx)? {
-            CalcVal::Lin { unit: CalcUnit::Flex, val, pct_used: false, .. } => Some(val), _ => None,
-        },
-        _ => None,
-    }
 }
 
 #[cfg(test)]

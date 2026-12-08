@@ -7,6 +7,7 @@
 //!
 //! Cost: one pass over the block's tokens per nesting level; a nested
 //! selector is copied once with the parent's prelude spliced in.
+#![forbid(unsafe_code)]
 
 use crate::parser::{
     layer_name, parse_declaration, parse_declaration_list, parse_keyframes, parse_media_query_list,
@@ -317,7 +318,8 @@ fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], dept
                 let prelude = &block[i..open];
                 let (inner, next) = block_at(block, open);
                 i = next;
-                if depth + 1 >= MAX_NEST_DEPTH {
+                // A nested rule with an empty prelude (`{}`) is invalid, not `&`.
+                if depth + 1 >= MAX_NEST_DEPTH || trim_ws(prelude).is_empty() {
                     continue;
                 }
                 let Some(tokens) = desugar(prelude, parent) else {

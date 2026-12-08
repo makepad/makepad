@@ -1,4 +1,5 @@
 //! Element matching for CSS selectors and relative selectors.
+#![forbid(unsafe_code)]
 
 use crate::selector::{
     AttrCase, AttrOp, Combinator, ComplexSelector, NsPrefix, PseudoClass, SelectorElement, SelectorList, SimpleSelector,
@@ -225,6 +226,8 @@ fn matches_simple<E: SelectorElement>(s: &SimpleSelector, el: E, scope_root: Opt
             actual.is_some_and(|v| attr_matches(v, *op, value, ci))
         }
         SimpleSelector::Pseudo(p) => matches_pseudo(p, el, scope_root),
+        // Tests the pseudo-element's state: `ComplexSelector::matches_post_pseudo_state`.
+        SimpleSelector::PostPseudo(_) => true,
     }
 }
 
@@ -286,6 +289,8 @@ fn matches_pseudo<E: SelectorElement>(p: &PseudoClass, el: E, scope_root: Option
         P::Root => el.is_root(),
         P::Scope => scope_root.map_or_else(|| el.is_root(), |root| root.matches(el)),
         P::Target => el.is_target(),
+        P::Modal => el.is_modal(),
+        P::PopoverOpen => el.is_popover_open(),
         P::Empty => el.is_empty(),
         P::Host(c) => {
             el.matches_shadow_host() && c.as_ref().is_none_or(|c| c.simples.iter().all(|s| matches_simple(s, el, scope_root)))
@@ -293,6 +298,10 @@ fn matches_pseudo<E: SelectorElement>(p: &PseudoClass, el: E, scope_root: Option
         P::Defined => !el.pseudo_state().undefined,
         P::Has(rel) => rel.iter().any(|r| match_forward(&r.selector, r.leading, el, scope_root)),
         P::Lang(ranges) => matches_lang(el, ranges),
+        P::Dir(d) => directionality(el) == *d,
+        P::Fullscreen => el.is_fullscreen(),
+        // Scroll-marker state; an element never has it (see `PseudoElemState`).
+        P::TargetCurrent | P::TargetBefore | P::TargetAfter => false,
         P::Never => false,
     }
 }
@@ -406,15 +415,38 @@ fn has_invalid_descendant<E: SelectorElement>(root: E) -> bool {
     false
 }
 
+/// The directionality `:dir()` tests: the document's answer, else the
+/// nearest `dir=ltr|rtl` on the element or an ancestor (`auto` and absent
+/// resolve left to right).
+fn directionality<E: SelectorElement>(el: E) -> crate::style::Direction {
+    use crate::style::Direction;
+    if let Some(d) = el.directionality() {
+        return d;
+    }
+    let mut cur = Some(el);
+    while let Some(e) = cur {
+        match e.attr("dir") {
+            Some(v) if v.eq_ignore_ascii_case("rtl") => return Direction::Rtl,
+            Some(v) if v.eq_ignore_ascii_case("ltr") || v.eq_ignore_ascii_case("auto") => return Direction::Ltr,
+            _ => {}
+        }
+        cur = e.parent_element();
+    }
+    Direction::Ltr
+}
+
 fn matches_lang<E: SelectorElement>(el: E, ranges: &[String]) -> bool {
     let mut cur = Some(el);
     let mut doc_lower: Option<String> = None;
     while let Some(e) = cur {
-        if let Some(v) = e.attr("xml:lang").or_else(|| e.attr("lang")) {
+        if let Some(v) = e.lang().or_else(|| e.attr("xml:lang")).or_else(|| e.attr("lang")) {
             doc_lower = Some(v.to_ascii_lowercase());
             break;
         }
         cur = e.parent_element();
+    }
+    if doc_lower.is_none() {
+        doc_lower = el.document_language().map(str::to_ascii_lowercase);
     }
     let Some(doc_lower) = doc_lower.filter(|s| !s.is_empty()) else {
         return false;

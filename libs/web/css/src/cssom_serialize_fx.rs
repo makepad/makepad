@@ -1,5 +1,6 @@
 //! Computed-value CSSOM serialization for backgrounds, masks, gradients,
 //! clip-paths, and filters (split out from `cssom_serialize.rs`).
+#![forbid(unsafe_code)]
 
 use crate::cssom_serialize::{color, keyword, lp_computed, px, sides};
 use crate::style::*;
@@ -73,7 +74,7 @@ pub(crate) fn mask(b: &BoxStyle, m: &MaskStyle, key: &str) -> String {
     };
     match key {
         "mask" => {
-            let vals = [
+            let mut vals = vec![
                 img_s(),
                 list_layers(&m.positions, position),
                 list_layers(&m.sizes, bg_size),
@@ -83,6 +84,8 @@ pub(crate) fn mask(b: &BoxStyle, m: &MaskStyle, key: &str) -> String {
                 comp_s(),
                 list_layers(&m.modes, |md| keyword(*md)),
             ];
+            let border = crate::mask_border::LONGHANDS.iter().zip(crate::mask_border::INITIAL);
+            vals.extend(border.map(|(id, init)| b.ext.as_ref().and_then(|e| e.extra(*id)).unwrap_or(init).to_owned()));
             let s = crate::mask::rebuild_mask(&vals);
             if s.is_empty() { img_s() } else { s }
         }
@@ -132,6 +135,7 @@ pub(crate) fn gradient(g: &Gradient) -> String {
         // The default direction, `to bottom`, is left out.
         GradientShape::Linear { angle_deg } if *angle_deg == 180.0 => ("linear-gradient", String::new()),
         GradientShape::Linear { angle_deg } => ("linear-gradient", format!("{angle_deg}deg")),
+        GradientShape::LinearCorner(corner) => ("linear-gradient", corner.css().to_owned()),
         GradientShape::Radial { circle, extent, center } => {
             let size = match extent {
                 RadialExtent::FarthestCorner => String::new(),
@@ -169,6 +173,20 @@ pub(crate) fn shape_radius(r: &ShapeRadius) -> String {
     match r {
         ShapeRadius::Length(l) => lp_computed(l),
         other => keyword(other),
+    }
+}
+
+/// A basic shape in its computed form; with `omit_at`, a `circle()` or `ellipse()`
+/// whose author left out the position serializes without it (CSS Shapes 1 §3.2.1:
+/// an omitted position is not serialized).
+pub fn basic_shape_css(c: &ClipPath, omit_at: bool) -> String {
+    use ShapeRadius::ClosestSide;
+    match c {
+        ClipPath::Circle { r: ClosestSide, .. } if omit_at => "circle()".into(),
+        ClipPath::Circle { r, .. } if omit_at => format!("circle({})", shape_radius(r)),
+        ClipPath::Ellipse { rx: ClosestSide, ry: ClosestSide, .. } if omit_at => "ellipse()".into(),
+        ClipPath::Ellipse { rx, ry, .. } if omit_at => format!("ellipse({} {})", shape_radius(rx), shape_radius(ry)),
+        other => clip_path(other),
     }
 }
 

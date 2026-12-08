@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Serving the tests ([`WptFsTransport`]) and running them on a pool of
 //! worker threads ([`run_wpt_cases`]).
 //!
@@ -25,12 +27,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The origin every test page is served from.
-pub const WPT_ORIGIN: &str = "http://wpt.test";
 /// Virtual time a testharness page gets before it counts as timed out.
 const HARNESS_VIRTUAL_MS: f64 = 5_000.0;
 /// Animation frames a `reftest-wait` page gets to take the class off.
-const REFTEST_WAIT_FRAMES: usize = 60;
+const REFTEST_WAIT_FRAMES: usize = 200;
 const FRAME: Duration = Duration::from_millis(16);
 /// How deep a reference's own references are followed.
 const MAX_REF_CHAIN: usize = 4;
@@ -76,7 +76,7 @@ fn content_type(path: &str) -> &'static str {
 /// An XHTML page as the HTML that builds the same tree; other files as they are.
 fn as_html(path: &str, bytes: Vec<u8>) -> Vec<u8> {
     if path.ends_with(".xht") || path.ends_with(".xhtml") {
-        crate::xhtml::xhtml_to_html(&String::from_utf8_lossy(&bytes)).into_bytes()
+        crate::xhtml::xhtml_to_html_bytes(&bytes)
     } else {
         bytes
     }
@@ -98,7 +98,7 @@ impl WptFsTransport {
     /// The bytes and content type at `path` (relative to the served root,
     /// `/`-separated; any trailing `?query` is stripped for file lookup).
     pub fn resolve(&self, path: &str) -> Option<(Vec<u8>, &'static str)> {
-        let path = path.split('?').next().unwrap_or(path).trim_start_matches('/');
+        let path = path.split(['?', '#']).next().unwrap_or(path).trim_start_matches('/');
         let s = &self.state;
         if let Some((text, ty)) = shims::always(path).or_else(|| s.fast_shims.then(|| shims::fast(path)).flatten()) {
             let mut bytes = text.as_bytes().to_vec();
@@ -151,7 +151,7 @@ impl NetTransport for WptFsTransport {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -330,18 +330,26 @@ pub(crate) fn parse_json(text: &str) -> Option<Json> {
 /// One `PageSession` and the pictures its frames name.
 struct Session {
     page: PageSession,
+    scripted: bool,
+    origin: String,
     resources: SoftwareResources,
     console: Vec<String>,
+    commands: Vec<String>,
+    input: crate::testdriver::InputState,
     eval_results: Vec<(u64, bool, String)>,
 }
 
 impl Session {
-    fn new(viewport: Size, transport: &WptFsTransport, enable_js: bool) -> Self {
+    fn new(viewport: Size, server: &crate::WptLoopbackServer, enable_js: bool) -> Self {
         let config = RuntimeConfig { enable_js, fetch_workers: 2, enable_ahem_font: true, ..RuntimeConfig::default() };
         Self {
-            page: PageSession::with_transport(viewport, config, transport.clone()),
+            page: PageSession::with_transport(viewport, config, server.transport()),
+            scripted: enable_js,
+            origin: server.origin(),
             resources: SoftwareResources::default(),
             console: Vec::new(),
+            commands: Vec::new(),
+            input: Default::default(),
             eval_results: Vec::new(),
         }
     }
@@ -372,22 +380,63 @@ impl Session {
                     }
                     _ => {}
                 },
-                RuntimeEvent::Page(PageEvent::Console { message, .. }) => self.console.push(message),
+                RuntimeEvent::Page(PageEvent::Console { message, .. }) => {
+                    if let Some(cmd) = message.strip_prefix(crate::testdriver::PREFIX) { self.commands.push(cmd.into()); }
+                    else { self.console.push(message); }
+                }
                 RuntimeEvent::Page(PageEvent::EvalResult { id, ok, value }) => self.eval_results.push((id, ok, value)),
                 _ => {}
             }
         }
     }
 
+    fn dispatch_input(&mut self, m: &mut AhemTextMeasurer) {
+        for cmd in std::mem::take(&mut self.commands) {
+            let Some((id, plan)) = self.input.decode(&cmd) else { continue };
+            let reply = match plan {
+                Ok(ticks) => {
+                    for tick in ticks {
+                        for input in tick.events {
+                            let ev = self.page.handle_command(PageCommand::Input(input), m);
+                            self.take(ev);
+                        }
+                        let ev = self.page.advance_time(tick.duration, true, m);
+                        self.take(ev);
+                    }
+                    format!("window.__wptTdResolve({id})")
+                }
+                Err(reason) => format!("window.__wptTdReject({id}, '{reason}')"),
+            };
+            self.eval(0, &reply, m);
+        }
+    }
+
     /// Loads `path`; false when it is still loading at `deadline`.
     fn load(&mut self, path: &str, m: &mut AhemTextMeasurer, deadline: Instant) -> bool {
         self.console.clear();
+        self.commands.clear();
+        self.input = Default::default();
         self.eval_results.clear();
-        let url = format!("{WPT_ORIGIN}/{path}");
+        let url = format!("{}/{path}", self.origin);
         let ev = self.page.handle_command(PageCommand::Navigate { url }, m);
         self.take(ev);
-        let ev = self.page.poll_until_idle(m, deadline.saturating_duration_since(Instant::now()));
-        self.take(ev);
+        let mut advanced = Duration::ZERO;
+        let slice = Duration::from_millis(if self.scripted { 5 } else { 25 });
+        while self.page.is_loading() && Instant::now() < deadline {
+            if !self.commands.is_empty() { self.dispatch_input(m); continue }
+            let due = self.scripted && (self.page.has_pending_raf() || self.page.next_wakeup().is_some());
+            if due && advanced.as_secs_f64() * 1000.0 < HARNESS_VIRTUAL_MS {
+                self.frame(m);
+                advanced += FRAME;
+            }
+            if self.page.is_loading() && self.commands.is_empty() {
+                // A wakeup can also be the wall-clock first-paint deadline for a
+                // pending stylesheet. Give the fetch worker time even after a frame.
+                let poll = if due { Duration::from_millis(1) } else { slice };
+                let ev = self.page.poll_until_idle(m, poll.min(deadline.saturating_duration_since(Instant::now())));
+                self.take(ev);
+            }
+        }
         !self.page.is_loading()
     }
 
@@ -433,7 +482,7 @@ impl Verdict {
 }
 
 struct Worker<'a> {
-    transport: &'a WptFsTransport,
+    transport: &'a crate::WptLoopbackServer,
     config: &'a WptRunConfig,
     static_session: Option<Session>,
     scripted: Option<Session>,
@@ -469,6 +518,7 @@ impl Worker<'_> {
             return Err(Verdict::new(WptOutcome::Timeout, format!("{path} did not finish loading")));
         }
         if scripted {
+            s.dispatch_input(&mut m);
             s.frame(&mut m);
             let check = "document.documentElement.classList.contains('reftest-wait')";
             if s.eval(id, check, &mut m).as_deref() == Some("true") {
@@ -481,7 +531,8 @@ impl Worker<'_> {
                     if frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
                         return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
                     }
-                    if s.page.is_loading() {
+                    s.dispatch_input(&mut m);
+                    if s.page.is_loading() && !s.page.has_pending_raf() {
                         let ev = s.page.poll_until_idle(&mut m, Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
                         s.take(ev);
                     }
@@ -509,6 +560,7 @@ impl Worker<'_> {
         id: &str,
         test: &RgbaFramebuffer,
         refs: &[ReftestLink],
+        variant: &str,
         depth: usize,
         deadline: Instant,
     ) -> Result<Verdict, Verdict> {
@@ -520,15 +572,20 @@ impl Worker<'_> {
             if link.relation == RefRelation::Match && matched {
                 continue;
             }
+            let ref_path = if variant.is_empty() || link.ref_path.contains(['?', '#']) {
+                std::borrow::Cow::Borrowed(link.ref_path.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!("{}{variant}", link.ref_path))
+            };
             let (reference, chain) = if link.ref_path == "about:blank" {
                 let blank = DisplayList { viewport: self.config.viewport, background: Color::WHITE, ..Default::default() };
                 (rasterize_display_list(&blank, &SoftwareResources::default()), Vec::new())
             } else {
-                let (scripted, chain) = self.page_has_script(&link.ref_path);
+                let (scripted, chain) = self.page_has_script(&ref_path);
                 if self.transport.resolve(&link.ref_path).is_none() {
                     return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
                 }
-                (self.render(&link.ref_path, scripted, deadline)?, chain)
+                (self.render(&ref_path, scripted, deadline)?, chain)
             };
             let diff = diff_framebuffers(test, &reference);
             last_diff = Some(diff);
@@ -537,7 +594,7 @@ impl Worker<'_> {
                 RefRelation::Match => {
                     match_seen = true;
                     within && (depth + 1 >= MAX_REF_CHAIN || chain.is_empty()
-                        || self.compare(id, &reference, &chain, depth + 1, deadline)?.outcome == WptOutcome::Pass)
+                        || self.compare(id, &reference, &chain, variant, depth + 1, deadline)?.outcome == WptOutcome::Pass)
                 }
                 RefRelation::Mismatch => !within,
             };
@@ -581,27 +638,32 @@ impl Worker<'_> {
         let _ = std::fs::write(dir.join(format!("{stem}.diff.ppm")), encode_ppm(&render_diff_image(test, reference)));
     }
 
-    fn reftest(&mut self, case: &WptCase, deadline: Instant) -> Verdict {
-        let test = match self.render(&case.rel_path, case.has_script, deadline) {
+    fn reftest(&mut self, case: &WptCase, path: &str, deadline: Instant) -> Verdict {
+        let test = match self.render(path, case.has_script, deadline) {
             Ok(fb) => fb,
             Err(v) => return v,
         };
-        match self.compare(&case.id, &test, &case.refs, 0, deadline) {
+        let variant = path.strip_prefix(&case.rel_path).unwrap_or("");
+        match self.compare(&case.id, &test, &case.refs, variant, 0, deadline) {
             Ok(v) | Err(v) => v,
         }
     }
 
     /// Runs a `check-layout-th.js` or `testharness.js` page until its
     /// report line, advancing virtual time while it waits.
-    fn harness(&mut self, case: &WptCase, deadline: Instant) -> Verdict {
+    fn harness(&mut self, path: &str, deadline: Instant) -> Verdict {
         let mut m = AhemTextMeasurer;
         let s = self.session(true);
-        if !s.load(&case.rel_path, &mut m, deadline) {
+        if !s.load(path, &mut m, deadline) {
             return Verdict::new(WptOutcome::Timeout, "page did not finish loading");
         }
         let mut waited = 0.0;
         while s.report().is_none() {
-            let idle = !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
+            if !s.commands.is_empty() && Instant::now() < deadline {
+                s.dispatch_input(&mut m);
+                continue;
+            }
+            let idle = s.commands.is_empty() && !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
             if idle || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
                 let why = if idle { "no report and nothing left to run" } else { "no report in time" };
                 let errors = s.errors();
@@ -647,9 +709,27 @@ impl Worker<'_> {
             Verdict::new(WptOutcome::Skip, reason.clone())
         } else {
             let deadline = started + self.config.per_test_timeout;
-            match catch_unwind(AssertUnwindSafe(|| match case.kind {
-                WptTestKind::Reftest => self.reftest(case, deadline),
-                WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(case, deadline),
+            match catch_unwind(AssertUnwindSafe(|| {
+                let mut run = |path: &str| match case.kind {
+                    WptTestKind::Reftest => self.reftest(case, path, deadline),
+                    WptTestKind::CheckLayout | WptTestKind::Testharness => self.harness(path, deadline),
+                };
+                if case.variants.is_empty() { return run(&case.rel_path) }
+                let base = case.rel_path.split(['?', '#']).next().unwrap_or(&case.rel_path);
+                let mut subtests = Vec::new();
+                let mut verdict = Verdict::new(WptOutcome::Pass, "");
+                for variant in &case.variants {
+                    let path = format!("{base}{variant}");
+                    verdict = run(&path);
+                    for t in &mut verdict.subtests { t.name = format!("{path}: {}", t.name) }
+                    subtests.append(&mut verdict.subtests);
+                    if verdict.outcome != WptOutcome::Pass {
+                        verdict.detail = format!("{path}: {}", verdict.detail);
+                        break;
+                    }
+                }
+                verdict.subtests = subtests;
+                verdict
             })) {
                 Ok(v) => v,
                 Err(panic) => {
@@ -684,8 +764,7 @@ pub fn run_wpt_cases(
 ) -> WptReport {
     let started = Instant::now();
     let selected = config.select(cases);
-    let transport = WptFsTransport::new(config.wpt_root.as_deref(), virtual_files, config.use_fast_shims)
-        .with_body_onload_stand_in(config.body_onload_stand_in);
+    let transport = crate::WptLoopbackServer::start(config.wpt_root.as_deref(), virtual_files, config.use_fast_shims, config.body_onload_stand_in);
     let cursor = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<WptCaseResult>>> = Mutex::new(vec![None; selected.len()]);
     let threads = config.threads.max(1).min(selected.len().max(1));

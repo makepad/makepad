@@ -66,9 +66,11 @@ impl Parser<'_> {
         start: usize,
         decorators: Vec<ExprId>,
     ) -> PResult<ClassNodeId> {
+        self.enter()?;
         let prev_strict = std::mem::replace(&mut self.ctx().strict, true);
         let r = self.class_inner(need_name, start, decorators);
         self.ctx().strict = prev_strict;
+        self.depth -= 1;
         r
     }
 

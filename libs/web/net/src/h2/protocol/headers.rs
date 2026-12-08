@@ -130,7 +130,7 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         }
         let value: String = value.into_iter().map(char::from).collect();
         if name == "content-length" {
-            if trailers || matches!(section.status, Some(100..=199 | 204)) {
+            if trailers {
                 return Err(NetError::InvalidHttp("unexpected content-length"));
             }
             for n in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
@@ -149,8 +149,16 @@ pub(super) fn response(fields: Fields, trailers: bool) -> Result<Section, NetErr
         }
         section.headers.push((name, value));
     }
-    if !trailers && section.status.is_none() {
-        return Err(NetError::InvalidHttp("missing :status"));
+    if !trailers {
+        let status = section.status.ok_or(NetError::InvalidHttp("missing :status"))?;
+        if section.length.is_some_and(|n| n != 0) {
+            match status {
+                100..=199 => return Err(NetError::InvalidHttp("unexpected content-length")),
+                204 => return Err(NetError::InvalidHttp("204 with nonempty content")),
+                205 => return Err(NetError::InvalidHttp("205 with nonempty content")),
+                _ => {}
+            }
+        }
     }
     Ok(section)
 }

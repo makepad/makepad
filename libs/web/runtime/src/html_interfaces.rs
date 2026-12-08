@@ -286,6 +286,96 @@ pub(crate) fn token_list_for(cx: &mut JsContext<'_>, t: JsValue, attr: &str) -> 
     })
 }
 
+const IFRAME_SANDBOX_TOKENS: &[&str] = &[
+    "allow-downloads",
+    "allow-forms",
+    "allow-modals",
+    "allow-orientation-lock",
+    "allow-pointer-lock",
+    "allow-popups",
+    "allow-popups-to-escape-sandbox",
+    "allow-presentation",
+    "allow-same-origin",
+    "allow-scripts",
+    "allow-storage-access-by-user-activation",
+    "allow-top-navigation",
+    "allow-top-navigation-by-user-activation",
+    "allow-top-navigation-to-custom-protocols",
+];
+
+const LINK_REL_TOKENS: &[&str] = &[
+    "alternate",
+    "canonical",
+    "dns-prefetch",
+    "expect",
+    "icon",
+    "manifest",
+    "modulepreload",
+    "next",
+    "pingback",
+    "preconnect",
+    "prefetch",
+    "preload",
+    "prev",
+    "privacy-policy",
+    "search",
+    "stylesheet",
+    "terms-of-service",
+];
+
+const ANCHOR_REL_TOKENS: &[&str] = &[
+    "alternate",
+    "author",
+    "bookmark",
+    "external",
+    "help",
+    "license",
+    "next",
+    "nofollow",
+    "noopener",
+    "noreferrer",
+    "opener",
+    "prev",
+    "privacy-policy",
+    "search",
+    "tag",
+    "terms-of-service",
+];
+
+const FORM_REL_TOKENS: &[&str] = &[
+    "external",
+    "help",
+    "license",
+    "next",
+    "nofollow",
+    "noopener",
+    "noreferrer",
+    "opener",
+    "prev",
+    "search",
+];
+
+const BLOCKING_TOKENS: &[&str] = &["render"];
+
+fn supported_tokens(h: &WebHost, n: NodeId, attr: &str) -> Option<&'static [&'static str]> {
+    let el = h.page.dom.element_data(n)?;
+    let ns = h.element_namespace(n, el.ns).0;
+    let is_html = ns == "http://www.w3.org/1999/xhtml";
+    let is_svg = ns == "http://www.w3.org/2000/svg";
+    match attr {
+        "sandbox" if is_html && el.tag == "iframe" => Some(IFRAME_SANDBOX_TOKENS),
+        "rel" if is_html && el.tag == "link" => Some(LINK_REL_TOKENS),
+        "rel" if (is_html && matches!(el.tag.as_str(), "a" | "area")) || (is_svg && el.tag == "a") => {
+            Some(ANCHOR_REL_TOKENS)
+        }
+        "rel" if is_html && el.tag == "form" => Some(FORM_REL_TOKENS),
+        "blocking" if is_html && matches!(el.tag.as_str(), "link" | "script" | "style") => {
+            Some(BLOCKING_TOKENS)
+        }
+        _ => None,
+    }
+}
+
 fn token_list(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     let (n, attr) = with_host(cx, |vm, h| {
         Ok((h.node(vm, t, HostClass::DomTokenList)?, token_attr_name(vm, h, t)))
@@ -308,7 +398,14 @@ fn token_list(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue], op: &str) -> Js
             "setValue" => { ce_attr(h, n, &attr, Some(&tokens[0])); return Ok(JsValue::UNDEFINED); }
             "item" => return Ok(list.get(index).map_or(JsValue::NULL, |s| vm.new_string(s))),
             "contains" => return Ok(JsValue::from_bool(list.iter().any(|s| s == &*tokens[0]))),
-            "supports" => return Err(vm.type_error("This attribute has no supported token vocabulary")),
+            "supports" => {
+                let Some(vocab) = supported_tokens(h, n, &attr) else {
+                    return Err(vm.type_error("This attribute has no supported token vocabulary"));
+                };
+                return Ok(JsValue::from_bool(
+                    vocab.iter().any(|&kw| tokens[0].eq_ignore_ascii_case(kw)),
+                ));
+            }
             _ => {}
         }
         if tokens.iter().any(|t| t.is_empty()) {
@@ -351,7 +448,7 @@ fn token_list(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue], op: &str) -> Js
         }
         Ok(result)
     })?;
-    if matches!(op, "length" | "value" | "contains" | "item") { Ok(value) } else { mutated(cx, value) }
+    if matches!(op, "length" | "value" | "contains" | "item" | "supports") { Ok(value) } else { mutated(cx, value) }
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
@@ -377,10 +474,15 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
     }
     vm.define_value(tokens, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
 
-    for iface in ["HTMLAnchorElement", "HTMLAreaElement", "HTMLLinkElement", "SVGAElement"] {
+    for iface in ["HTMLAnchorElement", "HTMLAreaElement", "HTMLLinkElement", "HTMLFormElement", "SVGAElement"] {
         accessor(vm, h.protos[iface], "relList",
             Some(|cx, t, _| token_list_for(cx, t, "rel")),
             Some(|cx, t, a| set_attr_val(cx, t, "rel", arg(a, 0))));
+    }
+    for iface in ["HTMLLinkElement", "HTMLScriptElement", "HTMLStyleElement"] {
+        accessor(vm, h.protos[iface], "blocking",
+            Some(|cx, t, _| token_list_for(cx, t, "blocking")),
+            Some(|cx, t, a| set_attr_val(cx, t, "blocking", arg(a, 0))));
     }
     accessor(vm, h.protos["MathMLElement"], "relList",
         Some(|cx, t, _| {

@@ -1,5 +1,6 @@
 //! Gradients (CSS Images 3 §3 and 4 §3): linear, radial and conic parsing,
 //! colour interpolation and the resolution of one period of stops.
+#![forbid(unsafe_code)]
 
 use crate::bg_parse::{parse_position, BackgroundPosition};
 use crate::shorthand::{ident_in, kw};
@@ -29,10 +30,45 @@ pub enum RadialExtent {
     Ellipse(LengthPercentage, LengthPercentage),
 }
 
+/// The corner a `linear-gradient(to <corner>, ...)` points at. Its angle depends
+/// on the box: the 50% line runs through the two other corners (Images 3 §3.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearCorner {
+    TopRight,
+    BottomRight,
+    BottomLeft,
+    TopLeft,
+}
+
+impl LinearCorner {
+    /// The gradient angle in a `w` by `h` box, in degrees clockwise from up.
+    pub fn angle_deg(self, w: f32, h: f32) -> f32 {
+        let theta = if w > 0.0 && h > 0.0 { h.atan2(w).to_degrees() } else { 45.0 };
+        match self {
+            LinearCorner::TopRight => theta,
+            LinearCorner::BottomRight => 180.0 - theta,
+            LinearCorner::BottomLeft => 180.0 + theta,
+            LinearCorner::TopLeft => 360.0 - theta,
+        }
+    }
+
+    /// The direction as `getComputedStyle` writes it, horizontal keyword first.
+    pub fn css(self) -> &'static str {
+        match self {
+            LinearCorner::TopRight => "to right top",
+            LinearCorner::BottomRight => "to right bottom",
+            LinearCorner::BottomLeft => "to left bottom",
+            LinearCorner::TopLeft => "to left top",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GradientShape {
     /// As in CSS: 0 points up, 90 right, 180 down.
     Linear { angle_deg: f32 },
+    /// `to <corner>`: the angle follows the box's aspect ratio.
+    LinearCorner(LinearCorner),
     Radial { circle: bool, extent: RadialExtent, center: BackgroundPosition },
     Conic { from_deg: f32, center: BackgroundPosition },
 }
@@ -105,11 +141,13 @@ impl Gradient {
     /// with the number of periods a box shows.
     pub fn resolve(&self, tile: Size) -> GradientFill {
         let (w, h) = (tile.width, tile.height);
+        let linear = |angle_deg: f32| {
+            let a = angle_deg.to_radians();
+            (GradientKind::Linear { angle_deg }, (w * a.sin()).abs() + (h * a.cos()).abs())
+        };
         let (kind, line_len) = match &self.shape {
-            GradientShape::Linear { angle_deg } => {
-                let a = angle_deg.to_radians();
-                (GradientKind::Linear { angle_deg: *angle_deg }, (w * a.sin()).abs() + (h * a.cos()).abs())
-            }
+            GradientShape::Linear { angle_deg } => linear(*angle_deg),
+            GradientShape::LinearCorner(corner) => linear(corner.angle_deg(w, h)),
             GradientShape::Radial { circle, extent, center } => {
                 let c = Point::new(center.x.resolve(w), center.y.resolve(h));
                 let radii = radial_radii(*circle, extent, c, w, h);
@@ -299,6 +337,16 @@ fn parse_linear(parts: &[&[Token]], ctx: &LengthCtx) -> Option<(GradientShape, u
                 "bottom" if y == 0.0 => y = -1.0,
                 _ => return None,
             }
+        }
+        let corner = match (x > 0.0, x < 0.0, y > 0.0, y < 0.0) {
+            (true, _, true, _) => Some(LinearCorner::TopRight),
+            (true, _, _, true) => Some(LinearCorner::BottomRight),
+            (_, true, _, true) => Some(LinearCorner::BottomLeft),
+            (_, true, true, _) => Some(LinearCorner::TopLeft),
+            _ => None,
+        };
+        if let Some(corner) = corner {
+            return Some((GradientShape::LinearCorner(corner), 1, interp));
         }
         angle_deg = x.atan2(y).to_degrees().rem_euclid(360.0);
         start = 1;
@@ -500,4 +548,46 @@ pub(crate) fn parse_gradient(name: &str, args: &[Token], ctx: &LengthCtx, cc: Co
         None => stops.into_iter().map(|s| GradientStopSpec { color: s.color.rgba(), pos: s.pos, hint: s.hint }).collect(),
     };
     Some(Gradient { shape, repeating, stops })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ua::tests::{read, El};
+    use crate::{parse_inline_style, BackgroundImage, StyleEngine};
+
+    #[test]
+    fn linear_gradient_corner_direction_preserves_non_square_geometry() {
+        let engine = StyleEngine::new();
+        let gradient = |css: &str| {
+            let s = engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+            let BackgroundImage::Gradient(g) = s.box_style.background_images[0].clone() else { panic!("{css} is a gradient") };
+            (g, read(&s, "background-image"))
+        };
+        let (g, css) = gradient("background-image: linear-gradient(to top right, red, blue)");
+        assert_eq!(g.shape, GradientShape::LinearCorner(LinearCorner::TopRight), "a corner keeps its keyword");
+        assert_eq!(css, "linear-gradient(to right top, rgb(255, 0, 0), rgb(0, 0, 255))", "computed value names the corner");
+        let angle = |g: &Gradient, w, h| match g.resolve(Size::new(w, h)).kind {
+            GradientKind::Linear { angle_deg } => angle_deg,
+            other => panic!("linear kind, got {other:?}"),
+        };
+        assert!((angle(&g, 100.0, 100.0) - 45.0).abs() < 1e-3, "a square box points at 45deg");
+        // In a 200x100 box the gradient line is perpendicular to the diagonal from the
+        // top-left to the bottom-right corner, so the 50% line runs through both.
+        let wide = angle(&g, 200.0, 100.0).to_radians();
+        assert!((wide.sin() * 200.0 - wide.cos() * 100.0).abs() < 1e-3, "50% line joins the other corners");
+        assert!((angle(&g, 0.0, 100.0) - 45.0).abs() < 1e-3, "an empty box falls back to 45deg");
+        let theta = 100f32.atan2(200.0).to_degrees();
+        for (corner, expect) in [
+            ("to bottom right", 180.0 - theta),
+            ("to left bottom", 180.0 + theta),
+            ("to top left", 360.0 - theta),
+        ] {
+            let (g, _) = gradient(&format!("background-image: linear-gradient({corner}, red, blue)"));
+            assert!((angle(&g, 200.0, 100.0) - expect).abs() < 1e-3, "{corner} in a wide box");
+        }
+        let (side, css) = gradient("background-image: linear-gradient(to right, red, blue)");
+        assert_eq!(side.shape, GradientShape::Linear { angle_deg: 90.0 }, "a side stays a fixed angle");
+        assert_eq!(css, "linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))");
+    }
 }

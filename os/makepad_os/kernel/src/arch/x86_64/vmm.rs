@@ -557,7 +557,7 @@ struct VmCore {
 }
 
 struct VcpuSlot {
-    vcpu: KMutex<Option<Box<dyn ArchVcpu>>>,
+    vcpu: KMutex<Option<Box<dyn ArchVcpu>>, { makepad_os_core::lockdep::rank::KMUTEX_HW_BUS }>,
     running_core: AtomicU32,
     kick_flag: AtomicBool,
     user_kicked: AtomicBool,
@@ -608,7 +608,7 @@ struct VmSlot {
     state: AtomicU32,
     active_users: AtomicU32,
     npt_root_pa: AtomicU64,
-    core: KMutex<Option<VmCore>>,
+    core: KMutex<Option<VmCore>, { makepad_os_core::lockdep::rank::KMUTEX_LIFECYCLE }>,
     vcpus: [VcpuSlot; HV_MAX_VCPUS_PER_VM],
 }
 

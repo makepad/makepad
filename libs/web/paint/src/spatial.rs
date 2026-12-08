@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! Spatial acceleration for `PaintableTree`: precomputed stacking order,
 //! conservative visual subtree bounds, and 1D Y-interval BVHs.
-#![forbid(unsafe_code)]
 
 use crate::effects::{filter_bounds, filter_ops, node_paint_transform};
 use crate::painter::overflow_clip;
@@ -9,13 +9,15 @@ use crate::stacking::{
 };
 use makepad_web_css::{ComputedStyle, Display, Position, PropId};
 use makepad_web_layout::{LineItem, PaintContent, PaintNode, PaintableTree};
-use makepad_web_types::{Point, Rect};
+#[cfg(test)]
+use makepad_web_types::Point;
+use makepad_web_types::Rect;
 use std::collections::HashMap;
 
-/// Minimum children/lines/hoisted entries before building a 1D Y-interval BVH.
-const BVH_THRESHOLD: usize = 32;
-/// Entries stored per BVH leaf (visited linearly in exact paint order).
-const BVH_LEAF: usize = 16;
+#[path = "spatial_bvh.rs"]
+mod bvh;
+pub(crate) use bvh::{Bounds, IntervalBvh};
+use bvh::BVH_THRESHOLD;
 
 pub(crate) const FLAG_FIXED: u8 = 1 << 0;
 pub(crate) const FLAG_STICKY: u8 = 1 << 1;
@@ -25,200 +27,6 @@ pub(crate) const FLAG_STICKY_SUBTREE: u8 = 1 << 4;
 pub(crate) const FLAG_FIXED_BG_SUBTREE: u8 = 1 << 5;
 pub(crate) const FLAG_FLOAT_SUBTREE: u8 = 1 << 6;
 pub(crate) const FLAG_SCROLL_SUBTREE: u8 = 1 << 7;
-
-/// Axis-aligned bounding box in `(x0, y0, x1, y1)` form; empty when `x1 < x0 || y1 < y0`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Bounds {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-}
-
-impl Bounds {
-    pub(crate) const EMPTY: Self = Self {
-        x0: f32::INFINITY,
-        y0: f32::INFINITY,
-        x1: f32::NEG_INFINITY,
-        y1: f32::NEG_INFINITY,
-    };
-
-    pub(crate) const UNBOUNDED: Self = Self {
-        x0: f32::NEG_INFINITY,
-        y0: f32::NEG_INFINITY,
-        x1: f32::INFINITY,
-        y1: f32::INFINITY,
-    };
-
-    #[inline]
-    pub(crate) fn is_empty(self) -> bool {
-        !(self.x0 <= self.x1 && self.y0 <= self.y1)
-    }
-
-    #[inline]
-    pub(crate) fn from_rect(r: Rect) -> Self {
-        if !(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()) {
-            return Self::UNBOUNDED;
-        }
-        if r.width < 0.0 || r.height < 0.0 {
-            return Self::EMPTY;
-        }
-        Self { x0: r.x, y0: r.y, x1: r.x + r.width, y1: r.y + r.height }
-    }
-
-    #[inline]
-    pub(crate) fn union(self, other: Self) -> Self {
-        if self.is_empty() {
-            return other;
-        }
-        if other.is_empty() {
-            return self;
-        }
-        Self {
-            x0: self.x0.min(other.x0),
-            y0: self.y0.min(other.y0),
-            x1: self.x1.max(other.x1),
-            y1: self.y1.max(other.y1),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn expand(self, pad: f32) -> Self {
-        if self.is_empty() {
-            return self;
-        }
-        Self { x0: self.x0 - pad, y0: self.y0 - pad, x1: self.x1 + pad, y1: self.y1 + pad }
-    }
-
-    #[inline]
-    pub(crate) fn intersect(self, other: Self) -> Self {
-        if self.is_empty() || other.is_empty() {
-            return Self::EMPTY;
-        }
-        let x0 = self.x0.max(other.x0);
-        let y0 = self.y0.max(other.y0);
-        let x1 = self.x1.min(other.x1);
-        let y1 = self.y1.min(other.y1);
-        if x1 < x0 || y1 < y0 { Self::EMPTY } else { Self { x0, y0, x1, y1 } }
-    }
-
-    #[inline]
-    pub(crate) fn contains_point(self, p: Point) -> bool {
-        !self.is_empty() && p.x >= self.x0 && p.x <= self.x1 && p.y >= self.y0 && p.y <= self.y1
-    }
-
-    pub(crate) fn map_affine(self, m: [f32; 6]) -> Self {
-        if self.is_empty() {
-            return Self::EMPTY;
-        }
-        if !(self.x0.is_finite() && self.y0.is_finite() && self.x1.is_finite() && self.y1.is_finite()) {
-            return Self::UNBOUNDED;
-        }
-        let pts = [
-            makepad_web_css::map_point(m, Point::new(self.x0, self.y0)),
-            makepad_web_css::map_point(m, Point::new(self.x1, self.y0)),
-            makepad_web_css::map_point(m, Point::new(self.x1, self.y1)),
-            makepad_web_css::map_point(m, Point::new(self.x0, self.y1)),
-        ];
-        let mut out = Self::EMPTY;
-        for p in pts {
-            if !p.x.is_finite() || !p.y.is_finite() {
-                return Self::UNBOUNDED;
-            }
-            out.x0 = out.x0.min(p.x);
-            out.y0 = out.y0.min(p.y);
-            out.x1 = out.x1.max(p.x);
-            out.y1 = out.y1.max(p.y);
-        }
-        out
-    }
-
-    #[inline]
-    pub(crate) fn to_rect(self) -> Rect {
-        if self.is_empty() {
-            Rect::ZERO
-        } else {
-            Rect::new(self.x0, self.y0, (self.x1 - self.x0).max(0.0), (self.y1 - self.y0).max(0.0))
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BvhNode {
-    min_y: f32,
-    max_y: f32,
-    start: u32,
-    end: u32,
-    /// `0` for leaves; otherwise index of the right child (left child is `idx + 1`).
-    right: u32,
-}
-
-/// Flat pre-order binary 1D Y-interval BVH over a paint-order slice `[0..count)`.
-/// Queries visit all intersecting indices in exact ascending (paint) order.
-#[derive(Clone, Debug)]
-pub(crate) struct IntervalBvh {
-    nodes: Vec<BvhNode>,
-}
-
-impl IntervalBvh {
-    pub(crate) fn build(ranges: &[(f32, f32)]) -> Option<Self> {
-        if ranges.len() < BVH_THRESHOLD {
-            return None;
-        }
-        let cap = (ranges.len() / BVH_LEAF + 1) * 2 + 2;
-        let mut nodes = Vec::with_capacity(cap);
-        Self::build_node(ranges, 0, ranges.len(), &mut nodes);
-        Some(Self { nodes })
-    }
-
-    fn build_node(ranges: &[(f32, f32)], start: usize, end: usize, nodes: &mut Vec<BvhNode>) -> (f32, f32) {
-        let idx = nodes.len();
-        nodes.push(BvhNode { min_y: f32::INFINITY, max_y: f32::NEG_INFINITY, start: start as u32, end: end as u32, right: 0 });
-        if end - start <= BVH_LEAF {
-            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for &(y0, y1) in &ranges[start..end] {
-                if y0 <= y1 {
-                    lo = lo.min(y0);
-                    hi = hi.max(y1);
-                }
-            }
-            nodes[idx].min_y = lo;
-            nodes[idx].max_y = hi;
-            return (lo, hi);
-        }
-        let mid = start + (end - start) / 2;
-        let (l0, l1) = Self::build_node(ranges, start, mid, nodes);
-        let right = nodes.len() as u32;
-        let (r0, r1) = Self::build_node(ranges, mid, end, nodes);
-        let (lo, hi) = (l0.min(r0), l1.max(r1));
-        nodes[idx].min_y = lo;
-        nodes[idx].max_y = hi;
-        nodes[idx].right = right;
-        (lo, hi)
-    }
-
-    #[inline]
-    pub(crate) fn visit_y(&self, y0: f32, y1: f32, mut f: impl FnMut(usize)) {
-        if !self.nodes.is_empty() {
-            self.visit_rec(0, y0, y1, &mut f);
-        }
-    }
-
-    fn visit_rec(&self, idx: usize, y0: f32, y1: f32, f: &mut impl FnMut(usize)) {
-        let node = self.nodes[idx];
-        if !(node.min_y <= node.max_y) || node.max_y < y0 || node.min_y > y1 {
-            return;
-        }
-        if node.right == 0 {
-            for i in node.start..node.end {
-                f(i as usize);
-            }
-            return;
-        }
-        self.visit_rec(idx + 1, y0, y1, f);
-        self.visit_rec(node.right as usize, y0, y1, f);
-    }
-}
 
 /// Precomputed hoisted children of a stacking context in exact z + paint order.
 #[derive(Clone, Debug)]
@@ -258,7 +66,7 @@ pub struct PaintIndex {
 
 pub(crate) fn node_clips_overflow(i: usize, n: &PaintNode) -> bool {
     i != 0
-        && n.style.box_style.clips_overflow()
+        && crate::painter_box::clips_contents(&n.style.box_style)
         && !matches!(n.content, PaintContent::Form(_) | PaintContent::Inline)
         && !matches!(
             n.style.box_style.display,
@@ -315,6 +123,22 @@ fn text_run_bounds(tree: &PaintableTree, t: &makepad_web_layout::TextFragment) -
     b
 }
 
+fn inline_box_bounds(n: &PaintNode, rect: Rect) -> Bounds {
+    let bs = &n.style.box_style;
+    let mut b = Bounds::from_rect(rect);
+    for s in &bs.box_shadow {
+        if !s.inset {
+            let reach = s.spread.max(0.0) + s.blur.max(0.0) * 1.5 + 2.0;
+            b = b.union(Bounds::from_rect(Rect::new(rect.x + s.offset_x - reach, rect.y + s.offset_y - reach,
+                rect.width + reach * 2.0, rect.height + reach * 2.0)));
+        }
+    }
+    if crate::background::has_outline(&n.style) {
+        b = b.union(Bounds::from_rect(rect).expand((bs.outline_offset + bs.outline_width).max(0.0) + 1.0));
+    }
+    b
+}
+
 fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
     let n = &tree.nodes[i];
     let bs = &n.style.box_style;
@@ -351,31 +175,23 @@ fn compute_own_bounds(tree: &PaintableTree, i: usize) -> Bounds {
     for edge in &n.collapsed_edges {
         b = b.union(Bounds::from_rect(edge.rect).expand(2.0));
     }
+    if let Some((_, rect)) = n.marker_image {
+        if rect.width > 0.0 && rect.height > 0.0 {
+            b = b.union(Bounds::from_rect(rect));
+        }
+    }
+    for edge in &n.column_rules {
+        b = b.union(Bounds::from_rect(edge.rect).expand(2.0));
+    }
+    if let Some((_, rect)) = crate::painter::first_line_bg_rect(tree, i) {
+        b = b.union(Bounds::from_rect(rect));
+    }
     for line in &n.lines {
         b = b.union(Bounds::from_rect(line.rect));
         for item in &line.items {
             match item {
                 LineItem::Text(t) => b = b.union(text_run_bounds(tree, t)),
-                LineItem::InlineBox { node, rect } => {
-                    let ib = &tree.nodes[*node];
-                    let ib_bs = &ib.style.box_style;
-                    b = b.union(Bounds::from_rect(*rect));
-                    for s in &ib_bs.box_shadow {
-                        if !s.inset {
-                            let reach = s.spread.max(0.0) + s.blur.max(0.0) * 1.5 + 2.0;
-                            b = b.union(Bounds::from_rect(Rect::new(
-                                rect.x + s.offset_x - reach,
-                                rect.y + s.offset_y - reach,
-                                rect.width + reach * 2.0,
-                                rect.height + reach * 2.0,
-                            )));
-                        }
-                    }
-                    if crate::background::has_outline(&ib.style) {
-                        let outset = (ib_bs.outline_offset + ib_bs.outline_width).max(0.0) + 1.0;
-                        b = b.union(Bounds::from_rect(*rect).expand(outset));
-                    }
-                }
+                LineItem::InlineBox { node, rect } => b = b.union(inline_box_bounds(&tree.nodes[*node], *rect)),
                 LineItem::Atomic { .. } => {}
             }
         }
@@ -497,7 +313,222 @@ fn hoisted_bounds_in_sc(tree: &PaintableTree, sc: usize, c: usize, subtree_bound
     b
 }
 
+fn compute_subtree_bounds(tree: &PaintableTree, i: usize, own: &[Bounds], subtree: &[Bounds],
+    flags: &[u8], reparented: &HashMap<usize, Vec<usize>>) -> Bounds {
+    let n = &tree.nodes[i];
+    let bs = &n.style.box_style;
+    let mut children = Bounds::EMPTY;
+    for &c in &n.children {
+        if tree.nodes[c].stacking_parent.is_none() {
+            children = children.union(subtree[c]);
+        }
+    }
+    if node_clips_overflow(i, n) {
+        let clip = Bounds::from_rect(overflow_clip(n).0);
+        children = if bs.is_scroll_container() && !children.is_empty() { clip } else { children.intersect(clip) };
+    }
+    let mut b = own[i].union(children);
+    if let Some(reps) = reparented.get(&i) {
+        for &c in reps {
+            b = b.union(subtree[c]);
+        }
+    }
+    if crate::software::svg_defs_bridge::svg_filter(bs).is_some() {
+        // A user-space SVG filter region or flood can paint beyond even an empty box.
+        b = Bounds::UNBOUNDED;
+    } else if !bs.filter.is_empty() && !b.is_empty() {
+        b = Bounds::from_rect(filter_bounds(b.to_rect(), &filter_ops(&bs.filter))).expand(1.0);
+    }
+    if let Some(m) = node_paint_transform(n) {
+        b = b.map_affine(m);
+    }
+    if flags[i] & FLAG_STICKY != 0 {
+        b = expand_sticky_bounds(tree, i, b);
+    }
+    if flags[i] & FLAG_FIXED != 0 { Bounds::UNBOUNDED } else { b }
+}
+
+fn build_line_bvh(tree: &PaintableTree, i: usize, subtree: &[Bounds], flags: &[u8]) -> Option<IntervalBvh> {
+    let lines = &tree.nodes[i].lines;
+    if lines.len() < BVH_THRESHOLD {
+        return None;
+    }
+    let ranges: Vec<_> = lines.iter().map(|line| {
+        let mut b = Bounds::from_rect(line.rect);
+        for item in &line.items {
+            let ink = match item {
+                LineItem::Text(t) => text_run_bounds(tree, t),
+                LineItem::InlineBox { node, rect } => inline_box_bounds(&tree.nodes[*node], *rect),
+                LineItem::Atomic { node } if flags[*node] & FLAG_FIXED_SUBTREE != 0 => {
+                    return (f32::NEG_INFINITY, f32::INFINITY);
+                }
+                LineItem::Atomic { node } => subtree[*node],
+            };
+            b = b.union(ink);
+        }
+        (b.y0, b.y1)
+    }).collect();
+    IntervalBvh::build(&ranges)
+}
+
+fn child_y_range(tree: &PaintableTree, subtree: &[Bounds], flags: &[u8], c: usize) -> (f32, f32) {
+    if tree.nodes[c].stacking_parent.is_some() {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    } else if flags[c] & FLAG_FIXED_SUBTREE != 0 {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        (subtree[c].y0, subtree[c].y1)
+    }
+}
+
+fn build_child_bvh(tree: &PaintableTree, i: usize, subtree: &[Bounds], flags: &[u8],
+    ranges: &mut Vec<(f32, f32)>) -> Option<IntervalBvh> {
+    let children = &tree.nodes[i].children;
+    if children.len() < BVH_THRESHOLD {
+        return None;
+    }
+    ranges.clear();
+    ranges.extend(children.iter().map(|&c| child_y_range(tree, subtree, flags, c)));
+    IntervalBvh::build(ranges)
+}
+
+fn bounds_eq(a: Bounds, b: Bounds) -> bool {
+    (a.is_empty() && b.is_empty())
+        || (a.x0.to_bits() == b.x0.to_bits() && a.y0.to_bits() == b.y0.to_bits()
+            && a.x1.to_bits() == b.x1.to_bits() && a.y1.to_bits() == b.y1.to_bits())
+}
+
+fn replace_bvh(map: &mut HashMap<usize, IntervalBvh>, i: usize, rebuilt: Option<IntervalBvh>) {
+    if let Some(bvh) = rebuilt {
+        map.insert(i, bvh);
+    } else {
+        map.remove(&i);
+    }
+}
+
+fn owning_stacking_context(tree: &PaintableTree, mut cur: usize) -> Option<usize> {
+    loop {
+        if let Some(sc) = tree.nodes[cur].stacking_parent { return Some(sc); }
+        let parent = tree.nodes[cur].parent?;
+        if is_context(tree, parent) { return Some(parent); }
+        cur = parent;
+    }
+}
+
 impl PaintIndex {
+    /// Incrementally updates `own_bounds`, `subtree_bounds`, `child_bvh`, `line_bvh`,
+    /// and `stacking` bounds/BVHs for `root`, its descendants, and touched ancestors
+    /// up to the first ancestor whose `subtree_bounds` is unchanged (or document root).
+    ///
+    /// Precondition: `tree.nodes.len() == self.node_count` and child/stacking topology
+    /// did not change (guaranteed by Slice 2's local subtree splice; falls back to
+    /// `Self::build(tree)` on node-count mismatch).
+    ///
+    /// Cost: `O(|subtree| log |subtree| + sum_{i in subtree} (|lines(i)| + |reparented(i)|))`
+    /// for the subtree pass, plus per touched ancestor `a` (0 ancestors when
+    /// `subtree_bounds[root]` is unchanged and `root` is non-inline):
+    /// `O(deg(a) + |reparented(a)|)` for exact 2D `subtree_bounds`, zero-alloc
+    /// `O(log deg(a))` in-place `child_bvh` update (after locating the child slot),
+    /// and `O(|lines(a)|)` only if `a.lines.len() >= BVH_THRESHOLD`; plus
+    /// `O(|hoisted(sc)|)` scan and `O(log |hoisted(sc)|)` in-place `neg_bvh`/`pos_bvh`
+    /// updates per touched stacking context `sc`.
+    pub fn refresh_subtree(&mut self, tree: &PaintableTree, root: usize) {
+        if tree.nodes.len() != self.node_count {
+            *self = Self::build(tree);
+            return;
+        }
+        if root >= self.node_count {
+            return;
+        }
+        let old_root_sb = self.subtree_bounds[root];
+        let mut sub = vec![root];
+        let mut next = 0;
+        while next < sub.len() {
+            sub.extend_from_slice(&tree.nodes[sub[next]].children);
+            next += 1;
+        }
+        // Match build's reverse index order, including reparented out-of-flow children.
+        sub.sort_unstable_by(|a, b| b.cmp(a));
+        let mut dirty_hoisted = Vec::new();
+        let mut ranges = Vec::new();
+        for i in sub {
+            self.own_bounds[i] = compute_own_bounds(tree, i);
+            self.subtree_bounds[i] = compute_subtree_bounds(tree, i, &self.own_bounds, &self.subtree_bounds,
+                &self.flags, &self.reparented);
+            replace_bvh(&mut self.line_bvh, i, build_line_bvh(tree, i, &self.subtree_bounds, &self.flags));
+            let child_bvh = build_child_bvh(tree, i, &self.subtree_bounds, &self.flags, &mut ranges);
+            replace_bvh(&mut self.child_bvh, i, child_bvh);
+            if is_hoisted(tree, i) || tree.nodes[i].stacking_parent.is_some() {
+                dirty_hoisted.push(i);
+            }
+        }
+
+        let mut first_parent_inline = tree.nodes[root].content == PaintContent::Inline;
+        if first_parent_inline || !bounds_eq(old_root_sb, self.subtree_bounds[root]) {
+            let mut prev = root;
+            while let Some(i) = tree.nodes[prev].stacking_parent.or(tree.nodes[prev].parent) {
+                if first_parent_inline {
+                    self.own_bounds[i] = compute_own_bounds(tree, i);
+                    first_parent_inline = false;
+                }
+                if tree.nodes[prev].stacking_parent.is_none() {
+                    self.update_child_range(tree, i, prev);
+                }
+                // A child or atomic line can move inside the same parent bounds.
+                replace_bvh(&mut self.line_bvh, i, build_line_bvh(tree, i, &self.subtree_bounds, &self.flags));
+                let new_sb = compute_subtree_bounds(tree, i, &self.own_bounds, &self.subtree_bounds,
+                    &self.flags, &self.reparented);
+                if bounds_eq(self.subtree_bounds[i], new_sb) {
+                    break;
+                }
+                self.subtree_bounds[i] = new_sb;
+                if is_hoisted(tree, i) || tree.nodes[i].stacking_parent.is_some() {
+                    dirty_hoisted.push(i);
+                }
+                prev = i;
+            }
+        }
+        dirty_hoisted.sort_unstable();
+        dirty_hoisted.dedup();
+        let mut dirty_scs: Vec<_> = dirty_hoisted.iter().filter_map(|&h| owning_stacking_context(tree, h)).collect();
+        dirty_scs.sort_unstable();
+        dirty_scs.dedup();
+        for sc in dirty_scs {
+            let Some(entry) = self.stacking.get_mut(&sc) else { continue };
+            for (idx, &c) in entry.hoisted.iter().enumerate() {
+                if dirty_hoisted.binary_search(&c).is_err() { continue; }
+                let nb = hoisted_bounds_in_sc(tree, sc, c, &self.subtree_bounds, &self.flags);
+                if bounds_eq(entry.hoisted_bounds[idx], nb) { continue; }
+                entry.hoisted_bounds[idx] = nb;
+                let (bvh, start) = if idx < entry.split {
+                    (&mut entry.neg_bvh, 0)
+                } else {
+                    (&mut entry.pos_bvh, entry.split)
+                };
+                if let Some(bvh) = bvh {
+                    let hb = &entry.hoisted_bounds[start..];
+                    bvh.update_index(idx - start, |k| (hb[k].y0, hb[k].y1));
+                }
+            }
+        }
+    }
+
+    fn update_child_range(&mut self, tree: &PaintableTree, i: usize, child: usize) {
+        let children = &tree.nodes[i].children;
+        if let Some(bvh) = self.child_bvh.get_mut(&i) {
+            if bvh.len() == children.len() {
+                if let Some(pos) = children.iter().position(|&c| c == child) {
+                    bvh.update_index(pos, |k| child_y_range(tree, &self.subtree_bounds, &self.flags, children[k]));
+                }
+                return;
+            }
+        } else if children.len() < BVH_THRESHOLD {
+            return;
+        }
+        let rebuilt = build_child_bvh(tree, i, &self.subtree_bounds, &self.flags, &mut Vec::new());
+        replace_bvh(&mut self.child_bvh, i, rebuilt);
+    }
+
     pub fn build(tree: &PaintableTree) -> Self {
         let len = tree.nodes.len();
         if len == 0 {
@@ -557,7 +588,7 @@ impl PaintIndex {
         for i in (0..len).rev() {
             let n = &tree.nodes[i];
             let bs = &n.style.box_style;
-            if backdrop_descendant[i] || !bs.backdrop_filter.is_empty() {
+            if backdrop_descendant[i] || crate::software::svg_defs_bridge::has_backdrop_filter(bs) {
                 if let Some(p) = n.parent {
                     backdrop_descendant[p] = true;
                 }
@@ -566,99 +597,15 @@ impl PaintIndex {
                 }
             }
 
-            let mut child_b = Bounds::EMPTY;
-            let mut sub_flags = flags[i];
-            for &c in &n.children {
-                if tree.nodes[c].stacking_parent.is_some() {
-                    continue;
-                }
-                child_b = child_b.union(subtree_bounds[c]);
-                sub_flags |= flags[c]
-                    & (FLAG_FIXED_SUBTREE
-                        | FLAG_STICKY_SUBTREE
-                        | FLAG_FIXED_BG_SUBTREE
-                        | FLAG_FLOAT_SUBTREE
-                        | FLAG_SCROLL_SUBTREE);
+            let descendants = n.children.iter().copied().filter(|&c| tree.nodes[c].stacking_parent.is_none())
+                .chain(reparented.get(&i).into_iter().flatten().copied());
+            for c in descendants {
+                flags[i] |= flags[c] & (FLAG_FIXED_SUBTREE | FLAG_STICKY_SUBTREE | FLAG_FIXED_BG_SUBTREE
+                    | FLAG_FLOAT_SUBTREE | FLAG_SCROLL_SUBTREE);
             }
-            if node_clips_overflow(i, n) {
-                let clip = Bounds::from_rect(overflow_clip(n).0);
-                if bs.is_scroll_container() && !child_b.is_empty() {
-                    child_b = clip;
-                } else {
-                    child_b = child_b.intersect(clip);
-                }
-            }
-            let mut b = own_bounds[i].union(child_b);
-            if let Some(reps) = reparented.get(&i) {
-                for &c in reps {
-                    b = b.union(subtree_bounds[c]);
-                    sub_flags |= flags[c]
-                        & (FLAG_FIXED_SUBTREE
-                            | FLAG_STICKY_SUBTREE
-                            | FLAG_FIXED_BG_SUBTREE
-                            | FLAG_FLOAT_SUBTREE
-                            | FLAG_SCROLL_SUBTREE);
-                }
-            }
-            if !bs.filter.is_empty() && !b.is_empty() {
-                let ops = filter_ops(&bs.filter);
-                b = Bounds::from_rect(filter_bounds(b.to_rect(), &ops)).expand(1.0);
-            }
-            if let Some(m) = node_paint_transform(n) {
-                b = b.map_affine(m);
-            }
-            if (flags[i] & FLAG_STICKY) != 0 {
-                b = expand_sticky_bounds(tree, i, b);
-            }
-            if (flags[i] & FLAG_FIXED) != 0 {
-                b = Bounds::UNBOUNDED;
-            }
-            subtree_bounds[i] = b;
-            flags[i] = sub_flags;
-
-            // Build line BVH for blocks with many line boxes.
-            if n.lines.len() >= BVH_THRESHOLD {
-                let mut ranges = Vec::with_capacity(n.lines.len());
-                for line in &n.lines {
-                    let mut lb = Bounds::from_rect(line.rect);
-                    let mut fixed_line = false;
-                    for item in &line.items {
-                        match item {
-                            LineItem::Text(t) => lb = lb.union(text_run_bounds(tree, t)),
-                            LineItem::InlineBox { node, rect } => {
-                                let ib = &tree.nodes[*node];
-                                let ib_bs = &ib.style.box_style;
-                                lb = lb.union(Bounds::from_rect(*rect));
-                                for s in &ib_bs.box_shadow {
-                                    if !s.inset {
-                                        let reach = s.spread.max(0.0) + s.blur.max(0.0) * 1.5 + 2.0;
-                                        lb = lb.union(Bounds::from_rect(Rect::new(
-                                            rect.x + s.offset_x - reach,
-                                            rect.y + s.offset_y - reach,
-                                            rect.width + reach * 2.0,
-                                            rect.height + reach * 2.0,
-                                        )));
-                                    }
-                                }
-                                if crate::background::has_outline(&ib.style) {
-                                    let outset = (ib_bs.outline_offset + ib_bs.outline_width).max(0.0) + 1.0;
-                                    lb = lb.union(Bounds::from_rect(*rect).expand(outset));
-                                }
-                            }
-                            LineItem::Atomic { node } => {
-                                if (flags[*node] & FLAG_FIXED_SUBTREE) != 0 {
-                                    fixed_line = true;
-                                } else {
-                                    lb = lb.union(subtree_bounds[*node]);
-                                }
-                            }
-                        }
-                    }
-                    ranges.push(if fixed_line { (f32::NEG_INFINITY, f32::INFINITY) } else { (lb.y0, lb.y1) });
-                }
-                if let Some(bvh) = IntervalBvh::build(&ranges) {
-                    line_bvh.insert(i, bvh);
-                }
+            subtree_bounds[i] = compute_subtree_bounds(tree, i, &own_bounds, &subtree_bounds, &flags, &reparented);
+            if let Some(bvh) = build_line_bvh(tree, i, &subtree_bounds, &flags) {
+                line_bvh.insert(i, bvh);
             }
         }
 
@@ -669,22 +616,8 @@ impl PaintIndex {
         let mut ranges = Vec::new();
         for i in 0..len {
             let n = &tree.nodes[i];
-            if n.children.len() >= BVH_THRESHOLD {
-                ranges.clear();
-                ranges.reserve(n.children.len());
-                for &c in &n.children {
-                    if tree.nodes[c].stacking_parent.is_some() {
-                        ranges.push((f32::INFINITY, f32::NEG_INFINITY));
-                    } else if (flags[c] & FLAG_FIXED_SUBTREE) != 0 {
-                        ranges.push((f32::NEG_INFINITY, f32::INFINITY));
-                    } else {
-                        let sb = subtree_bounds[c];
-                        ranges.push((sb.y0, sb.y1));
-                    }
-                }
-                if let Some(bvh) = IntervalBvh::build(&ranges) {
-                    child_bvh.insert(i, bvh);
-                }
+            if let Some(bvh) = build_child_bvh(tree, i, &subtree_bounds, &flags, &mut ranges) {
+                child_bvh.insert(i, bvh);
             }
             if is_flex_or_grid(n.style.box_style.display) {
                 let mut items: Vec<usize> = n
@@ -758,3 +691,7 @@ impl PaintIndex {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "spatial_tests.rs"]
+mod tests;

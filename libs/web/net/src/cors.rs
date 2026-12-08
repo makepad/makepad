@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::client::is_potentially_trustworthy;
 use crate::http::{single, split_header_values, token, values, Headers};
 use crate::mime::MimeType;
@@ -445,4 +447,57 @@ pub(crate) fn filter_response(headers: &mut Headers, cors: bool, credentials: Cr
                     .iter()
                     .any(|s| *s == k || (s == "*" && credentials != CredentialsMode::Include)))
     });
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use crate::{CredentialsMode, FetchClient, FetchRequest, MockTransport, NetError, RawHttpResponse, Url};
+    use crate::http::values;
+
+    #[test]
+    fn cors_credentials_include_vs_anonymous_cookie_and_acao_enforcement() {
+        let source = Url::parse("http://wpt.test:8000/").unwrap();
+        let target = Url::parse("http://wpt.test:8001/font").unwrap();
+        let mut client = FetchClient::new(MockTransport::default());
+        client.cookies.set_from_response(&target, "session=1; Path=/", true);
+        for (credentials, origin, acac, allowed, cookie) in [
+            (CredentialsMode::Include, "http://wpt.test:8000", true, true, true),
+            (CredentialsMode::Include, "http://wpt.test:8000", false, false, true),
+            (CredentialsMode::Include, "*", true, false, true),
+            (CredentialsMode::SameOrigin, "*", false, true, false),
+            (CredentialsMode::Omit, "*", false, true, false),
+        ] {
+            let mut res = RawHttpResponse::new(200, []);
+            res.headers.push(("Access-Control-Allow-Origin".into(), origin.into()));
+            if acac { res.headers.push(("Access-Control-Allow-Credentials".into(), "true".into())); }
+            client.transport.insert("GET", &target, res);
+            let mut req = FetchRequest::cors(target.clone(), source.origin());
+            req.credentials = credentials;
+            let response = client.fetch(req);
+            if allowed { response.unwrap(); } else { assert!(matches!(response, Err(NetError::Cors))); }
+            let requests = client.transport.requests();
+            assert_eq!(values(&requests.last().unwrap().headers, "cookie").next(), cookie.then_some("session=1"));
+        }
+    }
+
+    #[test]
+    fn conditional_get_merges_304_headers_and_preserves_representation() {
+        let url = Url::parse("https://wpt.test/image").unwrap();
+        let mut client = FetchClient::new(MockTransport::default());
+        let mut res = RawHttpResponse::new(200, b"image");
+        res.headers = [("ETag", "\"v1\""), ("Content-Type", "image/png"), ("Cache-Control", "max-age=0")]
+            .map(|(k,v)| (k.into(), v.into())).to_vec();
+        client.transport.insert("GET", &url, res);
+        client.fetch(FetchRequest::get(url.clone())).unwrap();
+        let mut update = RawHttpResponse::new(304, []);
+        update.headers = vec![("Content-Language".into(), "fr".into()), ("Cache-Control".into(), "no-store".into())];
+        client.transport.insert("GET", &url, update);
+        let res = client.fetch(FetchRequest::get(url.clone())).unwrap();
+        assert_eq!((res.status, res.body.as_slice(), res.content_type()), (200, b"image".as_slice(), Some("image/png")));
+        assert_eq!(res.header("content-language"), Some("fr"));
+        assert_eq!(res.header("etag"), Some("\"v1\""));
+        assert_eq!(values(&client.transport.requests()[1].headers, "if-none-match").next(), Some("\"v1\""));
+        client.fetch(FetchRequest::get(url)).unwrap();
+        assert!(values(&client.transport.requests()[2].headers, "if-none-match").next().is_none());
+    }
 }

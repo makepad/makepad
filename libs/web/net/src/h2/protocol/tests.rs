@@ -180,3 +180,72 @@ fn header_limit_byte_overflow_resets_stream_without_underflow() {
         Ok(Err(Failure::Error(NetError::HeadersTooLarge)))
     ));
 }
+
+fn response_case(
+    p: &mut Protocol, status: &str, length: Option<&str>, data: Option<&[u8]>,
+    final_status: Option<&str>, trailer: bool,
+) -> Result<RawHttpResponse, Failure> {
+    let id = p.next_id;
+    let reply = open(p, &[], NetLimits::default());
+    let mut out = Vec::new();
+    let mut encoder = Encoder::default();
+    let mut fields = vec![(b":status".to_vec(), status.as_bytes().to_vec())];
+    if let Some(n) = length {
+        fields.push((b"content-length".to_vec(), n.as_bytes().to_vec()));
+    }
+    let end = if data.is_none() && final_status.is_none() && !trailer { END_STREAM } else { 0 };
+    p.frame(&mut out, HEADERS, END_HEADERS | end, id, &encoder.encode(&fields)).unwrap();
+    if let Some(status) = final_status {
+        let block = encoder.encode(&[(b":status".to_vec(), status.as_bytes().to_vec())]);
+        p.frame(&mut out, HEADERS, END_HEADERS, id, &block).unwrap();
+    }
+    if let Some(body) = data {
+        p.frame(&mut out, DATA, if trailer { 0 } else { END_STREAM }, id, body).unwrap();
+    }
+    if trailer {
+        let block = encoder.encode(&[(b"content-length".to_vec(), b"0".to_vec())]);
+        p.frame(&mut out, HEADERS, END_HEADERS | END_STREAM, id, &block).unwrap();
+    }
+    reply.try_recv().unwrap()
+}
+
+#[test]
+fn h2_204_with_zero_content_length_succeeds_and_nonzero_or_data_fails() {
+    let mut p = Protocol::new();
+    p.frame(&mut Vec::new(), SETTINGS, 0, 0, &[]).unwrap();
+    for (length, data, reason) in [
+        ("5", None, "204 with nonempty content"),
+        ("0", Some(b"x".as_slice()), "DATA exceeds content-length"),
+    ] {
+        let result = response_case(&mut p, "204", Some(length), data, None, false);
+        assert!(matches!(result, Err(Failure::Error(NetError::InvalidHttp(s))) if s == reason), "{result:?}");
+    }
+    for (length, data) in [("0", None), ("0, 0", Some(b"".as_slice()))] {
+        let r = response_case(&mut p, "204", Some(length), data, None, false).unwrap();
+        assert_eq!((r.status, r.body.as_slice()), (204, b"".as_slice()));
+    }
+}
+
+#[test]
+fn h2_205_304_1xx_and_trailers_content_length_rules() {
+    let mut p = Protocol::new();
+    p.frame(&mut Vec::new(), SETTINGS, 0, 0, &[]).unwrap();
+    for (status, length, data, trailer, reason) in [
+        ("205", Some("3"), None, false, "205 with nonempty content"),
+        ("205", None, Some(b"a".as_slice()), false, "DATA exceeds content-length"),
+        ("304", Some("1234"), Some(b"a".as_slice()), false, "DATA exceeds content-length"),
+        ("100", Some("5"), None, false, "unexpected content-length"),
+        ("200", None, Some(b"ok".as_slice()), true, "unexpected content-length"),
+        ("103", Some("0"), Some(b"".as_slice()), false, "DATA before final response"),
+    ] {
+        let result = response_case(&mut p, status, length, data, None, trailer);
+        assert!(matches!(result, Err(Failure::Error(NetError::InvalidHttp(s))) if s == reason), "{result:?}");
+    }
+    for (status, length) in [("205", "0"), ("304", "1234")] {
+        let r = response_case(&mut p, status, Some(length), None, None, false).unwrap();
+        assert_eq!(r.status.to_string(), status);
+        assert!(r.body.is_empty());
+    }
+    let r = response_case(&mut p, "103", Some("0"), Some(b"ok"), Some("200"), false).unwrap();
+    assert_eq!((r.status, r.body.as_slice()), (200, b"ok".as_slice()));
+}

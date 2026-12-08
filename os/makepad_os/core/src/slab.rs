@@ -11,6 +11,8 @@
 //! pointer finds its own pool and class by masking, and can only ever go back where it came from.
 
 use crate::hal::{HalError, VirtAddr};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub use crate::abi::SLAB_MAGIC;
 pub const SLAB_CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
@@ -19,6 +21,56 @@ pub const SLAB_MAX_SIZE: usize = 2048;
 pub const MAX_CPUS: usize = 64;
 pub const MAG_CAP: usize = 32;
 pub const MAG_BATCH: usize = 16;
+
+/// Intrusive return lists. A slot remains charged to its slab while queued.
+pub struct RemoteFreeStacks {
+    heads: [AtomicPtr<u8>; SLAB_CLASS_COUNT],
+}
+
+impl RemoteFreeStacks {
+    pub const fn new() -> Self {
+        Self { heads: [const { AtomicPtr::new(ptr::null_mut()) }; SLAB_CLASS_COUNT] }
+    }
+
+    /// # Safety
+    /// `slot` must be a uniquely owned, pointer-aligned freed slot of `class`, large
+    /// enough for a pointer, and must remain allocated until detached by a consumer.
+    #[inline]
+    pub unsafe fn push(&self, class: usize, slot: *mut u8) {
+        debug_assert!(!slot.is_null());
+        let head = &self.heads[class];
+        let mut current = head.load(Ordering::Relaxed);
+        loop {
+            slot.cast::<*mut u8>().write(current);
+            match head.compare_exchange_weak(current, slot, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Detach the entire chain. A producer only compares the address of the old head
+    /// and never reads its links, so reuse of a head address cannot lose a node.
+    #[inline]
+    pub fn drain_all(&self, class: usize) -> *mut u8 {
+        self.heads[class].swap(ptr::null_mut(), Ordering::Acquire)
+    }
+
+    /// # Safety
+    /// `head` must be a uniquely owned chain detached by `drain_all`, or null.
+    #[inline]
+    pub unsafe fn for_each_drained(mut head: *mut u8, mut f: impl FnMut(*mut u8)) {
+        while !head.is_null() {
+            let next = head.cast::<*mut u8>().read();
+            f(head);
+            head = next;
+        }
+    }
+}
+
+impl Default for RemoteFreeStacks {
+    fn default() -> Self { Self::new() }
+}
 
 /// How many slots of `class` a core's magazine may hold. Classes of 1024 B and up hold at most
 /// three slots a page (1024 B: three beside the page's header; `Box<Thread>` is 2048 B: one), so
@@ -367,12 +419,13 @@ impl<const PAGE_SIZE: usize> SlabPool<PAGE_SIZE> {
 /// not a slab page.
 ///
 /// # Safety
-/// `ptr` must point into mapped memory.
+/// The page header must be readable. For a slab allocation the caller must keep
+/// the slot live, so its page cannot be freed or reformatted during the lookup.
 pub unsafe fn pool_of<const PAGE_SIZE: usize>(ptr: *const u8) -> Option<(PoolKind, usize)> {
     let page = ptr as usize & !(PAGE_SIZE - 1);
-    let h = &*(page as *const SlabHeader);
-    if h.magic == SLAB_MAGIC {
-        Some((h.pool, h.class_idx as usize))
+    let h = page as *const SlabHeader;
+    if ptr::addr_of!((*h).magic).read() == SLAB_MAGIC {
+        Some((ptr::addr_of!((*h).pool).read(), ptr::addr_of!((*h).class_idx).read() as usize))
     } else {
         None
     }
@@ -459,6 +512,71 @@ mod tests {
     use std::vec::Vec;
 
     const PAGE: usize = 4096;
+
+    #[test]
+    fn test_remote_free_mpsc_no_aba_under_stress() {
+        use core::sync::atomic::AtomicUsize;
+        use std::{sync::mpsc, thread};
+
+        const PRODUCERS: usize = 8;
+        const BATCH: usize = 1000;
+        const ROUNDS: usize = 125;
+        #[repr(C, align(16))]
+        #[derive(Clone, Copy)]
+        struct Slot { link: usize, stamp: usize }
+
+        let mut slots = std::vec![Slot { link: 0, stamp: 0 }; PRODUCERS * BATCH];
+        let base = slots.as_mut_ptr() as usize;
+        let stacks = RemoteFreeStacks::new();
+        let finished = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            let mut start = Vec::new();
+            for producer in 0..PRODUCERS {
+                let (send, receive) = mpsc::channel();
+                start.push(send);
+                let (stacks, finished) = (&stacks, &finished);
+                scope.spawn(move || {
+                    for round in receive {
+                        for offset in 0..BATCH {
+                            let id = producer * BATCH + offset;
+                            unsafe {
+                                let slot = (base as *mut Slot).add(id);
+                                (*slot).stamp = round * PRODUCERS * BATCH + id;
+                                stacks.push(id % SLAB_CLASS_COUNT, slot.cast());
+                            }
+                        }
+                        finished.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+            // This thread is the RT consumer. Reuse the same addresses each round.
+            let mut seen = std::vec![false; PRODUCERS * BATCH];
+            for round in 0..ROUNDS {
+                seen.fill(false);
+                for producer in &start { producer.send(round).unwrap(); }
+                loop {
+                    let complete = finished.load(Ordering::Acquire) == (round + 1) * PRODUCERS;
+                    for class in 0..SLAB_CLASS_COUNT {
+                        unsafe {
+                            RemoteFreeStacks::for_each_drained(stacks.drain_all(class), |p| {
+                                let offset = (p as usize).checked_sub(base).expect("corrupt link");
+                                let stride = core::mem::size_of::<Slot>();
+                                assert_eq!(offset % stride, 0, "misaligned link");
+                                let id = offset / stride;
+                                assert!(!core::mem::replace(&mut seen[id], true), "duplicate slot");
+                                assert_eq!(id % SLAB_CLASS_COUNT, class, "wrong class");
+                                assert_eq!((*p.cast::<Slot>()).stamp, round * PRODUCERS * BATCH + id);
+                                p.cast::<usize>().write(usize::MAX);
+                            });
+                        }
+                    }
+                    if complete { break; }
+                    thread::yield_now();
+                }
+                assert!(seen.iter().all(|&returned| returned), "lost slot in round {round}");
+            }
+        });
+    }
 
     struct HostPages {
         live: BTreeSet<usize>,

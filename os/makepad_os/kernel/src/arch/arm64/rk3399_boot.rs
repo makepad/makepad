@@ -15,7 +15,8 @@ use makepad_os_core::arm64::{heap_ram_store_bytes, initrd_is_store, ram_store_by
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
 use makepad_os_core::hal::{CoreRole, HalError, IrqController};
 use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::lockdep::rank;
+use super::sched_arm64::{KMutex, KMutexGuard};
 use makepad_os_rk3399_soc::dwmmc::{dho900_card, DwMmc, ParmTable, SdBlockDevice, SDMMC_BASE, SECTOR};
 use makepad_os_rk3399_soc::mmio::MmioSpace;
 use makepad_os_rk3399_soc::{i2c::{rk808, I2c, I2C0_BASE}, rk808_rtc};
@@ -137,14 +138,17 @@ pub fn soc_mmio() -> PhysMmio {
 
 /// Serializes every read-modify-write of `PMU_PWRDN_CON` and `PMU_BUS_IDLE_REQ` (plain registers,
 /// not hiword-masked), whichever core or driver makes it.
-pub(super) static PMU_LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+pub(super) static PMU_LOCK: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
 
 /// Serialized RK3399 PMU power-domain power-up and bus-idle exit (20 ms bounded polls each).
 /// True iff `PMU_PWRDN_ST & pd == 0` and `(PMU_BUS_IDLE_ST | PMU_BUS_IDLE_ACK) & idle == 0`.
 pub(super) fn pmu_power_up_and_unidle(pd: u32, idle: u32) -> bool {
-    // Never preempted while holding the lock, so a waiter on the same core cannot spin forever.
-    let _kernel = super::sched_arm64::critical_section();
-    makepad_os_rk3399_soc::pmu::power_up_and_unidle(&soc_mmio(), &PMU_LOCK, pd, idle)
+    let _guard = PMU_LOCK.lock();
+    makepad_os_rk3399_soc::pmu::power_up_and_unidle_unlocked(&soc_mmio(), pd, idle)
+}
+
+pub(super) fn usb3_prepare_and_reachable(ctl: usize) -> bool {
+    makepad_os_rk3399_soc::pmu::usb3_prepare_and_reachable_with(&soc_mmio(), ctl, pmu_power_up_and_unidle)
 }
 
 // A heap-backed RAM store is one allocation: it must fit the heap's largest buddy order.
@@ -486,6 +490,7 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
     let args = Box::new(OtaBoot { network, epoch, slots: [cuts[7], cuts[8], cuts[9]],
         dtb: DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog, boot_ms, cpu_mc });
     let args = Box::into_raw(args).cast::<u8>();
+    super::uart8250::try_drain(256);
     if super::sched_arm64::spawn_kernel_thread(serve_ota, args, Some(0)).is_none() {
         // Keep the original maintenance path alive under memory pressure.
         serve_ota(args);
@@ -498,7 +503,6 @@ struct OtaBoot {
     network: BootNetwork, epoch: u64, slots: [DtbMemRegion; 3], dtb: DtbMemRegion, watchdog: Watchdog<PhysMmio>, boot_ms: u64, cpu_mc: Option<i32>,
 }
 extern "C" fn serve_ota(arg: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     let args = unsafe { Box::from_raw(arg.cast::<OtaBoot>()) };
     let OtaBoot { network, epoch, slots, dtb, watchdog, boot_ms, cpu_mc } = *args;
     ota_safe::serve(network, epoch, &slots, dtb, watchdog, boot_ms, cpu_mc);
@@ -586,11 +590,11 @@ impl BlockDevice for StoreDev {
     }
 }
 
-pub static STORE: TicketSpinLock<Option<Store<'static, StoreDev>>> = TicketSpinLock::new(None);
+pub static STORE: KMutex<Option<Store<'static, StoreDev>>, { rank::KMUTEX_STORAGE }> = KMutex::new(None);
 
 /// Runs `f` on the mounted store.
 pub fn with_store<T>(f: impl FnOnce(&mut Store<'static, StoreDev>) -> Result<T, HalError>) -> Result<T, HalError> {
-    let mut guard = STORE.lock();
+    let mut guard: KMutexGuard<'_, _, { rank::KMUTEX_STORAGE }> = STORE.lock();
     let store = guard.as_mut().ok_or(HalError::NotFound)?;
     f(store)
 }

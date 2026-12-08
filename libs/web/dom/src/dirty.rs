@@ -165,20 +165,96 @@ impl InDocCache {
     }
 }
 
+/// The most elements whose attribute or state changes are listed one by one
+/// between two [`Dom::take_dirty`] calls; past it the list overflows.
+pub const MAX_DIRTY_ATTR_NODES: usize = 32;
+
+/// The elements whose attributes or state alone changed since the last take,
+/// or an overflow when there were too many or another kind of mutation came.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirtyAttrSet {
+    nodes: Vec<NodeId>,
+    overflow: bool,
+}
+
+impl DirtyAttrSet {
+    /// An overflowed set: what a fresh document starts with.
+    pub(crate) fn overflowed() -> Self {
+        Self { nodes: Vec::new(), overflow: true }
+    }
+
+    pub(crate) fn record(&mut self, node: NodeId) {
+        if self.overflow || self.nodes.contains(&node) {
+            return;
+        }
+        if self.nodes.len() >= MAX_DIRTY_ATTR_NODES {
+            self.mark_overflow();
+        } else {
+            self.nodes.push(node);
+        }
+    }
+
+    pub(crate) fn mark_overflow(&mut self) {
+        self.nodes.clear();
+        self.overflow = true;
+    }
+
+    /// The listed elements, or `None` after an overflow; clears the set.
+    pub(crate) fn take(&mut self) -> Option<Vec<NodeId>> {
+        let overflow = std::mem::take(&mut self.overflow);
+        let nodes = std::mem::take(&mut self.nodes);
+        (!overflow).then_some(nodes)
+    }
+}
+
+/// What the mutations since the last [`Dom::take_dirty`] changed: the aspects,
+/// and the elements when only attributes or element state changed on at most
+/// [`MAX_DIRTY_ATTR_NODES`] of them (`None` otherwise).
+#[derive(Clone, Debug, Default)]
+pub struct DomDirtyDelta {
+    pub flags: DomDirtyFlags,
+    pub attr_nodes: Option<Vec<NodeId>>,
+}
+
 impl Dom {
     /// The aspects changed since the last [`Self::take_dirty_flags`].
     pub fn dirty_flags(&self) -> DomDirtyFlags {
         self.dirty_flags
     }
 
-    /// Returns and clears the aspects changed since the last call.
+    /// Returns and clears the aspects changed since the last call (and the
+    /// changed-element list with them, so it never goes stale).
     pub fn take_dirty_flags(&mut self) -> DomDirtyFlags {
-        std::mem::take(&mut self.dirty_flags)
+        self.take_dirty().flags
     }
 
-    /// Counts one mutation and records what it touched.
+    /// Returns and clears the aspects and the changed-element list.
+    pub fn take_dirty(&mut self) -> DomDirtyDelta {
+        DomDirtyDelta { flags: std::mem::take(&mut self.dirty_flags), attr_nodes: self.dirty_attr_nodes.take() }
+    }
+
+    /// Counts one mutation and records what it touched. Without the element
+    /// it touched, the changed-element list overflows.
     #[inline]
     pub(crate) fn bump(&mut self, flags: DomDirtyFlags) {
+        self.dirty_attr_nodes.mark_overflow();
+        self.bump_flags(flags);
+    }
+
+    /// [`Self::bump`] for a change of `el`'s attributes or state: `el` joins the
+    /// changed-element list unless the change touched more than attributes.
+    #[inline]
+    pub(crate) fn bump_attr(&mut self, el: NodeId, flags: DomDirtyFlags) {
+        if flags.0 & !(DomDirtyFlags::ATTR.0 | DomDirtyFlags::INLINE_STYLE.0) != 0 {
+            self.dirty_attr_nodes.mark_overflow();
+        } else {
+            self.dirty_attr_nodes.record(el);
+        }
+        self.bump_flags(flags);
+    }
+
+    #[inline]
+    fn bump_flags(&mut self, flags: DomDirtyFlags) {
         self.generation += 1;
         self.dirty_flags |= flags;
         if flags.intersects(DomDirtyFlags::TREE | DomDirtyFlags::FRAME_SHADOW) {
@@ -194,6 +270,7 @@ impl Dom {
             flags |= self.text_container_flags(Some(parent));
         }
         self.dirty_flags |= flags | DomDirtyFlags::TREE;
+        self.dirty_attr_nodes.mark_overflow();
         self.in_doc.invalidate();
     }
 
@@ -374,6 +451,46 @@ mod tests {
         assert!(dom.take_dirty_flags().contains(F::RECONCILE_WALK), "over-budget subtree");
         dom.attach_shadow(a, ShadowMode::Open, false).unwrap();
         assert!(dom.take_dirty_flags().contains(F::FRAME_SHADOW), "attach_shadow");
+    }
+
+    #[test]
+    fn dirty_attr_set_tracks_and_overflows_cleanly() {
+        use crate::{AttrNamespace, PseudoState};
+        let (mut dom, doc) = HtmlParser::parse_document("<div id=a class=x><span id=s>one</span></div><p id=p>t</p>");
+        let (a, s, p) = (by_id(&dom, doc, "a"), by_id(&dom, doc, "s"), by_id(&dom, doc, "p"));
+        assert_eq!(dom.take_dirty().attr_nodes, None, "parsing overflows the list");
+        let fresh = Dom::new_document().0.take_dirty();
+        assert_eq!((fresh.flags, fresh.attr_nodes), (F::ALL, None), "a new document starts dirty and overflowed");
+        dom.set_attr(a, "class", "y");
+        dom.set_attr(a, "class", "z");
+        dom.remove_attr(s, "id");
+        dom.set_pseudo_state(p, PseudoState::HOVER, true);
+        dom.set_attr_ns(p, AttrNamespace::None, "style", "color:red");
+        let d = dom.take_dirty();
+        assert_eq!(d.attr_nodes, Some(vec![a, s, p]), "deduplicated, in order of first change");
+        assert_eq!(d.flags, F::ATTR | F::INLINE_STYLE);
+        assert_eq!(dom.take_dirty().attr_nodes, Some(vec![]), "take clears the list");
+        dom.set_attr(a, "class", "w");
+        dom.set_text_content(p, "u");
+        assert_eq!(dom.take_dirty().attr_nodes, None, "a text change overflows the list");
+        dom.set_attr(a, "bgcolor", "red");
+        assert_eq!(dom.take_dirty().attr_nodes, None, "a table-hint attribute is more than an attribute");
+        dom.set_pseudo_state(a, PseudoState::FOCUS, true);
+        assert_eq!(dom.take_dirty().attr_nodes, None, "focus reaches ancestors through :focus-within");
+        let mut els = Vec::new();
+        for i in 0..=super::MAX_DIRTY_ATTR_NODES {
+            let el = dom.create_element(Namespace::Html, "i");
+            dom.append_child(a, el).unwrap();
+            els.push((el, i));
+        }
+        dom.take_dirty();
+        for &(el, i) in &els[..super::MAX_DIRTY_ATTR_NODES] { dom.set_attr(el, "class", &i.to_string()); }
+        assert_eq!(dom.take_dirty().attr_nodes.map(|n| n.len()), Some(super::MAX_DIRTY_ATTR_NODES), "a full list");
+        for &(el, i) in &els { dom.set_attr(el, "class", &i.to_string()); }
+        assert_eq!(dom.take_dirty().attr_nodes, None, "one past the bound overflows");
+        dom.set_attr(a, "class", "v");
+        let _ = dom.take_dirty_flags();
+        assert_eq!(dom.take_dirty().attr_nodes, Some(vec![]), "take_dirty_flags drains the list too");
     }
 
     #[test]

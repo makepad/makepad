@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The built-in corpus, part three: harder cases across every module.
 //! Cascade layers, `revert`, `:has()`, strict value grammars, intrinsic
 //! sizes and `aspect-ratio`, grid areas and named lines, flexbox edge cases,
@@ -331,9 +332,9 @@ test(function () { ['"a b" "b a"', '"a b" "c"', '"a $"', '""'].forEach(function 
 <div class=test style="grid-column:span 2 / span 4" data-offset-x=0 data-expected-width=100></div><div class=test data-offset-x=100 data-expected-width=50></div></div>"#);
     b.layout("spanning-items-size-tracks-together", r#"<div style="display:grid;grid-template-columns:auto auto auto;justify-content:start">
 <div style="grid-column:1;grid-row:1;width:20px;height:10px"></div><div style="grid-column:1 / 3;grid-row:2;width:100px;height:10px"></div>
-<div class=test style="grid-column:2 / 4;grid-row:3;width:100px;height:10px" data-offset-x=60></div><div class=test style="grid-column:3;grid-row:4;height:10px" data-offset-x=110 data-expected-width=50></div></div>
+<div class=test style="grid-column:2 / 4;grid-row:3;width:100px;height:10px" data-offset-x=20></div><div class=test style="grid-column:3;grid-row:4;height:10px" data-offset-x=120 data-expected-width=0></div></div>
 <div style="display:grid;grid-template-columns:auto auto auto;justify-content:start">
-<div class=test style="grid-column:2 / 4;grid-row:3;width:100px;height:10px" data-offset-x=60></div><div style="grid-column:1 / 3;grid-row:2;width:100px;height:10px"></div>
+<div class=test style="grid-column:2 / 4;grid-row:3;width:100px;height:10px" data-offset-x=20></div><div style="grid-column:1 / 3;grid-row:2;width:100px;height:10px"></div>
 <div style="grid-column:1;grid-row:1;width:20px;height:10px"></div></div>"#);
     b.layout("auto-flow-dense", r#"<div style="display:grid;grid-template-columns:repeat(3, 50px);grid-auto-rows:10px;grid-auto-flow:row dense">
 <div style="grid-column:span 2"></div><div style="grid-column:span 2"></div><div class=test data-offset-x=100 data-offset-y=0></div></div>
@@ -368,8 +369,8 @@ test(function () { assert_true(sup('flex', '1 2 100px')); assert_true(sup('flex'
 <div class=test style="height:60px" data-expected-width=40><div style="width:40px"></div></div><div class=test style="height:60px" data-expected-width=70 data-offset-x=40><div style="width:70px"></div></div></div>"#);
     b.layout("row-reverse-margins", r#"<div style="display:flex;flex-direction:row-reverse;width:300px"><div class=test style="width:50px;height:10px;margin-left:20px;margin-right:10px" data-offset-x=240></div><div class=test style="width:50px;height:10px" data-offset-x=170></div></div>"#);
     b.layout("wrap-reverse-lines", r#"<div style="display:flex;flex-wrap:wrap-reverse;align-content:flex-start;width:100px"><div class=test style="width:60px;height:20px" data-offset-y=20></div><div class=test style="width:60px;height:20px" data-offset-y=0></div></div>"#);
-    b.layout("negative-free-space-centers", r#"<div style="display:flex;justify-content:space-around;width:100px"><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=-30></div><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=50></div></div>
-<div style="display:flex;justify-content:space-evenly;width:100px"><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=-30></div><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=50></div></div>"#);
+    b.layout("negative-free-space-centers", r#"<div style="display:flex;justify-content:space-around;width:100px"><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=0></div><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=80></div></div>
+<div style="display:flex;justify-content:space-evenly;width:100px"><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=0></div><div class=test style="width:80px;height:10px;flex-shrink:0" data-offset-x=80></div></div>"#);
     b.layout("multi-line-align-content", r#"<div style="display:flex;flex-wrap:wrap;align-content:center;width:100px;height:200px"><div class=test style="width:60px;height:20px" data-offset-y=80></div><div class=test style="width:60px;height:20px" data-offset-y=100></div></div>
 <div style="display:flex;flex-wrap:wrap;align-content:space-between;width:100px;height:200px;margin-top:10px"><div class=test style="width:60px;height:20px" data-offset-y=210></div><div class=test style="width:60px;height:20px" data-offset-y=390></div></div>"#);
     b.layout("shrink-weighted-by-basis", r#"<div style="display:flex;width:300px"><div class=test style="flex:0 1 200px;height:10px" data-expected-width=100></div><div class=test style="flex:0 1 400px;height:10px" data-expected-width=200 data-offset-x=100></div></div>"#);

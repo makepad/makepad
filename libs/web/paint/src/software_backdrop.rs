@@ -134,6 +134,14 @@ impl Raster<'_> {
         // When the element opened its own effect layers (`opacity`, `filter`, `mix-blend-mode`,
         // `clip-path`, `mask`), read the enclosing Backdrop Root layer recorded before them.
         let source_idx = self.backdrop_hosts.last_mut().and_then(Option::take).unwrap_or(self.layers.len() - 1);
+        if source_idx + 1 < self.layers.len() {
+            // The backdrop becomes the `SourceGraphic` of the SVG filter open around it.
+            if let Some(crate::software::Frame::Bridge(crate::software::svg_defs_bridge::BridgeFrame::Filter { source_tainted, .. })) =
+                self.frames.iter_mut().rev().find(|f| matches!(f, crate::software::Frame::Bridge(crate::software::svg_defs_bridge::BridgeFrame::Filter { .. })))
+            {
+                *source_tainted = true;
+            }
+        }
         let source_domain = self.layers[source_idx].domain;
         let backdrop_box = intersect(source_domain, pixel_bounds(sp.device_rect(rect), 0.));
         let current_domain = self.layers.last().expect("current layer").domain;

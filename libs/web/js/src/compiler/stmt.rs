@@ -113,20 +113,29 @@ impl Compiler<'_> {
                 }
                 self.emit_exit(Exit::Return);
             }
-            Stmt::If(test, then, other) => {
-                self.expr(*test)?;
-                self.reset_completion();
-                let skip = self.emit(Op::JumpIfFalse(0));
-                self.stmt(*then)?;
-                match other {
-                    Some(other) => {
-                        let end = self.emit(Op::Jump(0));
+            Stmt::If(..) => {
+                let mut ends = Vec::new();
+                let mut cur = id;
+                while let Stmt::If(test, then, other) = *ast.stmt(cur) {
+                    self.set_line(ast.stmt_lines[cur.0 as usize]);
+                    self.expr(test)?;
+                    self.reset_completion();
+                    let skip = self.emit(Op::JumpIfFalse(0));
+                    self.stmt(then)?;
+                    if let Some(other) = other {
+                        ends.push(self.emit(Op::Jump(0)));
                         self.patch(skip);
-                        self.stmt(*other)?;
-                        self.patch(end);
+                        cur = other;
+                        if !matches!(ast.stmt(cur), Stmt::If(..)) {
+                            self.stmt(cur)?;
+                            break;
+                        }
+                    } else {
+                        self.patch(skip);
+                        break;
                     }
-                    None => self.patch(skip),
                 }
+                for end in ends { self.patch(end); }
             }
             Stmt::Block(stmts) => {
                 if labels.is_empty() {

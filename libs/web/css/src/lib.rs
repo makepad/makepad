@@ -9,6 +9,7 @@
 //! [`ComputedStyle`] that layout and paint read.
 
 pub mod anim;
+mod anim_lerp;
 pub use anim::*;
 pub mod cascade;
 mod cascade_text;
@@ -16,7 +17,7 @@ mod cascade_match;
 pub mod cssom;
 pub use cssom::{
     css_escape, css_property_for_idl, declared_longhands, eval_supports_str, get_inline_property, serialize_computed_property,
-    serialize_computed_property_with_grid,
+    serialize_computed_property_with_grid, serialize_computed_property_with_grid_range,
     validate_declaration, CSS_PROP_TABLE,
 };
 pub mod layout_props;
@@ -34,6 +35,7 @@ pub use scoping::*;
 mod shorthand;
 mod shorthand_box;
 pub mod selector;
+mod selector_pseudo;
 mod selector_match;
 pub mod style;
 mod style_defaults;
@@ -41,9 +43,13 @@ pub mod tokenizer;
 pub mod ua;
 pub mod values;
 mod calc;
+mod calc_parse_units;
 mod calc_types;
 mod calc_serialize;
+mod calc_simplify;
 mod attr;
+pub use attr::substitute_keyframe_custom;
+mod attr_ns;
 mod values_fn;
 mod if_fn;
 mod color;
@@ -52,15 +58,26 @@ mod color_mix;
 mod color_serialize;
 pub mod media;
 mod nesting;
+mod overflow_props;
+mod random_fn;
 mod prop_id;
+pub use prop_id::computed_longhand_names;
 mod registered;
 pub use registered::{matches_syntax, parse_property_rule, parse_syntax, ColorScheme, Multiplier, PropertyRule, RegisterError, Registry, Syntax, SyntaxType};
 mod bg_parse;
+mod carousel_props;
+mod multicol_props;
+mod url_mod;
+pub use url_mod::{parse_url_modifiers, parse_url_request, UrlCrossOrigin, UrlRequestSpec};
+pub use multicol_props::{BreakInside, BreakValue, MulticolStyle};
+pub use carousel_props::{PhysicalEdge, PseudoElemState, ScrollMarkerGroupMode, ScrollMarkerGroupPos};
 mod container;
 mod counters;
 mod clip_shape;
 mod effects;
 mod mask;
+mod mask_border;
+pub use mask_border::{mask_border_add, mask_border_mix, set_mask_border};
 mod gradient;
 mod gradient_serialize;
 pub use gradient_serialize::{CrossFade, CrossFadeItem, CrossFadeSource};
@@ -77,7 +94,9 @@ mod scratch;
 mod media_cache;
 pub use scratch::StyleScratch;
 mod cssom_serialize;
+mod cssom_serialize_bg;
 mod cssom_serialize_fx;
+pub use cssom_serialize_fx::basic_shape_css;
 mod cssom_specified;
 mod cssom_specified_fx;
 mod extra_props;
@@ -90,6 +109,7 @@ pub mod sizing_ext;
 pub use sizing_ext::{CalcSizeBasis, CalcSizeExpr, ContainIntrinsicAxis, ImageOrientation, MarginTrim, ObjectViewBox, VisualBox};
 mod align;
 mod grid_shorthand;
+mod grid_tracks;
 #[doc(hidden)]
 pub mod style_ext;
 
@@ -113,7 +133,7 @@ pub use selector::{
 };
 pub use style::{
     forms_stacking_context, AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,
-    BackgroundSize, BgPicture, ClipPath, ContainerType, ContentItem, Filter, Gradient, GradientShape, GradientStopSpec, Hyphens, Isolation, LineClamp,
+    BackgroundSize, BgPicture, ClipPath, ContainerType, ContentItem, Filter, Gradient, GradientShape, GradientStopSpec, LinearCorner, Hyphens, Isolation, LineClamp,
     MaskComposite, MaskMode, MaskStyle, RadialExtent, RepeatAxis, ShapeRadius, TabSize, MAX_TAB_STOP, MAX_TEXT_SHADOWS, TextOverflow, TextShadow, TextWrap, BoxShadow, BoxSizing, BoxStyle, Clear,
     ComputedStyle, Content, Cursor, CustomProperties, Direction, Display, Edges, FlexDirection,
     FlexWrap, Float, InheritedStyle, JustifyContent, LineHeight, ListStyleType, Overflow,

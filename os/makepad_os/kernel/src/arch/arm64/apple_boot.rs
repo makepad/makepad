@@ -1,26 +1,35 @@
 //! Early console, 16 KiB translations and the bring-up loop for an arm64 Image handed off by
 //! a chain loader or our stage-1. After the console: the direct map and the frame allocator and heap
-//! (`mm_heap`) over the largest usable RAM range, the AIC and the tick, then the optional
-//! hardware of `apple_hw` (dashboard, SMC telemetry, USB-C console) and the staged bring-up of
+//! (`mm_heap`) over all usable RAM spans, the AIC and the tick, then the optional
+//! SMC telemetry, USB-C device console and the staged bring-up of
 //! `apple_bringup` (secondary CPUs, PCIe Ethernet and xHCI, USB-C hosts, the ANS2 store), each
 //! non-fatal.
-use super::{apple_aic, apple_uart::AppleUart, mm_heap, timer, RacyCell};
+use super::{apple_aic, apple_uart::AppleUart, mm_heap, timer, apple_mmu};
 use alloc::{format, string::String};
 use apple_hid_display::simplefb::COLOR_BARS;
 use apple_hid_display::{PixelFormat, Rect, SimpleFb};
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicUsize, Ordering};
+pub(super) use super::apple_mmu::{BootTables, TABLES};
+use super::apple_mmu::{DEVICES, FDT, KERNEL};
 use makepad_os_core::abi::VA_HHDM_BASE;
 use makepad_os_core::apple_silicon::*;
 use makepad_os_core::arm64::{PteFlags, MAIR_EL1_VALUE, SCTLR_EL1_MMU_ON};
-use makepad_os_core::dtb::{DtbMemRegion, DtbView};
+use makepad_os_core::dtb::{DtbMemRegion, DtbRegionList, DtbView};
 use makepad_os_core::hal::IrqController;
 
 #[path = "../../dev/font8x16.rs"]
 mod font;
 #[path = "apple_hw.rs"]
-mod apple_hw;
+pub(super) mod apple_hw;
+#[path = "apple_wdt.rs"]
+pub(super) mod apple_wdt;
+#[path = "apple_m0_contract.rs"]
+pub(super) mod apple_m0_contract;
+#[path = "apple_usb_console.rs"]
+mod apple_usb_console;
+use apple_usb_console::UsbConsole;
+pub(super) use apple_usb_console::KexecRx;
 #[path = "apple_dma.rs"]
 mod apple_dma;
 #[path = "apple_usb_host.rs"]
@@ -33,35 +42,6 @@ mod apple_nvme_hw;
 mod apple_smp;
 #[path = "apple_bringup.rs"]
 mod apple_bringup;
-
-// These tables belong to the boot CPU. Low translations cover only the MMU switch. High
-// translations have separate tables for the linked kernel, the FDT and the early devices.
-type Table = [u64; ENTRIES_PER_16K_TABLE];
-#[repr(C, align(16384))]
-struct BootTables {
-    identity: Table,
-    switch: Table,
-    high: Table,
-    kernel_l2: Table,
-    kernel_pages: Table,
-    fdt_pages: Table,
-    devices: Table,
-    /// 32 MiB blocks of the direct map (`VA_HHDM_BASE + pa`), one 64 GiB slot of RAM.
-    direct: Table,
-}
-static TABLES: RacyCell<BootTables> = RacyCell::new(BootTables {
-    identity: [0; 2048],
-    switch: [0; 2048],
-    high: [0; 2048],
-    kernel_l2: [0; 2048],
-    kernel_pages: [0; 2048],
-    fdt_pages: [0; 2048],
-    devices: [0; 2048],
-    direct: [0; 2048],
-});
-const KERNEL: u64 = 0xffff_ffff_8000_0000;
-const FDT: u64 = KERNEL + BLOCK_SIZE_32M;
-const DEVICES: u64 = 0xffff_ffc0_0000_0000;
 
 // Before translation, the bytes of a device tree can be unaligned and Rust constants can
 // contain high-half pointers. This leaf reads only aligned words and individual bytes,
@@ -269,6 +249,9 @@ mkp_apple_mmu_on:
     isb
     ldr x1, =mkp_boot_high
     ldr x0, ={sctlr}
+    ic iallu
+    dsb sy
+    isb
     .balign 32
 .Lswitch:
     msr sctlr_el1, x0
@@ -295,28 +278,8 @@ mkp_apple_mmu_on:
     mair = const MAIR_EL1_VALUE, tcr = const TCR_16K, sctlr = const SCTLR_EL1_MMU_ON,
 );
 
-/// Only the boot CPU maps devices. Each lease occupies fresh 32 MiB entries of the high device
-/// window, Device-nGnRnE for registers (a framebuffer may ask for Normal non-cacheable), and
-/// clients access only their DT range.
-static DEVICE_NEXT: AtomicUsize = AtomicUsize::new(0);
 fn map_device(r: DtbMemRegion, flags: PteFlags) -> Option<u64> {
-    let first = r.base & !(BLOCK_SIZE_32M - 1);
-    let end = r.base.checked_add(r.size)?;
-    if r.size == 0 || end > 1 << 48 {
-        return None;
-    }
-    let count = (end - first).div_ceil(BLOCK_SIZE_32M) as usize;
-    let at = DEVICE_NEXT.load(Ordering::Relaxed);
-    let next = at.checked_add(count).filter(|&n| n <= ENTRIES_PER_16K_TABLE)?;
-    unsafe {
-        let entries = core::ptr::addr_of_mut!((*TABLES.get()).devices).cast::<u64>();
-        for i in 0..count {
-            entries.add(at + i).write_volatile(l2_block_desc_16k(first + i as u64 * BLOCK_SIZE_32M, flags));
-        }
-        asm!("dsb ishst", "isb", options(nostack));
-    }
-    DEVICE_NEXT.store(next, Ordering::Relaxed);
-    Some(DEVICES + (at as u64) * BLOCK_SIZE_32M + (r.base - first))
+    apple_mmu::map_mmio_16k(r.base, r.size, flags)
 }
 
 /// The physical address behind a mapped kernel address (`AT S1E1R`).
@@ -331,52 +294,53 @@ extern "C" {
     static __kernel_end: u8;
 }
 
-/// Maps the largest usable RAM range, cut to 32 MiB blocks inside one 64 GiB slot, into the
-/// direct map and seeds the frame allocator and heap with it. Usable is the FDT's memory less
-/// its reserved ranges (firmware carve-outs, stage-1, the ADT, the framebuffer), this kernel
-/// and the FDT. Nothing else enters the direct map, so no speculative access reaches a
-/// carve-out. Cost: one write per 32 MiB block; the allocator's state is one byte per 4 KiB
-/// frame below the range's end.
-fn init_heap(dtb: &DtbView, fdt: u64, fdt_size: usize, kernel_phys: u64) -> Result<DtbMemRegion, &'static str> {
-    const SLOT: u64 = 1 << 36;
-    let fdt_pa = virt_to_phys(fdt).ok_or("FDT not mapped")?;
-    let kernel_len = core::ptr::addr_of!(__kernel_end) as u64 - core::ptr::addr_of!(__kernel_start) as u64;
+/// Use exactly the same inward-rounded spans for the direct map and allocator.
+fn init_heap(dtb: &DtbView, info: &ApplePlatformInfo) -> Result<(usize, usize), &'static str> {
+    let fdt = apple_mmu::fdt_region();
+    if fdt.base == 0 || info.reserved_memory.dropped != 0 || info.memory.dropped != 0 {
+        return Err("incomplete boot memory map");
+    }
+    let cuts = [DtbMemRegion { base: apple_mmu::kernel_pa(), size: apple_mmu::kernel_image_len() }, fdt,
+        info.simplefb.map_or(DtbMemRegion::default(), |f| DtbMemRegion { base: f.phys_base, size: f.size })];
+    let usable = dtb.usable_memory(&cuts);
+    if usable.dropped != 0 { return Err("incomplete usable memory list"); }
+    let mut mapped = DtbRegionList::default();
     let page = PAGE_SIZE_16K as u64;
-    let cuts = [
-        DtbMemRegion { base: kernel_phys & !(page - 1), size: (kernel_len + (kernel_phys & (page - 1))).next_multiple_of(page) },
-        DtbMemRegion { base: fdt_pa & !(page - 1), size: (fdt_size as u64 + (fdt_pa & (page - 1))).next_multiple_of(page) },
-    ];
-    let best = dtb
-        .usable_memory(&cuts)
-        .as_slice()
-        .iter()
-        .filter_map(|r| {
-            let base = r.base.checked_next_multiple_of(BLOCK_SIZE_32M)?;
-            let end = (r.base.checked_add(r.size)? & !(BLOCK_SIZE_32M - 1)).min((base | (SLOT - 1)).checked_add(1)?);
-            (end > base && VA_HHDM_BASE.checked_add(end)? <= DEVICES).then_some(DtbMemRegion { base, size: end - base })
-        })
-        .max_by_key(|r| r.size)
-        .ok_or("no 32 MiB-aligned usable RAM")?;
-    let va = VA_HHDM_BASE + best.base;
-    unsafe {
-        let t = TABLES.get();
-        let direct = core::ptr::addr_of_mut!((*t).direct).cast::<u64>();
-        let slot = core::ptr::addr_of_mut!((*t).high).cast::<u64>().add(l1_index_16k(va));
-        if slot.read_volatile() != 0 {
-            return Err("direct-map slot already in use");
-        }
-        let table = virt_to_phys(direct as u64).ok_or("direct-map table not mapped")?;
-        for (i, pa) in (best.base..best.base + best.size).step_by(BLOCK_SIZE_32M as usize).enumerate() {
-            direct.add(l2_index_16k(va) + i).write_volatile(l2_block_desc_16k(pa, PteFlags::KernelRw));
-        }
-        asm!("dsb ishst", options(nostack));
-        slot.write_volatile(table | 3);
-        asm!("dsb ishst", "tlbi vmalle1", "dsb ish", "isb", options(nostack));
+    for r in usable.as_slice() {
+        let lo = r.base.checked_next_multiple_of(page).ok_or("RAM base overflow")?;
+        let hi = r.base.checked_add(r.size).ok_or("RAM end overflow")?.min(apple_mmu::APPLE_JIT_RX_BASE - VA_HHDM_BASE) & !(page - 1);
+        if hi > lo { mapped.push(DtbMemRegion { base: lo, size: hi - lo }); }
     }
-    if mm_heap::init_frames(&[best]) == 0 {
-        return Err("frame allocator refused the range");
-    }
-    Ok(best)
+    let pages = apple_mmu::map_direct_regions(mapped.as_slice())?;
+    if mm_heap::init_frames(mapped.as_slice()) == 0 { return Err("frame allocator refused usable spans"); }
+    apple_mmu::mark_heap_ready();
+    Ok((pages, mapped.len()))
+}
+
+fn jit_self_test() -> Result<(), &'static str> {
+    if !apple_mmu::verify_wx_rejected() { return Err("writable executable page accepted"); }
+    let slab = apple_mmu::alloc_jit_rx_rw(1).map_err(|_| "no JIT alias pair")?;
+    let result = (|| {
+        let (pa, rx_desc) = apple_mmu::translate(slab.rx_va()).ok_or("missing RX alias")?;
+        let (rw_pa, rw_desc) = apple_mmu::translate(slab.rw_va()).ok_or("missing RW alias")?;
+        if pa != rw_pa || rx_desc != l3_page_desc_16k(pa, PteFlags::JitRx) || rw_desc != l3_page_desc_16k(pa, PteFlags::JitRw) {
+            return Err("incorrect JIT alias permissions");
+        }
+        if apple_mmu::map_page(slab.rx_va(), pa, PteFlags::JitRw) != Err(makepad_os_core::hal::HalError::AlreadyMapped) {
+            return Err("JIT RX mapping could be overwritten");
+        }
+        unsafe {
+            let code = [0x5280_0540u32, 0xd65f_03c0];
+            core::ptr::copy_nonoverlapping(code.as_ptr(), slab.rw_va() as *mut u32, code.len());
+        }
+        apple_mmu::sync_jit_icache(slab.rx_va(), slab.rw_va(), 8);
+        let run: unsafe extern "C" fn() -> u32 = unsafe { core::mem::transmute(slab.rx_va() as usize) };
+        if unsafe { run() } != 42 { return Err("JIT return value mismatch"); }
+        apple_mmu::set_flags(slab.rw_va(), PteFlags::KernelRo).map_err(|_| "cannot seal test writer")?;
+        Ok(())
+    })();
+    apple_mmu::free_jit_rx_rw(slab);
+    result
 }
 
 // Dashboard layout, in framebuffer pixels: colour bars, a grey ramp, then the status rows.
@@ -464,7 +428,7 @@ impl Screen {
 
     fn set_top(&mut self, top: u32) {
         (self.top, self.row, self.col) = (top, top, 0);
-        self.clear_row();
+        if self.top < self.rows() { self.clear_row(); }
     }
 
     fn clear_row(&mut self) {
@@ -525,11 +489,9 @@ impl Write for Console {
     }
 }
 
-fn park() -> ! {
-    loop {
-        unsafe { asm!("wfe", options(nomem, nostack)) }
-    }
-}
+pub fn is_active() -> bool { apple_wdt::is_apple_active() }
+
+pub fn fatal_panic(info: &core::panic::PanicInfo) -> ! { apple_wdt::fatal_panic(info) }
 
 /// `Tp0A 41.2C` for the dashboard and the log.
 fn temperature(key: apple_smc::SmcKey, milli: i64) -> String {
@@ -537,8 +499,8 @@ fn temperature(key: apple_smc::SmcKey, milli: i64) -> String {
     format!("{name} {}.{}C", milli / 1000, (milli % 1000).abs() / 100)
 }
 
-/// Restarts through the SMC, else the watchdog. Returns if both fail.
-fn restart(console: &mut Console, smc: Option<&mut apple_hw::SmcTelemetry>, dtb: &DtbView) {
+/// Restarts through the enabled SMC, then attempts each watchdog channel.
+fn restart(console: &mut Console, smc: Option<&mut apple_hw::SmcTelemetry>) -> ! {
     let _ = writeln!(console, "[boot] restart requested over USB-C");
     if let Some(smc) = smc {
         match smc.restart() {
@@ -548,42 +510,52 @@ fn restart(console: &mut Console, smc: Option<&mut apple_hw::SmcTelemetry>, dtb:
             }
         }
     }
-    match apple_hw::watchdog_restart(dtb) {
-        Ok(()) => timer::delay_us(2_000_000),
-        Err(e) => {
-            let _ = writeln!(console, "[wdt] {e}");
-        }
-    }
-    let _ = writeln!(console, "[boot] restart did not happen; still up");
+    apple_wdt::reboot_now(1)
 }
 
 /// The temporary identity map is no longer needed. x0 points at the read-only, high FDT
 /// mapping. Entry checked the size against the arm64 boot protocol before mapping it.
 pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
+    apple_wdt::mark_apple_active();
+    apple_hw::install_guard();
+    timer::init();
+    let size = u32::from_be(unsafe { ((fdt + 4) as *const u32).read_volatile() }) as usize;
+    let fdt_pa = virt_to_phys(fdt).unwrap_or(0);
+    let kernel_len = core::ptr::addr_of!(__kernel_end) as u64 - core::ptr::addr_of!(__kernel_start) as u64;
+    apple_mmu::init(kernel_phys, kernel_len, fdt_pa, size as u64);
+    if !(40..=makepad_os_core::apple_adt::MAX_FDT_SIZE).contains(&size) { apple_wdt::reboot_now(1); }
+    let bytes = unsafe { core::slice::from_raw_parts(fdt as *const u8, size) };
+    let Ok(dtb) = DtbView::parse(bytes) else { apple_wdt::reboot_now(1) };
+    let _ = apple_wdt::init_from_dtb(&dtb);
     unsafe {
         asm!("mrs x9, tcr_el1", "orr x9, x9, #0x80", "msr tcr_el1, x9", "isb",
              "tlbi vmalle1", "ic iallu", "dsb sy", "isb", out("x9") _, options(nostack));
     }
-    apple_hw::install_guard();
-    timer::init();
-    let size = u32::from_be(unsafe { ((fdt + 4) as *const u32).read_volatile() }) as usize;
-    let bytes = unsafe { core::slice::from_raw_parts(fdt as *const u8, size) };
-    let Some(dtb) = DtbView::parse(bytes).ok() else { park() };
-    let Some(info) = ApplePlatformInfo::from_dtb(&dtb) else { park() };
+    let Some(info) = ApplePlatformInfo::from_dtb(&dtb) else { apple_wdt::reboot_now(1) };
     let fb = info.simplefb.and_then(|m| {
         let size = u64::from(m.stride) * u64::from(m.height);
-        Some((m, map_device(DtbMemRegion { base: m.phys_base, size }, PteFlags::NormalNcDma)?))
+        Some((m, apple_mmu::map_mmio_16k(m.phys_base, size, PteFlags::NormalNcDma)?))
     });
     let mut console = Console {
         screen: fb.map(|(m, va)| Screen::new(m, va)),
-        uart: info.uart.and_then(|r| unsafe { AppleUart::new(r, |r| map_device(r, PteFlags::DeviceMmio)) }),
+        uart: info.uart.and_then(AppleUart::new),
     };
-    let heap = init_heap(&dtb, fdt, size, kernel_phys);
+    let heap = init_heap(&dtb, &info).and_then(|stats| {
+        jit_self_test()?;
+        let _ = writeln!(console, "[mmu] 16K JIT RX/RW self-test PASS (ret=42, W^X enforced)");
+        Ok(stats)
+    });
     let mut dash = fb.filter(|_| heap.is_ok()).and_then(|(m, va)| Dashboard::new(va, &m));
     if let (Some(_), Some(screen)) = (&dash, &mut console.screen) {
         screen.set_top(Dashboard::HEIGHT.div_ceil(font::GLYPH_HEIGHT as u32));
     }
     let _ = writeln!(console, "MakepadOS  /  Apple Silicon");
+    let (mpidr, midr, pfr1): (u64, u64, u64);
+    unsafe {
+        asm!("mrs {}, mpidr_el1", "mrs {}, midr_el1", "mrs {}, id_aa64pfr1_el1",
+             out(reg) mpidr, out(reg) midr, out(reg) pfr1, options(nomem, nostack));
+    }
+    let _ = writeln!(console, "CNTFRQ={} MHz  MPIDR_EL1={mpidr:#x}  MIDR_EL1={midr:#x}  ID_AA64PFR1_EL1={pfr1:#x}", timer::freq_hz() / 1_000_000);
     if let Some(s) = info.soc {
         let _ = writeln!(console, "{:?} {:?}  ({})", s.gen, s.tier, s.compatible);
     }
@@ -599,14 +571,14 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         let _ = writeln!(console, "{} x {}  {:?}", fb.width, fb.height, fb.format);
     }
     match heap {
-        Ok(r) => {
+        Ok((pages, spans)) => {
             let _ = writeln!(
                 console,
-                "[mm] {} MiB at {:#x} in the direct map, {} of {} frames free",
-                r.size >> 20,
-                r.base,
+                "[mm] {} MiB across {} usable spans in 16K direct map, {} of {} frames free (buddy metadata {} KiB)",
+                pages * PAGE_SIZE_16K >> 20,
+                spans,
                 mm_heap::free_frame_count(),
-                mm_heap::total_frame_count()
+                mm_heap::total_frame_count(), mm_heap::metadata_bytes() >> 10
             );
         }
         Err(e) => {
@@ -614,11 +586,13 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         }
     }
     // The AIC sends IPIs by slot: every CPU of the FDT when the heap can hold the list.
-    let smp = heap.is_ok().then(|| apple_smp::Smp::prepare(&info, apple_aic::current_mpidr()));
+    let chip = info.soc.and_then(|s| u16::from_str_radix(s.compatible.strip_prefix("apple,t")?, 16).ok()).unwrap_or(0);
+    let policy = apple_bringup::BringupPolicy::for_chip(chip);
+    let smp = (heap.is_ok() && policy.smp).then(|| apple_smp::Smp::prepare(&info, apple_aic::current_mpidr()));
     let boot_only = [apple_aic::IpiTarget::new(apple_aic::current_mpidr())];
     let online: &[apple_aic::IpiTarget] = smp.as_ref().map_or(&boot_only, |s| s.targets);
     let aic = info.aic.and_then(|node| unsafe {
-        let aic = apple_aic::AppleAic::probe(node, online, |r| map_device(r, PteFlags::DeviceMmio))?;
+        let aic = apple_aic::AppleAic::probe(node, online)?;
         aic.init().ok()?;
         let _ =
             writeln!(console, "AIC {:?}  /  {} dies  /  {} IRQ lines per die", node.gen, aic.layout.die_count, aic.layout.lines);
@@ -627,24 +601,26 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
     if aic.is_none() {
         let _ = writeln!(console, "AIC unavailable");
     }
-    let chip = info.soc.and_then(|s| u16::from_str_radix(s.compatible.strip_prefix("apple,t")?, 16).ok()).unwrap_or(0);
     // Nothing below may allocate unless the heap is up: status text starts empty.
     let (mut smc, mut usb, mut usb_state, mut smc_state) = (None, None, String::new(), String::new());
     if heap.is_ok() {
         (usb_state, smc_state) = (String::from("starting"), String::from("offline"));
-        match apple_hw::SmcTelemetry::probe(&dtb, &mut console) {
-            Ok(t) => {
-                for &(k, v) in &t.temps {
-                    let _ = writeln!(console, "[smc] {}", temperature(k, v));
+        if policy.smc {
+            match apple_hw::SmcTelemetry::probe(&dtb, &mut console) {
+                Ok(t) => {
+                    for &(k, v) in &t.temps {
+                        let _ = writeln!(console, "[smc] {}", temperature(k, v));
+                    }
+                    smc = Some(t);
                 }
-                smc = Some(t);
+                Err(e) => {
+                    let _ = writeln!(console, "[smc] offline: {e}");
+                    smc_state = format!("offline: {e}");
+                }
             }
-            Err(e) => {
-                let _ = writeln!(console, "[smc] offline: {e}");
-                smc_state = format!("offline: {e}");
-            }
-        }
-        match apple_hw::UsbConsole::probe(&dtb, chip) {
+        } else { smc_state = String::from("disabled (safe mode)"); }
+        let kexec_allowed = apple_mmu::is_ready() && !policy.smp && !policy.smc;
+        match UsbConsole::probe(&dtb, chip, &info, kexec_allowed) {
             Ok(d) => {
                 let _ = writeln!(console, "[usb] MAKEPAD1 listening on USB-C");
                 usb = Some(d);
@@ -655,9 +631,10 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
             }
         }
     }
-    let mut bringup = match smp {
-        Some(smp) => apple_bringup::Bringup::probe(&dtb, chip, aic.as_ref(), Some(smp), &mut console),
-        None => apple_bringup::Bringup::default(),
+    let mut bringup = if heap.is_ok() {
+        apple_bringup::Bringup::probe(&dtb, chip, policy, aic.as_ref(), smp, &mut console)
+    } else {
+        apple_bringup::Bringup::default()
     };
     if let Some(d) = dash.as_mut() {
         let soc = info.soc.map_or(String::from("unknown SoC"), |s| format!("{} {:?} {:?}", s.compatible, s.gen, s.tier));
@@ -666,109 +643,146 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         d.set(1, &format!("CPU {}P {}E {}M  RAM {} MiB  16K pages  {aic_text}", info.p_cores, info.e_cores, info.m_cores, ram >> 20));
     }
 
-    // Tick at 1 ms while the USB console is up (it is polled), else at 10 ms. The tick also
-    // drives the dashboard's clock and the UART echo.
+    // When the USB console is active, poll directly from CNTVCT_EL0 rather than blocking in WFI:
+    // iBoot leaves Apple's EL2 timer-FIQ gate closed, so EL1 timer FIQs may not wake WFI.
     timer::arm_tick_ms(if usb.is_some() { 1 } else { 10 });
-    let (mut ticks, mut shown) = (0u64, u64::MAX);
+    let (mut ticks, mut shown, mut last_ms) = (0u64, u64::MAX, u64::MAX);
     let mut announced_timer = false;
     loop {
-        match unsafe { apple_aic::mkp_apple_wait_event() } {
-            1 => {
-                if let Some(irq) = aic.as_ref().and_then(IrqController::ack) {
-                    // ACK auto-masks the line. Leave it masked until its driver claims it.
-                    let _ = writeln!(console, "Unclaimed interrupt {irq:#x}");
-                }
+        let mut tick_now = false;
+        if usb.is_some() {
+            let ms = timer::monotonic_ns() / 1_000_000;
+            if !announced_timer {
+                let _ = writeln!(console, "Boot CPU timer online");
+                announced_timer = true;
             }
-            2 => {
-                let sources = apple_aic::take_fiq(aic.is_some());
-                if sources.ipi {
-                    online[0].take_vectors(|v| {
-                        let _ = writeln!(console, "IPI {v}");
-                    });
-                }
-                if !(sources.virtual_timer || sources.physical_timer) {
+            if ms != last_ms {
+                last_ms = ms;
+                ticks += 1;
+                tick_now = true;
+            }
+        } else {
+            match unsafe { apple_aic::mkp_apple_wait_event() } {
+                1 => {
+                    if let Some(irq) = aic.as_ref().and_then(IrqController::ack) {
+                        // ACK auto-masks the line. Leave it masked until its driver claims it.
+                        let _ = writeln!(console, "Unclaimed interrupt {irq:#x}");
+                    }
                     continue;
                 }
-                if !announced_timer {
-                    let _ = writeln!(console, "Boot CPU timer online");
-                    announced_timer = true;
-                }
-                if let Some(uart) = &console.uart {
-                    while let Some(b) = uart.try_read() {
-                        uart.write_byte(b);
+                2 => {
+                    let sources = apple_aic::take_fiq(aic.is_some());
+                    if sources.ipi {
+                        online[0].take_vectors(|v| {
+                            let _ = writeln!(console, "IPI {v}");
+                        });
                     }
-                }
-                if sources.physical_timer {
-                    timer::on_tick();
-                    ticks += 1;
-                }
-                if let Some(dev) = usb.as_mut() {
-                    if let Err(e) = dev.poll() {
-                        dev.quiesce();
-                        let fault = dev.fault.map(|f| format!(" ({f:?})")).unwrap_or_default();
-                        usb_state = format!("offline: {e}{fault}");
-                        let _ = writeln!(console, "[usb] {usb_state}");
-                        usb = None;
-                    } else if dev.reboot {
-                        bringup.quiesce_io();
-                        dev.quiesce();
-                        usb = None;
-                        usb_state = String::from("stopped for restart");
-                        bringup.quiesce_store(aic.as_ref(), &mut console);
-                        restart(&mut console, smc.as_mut(), &dtb);
+                    if !(sources.virtual_timer || sources.physical_timer) {
+                        continue;
                     }
-                }
-                let secs = timer::monotonic_ns() / 1_000_000_000;
-                bringup.tick(secs != shown, &mut console);
-                if secs == shown {
-                    continue;
-                }
-                shown = secs;
-                if secs % 2 == 0 {
-                    if let Some(Err(e)) = smc.as_mut().map(|t| t.refresh()) {
-                        let _ = writeln!(console, "[smc] {e}");
-                        smc_state = format!("lost: {e}");
-                        smc = None;
+                    if !announced_timer {
+                        let _ = writeln!(console, "Boot CPU timer online");
+                        announced_timer = true;
                     }
-                }
-                let Some(d) = dash.as_mut() else { continue };
-                let frames = (mm_heap::free_frame_count(), mm_heap::total_frame_count());
-                d.set(
-                    2,
-                    &format!(
-                        "Heap {} of {} MiB free, {} KiB in use",
-                        frames.0 * mm_heap::PAGE as u64 >> 20,
-                        frames.1 * mm_heap::PAGE as u64 >> 20,
-                        mm_heap::heap_bytes() >> 10
-                    ),
-                );
-                let smc_text = match &smc {
-                    Some(t) => {
-                        let mut text = String::from("SMC");
-                        for &(k, v) in &t.temps {
-                            text += &format!("  {}", temperature(k, v));
-                        }
-                        match t.fan_rpm {
-                            Some(rpm) => text + &format!("  fan {rpm} rpm"),
-                            None => text + &format!("  {} fan(s)", t.fans),
-                        }
+                    if sources.physical_timer {
+                        timer::on_tick();
+                        ticks += 1;
                     }
-                    None => format!("SMC {smc_state}"),
-                };
-                d.set(3, &smc_text);
-                let usb_text = match &usb {
-                    Some(dev) if dev.terminal_open() => format!("connected {}, terminal open", if dev.high_speed() { "HS" } else { "FS" }),
-                    Some(dev) if dev.configured() => format!("connected {}", if dev.high_speed() { "HS" } else { "FS" }),
-                    Some(_) => String::from("listening"),
-                    None => usb_state.clone(),
-                };
-                d.set(4, &format!("USB-C MAKEPAD1: {usb_text}"));
-                for (i, row) in bringup.rows().iter().enumerate() {
-                    d.set(5 + i, row);
+                    tick_now = true;
                 }
-                d.set(9, &format!("Uptime {secs} s  ticks {ticks}  MMIO faults {}", apple_hw::seam_faults()));
+                _ => continue,
             }
-            _ => {}
         }
+        if let Some(uart) = &console.uart {
+            while let Some(b) = uart.try_read() {
+                uart.write_byte(b);
+            }
+        }
+        if let Some(dev) = usb.as_mut() {
+            if let Err(e) = dev.poll() {
+                let fault = dev.fault.map(|f| format!(" ({f:?})")).unwrap_or_default();
+                usb_state = format!("offline: {e}{fault}");
+                let _ = writeln!(console, "[usb] {usb_state}");
+                if let Err(e) = usb.take().unwrap().quiesce() {
+                    let _ = writeln!(console, "[usb] {e}");
+                }
+            } else if let Some(plan) = dev.kexec.take() {
+                let _ = writeln!(console, "[kexec] starting Stage-2 handoff ...");
+                timer::delay_us(5_000);
+                bringup.quiesce_io();
+                if let Err(e) = usb.take().unwrap().quiesce() {
+                    let _ = writeln!(console, "[kexec] USB quiesce failed: {e}");
+                    bringup.quiesce_store(aic.as_ref(), &mut console);
+                    apple_wdt::reboot_now(1);
+                }
+                bringup.quiesce_store(aic.as_ref(), &mut console);
+                super::apple_kexec::exec_arm64_image(plan);
+            } else if dev.reboot {
+                timer::delay_us(5_000);
+                bringup.quiesce_io();
+                if let Err(e) = usb.take().unwrap().quiesce() {
+                    let _ = writeln!(console, "[usb] {e}");
+                }
+                bringup.quiesce_store(aic.as_ref(), &mut console);
+                restart(&mut console, smc.as_mut());
+            }
+        }
+        let secs = timer::monotonic_ns() / 1_000_000_000;
+        if tick_now || secs != shown {
+            bringup.tick(secs != shown, &mut console);
+        }
+        if secs == shown {
+            continue;
+        }
+        shown = secs;
+        if secs % 2 == 0 {
+            if let Some(Err(e)) = smc.as_mut().map(|t| t.refresh()) {
+                let _ = writeln!(console, "[smc] {e}");
+                smc_state = format!("lost: {e}");
+                smc = None;
+            }
+        }
+        if usb.as_ref().is_some_and(UsbConsole::terminal_open) {
+            let _ = writeln!(
+                apple_hw::LogWriter, "MAKEPAD1 T{chip:04X} EL=1 MMU=on t={secs} s ticks={ticks} MMIO faults {}",
+                apple_hw::seam_faults()
+            );
+        }
+        let Some(d) = dash.as_mut() else { continue };
+        let frames = (mm_heap::free_frame_count(), mm_heap::total_frame_count());
+        d.set(
+            2,
+            &format!(
+                "Heap {} of {} MiB free, {} KiB in use",
+                frames.0 * mm_heap::PAGE as u64 >> 20,
+                frames.1 * mm_heap::PAGE as u64 >> 20,
+                mm_heap::heap_bytes() >> 10
+            ),
+        );
+        let smc_text = match &smc {
+            Some(t) => {
+                let mut text = String::from("SMC");
+                for &(k, v) in &t.temps {
+                    text += &format!("  {}", temperature(k, v));
+                }
+                match t.fan_rpm {
+                    Some(rpm) => text + &format!("  fan {rpm} rpm"),
+                    None => text + &format!("  {} fan(s)", t.fans),
+                }
+            }
+            None => format!("SMC {smc_state}"),
+        };
+        d.set(3, &smc_text);
+        let usb_text = match &usb {
+            Some(dev) if dev.terminal_open() => format!("connected {}, terminal open", if dev.high_speed() { "HS" } else { "FS" }),
+            Some(dev) if dev.configured() => format!("connected {}", if dev.high_speed() { "HS" } else { "FS" }),
+            Some(_) => String::from("listening"),
+            None => usb_state.clone(),
+        };
+        d.set(4, &format!("USB-C MAKEPAD1: {usb_text}"));
+        for (i, row) in bringup.rows().iter().enumerate() {
+            d.set(5 + i, row);
+        }
+        d.set(9, &format!("Uptime {secs} s  ticks {ticks}  MMIO faults {}", apple_hw::seam_faults()));
     }
 }

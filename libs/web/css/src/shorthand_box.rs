@@ -1,4 +1,5 @@
 //! Expand box, flex, grid and font shorthands into validated longhand candidates.
+#![forbid(unsafe_code)]
 use crate::shorthand::*;
 use crate::style::*;
 use crate::tokenizer::Token;
@@ -227,16 +228,17 @@ pub(crate) fn expand(name: &str, value: &[Token], out: &mut Vec<Longhand>) -> bo
     let name = canonical_property(name);
     if name == "-webkit-line-clamp" {
         let v = trim(value);
-        let (continuation, ellipsis) = if is_css_wide_tokens(v) {
-            (v.to_vec(), v.to_vec())
+        // CSS Overflow 4 §5.4: the legacy shorthand also sets `max-lines`.
+        let (continuation, ellipsis, lines) = if is_css_wide_tokens(v) {
+            (v.to_vec(), v.to_vec(), v.to_vec())
         } else if ident_in(v, &["none"]) {
-            (ident_tok("normal"), ident_tok("no-ellipsis"))
+            (ident_tok("normal"), ident_tok("no-ellipsis"), ident_tok("auto"))
         } else if matches!(v, [Token::Number { value, is_integer: true, .. }] if *value >= 1.0) {
-            (ident_tok("-webkit-legacy"), ident_tok("ellipsis"))
+            (ident_tok("-webkit-legacy"), ident_tok("ellipsis"), v.to_vec())
         } else {
             return false;
         };
-        out.extend([(P::WebkitLineClamp, v.to_vec()), (P::Continue, continuation), (P::BlockEllipsis, ellipsis)]);
+        out.extend([(P::WebkitLineClamp, v.to_vec()), (P::Continue, continuation), (P::BlockEllipsis, ellipsis), (P::MaxLines, lines)]);
         return true;
     }
     if let Some(id) = PropId::from_name(name) {
@@ -279,7 +281,9 @@ pub(crate) fn expand(name: &str, value: &[Token], out: &mut Vec<Longhand>) -> bo
         "transition" => crate::anim::expand_transition(value,out),
         "animation" => crate::anim::expand_animation(value,out),
         "background" => expand_background(value, out),
+        "background-position" => crate::bg_parse::expand_background_position(value, out),
         "mask" => crate::bg_parse::expand_mask(value, out),
+        "mask-border" => crate::mask_border::expand(value, out),
         "flex" => expand_flex(&comps, out),
         "flex-flow" => crate::extra_props::expand_flex_flow(&comps, out),
         "font" => expand_font(&comps, out),
@@ -311,10 +315,13 @@ pub(crate) fn expand(name: &str, value: &[Token], out: &mut Vec<Longhand>) -> bo
         }
         "grid-template" => crate::grid_shorthand::expand_grid_template(value, out),
         "grid" => crate::grid_shorthand::expand_grid(value, out),
+        "grid-lanes" => crate::grid_shorthand::expand_grid_lanes(value, out),
         "place-content" | "place-items" | "place-self" => crate::align::expand_place(name, &comps, out),
         "white-space" => crate::extra_props::expand_white_space(&comps, out),
         "text-wrap" => crate::extra_props::expand_text_wrap(&comps, out),
-        "contain-intrinsic-size" | "text-spacing" => crate::props_ext::expand_shorthand(name, &comps, out) == Some(true),
+        "contain-intrinsic-size" | "text-spacing" | "columns" | "column-rule" => {
+            crate::props_ext::expand_shorthand(name, &comps, out) == Some(true)
+        }
         _ => two_values(&comps, ids, out),
     }
 }

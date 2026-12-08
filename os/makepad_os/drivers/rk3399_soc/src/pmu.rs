@@ -53,6 +53,11 @@ const USB3_GATES_CON30: u16 = 0x001f;
 /// `(PMU_BUS_IDLE_ST | PMU_BUS_IDLE_ACK) & idle == 0`.
 pub fn power_up_and_unidle<M: MmioSpace + ?Sized>(io: &M, lock: &TicketSpinLock<()>, pd: u32, idle: u32) -> bool {
     let _pmu = lock.lock();
+    power_up_and_unidle_unlocked(io, pd, idle)
+}
+
+/// Caller serializes the shared PMU read-modify-write registers.
+pub fn power_up_and_unidle_unlocked<M: MmioSpace + ?Sized>(io: &M, pd: u32, idle: u32) -> bool {
     if pd != 0 {
         io.modify32(PMU_BASE + PMU_PWRDN_CON, pd, 0);
     }
@@ -82,10 +87,14 @@ fn usb3_reset_bit(ctl: usize) -> Option<u16> {
 /// reset deasserted. True only when [`usb3_reachable`] confirms all of it by reading back. On
 /// false nothing but the CRU and the PMU was touched, and the controller must not be.
 pub fn usb3_prepare_and_reachable<M: MmioSpace + ?Sized>(io: &M, lock: &TicketSpinLock<()>, ctl: usize) -> bool {
+    usb3_prepare_and_reachable_with(io, ctl, |pd, idle| power_up_and_unidle(io, lock, pd, idle))
+}
+
+pub fn usb3_prepare_and_reachable_with<M: MmioSpace + ?Sized>(io: &M, ctl: usize, power_up: impl FnOnce(u32, u32) -> bool) -> bool {
     let Some(srst) = usb3_reset_bit(ctl) else { return false };
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 12, hiword(USB3_GATES_CON12, 0));
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 30, hiword(USB3_GATES_CON30, 0));
-    if !power_up_and_unidle(io, lock, PD_USB3, IDLE_USB3) {
+    if !power_up(PD_USB3, IDLE_USB3) {
         return false;
     }
     io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 18, hiword(srst, 0));

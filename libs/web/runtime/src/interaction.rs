@@ -20,7 +20,8 @@ use makepad_web_css::Overflow;
 use makepad_web_dom::{Dom, ElementData, Namespace, NodeId, PseudoState};
 use makepad_web_net::{Url, UrlSearchParams};
 use makepad_web_types::{CursorKind, PageEvent, Point, WebInputEvent};
-use crate::frame_input::NavTarget;
+use crate::frame_input::{NavTarget, WheelScrollResult};
+use crate::scroll::ScrollPort;
 #[path = "interaction_hit.rs"]
 mod interaction_hit;
 
@@ -62,9 +63,21 @@ pub(crate) struct InputState {
     /// focused element, keys go to the document the user clicked into (a frame's, say).
     pub pointer_doc: Option<NodeId>,
     key_doc: Option<NodeId>,
+    /// True while the host reports a continuous scroll gesture (a trackpad pan, its
+    /// momentum): wheel ticks then latch `hover_deferred` instead of updating `:hover`
+    /// and the hovered link, which the gesture's end or the next pointer event does once.
+    pub(crate) scroll_gesture_active: bool,
+    pub(crate) hover_deferred: bool,
+    /// The ports the gesture scrolled, whose `scrollend` fires once when it ends.
+    pub(crate) gesture_scrolled_ports: Vec<ScrollPort>,
 }
 
 impl InputState {
+    /// Where the pointer was last seen, in the viewport.
+    pub(crate) fn last_pointer(&self) -> Option<Point> {
+        self.last_pointer
+    }
+
     pub fn record_activation(&mut self, now_ms: f64) {
         self.transient_activation_at_ms = Some(now_ms);
     }
@@ -298,6 +311,10 @@ impl PageSession {
             self.host.sub.on_user_gesture();
         }
         self.host.event_dispatch_depth += 1;
+        if matches!(input, WebInputEvent::MouseMove { .. } | WebInputEvent::MouseDown { .. } | WebInputEvent::MouseUp { .. } | WebInputEvent::MouseLeave) {
+            // The pointer event brings hover up to date itself.
+            self.host.input.hover_deferred = false;
+        }
         match input {
             WebInputEvent::MouseLeave => {
                 self.update_hover(None, events);
@@ -371,17 +388,23 @@ impl PageSession {
                     self.fire_node(node,"wheel","MouseEvent",true,true,init,events)
                 } else { true };
                 if allowed && self.document == document {
-                    let hit = if self.host.dirty.layout || self.host.dirty.style { self.deep_hit_test(point) } else { hit };
+                    let hit = if self.host.dirty.layout_pending() || self.host.dirty.style { self.deep_hit_test(point) } else { hit };
                     let scrolled = match &hit {
                         Some(h) if h.frame.is_some() => self.wheel_in_frame(h, dx, dy),
-                        _ => self.wheel(hit.as_ref().map(|h| h.layout_id), dx, dy),
+                        _ => self.wheel(hit.as_ref().map(|h| h.layout_id), dx, dy).map_or(WheelScrollResult::None, WheelScrollResult::Top),
                     };
-                    if scrolled {
-                        if let Some(p) = self.host.input.last_pointer { self.pointer(p,events); }
+                    // One `scroll` on the port that moved (none when nothing did), then hover.
+                    if let WheelScrollResult::Top(port) = scrolled {
+                        self.user_scrolled(port, events);
                         if self.document != document { return; }
                     }
-                    if self.host.events.has_any_listener(&self.host.page.dom, node, "scroll") {
-                        self.fire_node(node,"scroll","Event",false,false,Default::default(),events);
+                    if scrolled != WheelScrollResult::None {
+                        if self.host.input.scroll_gesture_active {
+                            self.host.input.hover_deferred = true;
+                        } else if let Some(p) = self.host.input.last_pointer {
+                            self.pointer(p,events);
+                            if self.document != document { return; }
+                        }
                     }
                 }
             }
@@ -446,7 +469,7 @@ impl PageSession {
         if let Some(old) = old {
             let synced = self.host.page.generation == Some(self.host.page.dom.generation());
             self.host.page.dom.set_pseudo_state(old, PseudoState::FOCUS, false);
-            if synced { self.host.page.generation = Some(self.host.page.dom.generation()); }
+            if synced { self.host.sync_dom_generation(); }
             self.fire_node(old,"blur","Event",false,false,Default::default(),events);
             if self.document != document { return; }
             self.fire_node(old,"focusout","Event",true,false,Default::default(),events);
@@ -456,7 +479,7 @@ impl PageSession {
         if let Some(new) = focus {
             let synced = self.host.page.generation == Some(self.host.page.dom.generation());
             self.host.page.dom.set_pseudo_state(new, PseudoState::FOCUS, true);
-            if synced { self.host.page.generation = Some(self.host.page.dom.generation()); }
+            if synced { self.host.sync_dom_generation(); }
             if self.host.page.dom.element_data(new).is_some_and(is_text_control) {
                 crate::form_build::focus_text(&mut self.host, new);
             }
@@ -754,7 +777,7 @@ impl PageSession {
         let synced = self.host.page.generation == Some(self.host.page.dom.generation());
         if let Some(form) = self.host.page.dom.form_state_mut(node) {
             form.value = Some(value);
-            if synced { self.host.page.generation = Some(self.host.page.dom.generation()); }
+            if synced { self.host.sync_dom_generation(); }
             if self.patch_form(node) { self.host.dirty.paint = true; }
             else { self.host.dirty.layout = true; }
         }

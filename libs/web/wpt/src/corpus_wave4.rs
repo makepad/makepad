@@ -10,6 +10,7 @@
 //! references are sRGB values computed from the Filter Effects 1 matrices
 //! and compared with a fuzz of 2. Where a specification leaves a detail to
 //! the UA (the gap of a `double` line), the case says so.
+#![forbid(unsafe_code)]
 use crate::corpus_core::Builder;
 
 pub(crate) fn add(b: &mut Builder) {
@@ -196,14 +197,14 @@ test(function () { assert_true(sup('background-image', 'conic-gradient(red 0deg,
 fn cascade(b: &mut Builder) {
     b.module("css-cascade");
     // CSS Overflow 3 §3.1: `clip` beside `visible` clips one axis only;
-    // beside a scrolling value it computes to `hidden`.
+    // beside a scrolling value it stays `clip` (CSSWG #5572).
     let big = |style: &str| format!(r#"<div style="width:100px;height:100px;{style}"><div style="width:200px;height:200px;background:green"></div></div>"#);
     b.reftest("w4-overflow-x-clip-leaves-y-visible", &big("overflow-x:clip"), &rects(&[(0, 0, 100, 200, "green")]));
     b.reftest("w4-overflow-y-clip-leaves-x-visible", &big("overflow-y:clip"), &rects(&[(0, 0, 200, 100, "green")]));
     h(b, "w4-overflow-clip-computed-pairs", r#"<div id=a style="overflow-y:clip"></div><div id=b style="overflow-x:hidden;overflow-y:clip"></div><div id=c style="overflow:clip"></div>
 <script>
 test(function () { assert_equals(cs('a', 'overflowX'), 'visible'); assert_equals(cs('a', 'overflowY'), 'clip'); }, 'visible beside clip stays visible');
-test(function () { assert_equals(cs('b', 'overflowX'), 'hidden'); assert_equals(cs('b', 'overflowY'), 'hidden'); }, 'clip beside hidden computes to hidden');
+test(function () { assert_equals(cs('b', 'overflowX'), 'hidden'); assert_equals(cs('b', 'overflowY'), 'clip'); }, 'clip beside hidden stays clip');
 test(function () { assert_equals(cs('c', 'overflowX'), 'clip'); assert_equals(cs('c', 'overflowY'), 'clip'); }, 'clip on both axes');
 </script>"#);
     // CSS Nesting 1: a sheet whose nested selectors double 31 times

@@ -1,6 +1,7 @@
 //! CSS Values 5 `if()` inline conditional evaluation (`style(...)`, `media(...)`,
 //! `supports(...)`, `else`, range queries, `@property`-typed comparison, cycle
 //! detection, and `attr()`-taint propagation).
+#![forbid(unsafe_code)]
 
 use crate::attr::{contains_subst, untag, SubstCtx, Tagged};
 use crate::calc::{parse_calc, CalcUnit, CalcVal};
@@ -235,7 +236,8 @@ pub(crate) fn eval_if<F: Fn(&str) -> Option<String>>(
             m
         };
         if matched {
-            let val_trimmed = trim_leading_ws(val);
+            let early = crate::random_fn::named_early(trim_leading_ws(val));
+            let val_trimmed: &[Token] = &early;
             let mut sub = if val_trimmed.is_empty() {
                 Vec::new()
             } else {
@@ -571,6 +573,9 @@ fn try_eval_range<F: Fn(&str) -> Option<String>>(
     let mut tainted = false;
     let mut vals: Vec<(f32, CalcUnit)> = Vec::with_capacity(operands.len());
     for op in operands {
+        // Each `random()` in a condition gets its own caching name within the property.
+        let early = crate::random_fn::named_early(op);
+        let op: &[Token] = &early;
         let resolved: Vec<Token> = if let [Token::Ident(name)] = op {
             if name.starts_with("--") {
                 let Some((v, tnt)) = get_var(name) else { return Some((false, tainted)) };

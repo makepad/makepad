@@ -35,7 +35,7 @@ pub fn is_up() -> bool {
         VIRTIO => virtio_net::is_up(),
         R8125 => r8125::is_up(),
         INTEL => intel_nic::is_up(),
-        USB_ETH => usb::net_is_up(),
+        USB_ETH => usb::net_is_up::<UsbPlatform>(),
         _ => false,
     }
 }
@@ -45,7 +45,7 @@ pub fn mac() -> [u8; 6] {
         VIRTIO => virtio_net::mac(),
         R8125 => r8125::mac(),
         INTEL => intel_nic::mac(),
-        USB_ETH => usb::net_mac(),
+        USB_ETH => usb::net_mac::<UsbPlatform>(),
         _ => [0; 6],
     }
 }
@@ -68,7 +68,7 @@ pub fn recv(out: &mut [u8]) -> Option<usize> {
         VIRTIO => virtio_net::recv(out),
         R8125 => r8125::recv(out),
         INTEL => intel_nic::recv(out),
-        USB_ETH => usb::net_recv(out),
+        USB_ETH => usb::net_recv::<UsbPlatform>(out),
         _ => None,
     }
 }

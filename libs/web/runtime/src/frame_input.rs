@@ -9,6 +9,7 @@
 
 use crate::events_js::EventInit;
 use crate::js_host::with_host;
+use crate::scroll::ScrollPort;
 use crate::session::{console, Events, PageSession};
 use crate::tree_build::{dom_node, layout_id};
 use makepad_js::JsValue;
@@ -20,6 +21,16 @@ use makepad_web_paint::hit_test;
 use makepad_web_types::{CursorKind, Point};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// What a wheel tick over a frame scrolled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WheelScrollResult {
+    None,
+    /// A frame's document or a box in it: its events stay in that frame.
+    Frame,
+    /// A port of the top-level document, whose `scroll` the caller sends.
+    Top(ScrollPort),
+}
 
 pub(crate) struct DeepHit {
     /// `None` = top-level document, `Some(iframe_el)` = innermost active iframe hit.
@@ -149,18 +160,20 @@ impl PageSession {
 
     /// Scrolls the innermost scrollable box in `hit.frame` (or that iframe's viewport),
     /// chaining up to parent frames and top-level viewport when at scroll bounds.
-    pub(crate) fn wheel_in_frame(&mut self, hit: &DeepHit, dx: f32, dy: f32) -> bool {
+    pub(crate) fn wheel_in_frame(&mut self, hit: &DeepHit, dx: f32, dy: f32) -> WheelScrollResult {
         let (mut frame, mut from) = (hit.frame, Some(hit.layout_id));
         for _ in 0..=crate::frames::MAX_IFRAME_DEPTH {
-            let Some(iframe) = frame else { return self.wheel(from, dx, dy) };
+            let Some(iframe) = frame else {
+                return self.wheel(from, dx, dy).map_or(WheelScrollResult::None, WheelScrollResult::Top);
+            };
             if self.host.with_frame_tree_mut(iframe, |tree| scroll_tree(tree, from, dx, dy)) == Some(true) {
                 self.restore = None;
-                return true;
+                return WheelScrollResult::Frame;
             }
             from = Some(layout_id(iframe));
             frame = self.parent_frame(iframe);
         }
-        false
+        WheelScrollResult::None
     }
 
     /// Where a link or form in `node`'s document goes for target name `target` (the

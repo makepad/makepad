@@ -1,15 +1,15 @@
+#![forbid(unsafe_code)]
 //! Viewport-windowed display list emission using [`PaintIndex`].
 //!
 //! Traverses only the subtrees, hoisted stacking entries, line boxes, and table
 //! edges intersecting the visible viewport (+ overscan), preserving exact CSS 2.1
 //! Appendix E paint order, balanced Push/Pop state, sticky/fixed positioning,
 //! transforms, filters, masks, and blending.
-#![forbid(unsafe_code)]
 
 use crate::background::{canvas_background, outline};
 use crate::effects::{
     box_clip_item, filter_ops, is_singular_3d_transform, node_paint_transform,
-    root_sticky_clamp, sticky_offset, transform_reference_box,
+    sticky_scroll_dep, sticky_offset, transform_reference_box,
 };
 use crate::painter::{
     canvas_rect, effective_scroll_offset, has_face, line_clamp_float_clip, overflow_clip,
@@ -24,7 +24,7 @@ use crate::stacking::{
     is_viewport_fixed, line_clamp_float_owner,
 };
 use crate::text_paint::TextPainter;
-use makepad_web_layout::{clamp_sticky_offset, PaintContent, PaintableTree, StickyInsets};
+use makepad_web_layout::{clamp_sticky_offset, PaintContent, PaintableTree, StickyInsets, StickyScrollDep};
 use makepad_web_types::{
     BlendMode, BorderRadii, DisplayItem, DisplayList, FilterOp, Point, Rect, ScrollId, Size,
 };
@@ -36,8 +36,8 @@ use std::cell::RefCell;
 pub struct StickyTransformSlot {
     /// Index in `list.items` of the `DisplayItem::PushTransform` emitted for the sticky box.
     pub item_index: usize,
-    /// The transform under the sticky shift (identity: the box's own `transform` is a
-    /// separate `PushTransform` inside this one).
+    /// Translation on axes bound to an inner scrollport. The box's own CSS transform
+    /// is a separate `PushTransform` inside this one.
     pub base_transform: [f32; 6],
     /// The border box's natural origin in document coordinates.
     pub natural_pos: Point,
@@ -50,7 +50,7 @@ pub struct StickyTransformSlot {
 }
 
 impl StickyTransformSlot {
-    /// The sticky offset once the root viewport scrolls to `new_scroll`.
+    /// The root-dependent translation to add to `base_transform` at `new_scroll`.
     pub fn compute_offset(&self, new_scroll: Point) -> Point {
         let port = Rect::new(new_scroll.x, new_scroll.y, self.port_size.width, self.port_size.height);
         clamp_sticky_offset(self.natural_pos, self.box_size, self.cb_rect, port, self.insets)
@@ -71,15 +71,14 @@ thread_local! {
     static WINDOW_SCRATCH: RefCell<WindowPaintScratch> = RefCell::new(WindowPaintScratch::default());
 }
 
-/// A viewport-windowed `DisplayList` together with metadata enabling O(1 + N_fixed)
+/// A viewport-windowed `DisplayList` together with metadata enabling O(1 + N_fixed + N_sticky)
 /// scroll-only updates while the viewport stays within the overscan margin.
 #[derive(Clone, Debug)]
 pub struct WindowedDisplayList {
     pub list: DisplayList,
     /// Document-coordinate rectangle covered by `list` (viewport + overscan at build time).
     pub window_rect: Rect,
-    /// True if a `position: sticky` element in the window is moved by something other than
-    /// the root viewport (a nested scroll container, a viewport-fixed or sticky ancestor).
+    /// Set for [`StickyScrollDep::Complex`] in the window and for full-list fallbacks.
     pub has_nonroot_sticky_in_window: bool,
     /// True if any `background-attachment: fixed` element intersected the window (or canvas).
     pub has_fixed_bg_in_window: bool,
@@ -164,6 +163,7 @@ pub(crate) struct WindowPainter<'t> {
     pub(crate) viewport: Size,
     pub(crate) overscan: Size,
     pub(crate) root_wrapped: bool,
+    pub(crate) stitched: Option<std::collections::HashMap<usize, Rect>>,
     pub(crate) items: Vec<DisplayItem>,
     pub(crate) open: Vec<DisplayItem>,
     pub(crate) masks: Vec<Vec<DisplayItem>>,
@@ -207,23 +207,40 @@ impl<'t> WindowPainter<'t> {
     /// zero one) and a [`StickyTransformSlot`], so a scroll can re-clamp it in place.
     pub(crate) fn push_sticky(&mut self, u: usize, cull: Bounds) -> (usize, Bounds) {
         let shift = |c: Bounds, s: Point| Bounds { x0: c.x0 - s.x, y0: c.y0 - s.y, x1: c.x1 - s.x, y1: c.y1 - s.y };
-        if let Some(clamp) = root_sticky_clamp(self.tree, u) {
-            let s = clamp.offset_at(self.tree.viewport_scroll);
-            let base = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-            self.sticky_transform_slots.push(StickyTransformSlot {
-                item_index: self.items.len(),
-                base_transform: base,
-                natural_pos: clamp.natural_pos,
-                box_size: clamp.box_size,
-                cb_rect: clamp.cb_rect,
-                port_size: clamp.port_size,
-                insets: clamp.insets,
-            });
-            self.push_state(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, base[4] + s.x, base[5] + s.y]), DisplayItem::PopTransform);
-            return (1, shift(cull, s));
-        }
-        self.has_nonroot_sticky_in_window = true;
-        let s = sticky_offset(self.tree, u);
+        let s = match sticky_scroll_dep(self.tree, u) {
+            StickyScrollDep::Constant(s) => s,
+            StickyScrollDep::RootAxis { clamp, const_offset } => {
+                let s = self.tree.viewport_scroll;
+                let d = clamp.offset_at(s);
+                let base = [1.0, 0.0, 0.0, 1.0, const_offset.x, const_offset.y];
+                self.sticky_transform_slots.push(StickyTransformSlot {
+                    item_index: self.items.len(),
+                    base_transform: base,
+                    natural_pos: clamp.natural_pos,
+                    box_size: clamp.box_size,
+                    cb_rect: clamp.cb_rect,
+                    port_size: clamp.port_size,
+                    insets: clamp.insets,
+                });
+                self.push_state(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, base[4] + d.x, base[5] + d.y]), DisplayItem::PopTransform);
+                // Include ink that can enter an ancestor's clip anywhere in this window.
+                let lo = clamp.offset_at(Point::new(s.x - self.overscan.width, s.y - self.overscan.height));
+                let hi = clamp.offset_at(Point::new(s.x + self.overscan.width, s.y + self.overscan.height));
+                let next_cull = if cull.is_empty() { cull } else {
+                    Bounds {
+                        x0: cull.x0 - (const_offset.x + lo.x.max(hi.x)),
+                        y0: cull.y0 - (const_offset.y + lo.y.max(hi.y)),
+                        x1: cull.x1 - (const_offset.x + lo.x.min(hi.x)),
+                        y1: cull.y1 - (const_offset.y + lo.y.min(hi.y)),
+                    }
+                };
+                return (1, next_cull);
+            }
+            StickyScrollDep::Complex => {
+                self.has_nonroot_sticky_in_window = true;
+                sticky_offset(self.tree, u)
+            }
+        };
         if s == Point::ZERO {
             return (0, cull);
         }
@@ -559,7 +576,7 @@ impl<'t> WindowPainter<'t> {
         let has_filter = crate::software::svg_defs_bridge::has_filter(bs);
         let own_layer = has_blend || has_opacity || has_mask || has_filter;
         let backdrop_root_isolate = i != 0 && creates_backdrop_root(bs) && self.index.backdrop_descendant[i] && !own_layer;
-        if i != 0 && !bs.backdrop_filter.is_empty() && (own_layer || has_clip || backdrop_root_isolate) {
+        if i != 0 && crate::software::svg_defs_bridge::has_backdrop_filter(bs) && (own_layer || has_clip || backdrop_root_isolate) {
             self.push_state(DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: false }, DisplayItem::PopGroup);
             pushed += 1;
         }
@@ -613,6 +630,20 @@ impl<'t> WindowPainter<'t> {
         if !decor_cull.is_empty() || i == 0 {
             self.emit_decor(i, decor_cull);
         }
+        if bs.skips_contents() && n.content != PaintContent::Inline {
+            self.queue_outline(i, n.border_box);
+            self.flush_outlines(frame, decor_cull);
+            self.pop_states(decor_clip);
+            let empty_svg_source = has_filter && crate::software::svg_defs_bridge::svg_filter(bs).is_some();
+            if i != 0 && self.items.len() == content_mark && !empty_svg_source {
+                self.rollback(mark);
+                self.masks.truncate(mark_m);
+                self.outlines.truncate(frame);
+            } else {
+                self.pop_states(pushed);
+            }
+            return;
+        }
         self.pop_states(decor_clip);
 
         let shared_clip = (!real || !self.index.reparented.contains_key(&i)) && extra_clips.is_empty();
@@ -646,9 +677,9 @@ impl<'t> WindowPainter<'t> {
         self.flush_outlines(frame, outline_cull);
         self.pop_states(outline_extra);
 
-        // Source-independent primitives such as feFlood paint even with empty SourceGraphic.
-        let empty_svg_source = n.style.inherited.visibility == makepad_web_css::Visibility::Visible
-            && has_filter && crate::software::svg_defs_bridge::svg_filter(bs).is_some();
+        // Source-independent primitives such as feFlood paint even with an empty
+        // SourceGraphic, also for a `visibility: hidden` box (whose own content is not drawn).
+        let empty_svg_source = has_filter && crate::software::svg_defs_bridge::svg_filter(bs).is_some();
         if i != 0 && self.items.len() == content_mark && !empty_svg_source {
             self.rollback(mark);
             self.masks.truncate(mark_m);
@@ -705,7 +736,13 @@ pub fn build_display_list_windowed_with_scratch(
         return fallback(crate::build_display_list(tree, viewport), true);
     }
     let root_wrapped = root_wraps_canvas(&tree.nodes[0]);
-    let background = if root_wrapped { makepad_web_types::Color::WHITE } else { tree.canvas_background };
+    let background = if root_wrapped {
+        makepad_web_types::Color::WHITE
+    } else if tree.canvas_background_node.is_some_and(|i| crate::background::has_bg_blend(&tree.nodes[i].style.box_style)) {
+        makepad_web_types::Color::TRANSPARENT
+    } else {
+        tree.canvas_background
+    };
     let mut has_fixed_bg_in_window = false;
     let mut wp = WindowPainter {
         tree,
@@ -713,6 +750,7 @@ pub fn build_display_list_windowed_with_scratch(
         viewport,
         overscan,
         root_wrapped,
+        stitched: None,
         items: Vec::with_capacity(scratch.items_hint.max(256)),
         open: std::mem::take(&mut scratch.open),
         masks: std::mem::take(&mut scratch.masks),

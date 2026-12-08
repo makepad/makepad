@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Masks as display items (CSS Masking 1 §6).
 //!
 //! A masked box is drawn as `PushMask`, its content, `MaskSource`, its mask, `PopMask`: the
@@ -100,7 +101,7 @@ fn mask_group_in(n: &PaintNode, mask: &MaskStyle, origin_border: Rect, origin_co
             items.push(DisplayItem::PopMask);
             return items;
         }
-        image_layer(Layers::mask(mask), i, origin, clip, radii, &mut items);
+        image_layer(Layers::mask(mask).styled(&n.style, true), i, origin, clip, radii, &mut items);
         items
     };
     let luminance_of = |i: usize| svg_layer(mask, i).is_none() && mask.luminance(i);

@@ -1,5 +1,5 @@
 //! Legacy watchdog channels and the ADT-described v2 AP watchdog deadline and configuration.
-use crate::{adt, arch, cell, dart_hw::{self, Registers}, reach, AppleBootArgs, Region};
+use crate::{adt, arch, dart_hw::{self, Registers}, reach, AppleBootArgs, Region};
 /// `/arm-io/wdt` on T8132 when the live ADT does not name one.
 pub const T8132_WDT_FALLBACK: u64 = 0x3_882b_0000;
 pub const CTL_OFFSETS: [usize; 3] = [0x0C, 0x1C, 0x2C];
@@ -60,7 +60,19 @@ impl DisarmReport {
             | (n.ap_config.err as u32) << 14 | ((self.found > 1) as u32) << 15 | (a & 15) << 16 | (b & 15) << 20 | (c & 15) << 24
     }
 }
+const fn parse_wdt_version(prop: Option<&[u8]>) -> Option<u32> {
+    match prop {
+        None => Some(0),
+        Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
+        Some(_) => None,
+    }
+}
 const _: () = {
+    assert!(matches!(parse_wdt_version(None), Some(0)));
+    assert!(matches!(parse_wdt_version(Some(&[2, 0, 0, 0])), Some(2)));
+    assert!(parse_wdt_version(Some(&[])).is_none());
+    assert!(parse_wdt_version(Some(&[2, 0])).is_none());
+    assert!(parse_wdt_version(Some(&[0; 8])).is_none());
     assert!(AP_CFG_CLEAR_MASK == 0xffff_ff00 && CTL_ARM_MASK == 5);
     let sample = ApRegSample { before: 1, after: 0, ok: true, err: false };
     let legacy = Disarm { before: [0; 3], after: [0; 3] };
@@ -77,34 +89,44 @@ const _: () = {
 };
 
 pub fn watchdog_reg(root: adt::Node, io: adt::Node, node: adt::Node, index: usize) -> Option<Region> {
-    let width = |n: adt::Node, key| match n.prop(key) {
-        None => Some(8),
-        Some(v) => match cell(v)? { 1 => Some(4), 2 => Some(8), _ => None },
-    };
-    let (a, s, p) = (width(io, "#address-cells")?, width(io, "#size-cells")?, width(root, "#address-cells")?);
-    let regs = node.prop("reg")?.chunks_exact(a + s);
-    if !regs.remainder().is_empty() { return None; }
-    let entry = regs.into_iter().nth(index)?;
-    let (base, size) = (cell(&entry[..a])?, cell(&entry[a..])?);
-    base.checked_add(size)?;
-    // Only the legacy window accepts the historical absent-ranges identity fallback.
-    let ranges = match io.prop("ranges") { None if index == 0 => &[][..], other => other? };
-    if ranges.is_empty() { return Some(Region { base, size }); }
-    let mut entries = ranges.chunks_exact(a + p + s);
-    if !entries.remainder().is_empty() { return None; }
-    entries.find_map(|r| {
-        let (child, parent, len) = (cell(&r[..a])?, cell(&r[a..a+p])?, cell(&r[a+p..])?);
-        child.checked_add(len)?;
-        parent.checked_add(len)?;
-        let offset = base.checked_sub(child)?;
-        (offset.checked_add(size)? <= len).then(|| Region { base: parent + offset, size })
-    })
+    adt::translate_reg(root, io, node, index, index == 0)
 }
+
 pub fn parse_node(root: adt::Node, io: adt::Node, node: adt::Node) -> Option<NodeSpec> {
     let reg0 = watchdog_reg(root, io, node, 0)?;
-    let wdt_version = node.prop("wdt-version").and_then(|v| v.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
+    let wdt_version = parse_wdt_version(node.prop("wdt-version"))?;
     let ap = |i| if wdt_version >= 2 { watchdog_reg(root, io, node, i) } else { None };
     Some(NodeSpec { reg0, wdt_version, ap_deadline: ap(2), ap_config: ap(3) })
+}
+
+pub struct PanicFlag {
+    pub pa: u64,
+    pub value: u32,
+    pub bit: u32,
+}
+
+impl PanicFlag {
+    pub fn is_set(&self) -> bool { self.value & (1 << self.bit) != 0 }
+}
+
+pub fn read_panic_flag(root: adt::Node, io: adt::Node, args: Option<&AppleBootArgs>) -> Option<PanicFlag> {
+    if !adt::enabled(io) { return None; }
+    let mut sample = None;
+    io.children(1, |node| {
+        if !adt::enabled(node) || !matches!(node.name(), b"wdt" | b"wdt0")
+            || !parse_wdt_version(node.prop("wdt-version")).is_some_and(|v| v >= 2) {
+            return true;
+        }
+        sample = (|| {
+            let bit = u32::from_le_bytes(node.prop("panic-save-flag-bit")?.try_into().ok()?);
+            let r = adt::translate_reg(root, io, node, 1, false)?;
+            if bit >= 32 || r.size < 4 || r.base & 3 != 0 { return None; }
+            let value = Registers::map(r, 4, args).ok()?.read(0).ok()?;
+            Some(PanicFlag { pa: r.base, value, bit })
+        })();
+        sample.is_none()
+    })?;
+    sample
 }
 
 fn ap_register(region: Option<Region>, mask: u32, name: &str, args: Option<&AppleBootArgs>) -> ApRegSample {

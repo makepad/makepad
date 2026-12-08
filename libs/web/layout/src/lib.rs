@@ -59,7 +59,7 @@ mod writing_flex_pos;
 pub use input::{LayoutInputNode, LayoutNodeId, MarkerInput, TableSpan};
 pub use paintable::{CollapsedSeg, LineBox, LineItem, PaintContent, PaintNode, PaintableTree, TextFragment};
 pub use profile::{LayoutContextKind, LayoutProfile, SlowLayoutElement};
-pub use sticky::{clamp_sticky_offset, StickyClamp, StickyInsets};
+pub use sticky::{clamp_sticky_offset, StickyClamp, StickyInsets, StickyScrollDep};
 
 use makepad_web_types::{Point, Size, TextMeasurer};
 

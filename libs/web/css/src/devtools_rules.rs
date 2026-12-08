@@ -59,7 +59,7 @@ use crate::parser::Declaration;
 use crate::scoping::ShadowStyleCtx;
 use crate::scratch::{Sources, StyleScratch};
 use crate::selector::{
-    AttrCase, AttrOp, Combinator, ComplexSelector, Compound, NsPrefix, PseudoClass, PseudoElement, SelectorElement,
+    AttrCase, AttrOp, Combinator, ComplexSelector, Compound, NsPrefix, PseudoClass, SelectorElement,
     SelectorList, SimpleSelector,
 };
 use crate::shorthand::{prepare_block, trim, Prepared};
@@ -187,8 +187,16 @@ fn push_pseudo(out: &mut String, pseudo: &PseudoClass) {
         P::Root => ":root",
         P::Scope => ":scope",
         P::Target => ":target",
+        P::Modal => ":modal",
+        P::PopoverOpen => ":popover-open",
         P::Empty => ":empty",
         P::Defined => ":defined",
+        P::Fullscreen => ":fullscreen",
+        P::TargetCurrent => ":target-current",
+        P::TargetBefore => ":target-before",
+        P::TargetAfter => ":target-after",
+        P::Dir(crate::style::Direction::Ltr) => ":dir(ltr)",
+        P::Dir(crate::style::Direction::Rtl) => ":dir(rtl)",
         // The parser keeps no name for a pseudo-class whose state the engine does not track.
         P::Never => ":-untracked",
         P::Host(None) => ":host",
@@ -266,6 +274,8 @@ fn push_compound(out: &mut String, compound: &Compound) {
                 out.push(']');
             }
             SimpleSelector::Pseudo(pseudo) => push_pseudo(out, pseudo),
+            // Written after the pseudo-element: `push_complex` adds them there.
+            SimpleSelector::PostPseudo(_) => {}
         }
     }
 }
@@ -286,17 +296,10 @@ fn push_complex(out: &mut String, selector: &ComplexSelector) {
         out.push(')');
     }
     if let Some(pseudo) = selector.pseudo_element {
-        out.push_str(match pseudo {
-            PseudoElement::Before => "::before",
-            PseudoElement::After => "::after",
-            PseudoElement::FirstLine => "::first-line",
-            PseudoElement::FirstLetter => "::first-letter",
-            PseudoElement::Placeholder => "::placeholder",
-            PseudoElement::Backdrop => "::backdrop",
-            PseudoElement::Selection => "::selection",
-            PseudoElement::Marker => "::marker",
-            PseudoElement::Other => "::-untracked",
-        });
+        out.push_str(pseudo.css_name());
+        for pc in selector.post_pseudo_classes() {
+            push_pseudo(out, pc);
+        }
     }
     if out.len() == start {
         out.push('*');

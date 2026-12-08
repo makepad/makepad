@@ -254,28 +254,32 @@ impl Pump {
                 let mut scratch = [[0.; FRAMES]; 2];
                 let mut mix = [[0.; FRAMES]; 2];
                 loop {
-                    // Inactive pumps can park indefinitely. If publication is in
-                    // progress, retry before parking so the first stream wakes us.
+                    // A pump with streams never blocks on a change: it takes it at a later
+                    // period. An idle pump sleeps on the mutex until `exchange` waits on
+                    // `returned` and lets go of it, then takes the change before parking.
                     if inbox.pending.load(Ordering::Acquire) {
-                        if let Ok(mut slot) = inbox.change.try_lock() {
-                            let c = slot.as_mut().unwrap();
-                            let ep = &mut endpoints[c.endpoint];
-                            if c.replace_stream {
-                                std::mem::swap(&mut ep.stream, &mut c.stream);
-                                ep.period = 0;
-                                if ep.stream.is_some() {
-                                    active.push(c.endpoint);
-                                } else {
-                                    active.retain(|i| *i != c.endpoint);
+                        let slot = if active.is_empty() {
+                            Some(inbox.change.lock().unwrap())
+                        } else {
+                            inbox.change.try_lock().ok()
+                        };
+                        if let Some(mut slot) = slot {
+                            if let Some(c) = slot.as_mut() {
+                                let ep = &mut endpoints[c.endpoint];
+                                if c.replace_stream {
+                                    std::mem::swap(&mut ep.stream, &mut c.stream);
+                                    ep.period = 0;
+                                    if ep.stream.is_some() {
+                                        active.push(c.endpoint);
+                                    } else {
+                                        active.retain(|i| *i != c.endpoint);
+                                    }
                                 }
+                                std::mem::swap(&mut ep.callbacks, &mut c.callbacks);
+                                c.done = true;
+                                inbox.pending.store(false, Ordering::Release);
+                                inbox.returned.notify_one();
                             }
-                            std::mem::swap(&mut ep.callbacks, &mut c.callbacks);
-                            c.done = true;
-                            inbox.pending.store(false, Ordering::Release);
-                            inbox.returned.notify_one();
-                        } else if active.is_empty() {
-                            thread::yield_now();
-                            continue;
                         }
                     }
                     let wall = mmio.r32(regs::REG_WALCLK);

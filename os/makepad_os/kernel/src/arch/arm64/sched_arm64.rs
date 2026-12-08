@@ -11,13 +11,33 @@ use makepad_os_core::{
 };
 
 type Entry = extern "C" fn(*mut u8);
+
+pub struct Arm64MutexBackend;
+impl makepad_os_core::sync::KMutexBackend for Arm64MutexBackend {
+    type Arch = Arm64;
+
+    fn assert_not_rt(rank: u8) {
+        if thread_is_rt() != 0 { panic!("Hard-RT violation: acquired KMutex rank {}", rank); }
+    }
+    fn wait(word: &AtomicU32, expected: u32) {
+        if thread_current() == 0 { Arm64::pause(); } else { futex_wait(word.as_ptr(), expected, -1); }
+    }
+    fn wake_one(word: &AtomicU32) { futex_wake(word.as_ptr(), 1); }
+}
+
+pub type KMutex<T, const RANK: u8> = makepad_os_core::sync::KMutex<T, Arm64MutexBackend, RANK>;
+pub type KMutexGuard<'a, T, const RANK: u8> = makepad_os_core::sync::KMutexGuard<'a, T, Arm64MutexBackend, RANK>;
 const BUCKETS: usize = 64;
 const NAME_BYTES: usize = 32;
 const ESRCH: i32 = -3;
 const EINTR: i32 = -4;
 const EAGAIN: i32 = -11;
 const EINVAL: i32 = -22;
+const EFAULT: i32 = -14;
 const ETIMEDOUT: i32 = -110;
+const _: () = assert!(EFAULT == super::vectors::uaccess::EFAULT);
+/// `futex_wait_user`'s bound on re-reading a word that faulted under `SCHED`.
+const MAX_UACCESS_RETRIES: usize = 8;
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 // Kernel threads do not consume the resident image's initial tid.
 static NEXT_KERNEL: AtomicU64 = AtomicU64::new(1 << 62);
@@ -35,15 +55,19 @@ static RT_EXPIRES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 
 struct Thread {
     ctx: UnsafeCell<CpuContext>,
+    held_mutex_mask: AtomicU64,
     id: u64,
     entry: Entry,
     arg: usize,
     stack: Option<StackMapping>,
-    _fault_stack: Vec<u128>,
+    /// The `SP_EL1` stack: kernel traps, PAL calls and context switches.
+    _kernel_stack: Vec<u128>,
+    /// Where a non-RT guest thread's fault hook runs (`redirect_to_fault_hook`): pre-committed,
+    /// below `VA_LOW_END`, with an unmapped guard below it and out of reach of `vm_unmap`.
+    guest_fault_stack: Option<StackMapping>,
     _tls: Vec<u8>,
     stop: Box<AtomicU8>,
     kick: AtomicBool,
-    preempt_count: AtomicU32,
     rt_faulted: AtomicBool,
     rt: bool,
     budget_ns: u64,
@@ -78,19 +102,21 @@ fn tls_block(info: &ElfTlsInfo, stack: &StackMapping, stop: u64) -> Option<(Vec<
 
 impl Thread {
     fn new(entry: Entry, arg: usize, user: Option<(&ElfTlsInfo, usize)>, rt: bool, budget_ns: u64) -> Option<Box<Self>> {
-        let mut fault = zero_vec::<u128>(if user.is_some() { JIT_FAULT_STACK / 16 } else { super::entry::STACK_SIZE / 16 })?;
-        let top = fault.as_mut_ptr() as u64 + (fault.len() * 16) as u64;
+        let mut kernel_stack = zero_vec::<u128>(super::entry::STACK_SIZE / 16)?;
+        let top = kernel_stack.as_mut_ptr() as u64 + (kernel_stack.len() * 16) as u64;
         let stop = Box::new(AtomicU8::new(0));
-        let (stack, tls, tp, id) = match user {
+        let (stack, guest_fault_stack, tls, tp, id) = match user {
             Some((info, size)) => {
                 let stack = StackMapping::new(size, rt)?;
+                let guest_fault_stack = if rt { None } else { Some(StackMapping::new(JIT_FAULT_STACK, true)?) };
                 let (tls, tp, id) = tls_block(info, &stack, if rt { &*stop as *const _ as u64 } else { 0 })?;
-                (Some(stack), tls, tp, id)
+                (Some(stack), guest_fault_stack, tls, tp, id)
             }
-            None => (None, Vec::new(), 0, NEXT_KERNEL.fetch_add(1, Ordering::Relaxed)),
+            None => (None, None, Vec::new(), 0, NEXT_KERNEL.fetch_add(1, Ordering::Relaxed)),
         };
         Some(Box::new(Self { ctx: UnsafeCell::new(context::init_context(top, trampoline, tp)),
-            id, entry, arg, stack, _fault_stack: fault, _tls: tls, stop, kick: AtomicBool::new(false), preempt_count: AtomicU32::new(0), rt_faulted: AtomicBool::new(false), rt, budget_ns,
+            held_mutex_mask: AtomicU64::new(0),
+            id, entry, arg, stack, _kernel_stack: kernel_stack, guest_fault_stack, _tls: tls, stop, kick: AtomicBool::new(false), rt_faulted: AtomicBool::new(false), rt, budget_ns,
             prio: AtomicU8::new(SCHED_CLASS_NORMAL as u8), core_pref: AtomicU8::new(CORE_PREF_ANY as u8),
             cpu_ns: AtomicU64::new(0), run_start_ns: AtomicU64::new(0) }))
     }
@@ -344,6 +370,11 @@ pub extern "C" fn thread_is_rt() -> u32 {
     unsafe { local().as_ref().is_some_and(|t| t.rt) as u32 }
 }
 
+/// `(lo, hi)` of the current thread's guest fault stack; `None` for kernel and RT threads.
+pub(super) fn current_fault_stack() -> Option<(u64, u64)> {
+    unsafe { local().as_ref() }?.guest_fault_stack.as_ref().map(|s| (s.lo(), s.hi()))
+}
+
 pub extern "C" fn thread_set_sched(class: u32, core_pref: u32) -> i32 {
     if class > SCHED_CLASS_IDLE || core_pref > CORE_PREF_LITTLE_ONLY { return EINVAL; }
     let migrate = {
@@ -386,6 +417,7 @@ fn switch_out() {
 
 pub extern "C" fn yield_now() {
     if local().is_null() || thread_is_rt() != 0 { return; }
+    psci::park_if_requested();
     let flags = Arm64::disable_irqs();
     VOLUNTARY_YIELD[core_index()].store(true, Ordering::Relaxed);
     switch_out();
@@ -400,26 +432,15 @@ pub fn yield_if_requested() {
 
 pub fn request_resched() { NEED_RESCHED[core_index()].store(true, Ordering::Relaxed); }
 
-/// Kernel drivers and the allocator use ticket locks shared with the pager. Kernel
-/// workers enter this guard around such calls. It follows the thread over an explicit
-/// yield. The PAL veneers provide the same exclusion on every guest-to-kernel call.
-pub struct CriticalSection(*const Thread);
-impl Drop for CriticalSection {
-    fn drop(&mut self) {
-        if let Some(t) = unsafe { self.0.as_ref() } { t.preempt_count.fetch_sub(1, Ordering::Release); }
-    }
-}
-pub fn critical_section() -> CriticalSection {
-    let t = local();
-    if let Some(t) = unsafe { t.as_ref() } { t.preempt_count.fetch_add(1, Ordering::AcqRel); }
-    CriticalSection(t)
-}
-
 pub fn after_irq(frame: &mut super::vectors::TrapFrame) {
     if !READY.load(Ordering::Acquire) { return; }
     let t = local();
-    let Some(thread) = (unsafe { t.as_ref() }) else { return };
-    if thread.preempt_count.load(Ordering::Acquire) != 0 || (thread.stack.is_some() && frame.elr >> 48 != 0) {
+    let Some(thread) = (unsafe { t.as_ref() }) else {
+        // An idle CPU takes interrupts only outside every lock.
+        psci::park_if_requested();
+        return;
+    };
+    if thread.stack.is_some() && frame.elr >> 48 != 0 {
         let c = core_index();
         if os_core(c) && timer::monotonic_ns() >= next_deadline_ns() {
             if let Some(gic) = irq::gic() {
@@ -488,7 +509,13 @@ fn run(c: usize, id: u64) {
         begin_slice(c, id, now);
         timer::rearm_for_deadline(core_timer_deadline(c, now));
     }
+    if let Some(st) = Arm64::lock_state() {
+        st.swap_mutex_mask(unsafe { (*t).held_mutex_mask.load(Ordering::Relaxed) });
+    }
     unsafe { context::arm64_switch_context(IDLE[c].get(), (*t).ctx.get()) };
+    if let Some(st) = Arm64::lock_state() {
+        unsafe { (*t).held_mutex_mask.store(st.swap_mutex_mask(0), Ordering::Relaxed) };
+    }
     let voluntary = VOLUNTARY_YIELD[c].swap(false, Ordering::Relaxed);
     // Back on the permanent stack. Only now may another CPU resume or free t.
     let mut s = SCHED.lock();
@@ -529,6 +556,7 @@ fn run(c: usize, id: u64) {
 pub fn idle_loop() -> ! {
     let c = core_index();
     loop {
+        super::uart8250::try_drain(256);
         psci::park_if_requested();
         let flags = Arm64::disable_irqs();
         let mut s = SCHED.lock();
@@ -576,6 +604,70 @@ pub extern "C" fn futex_wait(addr: *const u32, expected: u32, timeout_ns: i64) -
 
 pub extern "C" fn futex_wake(addr: *const u32, count: u32) -> u32 {
     if addr.is_null() || !addr.is_aligned() { return 0; }
+    SCHED.lock().wake_key(addr as usize, count)
+}
+
+/// The guest's `futex_wait`: `futex_wait` on an untrusted lower-half word. The word is read
+/// with demand paging before `SCHED` and re-read under it with a no-demand guarded load, so a
+/// fault never pages in, panics or reaches `fatal_frame` while `SCHED` is held.
+pub extern "C" fn futex_wait_user(addr: *const u32, expected: u32, timeout_ns: i64) -> i32 {
+    if addr.is_null() || !addr.is_aligned() || thread_is_rt() != 0 { return EINVAL; }
+    if !(addr as u64).checked_add(4).is_some_and(|end| end <= super::vectors::uaccess::VA_LOW_END) { return EFAULT; }
+    let id = thread_current();
+    if id == 0 { return EINVAL; }
+    let end = u64::try_from(timeout_ns).ok().map(|ns| timer::monotonic_ns().saturating_add(ns));
+    for _ in 0..MAX_UACCESS_RETRIES {
+        // Outside SCHED, IRQs on: a demand-paged word comes in here.
+        let cur = match unsafe { super::vectors::uaccess::try_read_user_u32(addr as usize, true) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if cur != expected { return EAGAIN; }
+        let mut s = SCHED.lock();
+        match unsafe { super::vectors::uaccess::try_read_user_u32(addr as usize, false) } {
+            Ok(v) if v != expected => return EAGAIN,
+            Err(_) => {
+                // Unmapped again since the first read: page it in outside the lock.
+                drop(s);
+                if let Some(deadline) = end {
+                    if timer::monotonic_ns() >= deadline { return ETIMEDOUT; }
+                }
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if timeout_ns == 0 || end.is_some_and(|d| timer::monotonic_ns() >= d) { return ETIMEDOUT; }
+        let r = s.threads.get_mut(&id).unwrap();
+        if r.thread.kick.swap(false, Ordering::AcqRel) { return EINTR; }
+        r.state = State::Futex(addr as usize);
+        r.deadline = end;
+        s.futex[bucket(addr as usize)].push_back(id);
+        if let Some(end) = end {
+            s.timers.insert((end, id));
+            s.refresh_next_deadline();
+        }
+        let flags = s.unlock_keep_irqs_off();
+        if let Some(end) = end { timer::rearm_for_deadline(end.min(next_deadline_ns())); }
+        switch_out();
+        Arm64::restore_irqs(flags);
+        let s = SCHED.lock();
+        let r = &s.threads[&id];
+        let res = r.result;
+        if res == EINTR { r.thread.kick.store(false, Ordering::Release); }
+        return res;
+    }
+    // Every re-read under SCHED faulted: bounded, the caller sees a spurious wake.
+    EAGAIN
+}
+
+/// The guest's `futex_wake`: never wakes a key outside the lower half (a kernel futex).
+pub extern "C" fn futex_wake_user(addr: *const u32, count: u32) -> u32 {
+    if addr.is_null()
+        || !addr.is_aligned()
+        || (addr as u64).checked_add(4).is_none_or(|end| end > super::vectors::uaccess::VA_LOW_END)
+    {
+        return 0;
+    }
     SCHED.lock().wake_key(addr as usize, count)
 }
 
@@ -674,6 +766,7 @@ pub fn rt_worker_loop(c: usize) -> ! {
             Arm64::restore_irqs(flags);
             continue;
         }
+        super::uart8250::try_drain(256);
         if ALLOW_BIG_OS.load(Ordering::Acquire) {
             let flags = Arm64::disable_irqs();
             let mut s = SCHED.lock();

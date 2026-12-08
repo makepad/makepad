@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Grid 2 §9. A subgrid has ordinary grid items, but a shared axis has
 //! exactly the lines of the item's parent span. During sizing, project its
 //! descendants onto that span. During layout, slice the resolved geometry.
@@ -12,6 +13,9 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
+#[path = "grid_subgrid_ortho.rs"]
+pub(crate) mod ortho;
+
 pub(crate) type SharedAxes = [Option<Rc<SubgridAxis>>; 2];
 type Baselines<'a> = (&'a [f32], &'a [f32]);
 
@@ -25,10 +29,8 @@ pub(crate) struct SubgridAxis {
     reverse: bool,
     mbp: [f32; 2],
     half_delta: f32,
-    baselines: [Vec<f32>; 2],
+    pub(crate) baselines: [Vec<f32>; 2],
     measured_rows: RefCell<Vec<RowValue>>,
-    /// Inherited from a vertical grid laid out by `grid_wm`.
-    pub vertical: bool,
 }
 
 pub(crate) fn template<'a>(node: &'a BoxNode<'_>, axis: usize) -> Option<&'a str> {
@@ -40,10 +42,28 @@ pub(crate) fn template<'a>(node: &'a BoxNode<'_>, axis: usize) -> Option<&'a str
         return None;
     }
     let ext = s.ext.as_ref()?;
+    if ext.extra(PropId::Contain).is_some_and(|css| css.split_ascii_whitespace()
+        .any(|v| matches!(v, "layout" | "paint" | "strict" | "content")))
+        || matches!(ext.extra(PropId::ContentVisibility), Some("auto" | "hidden")) {
+        return None;
+    }
     let prop = [PropId::GridTemplateColumns, PropId::GridTemplateRows][axis];
     ext.extra(prop)?
         .strip_prefix("subgrid")
         .filter(|_| lanes::axis(s).is_none_or(|a| a == axis))
+}
+
+/// Auto margins on an inherited axis resolve to zero during both sizing and alignment.
+pub(crate) fn item_edges(g: &Grid<'_>, node: &BoxNode<'_>, inline_size: f32) -> crate::sizing::BoxEdges {
+    let mut e = box_edges(&node.style, inline_size);
+    if !matches!(node.kind, BoxKind::Grid) || !e.auto.iter().any(|&a| a) { return e; }
+    for (axis, (start, end)) in [(usize::from(g.vertical), (3, 1)), (usize::from(!g.vertical), (0, 2))] {
+        if g.lane_axis.is_none_or(|a| a == axis) && template(node, ortho::child_axis(g, node, axis)).is_some() {
+            e.auto[start] = false;
+            e.auto[end] = false;
+        }
+    }
+    e
 }
 
 // The common box-sizing entry point can enter grid layout more than once
@@ -66,16 +86,10 @@ fn with_axes<R>(node: &BoxNode<'_>, axes: SharedAxes, f: impl FnOnce() -> R) -> 
 }
 
 pub(crate) fn current(node: &BoxNode<'_>) -> SharedAxes {
-    if !matches!(node.kind, BoxKind::Grid) || node.style.box_style.ext.is_none() {
-        return [None, None];
-    }
-    let binding = INHERITED.take();
-    let axes = binding
-        .as_ref()
-        .filter(|(id, _)| *id == std::ptr::from_ref(node).addr())
-        .map_or([None, None], |(_, a)| a.clone());
-    INHERITED.set(binding);
-    axes
+    if node.style.box_style.ext.is_none() { return Default::default(); }
+    let binding = Restore(INHERITED.take());
+    binding.0.as_ref().filter(|b| b.0 == std::ptr::from_ref(node).addr())
+        .map(|b| b.1.clone()).unwrap_or_default()
 }
 
 pub(crate) fn clip(r: Range<usize>, count: usize) -> Range<usize> {
@@ -166,7 +180,7 @@ impl SubgridAxis {
 
     /// For an unoccupied edge, span the intervening empty tracks and the
     /// nearest occupied track. Items at an occupied edge already have its MBP.
-    fn placeholders<'a>(&self, values: impl Iterator<Item = &'a Contribution> + Clone) -> Vec<Contribution> {
+    fn placeholders<'a>(&self, values: impl Iterator<Item = &'a Contribution> + Clone, nested: bool) -> Vec<Contribution> {
         let n = self.tracks.len();
         let mut out = Vec::new();
         let nearest = values
@@ -174,10 +188,15 @@ impl SubgridAxis {
             .fold(n..0, |span, v| span.start.min(v.span.start)..span.end.max(v.span.end));
         // A subgrid also contributes its own box as if it were empty. Its
         // border/padding occupy the edge tracks even with no child at that edge.
-        for span in [0..1, n - 1..n].into_iter().take(n.min(2)) {
-            let [a, b] = self.edges(&span);
-            let size = (a + b).max(0.0);
-            if size > 0.0 {
+        let empty_nested = nearest.is_empty() && nested;
+        let interior = if empty_nested { self.half_delta } else { 0.0 };
+        let count = if empty_nested { n } else { n.min(2) };
+        for index in 0..count {
+            let k = if !empty_nested && index == 1 { n - 1 } else { index };
+            let size = ((if k == 0 { self.mbp[0] } else { interior })
+                + if k + 1 == n { self.mbp[1] } else { interior }).max(0.0);
+            if size > 0.0 || empty_nested {
+                let span = k..k + 1;
                 out.push(Contribution {
                     span: self.project(&span),
                     auto_min: size,
@@ -227,42 +246,15 @@ fn axes_for(
     groups: Option<Baselines<'_>>,
 ) -> SharedAxes {
     let node = item.node;
-    std::array::from_fn(|i| {
-        let css = template(node, i)?;
-        if parent.lane_axis.is_some_and(|axis| axis != i) {
-            return None;
-        }
-        let span = area[i].clone();
+    std::array::from_fn(|child_axis| {
+        let i = ortho::child_axis(parent, node, child_axis);
+        let projection = ortho::project_subgrid_axis(parent, node, i, cb_width)?;
+        let css = template(node, projection.child_axis)?;
+        let span = area[projection.parent_axis].clone();
         let n = span.len();
-        let style = &node.style;
-        let rtl = style.inherited.direction == Direction::Rtl;
-        let reverse = i == 0 && rtl != parent.rtl;
-        let e = box_edges(style, cb_width);
-        // Margin, border and padding on a physical side (top, right, bottom, left).
-        let side = |k: usize| [e.margin, e.border, e.padding].iter().map(|s| [s.top, s.right, s.bottom, s.left][k]).sum();
-        let mut mbp = if parent.vertical {
-            // Columns run along y and rows along x from the block-start edge.
-            match (i, style.inherited.writing_mode().is_block_rtl()) {
-                (0, _) => [side(0), side(2)],
-                (_, true) => [side(1), side(3)],
-                _ => [side(3), side(1)],
-            }
-        } else if i == 0 {
-            [
-                e.margin.left + e.border.left + e.padding.left,
-                e.margin.right + e.border.right + e.padding.right,
-            ]
-        } else {
-            [
-                e.margin.top + e.border.top + e.padding.top,
-                e.margin.bottom + e.border.bottom + e.padding.bottom,
-            ]
-        };
-        if i == 0 && (if parent.vertical { crate::grid_wm::GridCoordMap::of(style).inline_rev } else { rtl }) {
-            mbp.swap(0, 1);
-        }
-        let s = &style.box_style;
-        let gap_value = if i == 0 { &s.column_gap } else { &s.row_gap };
+        let (reverse, mbp) = (projection.reverse, projection.mbp);
+        let s = &node.style.box_style;
+        let gap_value = if child_axis == 0 { &s.column_gap } else { &s.row_gap };
         let parent_gap = parent.gaps[i];
         let basis = positions[i].map(|p| (p.size(&span) - mbp[0] - mbp[1]).max(0.0));
         let inherited_gap = *gap_value == makepad_web_css::LengthPercentage::ZERO;
@@ -271,7 +263,7 @@ fn axes_for(
         } else {
             gap_value.resolve(basis.unwrap_or(0.0)).max(0.0)
         };
-        let half_delta = (gap - parent_gap) / 2.0;
+        let half_delta = if basis.is_some() { (gap - parent_gap) * 0.5 } else { projection.half_gap_delta };
         let mut names = Vec::new();
         let inherit_names = parent.lane_axis != Some(i) || item.request[i].start.is_some();
         for (name, line) in parent.names[i][..parent.explicit_names[i]]
@@ -351,11 +343,18 @@ fn axes_for(
             out
         });
         let mut baselines = [Vec::new(), Vec::new()];
-        if i == 1 {
+        if i == usize::from(!parent.vertical) {
             if let Some((first, last)) = groups {
-                for (j, k) in span.clone().enumerate() {
-                    baselines[0].push(first[k] - if j == 0 { mbp[0] } else { half_delta });
-                    baselines[1].push(last[k] - if j + 1 == n { mbp[1] } else { half_delta });
+                let targets = [first, last];
+                for (end, group) in baselines.iter_mut().enumerate() {
+                    let source = targets[end ^ usize::from(reverse)];
+                    for j in 0..n {
+                        let k = if reverse { span.end - 1 - j } else { span.start + j };
+                        let edge = if (end == 0 && j == 0) || (end == 1 && j + 1 == n) {
+                            mbp[end]
+                        } else { half_delta };
+                        group.push(source[k] - edge);
+                    }
                 }
             }
         }
@@ -371,9 +370,14 @@ fn axes_for(
             half_delta,
             baselines,
             measured_rows: RefCell::default(),
-            vertical: parent.vertical,
         }))
     })
+}
+
+pub(crate) fn record_values(g: &Grid<'_>, axis: usize, values: &[Contribution]) {
+    if let Some(a) = g.shared[axis].as_ref().filter(|a| a.positions.is_none()) {
+        a.measured_rows.replace(values.iter().cloned().map(|value| RowValue { value, baseline: None }).collect());
+    }
 }
 
 pub(crate) fn measure_in_area<R>(
@@ -403,36 +407,51 @@ pub(crate) fn layout_item<'a>(
     c: &Constraint,
     groups: Option<Baselines<'_>>,
 ) -> (Frag<'a>, Option<Vec<RowValue>>) {
+    layout_item_for_axis(ctx, parent, item, area, positions, c, groups, 1)
+}
+
+pub(crate) fn layout_item_for_axis<'a>(
+    ctx: &mut Ctx,
+    parent: &Grid<'_>,
+    item: &Item<'a>,
+    area: &[Range<usize>; 2],
+    positions: [Option<&Positions>; 2],
+    c: &Constraint,
+    groups: Option<Baselines<'_>>,
+    measure_axis: usize,
+) -> (Frag<'a>, Option<Vec<RowValue>>) {
     let node = item.node;
+    let cb_inline = if parent.vertical { c.cb_height.unwrap_or(0.0) } else { c.cb_width };
     if !matches!(node.kind, BoxKind::Grid) {
         let mut c = *c;
-        crate::grid_wm::fit_vertical_lines(ctx, node, &mut c);
-        return (layout_box(ctx, node, &c), None);
+        crate::grid_wm::fit_vertical_lines_in(ctx, node, &mut c, cb_inline);
+        return (crate::grid_wm::layout_grid_item(ctx, node, &c, cb_inline), None);
     }
-    let axes = axes_for(parent, item, area, positions, c.cb_width, groups);
+    let axes = axes_for(parent, item, area, positions, cb_inline, groups);
     if axes.iter().all(Option::is_none) {
-        return (layout_box(ctx, node, c), None);
+        return (crate::grid_wm::layout_grid_item(ctx, node, c, cb_inline), None);
     }
     let mut c = *c;
-    let e = box_edges(&node.style, c.cb_width);
+    let e = box_edges(&node.style, cb_inline);
     let extent = |i: usize| axes[i].as_ref().and_then(|a| a.positions.as_ref()).map(|p| p.extent);
     // A vertical grid's columns are heights and its rows widths.
-    let (w, h) = if parent.vertical { (extent(1), extent(0)) } else { (extent(0), extent(1)) };
+    let (w, h) = if node.style.inherited.writing_space().inline_is_y() { (extent(1), extent(0)) } else { (extent(0), extent(1)) };
     if let Some(w) = w {
         c.width = WidthMode::Forced(w + e.pb_width());
     }
     if let Some(h) = h {
         c.forced_height = Some(h + e.pb_height());
     }
-    let measure = axes[1].as_ref().filter(|a| a.positions.is_none()).cloned();
-    let frag = with_axes(node, axes, || layout_box(ctx, node, &c));
+    let measure = axes[ortho::child_axis(parent, node, measure_axis)].as_ref().filter(|a| a.positions.is_none()).cloned();
+    let frag = with_axes(node, axes, || crate::grid_wm::layout_grid_item(ctx, node, &c, cb_inline));
     let rows = measure.map(|a| {
         let mut rows = a.measured_rows.take();
-        let extra = a.placeholders(rows.iter().map(|r| &r.value));
+        let extra = a.placeholders(rows.iter().map(|r| &r.value), parent.shared[measure_axis].is_some());
         for r in &mut rows {
             let edges = a.project_value(&mut r.value);
             if let Some((last, metric)) = &mut r.baseline {
                 *metric += edges[usize::from(*last)];
+                *last ^= a.reverse;
             }
         }
         rows.extend(extra.into_iter().map(|value| RowValue { value, baseline: None }));
@@ -488,10 +507,11 @@ fn collect_columns(
     let mut participants = Vec::new();
     for it in &g.items {
         let auto = g.lane_axis == Some(0) && it.request[0].start.is_none();
-        if template(it.node, 0).is_some() && g.lane_axis != Some(1) {
+        if template(it.node, ortho::child_axis(g, it.node, 0)).is_some() && g.lane_axis != Some(1) {
             ordinary.push(None);
             let axes = axes_for(g, it, &it.area, [None, resolved_rows], 0.0, None);
-            let a = axes[0].as_ref().unwrap().clone();
+            let child_axis = ortho::child_axis(g, it.node, 0);
+            let a = axes[child_axis].as_ref().unwrap().clone();
             let s = &it.node.style.box_style;
             // Its standalone rows size against its definite height: its own
             // `height`, else its definite row area (Grid 2 §9.1, §12.1).
@@ -503,21 +523,19 @@ fn collect_columns(
                 })
             });
             let bounds = (0.0, f32::INFINITY);
-            let child = with_axes(it.node, axes, || {
-                Grid::new_bounded(ctx, it.node, None, h, bounds, bounds)
-            });
             let mut nested = Vec::new();
-            let mut children = collect_columns(
-                ctx,
-                &child,
-                s.justify_items,
-                s.align_items,
-                h,
-                s.align_content,
-                None,
-                Some(&mut nested),
-            );
-            let extra = a.placeholders(children.iter().chain(nested.iter().map(|m| &m.value)));
+            let mut children = with_axes(it.node, axes, || {
+                if child_axis == 1 {
+                    let mut child = Grid::new_bounded(ctx, it.node, h, None, bounds, bounds);
+                    child.vertical = true;
+                    crate::grid_wm::intrinsic_rows(ctx, &mut child, it.node, h)
+                } else {
+                    let child = Grid::new_bounded(ctx, it.node, None, h, bounds, bounds);
+                    collect_columns(ctx, &child, s.justify_items, s.align_items, h, s.align_content,
+                        None, Some(&mut nested))
+                }
+            });
+            let extra = a.placeholders(children.iter().chain(nested.iter().map(|m| &m.value)), g.shared[0].is_some());
             for mut m in nested {
                 let edge = a.project_value(&mut m.value)[usize::from(m.end)];
                 m.min += edge;
@@ -570,6 +588,7 @@ fn collect_columns(
         };
         // Measure the orthogonal item's baseline at its resolved line length.
         // Reuse it for every possible placement of a virtual item.
+        let mut measured = None;
         let frag = it.node.style.inherited.writing_mode().is_vertical().then(|| {
             let h = resolved_rows.map(|p| p.size(&it.area[1]))
                 .or_else(|| crate::grid::definite_row_span_height(g, &it.area[1], grid_h, content));
@@ -577,7 +596,7 @@ fn collect_columns(
             if it.node.style.box_style.height.is_auto() && matches!(it.node.style.box_style.align_self.resolve(align), AlignItems::Stretch | AlignItems::Normal) {
                 c.forced_height = h.map(|h| (h - e.margin.vertical()).max(0.0));
             }
-            crate::grid_wm::fit_vertical_lines(ctx, it.node, &mut c);
+            measured = crate::grid_wm::fit_vertical_lines(ctx, it.node, &mut c);
             layout_box(ctx, it.node, &c)
         });
         for start in starts {
@@ -587,9 +606,9 @@ fn collect_columns(
             }
             let mut copy = v.clone();
             copy.span = span.clone();
-            if let Some((_, end, min)) = crate::grid::baseline::inline_metric(g, it, &span, &e, v.min - margin, frag.as_ref()) {
+            if let Some((_, end, min)) = crate::grid::baseline::inline_metric(ctx, g, it, &span, &e, v.min - margin, frag.as_ref(), measured) {
                 let item_rtl = it.node.style.inherited.direction == Direction::Rtl;
-                let width_is_metric = (end != g.rtl) != item_rtl;
+                let width_is_metric = frag.is_none() && (end != g.rtl) != item_rtl;
                 let max = min + if width_is_metric { v.max - v.min } else { 0.0 };
                 participants.push(ColumnParticipant {
                     value: copy,
@@ -636,80 +655,9 @@ fn collect_columns(
     values
 }
 
-/// A subgrid exports the participating fragments in each column. Once all
-/// sibling groups have been measured, their offsets change only the inline
-/// position of the fragments, never the containing blocks used to size them.
-#[derive(Default)]
-pub(crate) struct InlineGroups(Vec<InlineMember>);
-
-struct InlineMember {
-    track: usize,
-    end: bool,
-    metric: f32,
-    item: usize,
-    ancestors: Vec<usize>,
-}
-
-impl InlineGroups {
-    pub(crate) fn collect(
-        &mut self,
-        g: &Grid<'_>,
-        it: &Item<'_>,
-        span: &Range<usize>,
-        e: &crate::sizing::BoxEdges,
-        index: usize,
-        frag: &mut Frag<'_>,
-    ) {
-        if let Some((track, end, metric)) = crate::grid::baseline::inline_metric(g, it, span, e, frag.size.width, Some(frag)) {
-            self.0.push(InlineMember {
-                track,
-                end,
-                metric,
-                item: index,
-                ancestors: Vec::new(),
-            });
-        }
-        if let Some(info) = &mut frag.grid_abspos {
-            for mut m in info.inline.0.drain(..) {
-                m.ancestors.push(index);
-                self.0.push(m);
-            }
-        }
-    }
-
-    pub(crate) fn align(mut self, grid: &Grid<'_>, inner: &mut crate::bfc::Inner<'_>) -> Self {
-        if self.0.is_empty() {
-            return self;
-        }
-        let mut targets = vec![[f32::NEG_INFINITY; 2]; grid.tracks[0].len()];
-        for m in &self.0 {
-            let target = &mut targets[m.track][usize::from(m.end)];
-            *target = target.max(m.metric);
-        }
-        for m in &mut self.0 {
-            let target = targets[m.track][usize::from(m.end)];
-            let shim = target - m.metric;
-            if shim != 0.0 {
-                let mut children = &mut inner.children;
-                for &index in m.ancestors.iter().rev() {
-                    children = &mut children[index].children;
-                }
-                children[m.item].pos.x += if m.end != grid.rtl { -shim } else { shim };
-            }
-            if let Some(a) = &grid.shared[0] {
-                let span = m.track..m.track + 1;
-                m.metric = target + a.edges(&span)[usize::from(m.end)];
-                m.track = a.project(&span).start;
-                m.end ^= a.reverse;
-            }
-        }
-        if grid.shared[0].is_some() {
-            self
-        } else {
-            Self::default()
-        }
-    }
-}
+#[path = "grid_subgrid_baseline.rs"]
+mod baseline;
+pub(crate) use baseline::InlineGroups;
 
 #[derive(Clone)]
 pub(crate) struct RowValue {
@@ -723,9 +671,14 @@ impl RowValue {
             (
                 last,
                 if last {
-                    frag.margin.bottom + frag.size.height - frag.last_baseline.unwrap_or(frag.size.height)
+                    frag.margin.bottom + frag.size.height - crate::grid::baseline::row_baseline(&frag, true)
+                } else if frag.style.inherited.writing_space().inline_is_y() {
+                    // For intrinsic track sizing, synthesize at the edge of
+                    // the item's min-content contribution. Its final inline
+                    // size and baseline are resolved against the sized track.
+                    value.min - frag.margin.bottom
                 } else {
-                    frag.margin.top + frag.first_baseline.unwrap_or(frag.size.height)
+                    frag.margin.top + crate::grid::baseline::row_baseline(frag, false)
                 },
             )
         });
@@ -733,8 +686,22 @@ impl RowValue {
     }
 }
 
-pub(crate) fn row_values(g: &Grid<'_>, rows: Vec<RowValue>, first: &mut [f32], last: &mut [f32]) -> Vec<Contribution> {
-    if let Some(a) = &g.shared[1] {
+pub(crate) fn final_row_groups(g: &Grid<'_>, first: &[f32], last: &[f32]) -> [Vec<f32>; 2] {
+    let count = g.tracks[1].len();
+    let mut groups = std::array::from_fn(|i| g.shared[1].as_ref()
+        .filter(|a| a.baselines[i].len() == count).map_or_else(|| vec![0.0; count], |a| a.baselines[i].clone()));
+    for it in &g.items {
+        if template(it.node, ortho::child_axis(g, it.node, 1)).is_some() {
+            let span = it.area[1].clone();
+            groups[0][span.clone()].copy_from_slice(&first[span.clone()]);
+            groups[1][span.clone()].copy_from_slice(&last[span]);
+        }
+    }
+    groups
+}
+
+pub(crate) fn baseline_values(g: &Grid<'_>, axis: usize, rows: Vec<RowValue>, first: &mut [f32], last: &mut [f32]) -> Vec<Contribution> {
+    if let Some(a) = &g.shared[axis] {
         if a.positions.is_none() {
             a.measured_rows.replace(rows.clone());
         }

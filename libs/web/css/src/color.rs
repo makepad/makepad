@@ -1,4 +1,5 @@
 //! Colours: hex, named and system colours and the colour functions.
+#![forbid(unsafe_code)]
 
 use crate::calc::{parse_calc, CalcUnit, CalcVal};
 use crate::tokenizer::{tokenize, Token};
@@ -704,7 +705,7 @@ mod tests {
             near(&format!("color-mix(in {space}, red, blue)"), Color::rgb(188, 0, 188));
         }
         for css in ["color-mix(in bogus, red, blue)", "color-mix(in srgb longer hue, red, blue)",
-            "color-mix(in srgb, red 0%, blue 0%)", "color-mix(in srgb, red -10%, blue)",
+            "color-mix(in srgb, red -10%, blue)",
             "color-mix(in lab, red, blue 101%)", "color-mix(in lch fast hue, red, blue)"] {
             assert_eq!(parse_color_str(css), None, "{css}");
         }

@@ -17,10 +17,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::desc::{
-    JobHeader, JobType, WriteValueType, FBD_TAG_MFBD,
+    IndexType, JobHeader, JobType, WriteValueType, FBD_TAG_MFBD,
 };
 use crate::mmu::{
-    va_indices, PAGE_MASK, PA_MASK, PTE_AP_READ, PTE_AP_WRITE, PTE_TYPE_PAGE,
+    va_indices, PAGE_MASK, PAGE_SIZE, PA_MASK, PTE_AP_READ, PTE_AP_WRITE, PTE_TYPE_PAGE,
     PTE_TYPE_TABLE,
 };
 use crate::regs::{gpu, job, mmu as mmu_reg, JsStatus, GPU_ID_T860_R2P0, NUM_JS};
@@ -204,6 +204,61 @@ impl MockState {
         Ok((leaf & PA_MASK) | (gpu_va & !PAGE_MASK))
     }
 
+    fn validate_tiler_indices(&self, as_nr: u32, job_va: u64, job_pa: u64) -> Result<(), (u32, u64)> {
+        let (inv_count, inv_shifts, draw_word, prim_index_count, indices_va) = {
+            let ram = self.ram.lock().unwrap();
+            let fault = (JsStatus::RAW_JOB_READ_FAULT, job_va);
+            (
+                ram.read_u32_pa(job_pa + 0x20).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x24).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x28).ok_or(fault)?,
+                ram.read_u32_pa(job_pa + 0x34).ok_or(fault)?,
+                ram.read_u64_pa(job_pa + 0x38).ok_or(fault)?,
+            )
+        };
+        let index_type = (draw_word >> 8) & 7;
+        if index_type == IndexType::None as u32 || indices_va == 0 {
+            return Ok(());
+        }
+        let width = match index_type {
+            t if t == IndexType::Uint8 as u32 => 1,
+            t if t == IndexType::Uint16 as u32 => 2,
+            t if t == IndexType::Uint32 as u32 => 4,
+            _ => return Err((JsStatus::RAW_DATA_INVALID_FAULT, indices_va)),
+        };
+        let wg_z_shift = (inv_shifts >> 22) & 0x3f;
+        let inv_max = if wg_z_shift >= 32 { inv_count } else { inv_count & ((1 << wg_z_shift) - 1) };
+        let byte_count = (u64::from(prim_index_count) + 1) * width as u64;
+        let end = indices_va.checked_add(byte_count).ok_or((JsStatus::RAW_DATA_INVALID_FAULT, indices_va))?;
+
+        // Walk and lock once per page. Carry a partial index across a page boundary.
+        let mut va = indices_va;
+        let mut index = [0; 4];
+        let mut filled = 0;
+        while va < end {
+            let pa = self.walk_lpae(as_nr, va, false).map_err(|code| (code, va))?;
+            let page_len = (end - va).min(PAGE_SIZE as u64 - (va & !PAGE_MASK)) as usize;
+            let ram = self.ram.lock().unwrap();
+            let mut pos = 0;
+            while pos < page_len {
+                let n = (width - filled).min(page_len - pos);
+                if !ram.read_pa(pa + pos as u64, &mut index[filled..filled + n]) {
+                    return Err((JsStatus::RAW_JOB_READ_FAULT, va + pos as u64));
+                }
+                pos += n;
+                filled += n;
+                if filled == width {
+                    if u32::from_le_bytes(index) > inv_max {
+                        return Err((JsStatus::RAW_DATA_INVALID_FAULT, va + pos as u64 - width as u64));
+                    }
+                    filled = 0;
+                }
+            }
+            va += page_len as u64;
+        }
+        Ok(())
+    }
+
     fn fail_slot(&mut self, slot: u32, as_nr: u32, code: u32, fault_va: u64, job_pa: Option<u64>) {
         self.set(job::js_reg(slot, job::JS_STATUS), code);
         self.set(mmu_reg::as_reg(as_nr, mmu_reg::AS_FAULTSTATUS), code);
@@ -366,6 +421,10 @@ impl MockState {
                         }
                         if let Err(code) = self.walk_lpae(as_nr, mfbd_va, false) {
                             self.fail_slot(slot, as_nr, code, mfbd_va, Some(job_pa));
+                            return;
+                        }
+                        if let Err((code, va)) = self.validate_tiler_indices(as_nr, cur_va, job_pa) {
+                            self.fail_slot(slot, as_nr, code, va, Some(job_pa));
                             return;
                         }
                     }
@@ -996,6 +1055,80 @@ mod tests {
 
         dev.submit_frame(&clock, fb.pa, w, h, stride, ColorTargetFormat::Xrgb8888Linear, Some([0.0, 0.0, 0.0, 1.0]), &[draw]).unwrap();
         assert_eq!(hw.executed_jobs().len(), 3);
+    }
+
+    fn submit_indexed_draw<const N: usize>(
+        ram_bytes: usize,
+        vertex_count: u32,
+        instance_count: u32,
+        index_type: IndexType,
+        indices: &[[u8; N]],
+    ) -> (MaliDevice<MockMaliHw, MockGpuAlloc>, u64) {
+        let (hw, alloc) = MockMaliHw::new(ram_bytes);
+        let clock = FakeClock::default();
+        let mut dev = MaliDevice::init(hw, &clock, alloc).unwrap();
+        let fb = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let code = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let ib = dev.alloc.alloc_gpu(indices.as_flattened().len(), PAGE_SIZE).unwrap();
+        dev.alloc.write_buf(&ib, 0, indices.as_flattened());
+        dev.map_identity_and_flush(&clock, ib.pa, ib.len, MapFlags::DMA_RO).unwrap();
+        dev.map_identity_and_flush(&clock, code.pa, code.len, MapFlags::SHADER_RX).unwrap();
+        let stage = MaliStageCode {
+            code_va: code.pa, first_tag: 0x8, work_reg_count: 2, uniform_reg_count: 0,
+            uses_discard: false, reads_fragcoord: false,
+        };
+        let draw = MaliDrawCall {
+            vertex_shader: stage, fragment_shader: stage, draw_mode: DrawMode::Triangles,
+            vertex_count, instance_count, draw_start: 0,
+            index_buf: Some((ib.pa, index_type, indices.len() as u32)),
+            attributes: &[], attribute_meta: &[],
+            varying_meta: &[AttributeMeta::new(1, MaliFormat::Rg32F, swizzle::RG01, 0)],
+            varying_stride: 32, push_uniforms_va: 0, ubos: &[], textures: &[], samplers: &[],
+            blend: BlendMode::PremultipliedAlpha, viewport: None,
+        };
+        dev.submit_frame(&clock, fb.pa, 16, 16, 64, ColorTargetFormat::Bgra8888Linear, None, &[draw]).unwrap();
+        (dev, ib.pa)
+    }
+
+    #[test]
+    fn tiler_prefix_invocation_covers_sparse_ring_vertex_count_above_index_count() {
+        let indices: Vec<_> = (0..90_900u32)
+            .chain(94_488..95_028) // slot 30 tail
+            .chain(95_046..98_094) // slot 31
+            .map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(indices.len(), 94_488);
+        let (dev, idx_va) = submit_indexed_draw(32 * 1024 * 1024, 98_112, 1, IndexType::Uint32, &indices);
+        let jobs = dev.mmio.executed_jobs();
+        assert_eq!((jobs[0].job_type, jobs[1].job_type), (JobType::Vertex, JobType::Tiler));
+        let (vs, tiler) = (jobs[0].gpu_va, jobs[1].gpu_va);
+        let ram = dev.alloc.ram.lock().unwrap();
+        assert_eq!(ram.read_u32_pa(vs + 0x20), Some(98_111));
+        assert_eq!(ram.read_u32_pa(tiler + 0x20), Some(98_111), "must cover slot 31 through vertex 98,093");
+        assert_eq!(ram.read_u32_pa(tiler + 0x34), Some(94_487));
+        assert_eq!(ram.read_u64_pa(tiler + 0x38), Some(idx_va));
+    }
+
+    #[test]
+    fn tiler_prefix_preserves_indexed_quad_when_index_count_exceeds_vertex_count() {
+        let indices = [0, 1, 2, 2, 1, 3].map(u16::to_le_bytes);
+        let (dev, idx_va) = submit_indexed_draw(8 * 1024 * 1024, 4, 8, IndexType::Uint16, &indices);
+        let jobs = dev.mmio.executed_jobs();
+        assert_eq!(jobs[1].job_type, JobType::Tiler);
+        let tiler = jobs[1].gpu_va;
+        let last_index_va = idx_va + 10;
+        {
+            let mut ram = dev.alloc.ram.lock().unwrap();
+            assert_eq!(ram.read_u32_pa(tiler + 0x20), Some(5 | (7 << 3)));
+            assert_eq!((ram.read_u32_pa(tiler + 0x24).unwrap() >> 22) & 0x3f, 3);
+            assert_eq!(ram.read_u32_pa(tiler + 0x34), Some(5));
+            // Index 6 exceeds the vertex field even though it fits the packed invocation word.
+            assert!(ram.write_pa(last_index_va, &6u16.to_le_bytes()));
+        }
+        let err = dev.submit_chain(&FakeClock::default(), JS_VERTEX_TILER, jobs[0].gpu_va, None).unwrap_err();
+        let MaliError::JobFault(fault) = err else { panic!("expected index fault, got {err:?}") };
+        assert_eq!(fault.js_status, JsStatus::DataInvalidFault);
+        assert_eq!(fault.as_fault_address, last_index_va);
     }
 
     #[test]

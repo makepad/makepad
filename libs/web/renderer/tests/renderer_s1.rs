@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Renderer Slice 1: the wire codec, the resource store, the paint plan and the text measurer.
 
 use makepad_web_renderer::domain_ipc::{
@@ -120,7 +121,7 @@ fn item_variant(item: &DisplayItem) -> usize {
         DisplayItem::PopMask => 24, DisplayItem::PushGroup { .. } => 25, DisplayItem::PopGroup => 26, DisplayItem::DrawVideo { .. } => 27,
         DisplayItem::PushSvgFilter { .. } => 28, DisplayItem::PushSvgClipPath { .. } => 29, DisplayItem::PushSvgMask { .. } => 30, DisplayItem::PushTransform3D { .. } => 31,
         DisplayItem::PopTransform3D => 32, DisplayItem::PushScene3D => 33, DisplayItem::BeginPlane3D { .. } => 34, DisplayItem::EndPlane3D => 35,
-        DisplayItem::PopScene3D => 36,
+        DisplayItem::PopScene3D => 36, DisplayItem::SetImageRendering { .. } => 37,
     }
 }
 
@@ -353,8 +354,10 @@ fn domain_ipc_display_list_roundtrip() {
         DisplayItem::BeginPlane3D { matrix, bounds: bbox, backface_hidden: false },
         DisplayItem::EndPlane3D,
         DisplayItem::PopScene3D,
+        DisplayItem::SetImageRendering { pixelated: true },
+        DisplayItem::SetImageRendering { pixelated: false },
     ]);
-    assert!((28..37).all(|v| list.items.iter().any(|i| item_variant(i) == v)), "an SVG or 3D item is not covered");
+    assert!((28..38).all(|v| list.items.iter().any(|i| item_variant(i) == v)), "an SVG, 3D or image-rendering item is not covered");
 
     let events = vec![
         PageEvent::TitleChanged("Example Domain".to_string()),
@@ -386,7 +389,7 @@ fn domain_ipc_display_list_roundtrip() {
     let frame = event_frame(&PageEvent::Frame(list.clone()));
     let PageEvent::Frame(decoded) = decode_event(&frame).unwrap() else { panic!("a frame decoded as another event") };
     assert_eq!(decoded, list, "the display list changed on the wire");
-    assert_eq!(decoded.items.len(), 211);
+    assert_eq!(decoded.items.len(), 213);
     // A frame cut anywhere is refused, as is a command decoder handed an event.
     for len in (0..frame.len()).step_by(7) {
         assert!(decode_event(&frame[..len]).is_err(), "a list decoded from its first {len} bytes");

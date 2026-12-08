@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Text runs and their shadows (CSS Text Decoration 3 §4).
 //!
 //! A shadow is a copy of the run, moved by its offset. The copies of one element's text in one
@@ -14,23 +15,25 @@ use makepad_web_layout::{LineItem, PaintableTree, TextFragment};
 use makepad_web_types::{Color, DisplayItem, FilterOp, FontSpec, Point, Rect, TextDecoration, TextMeasurer};
 use std::collections::HashMap;
 
-fn run_with_color(tree: &PaintableTree, t: &TextFragment, mask: bool) -> DisplayItem {
-    let mut decoration = t.decoration;
-    if mask && (decoration.underline || decoration.overline || decoration.line_through) {
-        decoration.color = Color::BLACK;
-    }
+fn text_fill_color(style: &makepad_web_css::ComputedStyle) -> Option<Color> {
+    let value = style.inherited.ext.as_deref()?.extra(makepad_web_css::PropId::WebkitTextFillColor)?;
+    if value == "currentcolor" { return None; }
+    makepad_web_css::parse_color_str(value)
+}
+
+fn run_with_color(tree: &PaintableTree, t: &TextFragment, color: Color, decoration: TextDecoration) -> DisplayItem {
     DisplayItem::TextRun {
         pos: Point::new(t.rect.x, t.rect.y),
         max_width: t.rect.width,
         text: t.text.clone(),
         font: tree.fragment_font(t).clone(),
-        color: if mask { Color::BLACK } else { t.color },
+        color,
         decoration,
     }
 }
 
 fn run(tree: &PaintableTree, t: &TextFragment) -> DisplayItem {
-    run_with_color(tree, t, false)
+    run_with_color(tree, t, text_fill_color(&tree.nodes[t.owner].style).unwrap_or(t.color), t.decoration)
 }
 
 fn blocks_decoration_propagation(node: &makepad_web_layout::PaintNode) -> bool {
@@ -60,14 +63,36 @@ fn emit_decorated_run_inner(
     mask: bool,
     out: &mut Vec<DisplayItem>,
 ) {
-    let d = t.decoration;
+    let owner = &tree.nodes[t.owner].style;
+    let fill = text_fill_color(owner);
+    let mut color = fill.unwrap_or(t.color);
+    let mut d = t.decoration;
+    if line == 0 {
+        if let Some((parent, fl)) = crate::painter::first_line_styles(tree, block) {
+            if fill.is_none() && owner.inherited.color == parent.inherited.color && t.color == parent.inherited.color {
+                color = text_fill_color(fl).unwrap_or(fl.inherited.color);
+            }
+            let line = fl.box_style.text_decoration_line;
+            if !line.is_none() {
+                d.underline |= line.underline;
+                d.overline |= line.overline;
+                d.line_through |= line.line_through;
+                d.color = fl.box_style.text_decoration_color.unwrap_or(fl.inherited.color);
+                d.style = fl.box_style.text_decoration_style;
+            }
+        }
+    }
+    if mask {
+        color = Color::BLACK;
+        if d.underline || d.overline || d.line_through { d.color = Color::BLACK; }
+    }
     if !(d.underline || d.overline || d.line_through) || t.rect.width <= 0.0 {
-        out.push(run_with_color(tree, t, mask));
+        out.push(run_with_color(tree, t, color, d));
         return;
     }
     let own = tree.nodes[t.owner].style.box_style.text_decoration_line;
     if (!d.underline || own.underline) && (!d.overline || own.overline) && (!d.line_through || own.line_through) {
-        out.push(run_with_color(tree, t, mask));
+        out.push(run_with_color(tree, t, color, d));
         return;
     }
     let mut rem_u = d.underline && !own.underline;
@@ -118,7 +143,7 @@ fn emit_decorated_run_inner(
         || anc_runs.len() > 1
         || (!own.is_none() && !anc_runs.is_empty());
     if !needs_split {
-        out.push(run_with_color(tree, t, mask));
+        out.push(run_with_color(tree, t, color, d));
         return;
     }
     // Paint ancestor underlines and overlines beneath the glyphs (outermost first).
@@ -135,7 +160,7 @@ fn emit_decorated_run_inner(
         }
     }
     // Paint the text fragment with only its own (or unresolved) decorations.
-    let mut own_deco = t.decoration;
+    let mut own_deco = d;
     for (_, _, deco) in &anc_runs {
         if deco.underline { own_deco.underline = false; }
         if deco.overline { own_deco.overline = false; }
@@ -149,7 +174,7 @@ fn emit_decorated_run_inner(
         max_width: t.rect.width,
         text: t.text.clone(),
         font: tree.fragment_font(t).clone(),
-        color: if mask { Color::BLACK } else { t.color },
+        color,
         decoration: own_deco,
     });
     // Paint ancestor line-throughs over the glyphs.

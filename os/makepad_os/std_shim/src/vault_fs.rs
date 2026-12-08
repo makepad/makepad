@@ -253,7 +253,12 @@ pub(super) fn rename(old: &[u8], new: &[u8]) -> Result<(), i32> {
     if old == new { return Ok(()); }
     let Found::Ram(file) = found else { return Err(EXDEV) };
     if matches!(lookup_record(new)?, Some(Found::Dir)) { return Err(EISDIR); }
-    seal_put(new, &file.bytes.lock())?;
+    // Sealed from a copy, so the file's lock is not held across the store's commit; the
+    // copy of the plaintext is wiped before it goes back to the allocator.
+    let mut bytes = file.bytes.lock().clone();
+    let sealed = seal_put(new, &bytes);
+    wipe_bytes(&mut bytes);
+    sealed?;
     // The destination is committed even if deleting the old key fails. Evict its previous cache.
     let replaced = FS.lock().ram.remove(new);
     revoke(replaced);
@@ -406,7 +411,12 @@ pub(crate) fn lock_for_exit() -> i32 {
         let removed = FS.lock().ram.remove(&path);
         if let Some(RamNode::File(file)) = &removed {
             if file.dirty.load(Ordering::Acquire) {
-                let commit = envelope(&path, &file.bytes.lock()).and_then(|raw| {
+                // The file's lock covers the sealing only, not the store's commit.
+                let sealed = {
+                    let bytes = file.bytes.lock();
+                    envelope(&path, &bytes)
+                };
+                let commit = sealed.and_then(|raw| {
                     persist_put(&path, &raw).inspect_err(|_| { PENDING.lock().insert(path, raw); })
                 });
                 result = result.and(commit);

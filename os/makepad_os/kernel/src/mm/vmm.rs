@@ -17,6 +17,7 @@ use makepad_os_core::abi::{
 };
 use makepad_os_core::hal::{Arch, CodeProt, CoreRole, HalError, PageFlags, PhysAddr, VirtAddr};
 use makepad_os_core::paging::{PageTableMem, X64PageTable};
+use makepad_os_core::slab::MAX_CPUS;
 
 pub const HUGE_SIZE: u64 = 2 << 20;
 pub const HUGE_ORDER: usize = 9;
@@ -72,7 +73,8 @@ struct VmaTable {
 
 impl VmaTable {
     const fn new() -> Self {
-        Self { vmas: [Vma { base: 0, len: 0, kind: VmaKind::Retired, prot: PageFlags(0) }; MAX_VMAS], count: 0 }
+        // Unused entries beyond `count` are never read; keeping them all-zero places `VMM` in `.bss`.
+        Self { vmas: [Vma { base: 0, len: 0, kind: VmaKind::AnonRw, prot: PageFlags(0) }; MAX_VMAS], count: 0 }
     }
 
     /// Index of the first reservation that ends after `va`.
@@ -184,6 +186,7 @@ impl VmaTable {
 }
 
 struct Vmm {
+    initialized: bool,
     pt: X64PageTable,
     jit_cursor: u64,   // never reused after a unit retires
     stack_cursor: u64, // never reused: a stale stack pointer faults instead of aliasing
@@ -198,7 +201,27 @@ struct Vmm {
     vmas: VmaTable,
 }
 
-static VMM: KLock<Option<Vmm>> = KLock::new(None);
+impl Vmm {
+    const fn uninit() -> Self {
+        Self {
+            initialized: false,
+            pt: X64PageTable::from_pml4(PhysAddr(0)),
+            jit_cursor: 0,
+            stack_cursor: 0,
+            mmio_cursor: 0,
+            wc_cursor: 0,
+            dma_cursor: 0,
+            mmap_cursor: 0,
+            guest_ram_cursor: 0,
+            sfi_cursor: 0,
+            vmas: VmaTable::new(),
+        }
+    }
+}
+
+/// Initialized in place by `vmm::init()` so the 128 KiB `VmaTable` is never materialized on the
+/// 128 KiB BSP boot stack (even if `VMM.lock()` is not copy-elided).
+static VMM: KLock<Vmm> = KLock::new(Vmm::uninit());
 /// The core that holds `VMM` (its id + 1), so a page fault taken inside the VMM itself is
 /// reported instead of waiting for a lock its own core holds.
 static VMM_OWNER: AtomicU32 = AtomicU32::new(0);
@@ -225,8 +248,9 @@ impl PageTableMem for KernelPtMem {
 
 fn with_vmm<R>(f: impl FnOnce(&mut Vmm) -> R) -> R {
     let mut guard = VMM.lock();
+    assert!(guard.initialized, "vmm used before vmm::init");
     VMM_OWNER.store(percpu::core_id() + 1, Ordering::Release);
-    let result = f(guard.as_mut().expect("vmm used before vmm::init"));
+    let result = f(&mut guard);
     VMM_OWNER.store(0, Ordering::Release);
     result
 }
@@ -238,18 +262,20 @@ pub fn init(bi: &BootInfo) {
     // The loader maps the framebuffer at `VA_WC_BASE`; device windows start past it (and never
     // below 64 MiB in), with a 2 MiB guard, however large the firmware's framebuffer is.
     let fb_reserve = if bi.fb.present != 0 { bi.fb.size.next_multiple_of(HUGE_SIZE).saturating_add(HUGE_SIZE) } else { 0 };
-    *VMM.lock() = Some(Vmm {
-        pt: X64PageTable::from_pml4(PhysAddr(bi.pml4_phys)),
-        jit_cursor: VA_JIT_RX_BASE,
-        stack_cursor: VA_STACK_BASE,
-        mmio_cursor: VA_MMIO_BASE,
-        wc_cursor: VA_WC_BASE + fb_reserve.max(64 << 20),
-        dma_cursor: VA_DMA_BASE,
-        mmap_cursor: VA_MMAP_BASE,
-        guest_ram_cursor: VA_GUEST_RAM_BASE,
-        sfi_cursor: VA_SFI_BASE,
-        vmas: VmaTable::new(),
-    });
+    {
+        let mut v = VMM.lock();
+        v.pt = X64PageTable::from_pml4(PhysAddr(bi.pml4_phys));
+        v.jit_cursor = VA_JIT_RX_BASE;
+        v.stack_cursor = VA_STACK_BASE;
+        v.mmio_cursor = VA_MMIO_BASE;
+        v.wc_cursor = VA_WC_BASE + fb_reserve.max(64 << 20);
+        v.dma_cursor = VA_DMA_BASE;
+        v.mmap_cursor = VA_MMAP_BASE;
+        v.guest_ram_cursor = VA_GUEST_RAM_BASE;
+        v.sfi_cursor = VA_SFI_BASE;
+        v.vmas.count = 0;
+        v.initialized = true;
+    }
     // The first megabyte is never anybody's: a null pointer plus a small offset lands here.
     with_vmm(|v| v.vmas.insert(Vma { base: 0, len: VA_NULL_GUARD_END, kind: VmaKind::Guard, prot: PageFlags(0) })).expect("empty reservation table");
     let frame = alloc_zeroed_order(HUGE_ORDER).expect("no 2 MiB frame for the RT code slab");
@@ -1403,8 +1429,15 @@ pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
 static SHOOTDOWN_BUSY: AtomicBool = AtomicBool::new(false);
 static SHOOTDOWN_VA: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_LEN: AtomicU64 = AtomicU64::new(0);
-/// Bit per core that still has to invalidate the current request.
-static SHOOTDOWN_PENDING: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct CpuShootdownSlot(AtomicBool);
+static SHOOTDOWN_CPU_PENDING: [CpuShootdownSlot; MAX_CPUS] = [const { CpuShootdownSlot(AtomicBool::new(false)) }; MAX_CPUS];
+static SHOOTDOWN_REMAINING: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "selftest")]
+pub fn shootdown_remaining() -> u32 {
+    SHOOTDOWN_REMAINING.load(Ordering::Acquire)
+}
 
 fn invalidate_local(va: u64, len: u64) {
     let pages = len.div_ceil(PAGE_SIZE);
@@ -1421,49 +1454,81 @@ fn invalidate_local(va: u64, len: u64) {
     }
 }
 
-/// Invalidates the pending request on the calling core, if it is asked to. Called by the IPI
-/// handler, and polled by cores that spin with interrupts off so they cannot stall a request.
-pub fn service_shootdown() {
-    let bit = 1u64 << percpu::core_id();
-    if SHOOTDOWN_PENDING.load(Ordering::Acquire) & bit != 0 {
+#[cold]
+#[inline(never)]
+fn service_shootdown_for_cpu(c: usize) {
+    if SHOOTDOWN_CPU_PENDING[c].0.swap(false, Ordering::AcqRel) {
         invalidate_local(SHOOTDOWN_VA.load(Ordering::Acquire), SHOOTDOWN_LEN.load(Ordering::Acquire));
         cpu_local().tlb_shootdown_count.fetch_add(1, Ordering::Relaxed);
-        SHOOTDOWN_PENDING.fetch_and(!bit, Ordering::AcqRel);
+        let prev = SHOOTDOWN_REMAINING.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "TLB shootdown double-ack underflow");
     }
+}
+
+/// Poll only the local slot. Call with interrupts disabled so the CPU cannot change between
+/// claiming the request and invalidating its translations.
+#[inline(always)]
+pub fn service_shootdown_if_pending() {
+    if let Some(c) = percpu::try_cpu_id() {
+        if SHOOTDOWN_CPU_PENDING[c].0.load(Ordering::Acquire) {
+            service_shootdown_for_cpu(c);
+        }
+    }
+}
+
+/// Service an IPI or poll from a caller with either interrupt state.
+pub fn service_shootdown() {
+    let saved = CurrentArch::disable_irqs();
+    service_shootdown_if_pending();
+    CurrentArch::restore_irqs(saved);
 }
 
 /// Invalidates `va..va+len` on the calling core and on every other online OsJit core, and
 /// returns when all of them are done. A Hard-RT core is never in the target set and never gets
 /// the IPI: what it may touch (the RT code slab, its pool) is never unmapped under it.
 ///
-/// Call without holding a lock another core might spin on with interrupts off.
+/// A core contending for an IrqSpinLock with interrupts off services its slot in spin_wait_hook.
 pub fn flush_tlb_range_non_rt(va: u64, len: u64) {
+    // Keep the initiating thread on the CPU whose translation we invalidate locally.
+    let saved = CurrentArch::disable_irqs();
     invalidate_local(va, len);
     if !smp::smp_done() {
+        CurrentArch::restore_irqs(saved);
         return; // the other cores reload CR3 on their way out of the boot barrier
     }
-    let saved = CurrentArch::disable_irqs();
     while SHOOTDOWN_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-        service_shootdown();
+        service_shootdown_if_pending();
         core::hint::spin_loop();
     }
     let me = percpu::core_id();
     let mut mask = 0u64;
-    for core in 0..percpu::cpu_count() {
+    let n = percpu::cpu_count().min(MAX_CPUS as u32);
+    for core in 0..n {
         let c = cpu(core);
         if core != me && c.online.load(Ordering::Acquire) && c.role() == CoreRole::OsJit {
             mask |= 1 << core;
         }
     }
+    let count = mask.count_ones();
+    if count == 0 {
+        SHOOTDOWN_BUSY.store(false, Ordering::Release);
+        CurrentArch::restore_irqs(saved);
+        return;
+    }
     SHOOTDOWN_VA.store(va, Ordering::Release);
     SHOOTDOWN_LEN.store(len, Ordering::Release);
-    SHOOTDOWN_PENDING.store(mask, Ordering::Release);
-    for core in 0..percpu::cpu_count() {
+    SHOOTDOWN_REMAINING.store(count, Ordering::Release);
+    for core in 0..n {
+        if mask & (1 << core) != 0 {
+            SHOOTDOWN_CPU_PENDING[core as usize].0.store(true, Ordering::Release);
+        }
+    }
+    for core in 0..n {
         if mask & (1 << core) != 0 {
             apic::send_ipi(core, VEC_TLB_SHOOTDOWN);
         }
     }
-    while SHOOTDOWN_PENDING.load(Ordering::Acquire) != 0 {
+    while SHOOTDOWN_REMAINING.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }
     SHOOTDOWN_BUSY.store(false, Ordering::Release);

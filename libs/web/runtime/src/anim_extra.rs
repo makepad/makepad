@@ -7,133 +7,35 @@
 
 #[path = "anim_shapes.rs"]
 mod shapes;
+#[path = "anim_size_interp.rs"]
+mod size_interp;
+pub(crate) use size_interp::*;
 
 use crate::anim_interp::{
     aspect_ratio_interpolable, bg_sizes_interpolable, clip_interpolable, clip_path_interpolable,
     filters_interpolable, grid_tracks_interpolable, lcm_len, lerp,
     mix_aspect_ratio, mix_bg_sizes, mix_clip, mix_color, mix_filter_list,
-    commands_interpolable, mix_hyphen_limits, mix_view_box, shape_box, mix_grid_tracks, mix_lp, mix_pos, mix_rotate_f64, mix_shadows_padded, positive,
+    commands_interpolable, mix_hyphen_limits, shape_box, mix_grid_tracks, mix_lp, mix_pos, mix_rotate_f64, mix_shadows_padded, positive,
     shadows_interpolable, transforms_interpolable,
 };
 use makepad_web_css::layout_props::ObjectPosition;
-use makepad_web_css::tokenizer::serialize;
 use makepad_web_css::{
-    animatable_props, is_animatable, parse_inline_style, prop_differs as core_prop_differs,
-    interpolate_property as core_interpolate, BackgroundPosition, BackgroundSize, ComputedStyle,
+    animatable_props, is_animatable, prop_differs as core_prop_differs,
+    interpolate_property as core_interpolate, mask_border_mix, set_mask_border, BackgroundPosition, BackgroundSize, ComputedStyle,
     Declaration, Display, LengthOrAuto, LengthPercentage, LineHeight, PropId, TabSize,
     VerticalAlign, Visibility,
 };
-use makepad_web_dom::{Dom, NodeId};
 use makepad_web_types::Color;
 use std::sync::Arc;
 use PropId as P;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CompositeOp {
-    #[default]
-    Replace,
-    Add,
-    Accumulate,
-}
-
-pub(crate) fn parse_composite_str(s: &str) -> Option<CompositeOp> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "replace" => Some(CompositeOp::Replace),
-        "add" => Some(CompositeOp::Add),
-        "accumulate" => Some(CompositeOp::Accumulate),
-        _ => None,
-    }
-}
-
-pub(crate) fn validate_extra_prop(name: &str, value: &str) -> bool {
-    let v = value.trim();
-    if v.is_empty() {
-        return false;
-    }
-    let lower = v.to_ascii_lowercase();
-    if matches!(lower.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer")
-        || lower.contains("var(")
-    {
-        return matches!(name, "transition-behavior" | "animation-composition");
-    }
-    match name {
-        "transition-behavior" => v.split(',').all(|part| {
-            matches!(part.trim().to_ascii_lowercase().as_str(), "normal" | "allow-discrete")
-        }),
-        "animation-composition" => v.split(',').all(|part| parse_composite_str(part).is_some()),
-        _ => false,
-    }
-}
-
-fn inline_extra_value(dom: &Dom, node: NodeId, prop: &str) -> Option<String> {
-    let style = dom.get_attr(node, "style")?;
-    let decls = parse_inline_style(style);
-    decls.iter().rev()
-        .find(|d| d.name.eq_ignore_ascii_case(prop))
-        .map(|d| serialize(&d.value).trim().to_string())
-}
-
-pub(crate) fn computed_extra_prop(dom: &Dom, node: NodeId, key: &str) -> Option<String> {
-    match key {
-        "transition-behavior" => {
-            let list = parse_transition_behaviors(dom, node);
-            if list.is_empty() {
-                Some("normal".into())
-            } else {
-                Some(list.into_iter().map(|b| if b { "allow-discrete" } else { "normal" }).collect::<Vec<_>>().join(", "))
-            }
-        }
-        "animation-composition" => {
-            let list = parse_animation_compositions(dom, node);
-            if list.is_empty() {
-                Some("replace".into())
-            } else {
-                Some(list.into_iter().map(|c| match c {
-                    CompositeOp::Replace => "replace",
-                    CompositeOp::Add => "add",
-                    CompositeOp::Accumulate => "accumulate",
-                }).collect::<Vec<_>>().join(", "))
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn parse_transition_behaviors(dom: &Dom, node: NodeId) -> Vec<bool> {
-    let Some(val) = inline_extra_value(dom, node, "transition-behavior") else { return Vec::new() };
-    let mut out = Vec::new();
-    for part in val.split(',') {
-        match part.trim().to_ascii_lowercase().as_str() {
-            "allow-discrete" => out.push(true),
-            "normal" => out.push(false),
-            _ => return Vec::new(),
-        }
-    }
-    out
-}
-
-pub(crate) fn parse_animation_compositions(dom: &Dom, node: NodeId) -> Vec<CompositeOp> {
-    let Some(val) = inline_extra_value(dom, node, "animation-composition") else { return Vec::new() };
-    let mut out = Vec::new();
-    for part in val.split(',') {
-        let Some(op) = parse_composite_str(part) else { return Vec::new() };
-        out.push(op);
-    }
-    out
-}
-
-pub(crate) fn keyframe_composite(decls: &[Declaration]) -> Option<CompositeOp> {
-    decls.iter().rev()
-        .filter(|d| !d.important && d.name.eq_ignore_ascii_case("animation-composition"))
-        .find_map(|d| parse_composite_str(&serialize(&d.value)))
-}
 
 // ----- Extended & discrete property registry -----
 
 const EXTRA_CONTINUOUS: &[P] = &[
     P::Filter,
     P::BackdropFilter,
-    P::BackgroundPosition,
+    P::BackgroundPositionX,
+    P::BackgroundPositionY,
     P::BackgroundSize,
     P::ObjectPosition,
     P::PerspectiveOrigin,
@@ -144,6 +46,7 @@ const EXTRA_CONTINUOUS: &[P] = &[
     P::ClipPath,
     P::ObjectViewBox, P::ContainIntrinsicWidth, P::ContainIntrinsicHeight,
     P::HyphenateLimitChars, P::HyphenateLimitLines,
+    P::MaskBorderSlice, P::MaskBorderWidth, P::MaskBorderOutset,
     P::AspectRatio,
     P::GridTemplateColumns,
     P::GridTemplateRows,
@@ -224,7 +127,8 @@ const DISCRETE_PROPS: &[P] = &[
     P::MaskClip,
     P::MaskComposite,
     P::MaskType,
-    P::ImageRendering,
+    P::MaskBorderSource, P::MaskBorderRepeat, P::MaskBorderMode,
+    P::ImageRendering, P::ImageOrientation,
     P::Appearance,
     P::FontStyle,
     P::FontFamily,
@@ -295,16 +199,23 @@ fn expand_decl_name(name: &str, out: &mut Vec<P>) {
         "border-inline" | "border-inline-style" => &[P::BorderLeftStyle, P::BorderRightStyle],
         "border-block" | "border-block-style" => &[P::BorderTopStyle, P::BorderBottomStyle],
         "background" => &[
-            P::BackgroundImage, P::BackgroundPosition, P::BackgroundSize, P::BackgroundRepeat,
+            P::BackgroundImage, P::BackgroundPositionX, P::BackgroundPositionY, P::BackgroundSize, P::BackgroundRepeat,
             P::BackgroundAttachment, P::BackgroundOrigin, P::BackgroundClip,
         ],
         "mask" => &[
             P::MaskImage, P::MaskPosition, P::MaskSize, P::MaskRepeat,
             P::MaskOrigin, P::MaskClip, P::MaskComposite, P::MaskMode,
+            P::MaskBorderSource, P::MaskBorderSlice, P::MaskBorderWidth,
+            P::MaskBorderOutset, P::MaskBorderRepeat, P::MaskBorderMode,
+        ],
+        "mask-border" => &[
+            P::MaskBorderSource, P::MaskBorderSlice, P::MaskBorderWidth,
+            P::MaskBorderOutset, P::MaskBorderRepeat, P::MaskBorderMode,
         ],
         "outline" => &[P::OutlineWidth, P::OutlineStyle, P::OutlineColor],
         "flex-flow" => &[P::FlexDirection, P::FlexWrap],
         "overflow" => &[P::OverflowX, P::OverflowY],
+        "background-position" => &[P::BackgroundPositionX, P::BackgroundPositionY],
         "text-decoration" => &[P::TextDecorationLine, P::TextDecorationStyle, P::TextDecorationThickness],
         "list-style" => &[P::ListStyleType],
         "place-content" => &[P::AlignContent, P::JustifyContent],
@@ -343,18 +254,6 @@ pub(crate) fn extra_declared_props(decls: &[Declaration], base: &ComputedStyle) 
     out
 }
 
-const SIZE_PROPS: [P; 7] = [P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight, P::FlexBasis];
-
-fn size_pair_needs_basis(id: P, a: &ComputedStyle, b: &ComputedStyle) -> bool {
-    ext_prop(a, id).is_some() || ext_prop(b, id).is_some()
-        || ![a, b].iter().all(|s| matches!(match id {
-            P::Width => &s.box_style.width, P::Height => &s.box_style.height,
-            P::MinWidth => &s.box_style.min_width, P::MinHeight => &s.box_style.min_height,
-            P::MaxWidth => &s.box_style.max_width, P::MaxHeight => &s.box_style.max_height,
-            _ => &s.box_style.flex_basis,
-        }, LengthOrAuto::Length(_)))
-}
-
 /// True when `a` and `b` can continuously interpolate for `prop` (CSS Transitions §3).
 /// Returns `false` for discrete properties or incompatible endpoints (e.g. `auto` <-> `20px`).
 pub(crate) fn is_continuously_interpolable(prop: P, a: &ComputedStyle, b: &ComputedStyle) -> bool {
@@ -389,7 +288,7 @@ pub(crate) fn is_continuously_interpolable(prop: P, a: &ComputedStyle, b: &Compu
             &ba.backdrop_filter, ba.ext.as_ref().and_then(|e| e.backdrop_filter_css.as_deref()),
             &bb.backdrop_filter, bb.ext.as_ref().and_then(|e| e.backdrop_filter_css.as_deref()),
         ),
-        P::BackgroundPosition | P::ObjectPosition | P::PerspectiveOrigin | P::MaskPosition
+        P::BackgroundPositionX | P::BackgroundPositionY | P::ObjectPosition | P::PerspectiveOrigin | P::MaskPosition
             | P::OutlineWidth | P::OutlineColor | P::OutlineOffset | P::FloodColor | P::LightingColor => true,
         P::BackgroundSize => bg_sizes_interpolable(&ba.background_sizes, &bb.background_sizes),
         P::MaskSize => {
@@ -409,6 +308,7 @@ pub(crate) fn is_continuously_interpolable(prop: P, a: &ComputedStyle, b: &Compu
             mix_sizing_extra(prop, a, b, 0.5).is_some(),
         P::HyphenateLimitLines | P::HyphenateLimitChars => ext_prop(a, prop).zip(ext_prop(b, prop))
             .is_some_and(|(x, y)| mix_hyphen_limits(prop == P::HyphenateLimitLines, x, y, 0.5).is_some()),
+        P::MaskBorderSlice | P::MaskBorderWidth | P::MaskBorderOutset => mask_border_mix(prop, a, b, 0.5).is_some(),
         P::AspectRatio => aspect_ratio_interpolable(ba.aspect_ratio, bb.aspect_ratio),
         P::GridTemplateColumns => grid_tracks_interpolable(&ba.grid_template_columns, &bb.grid_template_columns),
         P::GridTemplateRows => grid_tracks_interpolable(&ba.grid_template_rows, &bb.grid_template_rows),
@@ -426,20 +326,6 @@ fn ext_prop<'a>(s: &'a ComputedStyle, id: P) -> Option<&'a str> {
     } else {
         s.box_style.ext.as_ref().and_then(|e| e.extra(id))
     }
-}
-
-fn mix_sizing_extra(id: P, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> Option<String> {
-    if id == P::ObjectViewBox {
-        return mix_view_box(ext_prop(a, id)?, ext_prop(b, id)?, p);
-    }
-    use makepad_web_css::ContainIntrinsicAxis::{AutoLength, Length};
-    let width = id == P::ContainIntrinsicWidth;
-    let (prefix, x, y) = match (a.box_style.contain_intrinsic(width), b.box_style.contain_intrinsic(width)) {
-        (Length(x), Length(y)) => ("", x, y),
-        (AutoLength(x), AutoLength(y)) => ("auto ", x, y),
-        _ => return None,
-    };
-    Some(format!("{prefix}{}px", positive(x, y, p)))
 }
 
 fn copy_ext_prop(src: &ComputedStyle, out: &mut ComputedStyle, id: P) {
@@ -471,7 +357,8 @@ pub(crate) fn prop_differs_any(prop: P, a: &ComputedStyle, b: &ComputedStyle) ->
     match prop {
         P::Filter => ba.filter != bb.filter || ba.ext.as_ref().and_then(|e| e.filter_css.as_deref()) != bb.ext.as_ref().and_then(|e| e.filter_css.as_deref()),
         P::BackdropFilter => ba.backdrop_filter != bb.backdrop_filter || ba.ext.as_ref().and_then(|e| e.backdrop_filter_css.as_deref()) != bb.ext.as_ref().and_then(|e| e.backdrop_filter_css.as_deref()),
-        P::BackgroundPosition => ba.background_positions != bb.background_positions,
+        P::BackgroundPositionX => ba.bg_position_axis(false) != bb.bg_position_axis(false),
+        P::BackgroundPositionY => ba.bg_position_axis(true) != bb.bg_position_axis(true),
         P::BackgroundSize => ba.background_sizes != bb.background_sizes,
         P::ObjectPosition => ba.object_position != bb.object_position,
         P::Perspective => ba.perspective() != bb.perspective(),
@@ -561,28 +448,6 @@ fn update_color_ext(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: f32, out: 
             ext.set_deferred_color(prop, None);
         }
     }
-}
-
-fn mix_size_opt(a: &LengthOrAuto, b: &LengthOrAuto, p: f32, nonnegative: bool) -> LengthOrAuto {
-    match (a, b) {
-        (LengthOrAuto::Length(x), LengthOrAuto::Length(y)) => LengthOrAuto::Length(mix_lp(x, y, p, nonnegative)),
-        _ => if p < 0.5 { a.clone() } else { b.clone() },
-    }
-}
-
-pub(crate) fn sample_size_basis(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: f32,
-    transition: bool, out: &mut ComputedStyle) -> bool {
-    if SIZE_PROPS.contains(&prop) && size_pair_needs_basis(prop, a, b) {
-        let allow = transition && ext_prop(b, P::InterpolateSize) == Some("allow-keywords");
-        if let Some(css) = a.interpolate_size_css(prop, b, allow, p) {
-            if out.box_style.set_calc_size(prop, &makepad_web_css::tokenize(&css), &Default::default()) { return true; }
-        }
-        let value = ext_prop(if p < 0.5 { a } else { b }, prop).map(str::to_owned);
-        if value.is_some() || out.box_style.ext.is_some() {
-            out.box_style.ext.get_or_insert_with(Default::default).set_extra(prop, value);
-        }
-    }
-    false
 }
 
 /// Interpolates any core, extended, or discrete CSS property into `out`.
@@ -699,13 +564,13 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: 
                 out.box_style.ext.get_or_insert_with(Default::default).backdrop_filter_css = css;
             }
         }
-        P::BackgroundPosition => {
-            let (la, lb) = (&a.box_style.background_positions, &b.box_style.background_positions);
+        P::BackgroundPositionX | P::BackgroundPositionY => {
+            // Each axis interpolates as its own repeatable list (Backgrounds 4 §2.6).
+            let is_y = prop == P::BackgroundPositionY;
+            let (la, lb) = (a.box_style.bg_position_axis(is_y), b.box_style.bg_position_axis(is_y));
             let n = lcm_len(la.len(), lb.len());
-            let def = BackgroundPosition::default();
-            out.box_style.background_positions = (0..n)
-                .map(|i| mix_pos(la.get(i % la.len().max(1)).unwrap_or(&def), lb.get(i % lb.len().max(1)).unwrap_or(&def), p))
-                .collect();
+            let list = (0..n).map(|i| mix_lp(&la[i % la.len()], &lb[i % lb.len()], p, false)).collect();
+            out.box_style.set_bg_position_axis(is_y, list);
         }
         P::BackgroundSize => {
             out.box_style.background_sizes = mix_bg_sizes(&a.box_style.background_sizes, &b.box_style.background_sizes, p);
@@ -745,6 +610,10 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: 
                 Arc::make_mut(ext).set_extra(prop, value);
             }
         }
+        P::MaskBorderSlice | P::MaskBorderWidth | P::MaskBorderOutset => match mask_border_mix(prop, a, b, p) {
+            Some(css) => set_mask_border(&mut out.box_style, prop, css),
+            None => copy_ext_prop(pick, out, prop),
+        },
         P::AspectRatio => out.box_style.aspect_ratio = mix_aspect_ratio(a.box_style.aspect_ratio, b.box_style.aspect_ratio, p),
         P::GridTemplateColumns => out.box_style.grid_template_columns = mix_grid_tracks(&a.box_style.grid_template_columns, &b.box_style.grid_template_columns, p),
         P::GridTemplateRows => out.box_style.grid_template_rows = mix_grid_tracks(&a.box_style.grid_template_rows, &b.box_style.grid_template_rows, p),

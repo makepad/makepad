@@ -5,6 +5,7 @@
 //! `color-interpolation-filters`, `image-rendering`), stored cleanly on
 //! `StyleExt` / `InheritedExt` to keep `BoxStyle` / `InheritedStyle` lean and
 //! 100% API-compatible.
+#![forbid(unsafe_code)]
 
 use crate::bg_parse::{layer_list, parse_position, BackgroundPosition};
 use crate::color::ColorCtx;
@@ -482,7 +483,7 @@ pub(crate) fn serialize_specified_extra(canon: &str, toks: &[Token]) -> Option<S
         }
         "background" => {
             let mut out = Vec::new();
-            if !crate::bg_parse::expand_background(toks, &mut out) || out.len() != 8 {
+            if !crate::bg_parse::expand_background(toks, &mut out) || out.len() != 9 {
                 return None;
             }
             let vals: Vec<String> = out
@@ -501,7 +502,7 @@ pub(crate) fn serialize_specified_extra(canon: &str, toks: &[Token]) -> Option<S
         }
         "mask" => {
             let mut out = Vec::new();
-            if !crate::bg_parse::expand_mask(toks, &mut out) || out.len() != 8 {
+            if !crate::bg_parse::expand_mask(toks, &mut out) || out.len() != 14 {
                 return None;
             }
             let vals: Vec<String> = out
@@ -598,11 +599,13 @@ pub(crate) fn serialize_bg_images_computed(v: &[Token], ctx: &LengthCtx, cc: Col
     let has_special = v.iter().any(|t| {
         matches!(t, Token::Function(n) if {
             let ln = n.to_ascii_lowercase();
-            matches!(ln.as_str(), "image-set" | "-webkit-image-set" | "image" | "light-dark" | "cross-fade")
+            matches!(ln.as_str(), "image-set" | "-webkit-image-set" | "image" | "light-dark" | "cross-fade" | "filter")
                 || ln.ends_with("-gradient")
         })
     });
-    if !has_special {
+    let has_modifiers = || split_commas(v).into_iter()
+        .any(|layer| crate::url_mod::parse_url_request(layer).is_some_and(|r| r.has_modifiers()));
+    if !has_special && !has_modifiers() {
         return None;
     }
     let mut needs_override = false;
@@ -648,12 +651,25 @@ fn serialize_image_layer_computed_flag(
         if ln == "cross-fade" {
             return crate::gradient_serialize::serialize_cross_fade(args, ctx, cc, None, true).map(|s| (s, true));
         }
+        if ln == "filter" {
+            crate::bg_parse::parse_image(lt, ctx, cc)?;
+            let (inner, (list, with_url)) = crate::bg_parse::filter_image_parts(args, ctx, cc.current)?;
+            let image = match inner {
+                [Token::String(_)] => serialize(inner),
+                other => serialize_image_layer_computed(other, ctx, cc, false)?,
+            };
+            let list = with_url.unwrap_or_else(|| crate::cssom_serialize_fx::filters(&list));
+            return Some((format!("filter({image}, {list})"), true));
+        }
         if ln.ends_with("-gradient") {
             let s = crate::gradient_serialize::serialize_gradient_computed(&ln, args, ctx, cc, None)?;
             let fallback = crate::bg_parse::parse_image(lt, ctx, cc).map(|img| crate::cssom_serialize::image(&img));
             let overridden = fallback.as_deref() != Some(s.as_str());
             return Some((s, overridden));
         }
+    }
+    if let Some(request) = crate::url_mod::parse_url_request(lt).filter(|r| r.has_modifiers()) {
+        return Some((request.css(), true));
     }
     let img = crate::bg_parse::parse_image(lt, ctx, cc)?;
     Some((crate::cssom_serialize::image(&img), false))
@@ -700,21 +716,25 @@ fn split_layer_strings(s: &str) -> Vec<String> {
     split_commas(&toks).into_iter().map(|p| serialize(trim(p)).trim().to_owned()).collect()
 }
 
-/// Reconstructs the canonical `background` shorthand from its 8 longhands:
-/// `[color, image, position, size, repeat, attachment, origin, clip]`.
+/// Reconstructs the canonical `background` shorthand from its 9 longhands:
+/// `[color, image, position-x, position-y, size, repeat, attachment, origin, clip]`.
 pub(crate) fn rebuild_background(values: &[String]) -> String {
     let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
-    if values.len() != 8 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+    if values.len() != 9 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
         return String::new();
     }
     let color = values[0].trim();
     let imgs = split_layer_strings(&values[1]);
-    let poss = split_layer_strings(&values[2]);
-    let sizes = split_layer_strings(&values[3]);
-    let reps = split_layer_strings(&values[4]);
-    let atts = split_layer_strings(&values[5]);
-    let origs = split_layer_strings(&values[6]);
-    let clips = split_layer_strings(&values[7]);
+    let paired = crate::cssom_specified_fx::pair_position_axes(&values[2], &values[3]);
+    if paired.is_empty() {
+        return String::new();
+    }
+    let poss = split_layer_strings(&paired);
+    let sizes = split_layer_strings(&values[4]);
+    let reps = split_layer_strings(&values[5]);
+    let atts = split_layer_strings(&values[6]);
+    let origs = split_layer_strings(&values[7]);
+    let clips = split_layer_strings(&values[8]);
     let n = imgs.len();
     if n == 0 || poss.len() != n || sizes.len() != n || reps.len() != n || atts.len() != n || origs.len() != n || clips.len() != n {
         return String::new();

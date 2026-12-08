@@ -376,6 +376,13 @@ impl<M: MmioSpace> DwMmc<M> {
         Ok(())
     }
 
+    /// Reads the full Rockchip parameter text, which spans sectors on stock cards.
+    pub fn read_parm_table(&mut self) -> SocResult<ParmTable> {
+        let mut buf = [0; dho900_card::PARM_READ_BYTES];
+        self.read_sectors(dho900_card::PARM_LBA, &mut buf)?;
+        ParmTable::parse(&buf, dho900_card::PARM_LBA)
+    }
+
     /// Reads whole sectors from `lba` on.
     pub fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> SocResult<()> {
         self.check_range(lba, buf.len())?;
@@ -532,12 +539,17 @@ pub fn idmac_chain(buf_bus: u32, len: usize, desc_bus: u32, out: &mut [IdmacDesc
 /// sectors from the start of the card).
 pub mod dho900_card {
     pub const PARM_LBA: u64 = 8192;
+    pub const PARM_READ_SECTORS: usize = 16;
+    pub const PARM_READ_BYTES: usize = PARM_READ_SECTORS * 512;
     pub const MISC_LBA: u64 = 32768;
     pub const MISC_SECTORS: u64 = 0x2000;
     pub const BOOT_LBA: u64 = 122_880;
     pub const BOOT_SECTORS: u64 = 0x1_0000;
     pub const RECOVERY_LBA: u64 = 188_416;
     pub const RECOVERY_SECTORS: u64 = 0x2_0000;
+    pub const BACKUP_LBA: u64 = 319_488;
+    pub const BACKUP_SECTORS: u64 = 0x3_8000;
+    pub const USERDATA_LBA: u64 = 6_299_648;
     /// OOS data, named by the kernel command line rather than `PARM`.
     pub const OOSDATA_LBA: u64 = 516_096;
     pub const RIGOL_LBA: u64 = 5_047_360;
@@ -576,7 +588,7 @@ impl ParmTable {
             return Err(SocError::Corrupt);
         }
         let len = u32::from_le_bytes([block[4], block[5], block[6], block[7]]) as usize;
-        let text = block.get(8..8 + len).ok_or(SocError::Corrupt)?;
+        let text = block[8..].get(..len).ok_or(SocError::Corrupt)?;
         let text = core::str::from_utf8(text).map_err(|_| SocError::Corrupt)?;
         let at = text.find("mtdparts=").ok_or(SocError::Corrupt)?;
         let list = &text[at + "mtdparts=".len()..];
@@ -590,7 +602,7 @@ impl ParmTable {
             let (size, off) = geom.split_once('@').ok_or(SocError::Corrupt)?;
             let sectors = if size.trim() == "-" { None } else { Some(parse_num(size).ok_or(SocError::Corrupt)?) };
             let lba = base_lba.checked_add(parse_num(off).ok_or(SocError::Corrupt)?).ok_or(SocError::Corrupt)?;
-            if name.is_empty() {
+            if name.is_empty() || sectors.is_some_and(|s| lba.checked_add(s).is_none()) {
                 return Err(SocError::Corrupt);
             }
             parts.push(ParmPartition { name: String::from(name), lba, sectors });
@@ -700,7 +712,7 @@ impl<M: MmioSpace> BlockDevice for SdBlockDevice<M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mmio::{MockDevice, MockMmio, MockRegs};
     use makepad_os_core::store::{workspace_len, Store};
@@ -709,8 +721,8 @@ mod tests {
     const B: u64 = SDMMC_BASE;
 
     /// An SDHC card (sparse contents) behind a DW-MMC FIFO of `FIFO_WORDS` words.
-    struct Card {
-        sectors: BTreeMap<u64, [u8; 512]>,
+    pub(crate) struct Card {
+        pub(crate) sectors: BTreeMap<u64, [u8; 512]>,
         total_sectors: u64,
         high_capacity: bool,
         v2: bool,
@@ -722,11 +734,13 @@ mod tests {
         fifo: VecDeque<u32>,
         pending_read: VecDeque<u32>,
         write: Option<(u64, usize, Vec<u8>)>,
+        pub(crate) torn_writes_left: usize,
+        pub(crate) written_runs: Vec<(u64, usize)>,
         fail_next_read_crc: bool,
     }
 
     impl Card {
-        fn new(total_sectors: u64) -> Self {
+        pub(crate) fn new(total_sectors: u64) -> Self {
             Self {
                 sectors: BTreeMap::new(),
                 total_sectors,
@@ -740,11 +754,18 @@ mod tests {
                 fifo: VecDeque::new(),
                 pending_read: VecDeque::new(),
                 write: None,
+                torn_writes_left: 0,
+                written_runs: Vec::new(),
                 fail_next_read_crc: false,
             }
         }
-        fn sector(&self, lba: u64) -> [u8; 512] {
+        pub(crate) fn sector(&self, lba: u64) -> [u8; 512] {
             self.sectors.get(&lba).copied().unwrap_or([0; 512])
+        }
+        pub(crate) fn write_bytes(&mut self, lba: u64, data: &[u8]) {
+            for (i, chunk) in data.chunks(SECTOR).enumerate() {
+                self.sectors.entry(lba + i as u64).or_insert([0; SECTOR])[..chunk.len()].copy_from_slice(chunk);
+            }
         }
         fn refill(&mut self) {
             while self.fifo.len() < FIFO_WORDS as usize {
@@ -863,7 +884,12 @@ mod tests {
                     let (lba, total, buf) = self.write.as_mut().expect("DATA written outside a write command");
                     buf.extend_from_slice(&v.to_le_bytes());
                     if buf.len() >= *total {
-                        let (lba, buf) = (*lba, core::mem::take(buf));
+                        let (lba, mut buf) = (*lba, core::mem::take(buf));
+                        self.written_runs.push((lba, buf.len() / SECTOR));
+                        if self.torn_writes_left > 0 {
+                            self.torn_writes_left -= 1;
+                            *buf.last_mut().unwrap() ^= 1;
+                        }
                         for (i, s) in buf.chunks(512).enumerate() {
                             self.sectors.insert(lba + i as u64, s.try_into().unwrap());
                         }
@@ -875,6 +901,57 @@ mod tests {
                 _ => false,
             }
         }
+    }
+
+    pub(crate) fn stock_card() -> MockMmio<Card> {
+        let mut card = Card::new(32 * 1024 * 1024);
+        let text = concat!(
+            "FIRMWARE_VER: 7.1.2\r\nMACHINE_MODEL:rk3399_rigol\r\nMACHINE_ID: 007\r\nMANUFACTURER: RK3399\r\n",
+            "MAGIC: 0x5041524B\r\nCHECK_MASK: 0x80\r\nPWR_HLD: 0,0,A,0,1\r\n",
+            "#KERNEL_IMG: 0x00280000\r\n#FDT_NAME: rk-kernel.dtb\r\n#RECOVER_KEY: 1,1,0,20,0\r\n",
+            "#in section, per section 512(0x200) bytes\r\n",
+            "CMDLINE: androidboot.baseband=N/A androidboot.selinux=disabled androidboot.hardware=rk30board ",
+            "androidboot.console=ttyFIQ0 init=/init mtdparts=rk29xxnand:",
+            "0x00002000@0x00000000(parameter),0x00002000@0x00002000(uboot),0x00002000@0x00004000(trust),",
+            "0x00002000@0x00006000(misc),0x00008000@0x00008000(resource),0x0000C000@0x00010000(kernel),",
+            "0x00010000@0x0001C000(boot),0x00020000@0x0002C000(recovery),0x00038000@0x0004C000(backup),",
+            "0x00040000@0x00084000(cache),0x00400000@0x000C4000(system),0x00008000@0x004C4000(metadata),",
+            "0x00000040@0x004CC000(verity_mode),0x00002000@0x004CC040(baseparamer),0x00000400@0x004CE040(frp),",
+            "0x000FA000@0x004CE440(rigol),-@0x00600000(userdata)\r\n"
+        );
+        assert_eq!(text.len(), 930);
+        let mut parm = Vec::from(*b"PARM");
+        parm.extend_from_slice(&930u32.to_le_bytes());
+        parm.extend_from_slice(text.as_bytes());
+        card.write_bytes(dho900_card::PARM_LBA, &parm);
+        MockMmio::with_device(card)
+    }
+
+    pub(crate) fn stock_host(m: &MockMmio<Card>) -> DwMmc<&MockMmio<Card>> {
+        let mut host = DwMmc::new(m, B, 50_000_000);
+        host.init_card(25_000_000).unwrap();
+        host
+    }
+
+    #[test]
+    fn parm_table_reads_real_930_byte_dho924s_layout() {
+        let m = stock_card();
+        let mut host = stock_host(&m);
+        let table = host.read_parm_table().unwrap();
+        table.verify_dho900().unwrap();
+        assert_eq!(table.parts.len(), 17);
+        for (name, lba) in [
+            ("parameter", 8_192), ("uboot", 16_384), ("trust", 24_576), ("misc", 32_768),
+            ("resource", 40_960), ("kernel", 73_728), ("boot", 122_880), ("recovery", 188_416),
+            ("backup", 319_488), ("cache", 548_864), ("system", 811_008), ("metadata", 5_005_312),
+            ("verity_mode", 5_038_080), ("baseparamer", 5_038_144), ("frp", 5_046_336),
+            ("rigol", 5_047_360), ("userdata", 6_299_648),
+        ] {
+            assert_eq!(table.find(name).unwrap().lba, lba, "{name}");
+        }
+        let mut first = [0; SECTOR];
+        host.read_sectors(dho900_card::PARM_LBA, &mut first).unwrap();
+        assert_eq!(ParmTable::parse(&first, dho900_card::PARM_LBA), Err(SocError::Corrupt));
     }
 
     fn parm_block(text: &str) -> [u8; 512] {

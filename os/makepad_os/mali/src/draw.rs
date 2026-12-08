@@ -547,8 +547,9 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
             let mut vs_job = VertexTilerJob::vertex(job_idx_v, vs_prefix, vs_payload);
             vs_job.header.enable_texture_mapper = !d.textures.is_empty();
 
+            let tiler_inv_verts = d.vertex_count.max(index_count);
             let tiler_prefix = VertexTilerPrefix::new(
-                index_count,
+                tiler_inv_verts,
                 inst,
                 d.draw_mode,
                 index_type,

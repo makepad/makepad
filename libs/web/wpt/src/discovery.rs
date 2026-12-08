@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Finds the tests of a WPT checkout and reads their metadata.
 //!
 //! A test is an HTML file that links a reference (`<link rel=match>` or
@@ -16,6 +18,8 @@ pub struct PageMetadata {
     /// `(relation, href)` of every reference link, in order.
     pub links: Vec<(RefRelation, String)>,
     pub fuzzy: Vec<FuzzyRule>,
+    /// Query or fragment suffixes in declaration order, including the empty variant.
+    pub variants: Vec<String>,
     /// `<meta name=flags>` tokens.
     pub flags: Vec<String>,
     /// `src` of every `<script>`.
@@ -128,6 +132,7 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 let a = attrs();
                 let content = get(&a, "content").unwrap_or_default();
                 match get(&a, "name").unwrap_or_default().to_ascii_lowercase().as_str() {
+                    "variant" if a.iter().any(|(k, _)| k == "content") && (content.is_empty() || content.starts_with(['?', '#'])) => m.variants.push(content),
                     "fuzzy" => m.fuzzy.extend(parse_fuzzy_meta(&content)),
                     "flags" => m.flags.extend(content.split_ascii_whitespace().map(str::to_owned)),
                     _ => {}
@@ -140,7 +145,11 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 at = lower[end..].find("</script").map_or(lower.len(), |e| end + e + 1);
                 continue;
             }
-            "body" | "svg" | "img" | "iframe" => {
+            "iframe" if !m.has_script => {
+                let a = attrs();
+                m.has_script = ["onload", "src", "srcdoc"].iter().any(|key| get(&a, key).is_some());
+            }
+            "body" | "svg" | "img" => {
                 if !m.has_script && get(&attrs(), "onload").is_some() {
                     m.has_script = true;
                 }
@@ -251,7 +260,7 @@ pub fn case_for(rel: &str, meta: &PageMetadata) -> Option<WptCase> {
         .map(|f| format!("flags: {f}"));
     let id = rel.strip_prefix("css/").or_else(|| rel.strip_prefix("corpus/")).unwrap_or(rel);
     let id = id.rsplit_once('.').map_or(id, |(s, _)| s).to_owned();
-    Some(WptCase { id, module: module_key(rel), rel_path: rel.to_owned(), kind, refs, has_script: meta.has_script, skip_reason })
+    Some(WptCase { id, module: module_key(rel), rel_path: rel.to_owned(), kind, refs, variants: meta.variants.clone(), has_script: meta.has_script, skip_reason })
 }
 
 /// The tests under `wpt_root/subdir` (default `css`), sorted by path.
@@ -292,6 +301,8 @@ mod tests {
             "<link rel=match href='a-ref.html'><LINK REL=\"mismatch\" href=b.html><meta name=fuzzy content=\"a-ref.html:0-2;0-10\">\
              <meta name=flags content='ahem interact'><script>if (a<b) {}</script><script src=/resources/testharness.js></script>",
         );
+        assert!(parse_metadata("<iframe src=child.html>").has_script);
+        assert!(parse_metadata("<iframe srcdoc=hello>").has_script);
         assert_eq!(m.links, vec![(RefRelation::Match, "a-ref.html".into()), (RefRelation::Mismatch, "b.html".into())]);
         assert_eq!(m.fuzzy_for("a-ref.html").total_pixels.max, 10);
         assert_eq!(m.fuzzy_for("b.html"), FuzzySpec::EXACT);

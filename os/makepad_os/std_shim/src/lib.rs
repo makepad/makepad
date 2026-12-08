@@ -22,6 +22,11 @@ extern crate alloc;
 
 mod fs_store;
 pub use fs_store::vault_fs;
+pub(crate) mod sync;
+pub(crate) use sync::SignalMutex as Lock;
+// The allocator's engine builds for host tests too; only its C entry points are resident.
+#[path = "alloc.rs"]
+pub(crate) mod heap;
 #[cfg(not(test))]
 mod math;
 #[cfg(test)]
@@ -34,7 +39,7 @@ fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
 }
 
 #[cfg(test)]
-pub(crate) use fs_store::{__errno_location, net_sock, pal, pthread, set_errno, syscall, Console, Lock, LOCK_SPIN_LIMIT,
+pub(crate) use fs_store::{__errno_location, net_sock, pal, pthread, set_errno, syscall, Console,
     EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOSPC, ENOTSOCK};
 
 // The host test harness uses its own libc and thread pointer. Only the resident
@@ -45,8 +50,8 @@ pub use resident::*;
 #[path = ""]
 mod resident {
 use super::fs_store;
-#[path = "alloc.rs"]
-pub(crate) mod heap;
+use super::heap;
+use super::Lock;
 pub(crate) mod mem;
 pub(crate) mod mnt;
 pub(crate) mod net_sock;
@@ -57,8 +62,7 @@ pub(crate) mod unwind;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 #[cfg(target_arch = "aarch64")]
 use makepad_os_core::abi::JIT_TCB_SIZE;
 use makepad_os_core::abi::{KernelPalTable, JIT_TCB_ERRNO, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION};
@@ -139,78 +143,6 @@ impl<T> Racy<T> {
     }
     pub fn get(&self) -> *mut T {
         self.0.get()
-    }
-}
-
-pub(crate) const LOCK_SPIN_LIMIT: u32 = 16;
-
-/// A short lock for this library's own tables. Whoever holds one is never interrupted by a
-/// signal handler (`pthread::hold_signals`): a handler that calls back into the library finds
-/// every lock free. Nothing sleeps or calls out to the image's code while holding one.
-pub(crate) struct Lock<T> {
-    state: AtomicU32,
-    value: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Sync for Lock<T> {}
-unsafe impl<T: Send> Send for Lock<T> {}
-
-pub(crate) struct Guard<'a, T> {
-    lock: &'a Lock<T>,
-}
-
-impl<T> Lock<T> {
-    pub const fn new(value: T) -> Self {
-        Self { state: AtomicU32::new(0), value: UnsafeCell::new(value) }
-    }
-
-    pub fn lock(&self) -> Guard<'_, T> {
-        pthread::hold_signals();
-        if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return Guard { lock: self };
-        }
-        self.lock_slow();
-        Guard { lock: self }
-    }
-
-    #[cold]
-    fn lock_slow(&self) {
-        for _ in 0..LOCK_SPIN_LIMIT {
-            core::hint::spin_loop();
-            if self.state.load(Ordering::Relaxed) == 0
-                && self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
-            {
-                return;
-            }
-        }
-        while self.state.swap(2, Ordering::Acquire) != 0 {
-            pthread::release_signals();
-            let rc = pthread::futex_wait(self.state.as_ptr(), 2, -1);
-            pthread::hold_signals();
-            if rc == -EINVAL { core::hint::spin_loop(); }
-        }
-    }
-}
-
-impl<T> Deref for Guard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for Guard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for Guard<'_, T> {
-    fn drop(&mut self) {
-        if self.lock.state.swap(0, Ordering::Release) == 2 {
-            pthread::futex_wake(self.lock.state.as_ptr(), 1);
-        }
-        pthread::release_signals();
     }
 }
 

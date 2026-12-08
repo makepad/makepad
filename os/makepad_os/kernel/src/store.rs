@@ -99,7 +99,7 @@ impl BlockDevice for StoreDev {
     }
 }
 
-static STORE: KMutex<Option<Store<'static, StoreDev>>> = KMutex::new(None);
+static STORE: KMutex<Option<Store<'static, StoreDev>>, { makepad_os_core::lockdep::rank::KMUTEX_STORAGE }> = KMutex::new(None);
 
 const BACKEND_NONE: u8 = 0;
 const BACKEND_VIRTIO: u8 = 1;

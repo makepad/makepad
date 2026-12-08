@@ -1,4 +1,5 @@
 //! Declaration preparation, shorthand expansion, and computed-value parsing.
+#![forbid(unsafe_code)]
 
 use crate::parser::Declaration;
 use crate::style::*;
@@ -8,7 +9,7 @@ use makepad_web_types::{Color, EdgeSizes};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) use crate::bg_parse::{
-    expand_background, parse_background_boxes, parse_background_positions, parse_background_repeats,
+    expand_background, parse_background_boxes, parse_background_axis, parse_background_repeats,
     parse_background_sizes, parse_box_shadow,
 };
 
@@ -416,17 +417,27 @@ impl<'a> Builder<'a> {
                 }
             }
             P::BackgroundImage => {
+                let deferred = sb.ext.as_ref().and_then(|e| e.deferred_color(id)).cloned();
+                if let Some(toks) = deferred.as_ref().filter(|_| inherit) {
+                    if self.apply_checked(id, toks) {
+                        return;
+                    }
+                }
                 self.bx.background_images = sb.background_images.clone();
                 let css = sb.ext.as_ref().and_then(|e| e.extra(P::BackgroundImage)).map(str::to_owned);
                 let blends = sb.ext.as_ref().and_then(|e| e.bg_cross_fades.clone());
-                if blends.is_some() || css.is_some() || self.bx.ext.is_some() {
+                if blends.is_some() || css.is_some() || deferred.is_some() || self.bx.ext.is_some() {
                     let ext = self.bx.ext.get_or_insert_with(Default::default);
                     ext.bg_cross_fades = blends;
                     ext.set_extra(id, css);
+                    ext.set_deferred_color(id, deferred);
                 }
             }
             P::BackgroundSize => self.bx.background_sizes = sb.background_sizes.clone(),
-            P::BackgroundPosition => self.bx.background_positions = sb.background_positions.clone(),
+            P::BackgroundPositionX | P::BackgroundPositionY => {
+                let is_y = id == P::BackgroundPositionY;
+                self.bx.set_bg_position_axis(is_y, sb.bg_position_axis(is_y));
+            }
             P::BackgroundRepeat => self.bx.background_repeats = sb.background_repeats.clone(),
             P::BackgroundOrigin => self.bx.background_origins = sb.background_origins.clone(),
             P::ObjectFit => {
@@ -605,7 +616,8 @@ pub(crate) const BLOCK_MAY_REVERT: u8 = 1 << 4;
 
 pub(crate) fn has_sibling_fn(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Function(f)
-        if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
+        if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")
+            || f.eq_ignore_ascii_case("random") || f.eq_ignore_ascii_case("random-item")))
 }
 
 impl Prepared {
@@ -671,6 +683,10 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
             if is_supported_property(&d.name) && crate::attr::valid_subst_calls(&d.value, false) {
                 list.push(Prepared::WithVar(d.name.clone(), d.value.clone()));
             }
+        } else if let Some(valid) = anchor_sized(&d.name, &d.value) {
+            if valid {
+                list.push(Prepared::WithVar(d.name.clone(), d.value.clone()));
+            }
         } else if crate::logical::is_logical(&d.name) {
             log_tmp.clear();
             if crate::logical::expand_prepared_logical(&d.name, &d.value, &mut log_tmp) != Some(true) {
@@ -702,6 +718,34 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
     block
 }
 
+/// CSS Anchor Positioning 1 §5.1: `anchor-size()` is valid in the sizing, inset and margin
+/// longhands. `None` when `value` has none; else whether the value parses with each
+/// `anchor-size()` read as a length. With no anchor to measure it is invalid at computed-value
+/// time, so the declaration takes the substitution path, where a failed value is `unset`.
+fn anchor_sized(name: &str, value: &[Token]) -> Option<bool> {
+    let is_anchor_size = |t: &Token| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("anchor-size"));
+    if !value.iter().any(is_anchor_size) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let canon = canonical_property(&lower);
+    let accepts = matches!(canon, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left")
+        || canon.starts_with("margin-");
+    let Some(id) = PropId::from_name(canon).filter(|_| accepts) else { return Some(false) };
+    let mut probe = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if is_anchor_size(&value[i]) {
+            probe.extend(crate::tokenizer::tokenize("0px"));
+            i = block_end(value, i) + 1;
+        } else {
+            probe.push(value[i].clone());
+            i += 1;
+        }
+    }
+    Some(Builder::for_validation().apply_checked(id, trim(&probe)))
+}
+
 pub(crate) fn trim(mut t: &[Token]) -> &[Token] {
     while let [Token::Whitespace, rest @ ..] = t {
         t = rest;
@@ -710,4 +754,26 @@ pub(crate) fn trim(mut t: &[Token]) -> &[Token] {
         t = rest;
     }
     t
+}
+
+#[cfg(test)]
+mod anchor_size_tests {
+    use crate::ua::tests::{read, El};
+    use crate::{parse_stylesheet, StyleEngine};
+
+    #[test]
+    fn anchor_size_without_an_anchor_is_invalid_at_computed_value_time() {
+        let mut engine = StyleEngine::new();
+        engine.add_author_stylesheet(parse_stylesheet(
+            "div { width: 50px; width: random(0px, anchor-size(width), 100px);
+                   height: 5px; height: anchor-size(width) foo;
+                   flex-basis: 7px; flex-basis: anchor-size(width);
+                   margin-left: 3px; margin-left: calc(anchor-size(height) + 1px); }",
+        ));
+        let s = engine.compute_style(El("div"), None, &[], Default::default());
+        assert_eq!(read(&s, "width"), "auto", "a valid declaration falls back to the initial value");
+        assert_eq!(read(&s, "margin-left"), "0px", "also inside calc() in a margin");
+        assert_eq!(read(&s, "height"), "5px", "a value that does not parse is dropped");
+        assert_eq!(read(&s, "flex-basis"), "7px", "flex-basis does not accept anchor-size()");
+    }
 }

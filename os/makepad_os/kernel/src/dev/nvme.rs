@@ -72,7 +72,7 @@ struct Nvme {
     bounce: KDmaBuf,
 }
 
-static NVME: KMutex<Option<Nvme>> = KMutex::new(None);
+static NVME: KMutex<Option<Nvme>, { makepad_os_core::lockdep::rank::KMUTEX_BLK_DEV }> = KMutex::new(None);
 /// The window's size in 4 KiB blocks, 0 without one: read without the mutex.
 static PART_BLOCKS: AtomicU64 = AtomicU64::new(0);
 /// The address of every started controller's registers, for `quiesce`, which must not take

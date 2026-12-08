@@ -1,10 +1,10 @@
-//! Firmware diagnostic RAM: 69 little-endian words followed by the boot log's last 516 bytes.
+//! Firmware diagnostic RAM: 72 little-endian words followed by the boot log's last 504 bytes.
 use crate::{arch, dart_hw::Registers, elapsed_ms, log, usb_phy::StartStage, Racy, Region};
 use core::{cell::UnsafeCell, fmt::{self, Write}};
 use makepad_os_core::{apple_adt::AdtView, apple_boot_args::AppleBootArgs};
 
 const TRACE_BYTES: u32 = 0x318;
-const TABLE_WORDS: usize = 69;
+const TABLE_WORDS: usize = 72;
 const LOG_BYTES: usize = TRACE_BYTES as usize - TABLE_WORDS * 4;
 pub const IN_PROGRESS: u32 = 1 << 31;
 pub const CONFIGURED: u32 = 0x4346_4731;
@@ -64,10 +64,19 @@ pub const W_AP_WDT_DEADLINE_PRE: usize = 65;
 pub const W_AP_WDT_DEADLINE_POST: usize = 66;
 pub const W_AP_WDT_CFG_PRE: usize = 67;
 pub const W_AP_WDT_CFG_POST: usize = 68;
+pub const W_PMU_STATUS: usize = 69;
+pub const W_PMU_BEFORE: usize = 70;
+pub const W_PMU_AFTER: usize = 71;
 const _: () = {
-    assert!(TABLE_WORDS == 69 && W_AP_WDT_CFG_POST == TABLE_WORDS - 1);
-    assert!(LOG_BYTES == 516 && LOG_BYTES % 4 == 0);
+    assert!(TABLE_WORDS == 72 && W_PMU_AFTER == TABLE_WORDS - 1);
+    assert!(LOG_BYTES == 504 && LOG_BYTES % 4 == 0);
 };
+
+pub fn record_pmu(status: u32, before: u32, after: u32) {
+    trace_word(W_PMU_BEFORE, before);
+    trace_word(W_PMU_AFTER, after);
+    trace_word(W_PMU_STATUS, status);
+}
 
 pub fn record_wdt(r: &crate::wdt::DisarmReport) {
     trace_word(W_WDT_STATUS, r.status_word());
@@ -103,7 +112,8 @@ fn init(region: Region, args: Option<&AppleBootArgs>) {
     // SAFETY: single boot CPU, after a guarded read succeeded.
     unsafe { *TRACE_RAM.0.get() = Some(r) };
     for off in (0..len).step_by(4) { let _ = r.write(off, 0); }
-    trace_word(W_MAGIC, 0x4d4b_5042);
+    trace_word(W_MAGIC, 0x4d4b_5043);
+    record_pmu((cfg!(feature = "pmu-ro-only") as u32) << 5, u32::MAX, u32::MAX);
 }
 
 pub fn init_trace(adt: &AdtView, args: &AppleBootArgs) {

@@ -39,8 +39,11 @@ use crate::{EAGAIN, EIO, ENOSPC, EXDEV};
 #[path = "mnt.rs"]
 pub mod mnt;
 #[cfg(test)]
+use crate::Lock;
+use crate::sync::{FutexRwLock, RawFutexMutex, RawFutexMutexGuard};
+#[cfg(test)]
 pub(crate) use test_env::{
-    console, cstr, fail, fail_long, heap, net_sock, pal, pthread, pthread::pthread_once, set_errno, syscall, Console, Lock, LOCK_SPIN_LIMIT, Racy, __errno_location, EACCES, EBADF, EEXIST, EFAULT, EIO,
+    console, cstr, fail, fail_long, heap, net_sock, pal, pthread, pthread::pthread_once, set_errno, syscall, Console, Racy, __errno_location, EACCES, EBADF, EEXIST, EFAULT, EIO,
     EAGAIN, EINVAL, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, ERANGE, EROFS, ESPIPE, EXDEV,
 };
 use alloc::boxed::Box;
@@ -48,11 +51,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::fmt::Write;
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use makepad_os_core::abi::{
     UsbBlkDeviceInfo, PAL_PROT_READ, PAL_PROT_WRITE, USB_BLK_WRITE_ALLOW, USB_BLK_WRITE_FLUSH,
     USB_BLK_WRITE_PROTECTED, USB_SERIAL_IO_POLL, USB_SERIAL_IO_WRITE, USB_SERIAL_READY_HANGUP,
@@ -320,10 +321,14 @@ fn write_back(file: &Arc<RamFile>, path: &[u8]) -> Result<bool, i32> {
         return Ok(false);
     }
     let key = if file.store_key.is_empty() { path } else { &file.store_key };
+    // A copy, so the file's lock is not held across the store's commit. A copy of a secret's
+    // plaintext is wiped before it goes back to the allocator.
+    let mut bytes = file.bytes.lock().clone();
     let result = if vault_fs::contains(key) {
-        vault_fs::seal_put(key, &file.bytes.lock())
+        let sealed = vault_fs::seal_put(key, &bytes);
+        makepad_os_core::aead::wipe_bytes(&mut bytes);
+        sealed
     } else {
-        let bytes = file.bytes.lock().clone();
         persist_put(key, &bytes)
     };
     result.map(|_| true).inspect_err(|_| file.dirty.store(true, Ordering::Release))
@@ -742,128 +747,6 @@ fn stored_keys(prefix: &[u8]) -> Vec<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 // Sparse Git-Pack / Content-Addressed Blob Store mount (`MKPGIT01` + overlay packs)
 // ---------------------------------------------------------------------------------------------
-
-const WRITER: u32 = 1 << 31;
-const WAITING: u32 = 1 << 30;
-const READER_MASK: u32 = WAITING - 1;
-
-/// The low bits count readers. WAITING closes admission until the last holder wakes the waiters.
-struct RwLock<T> {
-    state: AtomicU32,
-    value: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
-unsafe impl<T: Send> Send for RwLock<T> {}
-
-struct RwReadGuard<'a, T> {
-    lock: &'a RwLock<T>,
-}
-
-struct RwWriteGuard<'a, T> {
-    lock: &'a RwLock<T>,
-}
-
-impl<T> RwLock<T> {
-    const fn new(value: T) -> Self {
-        Self { state: AtomicU32::new(0), value: UnsafeCell::new(value) }
-    }
-
-    fn try_read(&self, cur: u32) -> bool {
-        cur & (WRITER | WAITING) == 0 && cur < READER_MASK
-            && self.state.compare_exchange(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
-    }
-
-    fn read(&self) -> RwReadGuard<'_, T> {
-        crate::pthread::hold_signals();
-        for _ in 0..crate::LOCK_SPIN_LIMIT {
-            if self.try_read(self.state.load(Ordering::Relaxed)) {
-                return RwReadGuard { lock: self };
-            }
-            core::hint::spin_loop();
-        }
-        loop {
-            let cur = self.state.load(Ordering::Relaxed);
-            if cur & (WRITER | WAITING) == 0 && cur < READER_MASK {
-                if self.try_read(cur) { return RwReadGuard { lock: self }; }
-            } else {
-                self.wait(cur);
-            }
-        }
-    }
-
-    fn write(&self) -> RwWriteGuard<'_, T> {
-        crate::pthread::hold_signals();
-        for _ in 0..crate::LOCK_SPIN_LIMIT {
-            if self.state.compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return RwWriteGuard { lock: self };
-            }
-            core::hint::spin_loop();
-        }
-        loop {
-            let cur = self.state.load(Ordering::Relaxed);
-            if cur & !WAITING == 0 {
-                if self.state.compare_exchange(cur, WRITER | (cur & WAITING), Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                    return RwWriteGuard { lock: self };
-                }
-            } else {
-                self.wait(cur);
-            }
-        }
-    }
-
-    #[cold]
-    fn wait(&self, cur: u32) {
-        let expected = cur | WAITING;
-        if cur != expected && self.state.compare_exchange(cur, expected, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-            return;
-        }
-        crate::pthread::release_signals();
-        let rc = crate::pthread::futex_wait(self.state.as_ptr(), expected, -1);
-        crate::pthread::hold_signals();
-        if rc == -EINVAL { core::hint::spin_loop(); }
-    }
-}
-
-impl<T> Deref for RwReadGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for RwReadGuard<'_, T> {
-    fn drop(&mut self) {
-        let prev = self.lock.state.fetch_sub(1, Ordering::Release);
-        if prev & READER_MASK == 1 && prev & WAITING != 0 {
-            let _ = self.lock.state.compare_exchange(WAITING, 0, Ordering::Release, Ordering::Relaxed);
-            crate::pthread::futex_wake(self.lock.state.as_ptr(), u32::MAX);
-        }
-        crate::pthread::release_signals();
-    }
-}
-
-impl<T> Deref for RwWriteGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.value.get() }
-    }
-}
-
-impl<T> DerefMut for RwWriteGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.lock.value.get() }
-    }
-}
-
-impl<T> Drop for RwWriteGuard<'_, T> {
-    fn drop(&mut self) {
-        if self.lock.state.swap(0, Ordering::Release) & WAITING != 0 {
-            crate::pthread::futex_wake(self.lock.state.as_ptr(), u32::MAX);
-        }
-        crate::pthread::release_signals();
-    }
-}
 
 /// Pure `#![no_std]` SHA-1 for verifying Git object OIDs and pack index checksums.
 struct GitSha1 {
@@ -1708,8 +1591,8 @@ impl GitTreeMount {
     }
 }
 
-static GIT_MOUNT: RwLock<Option<Arc<GitTreeMount>>> = RwLock::new(None);
-static GIT_COMMERCIAL_MOUNT: RwLock<Option<Arc<GitTreeMount>>> = RwLock::new(None);
+static GIT_MOUNT: FutexRwLock<Option<Arc<GitTreeMount>>> = FutexRwLock::new(None);
+static GIT_COMMERCIAL_MOUNT: FutexRwLock<Option<Arc<GitTreeMount>>> = FutexRwLock::new(None);
 static GIT_MOUNT_TRIED: AtomicBool = AtomicBool::new(false);
 static GIT_MOUNT_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -2156,7 +2039,7 @@ pub fn store_free_bytes() -> Option<(u64, u64)> {
     Some((free_bytes, total_bytes))
 }
 
-fn git_mount(slot: &RwLock<Option<Arc<GitTreeMount>>>) -> Option<Arc<GitTreeMount>> {
+fn git_mount(slot: &FutexRwLock<Option<Arc<GitTreeMount>>>) -> Option<Arc<GitTreeMount>> {
     if !GIT_MOUNT_TRIED.load(Ordering::Acquire) {
         if reload_git_mount().is_err() {
             GIT_MOUNT_TRIED.store(true, Ordering::Release);
@@ -2275,26 +2158,12 @@ fn usb_blk_size(info: &UsbBlkDeviceInfo) -> Result<u64, i32> {
 // Two opens of the same disk must not read-modify-write the same block at once. Key the
 // locks by stable device id so unplugging a disk cannot change its lock. Colliding ids
 // just take turns. Waiters sleep while the owner is in the driver.
-static USB_BLOCK_LOCKS: [AtomicU32; USB_NODE_COUNT] = [const { AtomicU32::new(0) }; USB_NODE_COUNT];
-struct UsbBlockGuard(&'static AtomicU32);
+static USB_BLOCK_LOCKS: [RawFutexMutex; USB_NODE_COUNT] = [const { RawFutexMutex::new() }; USB_NODE_COUNT];
+struct UsbBlockGuard(#[allow(dead_code)] RawFutexMutexGuard<'static>);
 
 impl UsbBlockGuard {
     fn lock(id: u32) -> Self {
-        let word = &USB_BLOCK_LOCKS[id as usize % USB_NODE_COUNT];
-        if word.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            while word.swap(2, Ordering::Acquire) != 0 {
-                (pal().futex_wait)(word.as_ptr(), 2, -1);
-            }
-        }
-        Self(word)
-    }
-}
-
-impl Drop for UsbBlockGuard {
-    fn drop(&mut self) {
-        if self.0.swap(0, Ordering::Release) == 2 {
-            (pal().futex_wake)(self.0.as_ptr(), 1);
-        }
+        Self(USB_BLOCK_LOCKS[id as usize % USB_NODE_COUNT].lock())
     }
 }
 
@@ -4343,7 +4212,6 @@ pub unsafe extern "C" fn closedir(stream: *mut DirStream) -> c_int {
 pub(crate) mod test_env {
     use core::cell::UnsafeCell;
     use core::ffi::{c_char, c_int};
-    use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use makepad_os_core::abi::{
         CpuTopoEntry, FramebufferInfo, KernelPalTable, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VirtioInputEvent, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION,
@@ -4353,11 +4221,14 @@ pub(crate) mod test_env {
     use makepad_os_core::ota::OtaPatchMeta;
     use makepad_os_core::hal::HalError;
     use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::alloc::Layout;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread::ThreadId;
     use std::time::Duration;
 
     pub const EPERM: i32 = 1;
     pub const ENOENT: i32 = 2;
+    pub const EINTR: i32 = 4;
     pub const EIO: i32 = 5;
     pub const EBADF: i32 = 9;
     pub const EAGAIN: i32 = 11;
@@ -4390,75 +4261,6 @@ pub(crate) mod test_env {
         }
         pub fn get(&self) -> *mut T {
             self.0.get()
-        }
-    }
-
-    pub const LOCK_SPIN_LIMIT: u32 = 16;
-
-    pub struct Lock<T> {
-        state: AtomicU32,
-        value: UnsafeCell<T>,
-    }
-
-    unsafe impl<T: Send> Sync for Lock<T> {}
-    unsafe impl<T: Send> Send for Lock<T> {}
-
-    pub struct Guard<'a, T> {
-        lock: &'a Lock<T>,
-    }
-
-    impl<T> Lock<T> {
-        pub const fn new(value: T) -> Self {
-            Self { state: AtomicU32::new(0), value: UnsafeCell::new(value) }
-        }
-
-        pub fn lock(&self) -> Guard<'_, T> {
-            pthread::hold_signals();
-            if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return Guard { lock: self };
-            }
-            self.lock_slow();
-            Guard { lock: self }
-        }
-
-        #[cold]
-        fn lock_slow(&self) {
-            for _ in 0..LOCK_SPIN_LIMIT {
-                core::hint::spin_loop();
-                if self.state.load(Ordering::Relaxed) == 0
-                    && self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
-                {
-                    return;
-                }
-            }
-            while self.state.swap(2, Ordering::Acquire) != 0 {
-                pthread::release_signals();
-                let rc = pthread::futex_wait(self.state.as_ptr(), 2, -1);
-                pthread::hold_signals();
-                if rc == -EINVAL { core::hint::spin_loop(); }
-            }
-        }
-    }
-
-    impl<T> Deref for Guard<'_, T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            unsafe { &*self.lock.value.get() }
-        }
-    }
-
-    impl<T> DerefMut for Guard<'_, T> {
-        fn deref_mut(&mut self) -> &mut T {
-            unsafe { &mut *self.lock.value.get() }
-        }
-    }
-
-    impl<T> Drop for Guard<'_, T> {
-        fn drop(&mut self) {
-            if self.lock.state.swap(0, Ordering::Release) == 2 {
-                pthread::futex_wake(self.lock.state.as_ptr(), 1);
-            }
-            pthread::release_signals();
         }
     }
 
@@ -4514,6 +4316,8 @@ pub(crate) mod test_env {
     }
 
     pub mod pthread {
+        use crate::heap::TlsAllocCache;
+        use core::cell::{Cell, UnsafeCell};
         use core::ffi::c_int;
         pub const FS_CAP_MAX: usize = 256;
         pub unsafe fn pthread_once(flag: *mut c_int, f: extern "C" fn()) {
@@ -4525,10 +4329,130 @@ pub(crate) mod test_env {
         pub fn current_domain_fs_cap(_buf: &mut [u8]) -> Option<&str> {
             None
         }
-        pub fn hold_signals() {}
-        pub fn release_signals() {}
+        // The resident `pthread`'s signal bookkeeping, per host thread: how many of the
+        // library's locks the thread holds, and a kick put off until it holds none.
+        std::thread_local! {
+            static LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+            static KICK_DEFERRED: Cell<bool> = const { Cell::new(false) };
+            /// The thread's `malloc` magazines, as in its resident record; off until a test
+            /// turns them on, so the other tests see the shared lists only.
+            static TLS_ALLOC_CACHE: UnsafeCell<TlsAllocCache> = const { UnsafeCell::new(TlsAllocCache::new()) };
+            /// A test's signal handler (`signal_hook`), and whether it is running: it is not
+            /// entered again from inside itself, as `SA_NODEFER` clear keeps it.
+            static SIGNAL_HANDLER: Cell<Option<fn()>> = const { Cell::new(None) };
+            static IN_SIGNAL_HANDLER: Cell<bool> = const { Cell::new(false) };
+            /// How many of the next `hold_signals` take an asynchronous kick, with a signal
+            /// raised, while they hold: one each, put off until the holds are released.
+            static INJECT_KICKS_ON_HOLD: Cell<usize> = const { Cell::new(0) };
+            static INJECTED_PENDING: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub fn current_alloc_cache() -> Option<*mut TlsAllocCache> {
+            Some(TLS_ALLOC_CACHE.with(UnsafeCell::get))
+        }
+
+        /// Turns the calling thread's magazines on or off, leaving what they hold in them.
+        pub fn set_tls_cache_enabled(enabled: bool) {
+            unsafe { (*TLS_ALLOC_CACHE.with(UnsafeCell::get)).enabled = enabled };
+        }
+
+        /// The calling thread's end, for its magazines: `heap::flush_thread_cache`.
+        pub unsafe fn flush_current_thread_cache() -> usize {
+            crate::heap::flush_thread_cache(TLS_ALLOC_CACHE.with(UnsafeCell::get))
+        }
+
+        /// Puts the calling thread's signal hook back to none when it goes, panics included,
+        /// and forgets the kicks and signals raised for the thread that nothing took.
+        pub struct SignalHook(core::marker::PhantomData<*const ()>);
+
+        impl Drop for SignalHook {
+            fn drop(&mut self) {
+                SIGNAL_HANDLER.with(|handler| handler.set(None));
+                IN_SIGNAL_HANDLER.with(|running| running.set(false));
+                INJECT_KICKS_ON_HOLD.with(|left| left.set(0));
+                INJECTED_PENDING.with(|pending| pending.set(0));
+                super::forget_signals(std::thread::current().id());
+            }
+        }
+
+        /// Runs `handler` for every signal the calling thread takes (a `kick` for it, or one
+        /// injected by `inject_kicks_on_hold`), until the returned hook goes.
+        pub fn signal_hook(handler: fn(), inject_kicks_on_hold: usize) -> SignalHook {
+            SIGNAL_HANDLER.with(|slot| slot.set(Some(handler)));
+            INJECT_KICKS_ON_HOLD.with(|left| left.set(inject_kicks_on_hold));
+            SignalHook(core::marker::PhantomData)
+        }
+
+        /// The calling thread's next `count` holds each take a kick with a signal raised.
+        pub fn inject_kicks_on_hold(count: usize) {
+            INJECT_KICKS_ON_HOLD.with(|left| left.set(left.get() + count));
+        }
+
+        pub fn hold_signals() {
+            LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            let inject = INJECT_KICKS_ON_HOLD.with(Cell::get);
+            if inject != 0 && !IN_SIGNAL_HANDLER.with(Cell::get) {
+                // What an asynchronous `FAULT_VEC_KICK` does mid-hold: the signal is raised
+                // and its handler put off until the thread holds no lock.
+                INJECT_KICKS_ON_HOLD.with(|left| left.set(inject - 1));
+                assert!(lock_depth() > 0);
+                INJECTED_PENDING.with(|pending| pending.set(pending.get() + 1));
+                KICK_DEFERRED.with(|kick| kick.set(true));
+            }
+        }
+
+        pub fn release_signals() {
+            let depth = LOCK_DEPTH.with(|depth| {
+                let now = depth.get() - 1;
+                depth.set(now);
+                now
+            });
+            if depth == 0 && KICK_DEFERRED.with(|kick| kick.replace(false)) {
+                run_pending_now();
+            }
+        }
+
+        pub fn lock_depth() -> u32 {
+            LOCK_DEPTH.with(|depth| depth.get())
+        }
+
+        /// A kick's handlers: run now when the thread holds no lock, else put off. Inside a
+        /// handler nothing runs: what is raised meanwhile waits for the loop below, one level
+        /// up, as a signal blocked during its own handler waits for the handler's return.
+        fn run_pending_now() {
+            if lock_depth() != 0 {
+                KICK_DEFERRED.with(|kick| kick.set(true));
+                return;
+            }
+            if IN_SIGNAL_HANDLER.with(Cell::get) {
+                return;
+            }
+            loop {
+                let raised = super::deliver_pending_signal();
+                let injected = INJECTED_PENDING.with(|pending| {
+                    let count = pending.get();
+                    pending.set(count.saturating_sub(1));
+                    count != 0
+                });
+                if !raised && !injected {
+                    return;
+                }
+                for _ in 0..usize::from(raised) + usize::from(injected) {
+                    if let Some(handler) = SIGNAL_HANDLER.with(Cell::get) {
+                        IN_SIGNAL_HANDLER.with(|running| running.set(true));
+                        handler();
+                        IN_SIGNAL_HANDLER.with(|running| running.set(false));
+                    }
+                }
+            }
+        }
+
         pub fn futex_wait(word: *const u32, expected: u32, timeout_ns: i64) -> i32 {
-            (super::pal().futex_wait)(word, expected, timeout_ns)
+            let rc = (super::pal().futex_wait)(word, expected, timeout_ns);
+            if rc == -super::EINTR {
+                run_pending_now();
+            }
+            rc
         }
         pub fn futex_wake(word: *const u32, count: u32) -> u32 {
             (super::pal().futex_wake)(word, count)
@@ -4747,11 +4671,66 @@ pub(crate) mod test_env {
     extern "C" fn stub_wx_protect(_: u64, _: usize, _: u8) -> i32 { 0 }
     extern "C" fn stub_wx_retire(_: u64, _: usize, _: usize) {}
     extern "C" fn stub_icache(_: u64, _: usize) {}
-    extern "C" fn stub_vm_map(_: u64, len: usize, _: u32, _: u32) -> u64 {
-        let b = vec![0u8; len.max(1)].into_boxed_slice();
-        Box::into_raw(b) as *mut u8 as u64
+    /// What `vm_map_anon` handed out: page-aligned zeroed memory, by start and length, so a
+    /// `vm_unmap` of the same range gives it back.
+    static VM_REGIONS: Mutex<Vec<(u64, usize, Layout)>> = Mutex::new(Vec::new());
+    /// A test's calls in `vm_map_anon` and in `vm_unmap` (`set_vm_hooks`).
+    static VM_HOOKS: Mutex<(Option<fn()>, Option<fn()>)> = Mutex::new((None, None));
+    static VM_MAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VM_UNMAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VM_UNMAP_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+    /// `vm_map_anon` calls, `vm_unmap` calls, and the unmaps that gave a whole mapping back.
+    pub fn vm_counts() -> [usize; 3] {
+        [&VM_MAP_CALLS, &VM_UNMAP_CALLS, &VM_UNMAP_RELEASED].map(|n| n.load(Ordering::Relaxed))
     }
-    extern "C" fn stub_vm_unmap(_: u64, _: usize) -> i32 { 0 }
+
+    /// Takes the hooks out again when it goes, panics included.
+    pub struct VmHooks(());
+
+    impl Drop for VmHooks {
+        fn drop(&mut self) {
+            *VM_HOOKS.lock().unwrap_or_else(PoisonError::into_inner) = (None, None);
+        }
+    }
+
+    /// Runs `map` in every `vm_map_anon` and `unmap` in every `vm_unmap`, with no lock of the
+    /// stubs held, until the returned guard goes.
+    pub fn set_vm_hooks(map: Option<fn()>, unmap: Option<fn()>) -> VmHooks {
+        *VM_HOOKS.lock().unwrap_or_else(PoisonError::into_inner) = (map, unmap);
+        VmHooks(())
+    }
+
+    extern "C" fn stub_vm_map(_: u64, len: usize, _: u32, _: u32) -> u64 {
+        VM_MAP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let hook = VM_HOOKS.lock().unwrap_or_else(PoisonError::into_inner).0;
+        if let Some(hook) = hook {
+            hook();
+        }
+        let Some(layout) = len.max(1).checked_next_multiple_of(4096).and_then(|size| Layout::from_size_align(size, 4096).ok()) else { return 0 };
+        let base = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
+        if base != 0 {
+            VM_REGIONS.lock().unwrap_or_else(PoisonError::into_inner).push((base, len, layout));
+        }
+        base
+    }
+    extern "C" fn stub_vm_unmap(addr: u64, len: usize) -> i32 {
+        VM_UNMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let hook = VM_HOOKS.lock().unwrap_or_else(PoisonError::into_inner).1;
+        if let Some(hook) = hook {
+            hook();
+        }
+        let region = {
+            let mut regions = VM_REGIONS.lock().unwrap_or_else(PoisonError::into_inner);
+            regions.iter().position(|&(base, mapped, _)| base == addr && mapped == len).map(|at| regions.swap_remove(at))
+        };
+        // Part of a mapping stays allocated, as the old stub left every mapping.
+        if let Some((base, _, layout)) = region {
+            VM_UNMAP_RELEASED.fetch_add(1, Ordering::Relaxed);
+            unsafe { std::alloc::dealloc(base as *mut u8, layout) };
+        }
+        0
+    }
     extern "C" fn stub_vm_protect(_: u64, _: usize, _: u32) -> i32 { 0 }
     extern "C" fn stub_vm_arena() -> u64 { 0 }
     extern "C" fn stub_heap_alloc(_: usize, _: usize) -> *mut u8 { core::ptr::null_mut() }
@@ -4772,46 +4751,114 @@ pub(crate) mod test_env {
     static FUTEX_WAITS: AtomicUsize = AtomicUsize::new(0);
     static FUTEX_WAKES: AtomicUsize = AtomicUsize::new(0);
     static THREAD_YIELDS: AtomicUsize = AtomicUsize::new(0);
-    static WAITERS: Mutex<Vec<(usize, Arc<Condvar>)>> = Mutex::new(Vec::new());
+    static FUTEX_EINTRS: AtomicUsize = AtomicUsize::new(0);
+    static SIGNALS_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+
+    /// The kernel's futex queue and kick flags, behind one lock as the kernel's are.
+    struct Parking {
+        /// `(word, its sleeper's wake-up, the sleeper)`.
+        waiters: Vec<(usize, Arc<Condvar>, ThreadId)>,
+        /// Kicked threads whose kick no `futex_wait` has taken yet (`kick.swap(false)`).
+        kicked: Vec<ThreadId>,
+        /// Threads with a signal raised and not yet handled.
+        signals: Vec<ThreadId>,
+    }
+
+    static WAITERS: Mutex<Parking> = Mutex::new(Parking { waiters: Vec::new(), kicked: Vec::new(), signals: Vec::new() });
     static PARKED: Condvar = Condvar::new();
 
     pub fn pal_counts() -> [usize; 3] {
         [&FUTEX_WAITS, &FUTEX_WAKES, &THREAD_YIELDS].map(|n| n.load(Ordering::Relaxed))
     }
 
+    /// How many `futex_wait`s a kick ended with `EINTR`.
+    pub fn futex_eintrs() -> usize {
+        FUTEX_EINTRS.load(Ordering::Relaxed)
+    }
+
+    /// How many raised signals had their handler run.
+    pub fn signals_delivered() -> usize {
+        SIGNALS_DELIVERED.load(Ordering::Relaxed)
+    }
+
+    /// `pthread_kill`: raises a signal for `thread` and kicks it. A sleeper wakes at once
+    /// with `EINTR`; a thread that is not asleep takes the kick at its next `futex_wait`.
+    pub fn kick(thread: ThreadId) {
+        let mut parking = WAITERS.lock().unwrap();
+        parking.signals.push(thread);
+        parking.kicked.push(thread);
+        if let Some(at) = parking.waiters.iter().position(|(_, _, t)| *t == thread) {
+            parking.waiters.remove(at).1.notify_one();
+        }
+    }
+
+    /// Takes one signal raised for the calling thread (`run_pending`): whether there was one.
+    /// The kernel's lock is released before its handler runs.
+    fn deliver_pending_signal() -> bool {
+        let me = std::thread::current().id();
+        let mut parking = WAITERS.lock().unwrap();
+        let Some(at) = parking.signals.iter().position(|t| *t == me) else { return false };
+        parking.signals.remove(at);
+        drop(parking);
+        SIGNALS_DELIVERED.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Drops the signals raised for `thread` and the kicks it has not taken.
+    fn forget_signals(thread: ThreadId) {
+        let mut parking = WAITERS.lock().unwrap_or_else(PoisonError::into_inner);
+        parking.signals.retain(|t| *t != thread);
+        parking.kicked.retain(|t| *t != thread);
+    }
+
     pub fn await_parked(count: usize) {
-        let (waiters, _) = PARKED.wait_timeout_while(WAITERS.lock().unwrap(), Duration::from_secs(5),
-            |w| w.len() < count).unwrap();
-        let parked = waiters.len();
-        drop(waiters);
+        let (parking, _) = PARKED.wait_timeout_while(WAITERS.lock().unwrap(), Duration::from_secs(5),
+            |p| p.waiters.len() < count).unwrap();
+        let parked = parking.waiters.len();
+        drop(parking);
         assert!(parked >= count, "expected {count} parked futex waiters, found {parked}");
     }
 
+    /// Takes the calling thread's kick, as the kernel's `kick.swap(false)` does.
+    fn take_kick(parking: &mut Parking, me: ThreadId) -> bool {
+        match parking.kicked.iter().position(|t| *t == me) {
+            Some(at) => {
+                parking.kicked.remove(at);
+                FUTEX_EINTRS.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
     extern "C" fn stub_futex_wait(word: *const u32, expected: u32, timeout_ns: i64) -> i32 {
-        let mut waiters = WAITERS.lock().unwrap();
+        let me = std::thread::current().id();
+        let mut parking = WAITERS.lock().unwrap();
         FUTEX_WAITS.fetch_add(1, Ordering::Relaxed);
+        if take_kick(&mut parking, me) { return -EINTR; }
         if unsafe { &*word.cast::<AtomicU32>() }.load(Ordering::Acquire) != expected { return -EAGAIN; }
         let cv = Arc::new(Condvar::new());
-        waiters.push((word as usize, cv.clone()));
+        parking.waiters.push((word as usize, cv.clone(), me));
         PARKED.notify_all();
-        let queued = |w: &mut Vec<(usize, Arc<Condvar>)>| w.iter().any(|(_, v)| Arc::ptr_eq(v, &cv));
-        if timeout_ns < 0 {
-            drop(cv.wait_while(waiters, queued).unwrap());
+        let queued = |p: &mut Parking| p.waiters.iter().any(|(_, v, _)| Arc::ptr_eq(v, &cv));
+        let mut parking = if timeout_ns < 0 {
+            cv.wait_while(parking, queued).unwrap()
         } else {
-            let (mut waiters, timeout) = cv.wait_timeout_while(waiters, Duration::from_nanos(timeout_ns as u64), queued).unwrap();
+            let (mut parking, timeout) = cv.wait_timeout_while(parking, Duration::from_nanos(timeout_ns as u64), queued).unwrap();
             if timeout.timed_out() {
-                waiters.retain(|(_, v)| !Arc::ptr_eq(v, &cv));
+                parking.waiters.retain(|(_, v, _)| !Arc::ptr_eq(v, &cv));
                 return -110; // ETIMEDOUT
             }
-        }
-        0
+            parking
+        };
+        if take_kick(&mut parking, me) { -EINTR } else { 0 }
     }
 
     extern "C" fn stub_futex_wake(word: *const u32, count: u32) -> u32 {
-        let mut waiters = WAITERS.lock().unwrap();
+        let mut parking = WAITERS.lock().unwrap();
         FUTEX_WAKES.fetch_add(1, Ordering::Relaxed);
         let mut woke = 0;
-        waiters.retain(|(addr, cv)| {
+        parking.waiters.retain(|(addr, cv, _)| {
             if *addr == word as usize && woke < count {
                 woke += 1;
                 cv.notify_one();
@@ -5144,13 +5191,13 @@ mod tests {
     #[test]
     fn std_shim_rwlock_blocks_on_futex_without_yield_spin() {
         let _serial = test_env::TEST_SERIAL.lock().unwrap();
-        let lock = RwLock::new(0);
+        let lock = FutexRwLock::new(0);
         let before = test_env::pal_counts();
         std::thread::scope(|s| {
             let held = lock.read();
             s.spawn(|| *lock.write() = 1);
             test_env::await_parked(1);
-            assert_eq!(lock.state.load(Ordering::Relaxed), WAITING | 1);
+            assert_eq!(lock.raw_state(), crate::sync::RW_WRITER_WAITING | 1);
             s.spawn(|| drop(lock.read()));
             test_env::await_parked(2);
             drop(held);
@@ -5169,7 +5216,7 @@ mod tests {
     #[test]
     fn mount_io_lock_contended_uses_futex_not_yield() {
         let _serial = test_env::TEST_SERIAL.lock().unwrap();
-        let lock = mnt::MountIoLock::new();
+        let lock = RawFutexMutex::new();
         let before = test_env::pal_counts();
         std::thread::scope(|s| {
             let held = lock.lock();

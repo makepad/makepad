@@ -8,7 +8,7 @@ use makepad_os_core::abi::{
 };
 use makepad_os_core::drv::{UsbDeviceCap, UsbError};
 use makepad_os_core::usb::{DeviceDesc, SetupPacket, UsbSpeed, DESC_CONFIG};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -108,7 +108,8 @@ pub fn name_str(name: &[u8]) -> &str {
 }
 
 struct AudioState {
-    stop: AtomicBool,
+    /// 0 running, 1 stopping: a word the worker sleeps on between empty transfers.
+    stop: AtomicU32,
     disconnected: AtomicBool,
 }
 
@@ -143,7 +144,7 @@ pub fn open_audio(dev_id: u32, dir: u32, rate: u32, channels: u16) -> Result<Usb
         handle: Some(handle as u32),
         dir,
         channels: usize::from(channels),
-        state: Arc::new(AudioState { stop: AtomicBool::new(false), disconnected: AtomicBool::new(false) }),
+        state: Arc::new(AudioState { stop: AtomicU32::new(0), disconnected: AtomicBool::new(false) }),
         worker: None,
     })
 }
@@ -164,7 +165,7 @@ impl UsbAudioStream {
             let mut samples = vec![0.0; FRAMES * channels];
             // A short write keeps its tail, even across a timeout.
             let mut offset = if playback { FRAMES } else { 0 };
-            while !state.stop.load(Ordering::Acquire) {
+            while state.stop.load(Ordering::Acquire) == 0 {
                 if offset == FRAMES {
                     callback(&mut samples);
                     offset = 0;
@@ -178,7 +179,10 @@ impl UsbAudioStream {
                     }
                     n if n == i64::from(ETIMEDOUT) || n == i64::from(EAGAIN) => continue,
                     n if n < 0 => return Err(n as i32),
-                    0 => thread::yield_now(),
+                    // Nothing moved: sleep a millisecond, or until `stop` wakes the word.
+                    0 => {
+                        let _ = (pal().futex_wait)(state.stop.as_ptr(), 0, 1_000_000);
+                    }
                     n if n as usize > frames => return Err(EIO),
                     n if playback => offset += n as usize,
                     n => callback(&mut samples[..n as usize * channels]),
@@ -196,7 +200,8 @@ impl UsbAudioStream {
 
     /// Finish any pending I/O before giving its handle back to the kernel.
     pub fn stop(&mut self) -> Result<(), i32> {
-        self.state.stop.store(true, Ordering::Release);
+        self.state.stop.store(1, Ordering::Release);
+        (pal().futex_wake)(self.state.stop.as_ptr(), 1);
         let pumped = self.worker.take().map_or(Ok(()), |worker| worker.join().unwrap_or(Err(EIO)));
         if let Some(handle) = self.handle.take() {
             let rc = (pal().usb_audio_close)(handle);

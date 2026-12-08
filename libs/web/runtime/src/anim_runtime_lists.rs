@@ -19,7 +19,7 @@ pub(super) fn composition(style: &AnimProps, index: usize) -> CompositeOp {
     }
 }
 
-pub(super) fn allows_discrete(style: &AnimProps, index: usize) -> bool {
+pub(crate) fn allows_discrete(style: &AnimProps, index: usize) -> bool {
     item(&style.transition_behavior, index) == TransitionBehavior::AllowDiscrete
 }
 

@@ -1,7 +1,8 @@
 //! Viewport-windowed display-list cache and indexed hit-test helpers for `WebHost`.
 #![forbid(unsafe_code)]
 
-use crate::hover_fast::HoverFilter;
+use crate::style_inval::{AttrInvalidator, HoverFilter};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::js_host::WebHost;
 use makepad_web_paint::{
     build_display_list_windowed, hit_test_indexed, HitResult, PaintIndex, WindowedDisplayList,
@@ -19,8 +20,14 @@ pub(crate) enum FrameChange {
     Rebuilt,
 }
 
+/// The next frame structure generation; process-wide so no two lists share one.
+static NEXT_STRUCTURE_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_structure_gen() -> u64 {
+    NEXT_STRUCTURE_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Per-document spatial & windowed-paint cache stored on `WebHost`.
-#[derive(Default)]
 pub(crate) struct PaintCache {
     index: Option<PaintIndex>,
     windowed: Option<WindowedDisplayList>,
@@ -31,6 +38,18 @@ pub(crate) struct PaintCache {
     pub(crate) paint_gen: u64,
     inner_scroll_dirty: bool,
     pub(crate) hover_filter: Option<HoverFilter>,
+    pub(crate) attr_invalidator: Option<AttrInvalidator>,
+    /// Bumped (from the process-wide counter) each time the frame's list is built anew.
+    pub(crate) structure_gen: u64,
+}
+
+impl Default for PaintCache {
+    fn default() -> Self {
+        Self {
+            index: None, windowed: None, previous: None, layout_gen: 0, paint_gen: 0, inner_scroll_dirty: false,
+            hover_filter: None, attr_invalidator: None, structure_gen: next_structure_gen(),
+        }
+    }
 }
 
 impl PaintCache {
@@ -40,6 +59,19 @@ impl PaintCache {
         self.drop_window();
         self.inner_scroll_dirty = false;
         self.layout_gen = self.layout_gen.wrapping_add(1);
+        self.paint_gen = self.paint_gen.wrapping_add(1);
+    }
+
+    /// Incrementally refreshes `PaintIndex` for locally relaid-out subtrees (`O(|subtree| + depth)`),
+    /// dropping only the cached windowed display list without rebuilding the whole spatial index.
+    pub(crate) fn refresh_index_subtrees(&mut self, tree: &makepad_web_layout::PaintableTree, roots: &[usize]) {
+        if let Some(index) = self.index.as_mut() {
+            for &root in roots {
+                index.refresh_subtree(tree, root);
+            }
+        }
+        self.drop_window();
+        self.inner_scroll_dirty = false;
         self.paint_gen = self.paint_gen.wrapping_add(1);
     }
 
@@ -96,6 +128,7 @@ impl PaintCache {
     /// Call when stylesheets or shadow style engines change.
     pub(crate) fn invalidate_hover_filter(&mut self) {
         self.hover_filter = None;
+        self.attr_invalidator = None;
     }
 
     pub(crate) fn ensure_index<'a>(&'a mut self, tree: &makepad_web_layout::PaintableTree) -> &'a PaintIndex {
@@ -154,6 +187,7 @@ impl WebHost {
         let win = build_display_list_windowed(&self.paint_tree, idx, viewport, overscan);
         self.paint_cache.windowed = Some(win);
         self.paint_cache.inner_scroll_dirty = false;
+        self.paint_cache.structure_gen = next_structure_gen();
         FrameChange::Rebuilt
     }
 }

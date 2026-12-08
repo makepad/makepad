@@ -1,8 +1,17 @@
+#![forbid(unsafe_code)]
 //! Flexbox 2 balanced line breaking. Widths here are only used to choose
 //! breaks. The flexing step still uses the original (possibly negative) margins.
 
 use crate::bfc::EPS;
 use std::ops::Range;
+
+pub(crate) fn balanced_lines(bs: &makepad_web_css::BoxStyle) -> Option<usize> {
+    use makepad_web_css::{FlexWrap, PropId};
+    let ext = bs.ext.as_ref()?;
+    if bs.flex_wrap == FlexWrap::NoWrap || !ext.extra(PropId::FlexWrap)?
+        .split_ascii_whitespace().any(|keyword| keyword == "balance") { return None; }
+    Some(ext.extra(PropId::FlexLineCount).and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1))
+}
 
 pub(crate) fn collect_balanced_lines(
     outer_mains: &[f32],
@@ -105,6 +114,37 @@ pub(crate) fn collect_balanced_lines(
 #[cfg(test)]
 mod tests {
     use super::collect_balanced_lines;
+
+    #[test]
+    fn flex_balance_intrinsic_widths_respect_line_count() {
+        use crate::{compute_layout, LayoutInputNode, LayoutNodeId};
+        use makepad_web_css::{ComputedStyle, Display, FlexDirection, FlexWrap, LengthOrAuto, LengthPercentage, PropId};
+        use makepad_web_types::{FixedTextMeasurer, Size};
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let mut style = ComputedStyle::default();
+            let bs = &mut style.box_style;
+            bs.display = Display::Flex;
+            bs.width = LengthOrAuto::MaxContent;
+            bs.flex_wrap = FlexWrap::Wrap;
+            bs.flex_direction = direction;
+            bs.column_gap = LengthPercentage::Px(20.);
+            bs.row_gap = LengthPercentage::Px(20.);
+            let ext = bs.ext.get_or_insert_with(Default::default);
+            ext.set_extra(PropId::FlexWrap, Some("balance".into()));
+            ext.set_extra(PropId::FlexLineCount, Some("2".into()));
+            let children = (1..=3).map(|id| {
+                let mut item = ComputedStyle::default();
+                item.box_style.display = Display::Block;
+                item.box_style.width = LengthOrAuto::px(40.);
+                item.box_style.height = LengthOrAuto::px(40.);
+                LayoutInputNode::element(id, "div", item, vec![])
+            }).collect();
+            let root = LayoutInputNode::element(0, "div", style, children);
+            let tree = compute_layout(&root, Size::new(300., 200.), &mut FixedTextMeasurer);
+            let r = tree.border_box(LayoutNodeId(0)).unwrap();
+            assert_eq!((r.width, r.height), (100., 100.), "{direction:?}");
+        }
+    }
 
     #[test]
     fn minimum_line_count_preserves_start_bias_and_oversized_singletons() {

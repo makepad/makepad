@@ -4,9 +4,9 @@ use super::registry::{self as reg, f32_bits_to_s32, s32_to_f32_bits, EBUSY, ENOD
 use super::*;
 use makepad_os_core::virtio::{EV_KEY, EV_REL};
 use makepad_os_core::xhci::trb::Route;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 struct TestPlatform;
@@ -14,18 +14,27 @@ struct TestPlatform;
 /// The registry is global: tests that attach devices take turns.
 static REGISTRY: Mutex<()> = Mutex::new(());
 
+static FUTEXES: Mutex<BTreeMap<usize, Arc<Condvar>>> = Mutex::new(BTreeMap::new());
+
 impl Platform for TestPlatform {
     fn now_ns() -> u64 {
         static START: OnceLock<Instant> = OnceLock::new();
         START.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
     fn wait(word: &AtomicU32, seen: u32, timeout_ns: Option<u64>) {
-        let end = timeout_ns.map(|t| Self::now_ns().saturating_add(t));
-        while word.load(Ordering::Acquire) == seen && end.is_none_or(|e| Self::now_ns() < e) {
-            std::thread::sleep(Duration::from_micros(50));
-        }
+        let key = word.as_ptr() as usize;
+        let mut table = FUTEXES.lock().unwrap();
+        let cond = table.entry(key).or_default().clone();
+        let waiting = |_: &mut BTreeMap<usize, Arc<Condvar>>| word.load(Ordering::Acquire) == seen;
+        let mut table = match timeout_ns {
+            Some(ns) => cond.wait_timeout_while(table, Duration::from_nanos(ns), waiting).unwrap().0,
+            None => cond.wait_while(table, waiting).unwrap(),
+        };
+        if Arc::strong_count(&cond) == 2 { table.remove(&key); }
     }
-    fn wake(_: &AtomicU32) {}
+    fn wake(word: &AtomicU32) {
+        if let Some(cond) = FUTEXES.lock().unwrap().get(&(word.as_ptr() as usize)) { cond.notify_all(); }
+    }
 }
 
 #[derive(Default)]
@@ -208,7 +217,7 @@ fn kernel_usb_composite_hotplug_and_unplug_zero_leak() {
     assert_eq!(claimed, [true, false], "the composite device is the class host's; the boot keyboard stays the xHCI driver's");
 
     let mut devs = [UsbDeviceSummary::default(); 4];
-    assert_eq!(reg::device_list(&mut devs), 2);
+    assert_eq!(reg::device_list::<TestPlatform>(&mut devs), 2);
     let (comp, kbd) = if devs[0].slot == 1 { (devs[0], devs[1]) } else { (devs[1], devs[0]) };
     assert_eq!(comp.bound, USB_BOUND_HID | USB_BOUND_MIDI | USB_BOUND_SERIAL, "every class on the composite device bound");
     assert_eq!((comp.vendor, comp.product, comp.interfaces), (0x1209, 0x0001, 4));
@@ -219,7 +228,7 @@ fn kernel_usb_composite_hotplug_and_unplug_zero_leak() {
 
     // MIDI: one port per cable, out through the bulk OUT endpoint, in through the IN one.
     let mut ports = [UsbMidiPortInfo::default(); 4];
-    assert_eq!(reg::midi_list(&mut ports), 2);
+    assert_eq!(reg::midi_list::<TestPlatform>(&mut ports), 2);
     assert_eq!(ports[0].dirs, USB_MIDI_DIR_IN | USB_MIDI_DIR_OUT);
     let port = ports[1].port_id;
     assert_eq!(reg::midi_send::<TestPlatform>(port, &[[0x09, 0x90, 60, 100]]), 1);
@@ -231,7 +240,7 @@ fn kernel_usb_composite_hotplug_and_unplug_zero_leak() {
 
     // Serial: bytes both ways, then a line setting run as a job on the controller thread.
     let mut serial = [UsbSerialPortInfo::default(); 2];
-    assert_eq!(reg::serial_list(&mut serial), 1);
+    assert_eq!(reg::serial_list::<TestPlatform>(&mut serial), 1);
     let tty = serial[0].port_id;
     assert_eq!(reg::serial_write::<TestPlatform>(tty, b"hi", 2_000_000_000), 2);
     eventually("the serial bytes on the wire", || composite_wire.lock().unwrap().serial_out == b"hi");
@@ -251,9 +260,9 @@ fn kernel_usb_composite_hotplug_and_unplug_zero_leak() {
     unplug.store(true, Ordering::Release);
     controller.join().unwrap();
     assert_eq!(events.lock().unwrap().iter().filter(|e| **e == VirtioInputEvent::new(EV_KEY, 30, 0)).count(), 1, "one release for the held key");
-    assert_eq!(reg::device_list(&mut devs), 0);
-    assert_eq!(reg::midi_list(&mut ports), 0);
-    assert_eq!(reg::serial_list(&mut serial), 0);
+    assert_eq!(reg::device_list::<TestPlatform>(&mut devs), 0);
+    assert_eq!(reg::midi_list::<TestPlatform>(&mut ports), 0);
+    assert_eq!(reg::serial_list::<TestPlatform>(&mut serial), 0);
     assert_eq!(reg::serial_read::<TestPlatform>(tty, &mut buf, 0), -i64::from(ENODEV));
     assert_eq!(reg::serial_poll::<TestPlatform>(tty, 0), USB_SERIAL_READY_HANGUP);
     assert_eq!(reg::serial_config::<TestPlatform>(tty, &cfg), -ENODEV);
@@ -303,6 +312,43 @@ fn usb_class_claims_apple_magic_trackpad_despite_boot_mouse_interface() {
     host.on_device_detached(1);
     host.on_device_detached(2);
     assert_eq!(host.devices(), 0);
+}
+
+#[test]
+fn test_usb_class_preemption_no_livelock() {
+    let _registry = REGISTRY.lock().unwrap();
+    static WAKE: AtomicU32 = AtomicU32::new(0);
+    let id = reg::alloc_id();
+    let mut entry = DevEntry::new(id, UsbDeviceSummary::default(), &WAKE, Arc::new(Jobs::new()));
+    let mut dev = Mock { cfg: composite(), wire: Arc::new(Mutex::new(Wire::default())) };
+    let (_driver, port) = usb_cdc_acm::driver_probe(&mut dev, 2).unwrap();
+    let tty = id << 4;
+    let playback = id << 1;
+    entry.serial.push((UsbSerialPortInfo { port_id: tty, ..Default::default() }, Arc::new(SerialShared::new(port, 0))));
+    entry.audio_streams.set::<TestPlatform>(false, Some((Arc::new(usb_audio::pcm::AudioRing::new(2)), 2)));
+    reg::insert::<TestPlatform>(entry);
+    let net = Arc::new(NetShared::new([1; 6], &WAKE));
+    assert!(reg::net_attach::<TestPlatform>(&net));
+    std::thread::scope(|scope| {
+        let start = Arc::new(std::sync::Barrier::new(8));
+        for worker in 0..8 {
+            let start = start.clone();
+            let net = net.clone();
+            scope.spawn(move || {
+                start.wait();
+                for turn in 0..128 {
+                    assert_eq!(reg::device_list::<TestPlatform>(&mut []), 1);
+                    assert_eq!(reg::audio_channels::<TestPlatform>(playback), Ok(2));
+                    assert_eq!(reg::serial_poll::<TestPlatform>(tty, 0), USB_SERIAL_READY_WRITE);
+                    net.push_rx::<TestPlatform>(&[worker, turn]);
+                    std::thread::yield_now();
+                    assert_eq!(reg::net_recv::<TestPlatform>(&mut [0; 2]), Some(2));
+                }
+            });
+        }
+    });
+    reg::net_detach::<TestPlatform>(&net);
+    reg::remove::<TestPlatform>(id);
 }
 
 #[test]

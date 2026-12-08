@@ -1,5 +1,5 @@
-//! Decoration, table-edge, and inline-content emission helpers for `WindowPainter`.
 #![forbid(unsafe_code)]
+//! Decoration, table-edge, and inline-content emission helpers for `WindowPainter`.
 
 use crate::background::{
     backdrop, canvas_background, decor, inline_decor_sliced, inset_shadows, outer_shadows,
@@ -7,7 +7,8 @@ use crate::background::{
 };
 use crate::effects::filter_ops;
 use crate::painter::{
-    bg_context, canvas_rect, content, has_face, table_cells, table_edges, visible,
+    bg_context, canvas_rect, content, emit_column_rules, emit_marker_image, first_line_background,
+    first_line_gradient, has_face, table_cells, table_edges, visible,
 };
 use crate::spatial::{has_fixed_bg, Bounds, FLAG_FIXED_BG};
 use crate::stacking::{has_inline_effects, is_flex_or_grid, is_float, is_hoisted, is_hoisted_inline};
@@ -114,15 +115,17 @@ impl<'t> WindowPainter<'t> {
             }
             return;
         }
-        decor(
-            &n.style,
-            n.border_box,
-            n.content_box,
-            self.tree.canvas_background_node == Some(i),
-            i == 0,
-            ctx,
-            &mut self.items,
-        );
+        let skip_bg = self.tree.canvas_background_node == Some(i);
+        let virt = (n.fragment_count > 1).then(|| {
+            self.stitched.get_or_insert_with(|| crate::background::stitched_boxes(self.tree)).get(&i).copied()
+        }).flatten();
+        if let Some(virt) = virt {
+            crate::background::block_decor_sliced(n, virt, skip_bg, i == 0, ctx, &mut self.items);
+        } else {
+            decor(&n.style, n.border_box, n.content_box, skip_bg, i == 0, ctx, &mut self.items);
+        }
+        emit_column_rules(n, &mut self.items);
+        first_line_background(self.tree, i, &mut self.items);
     }
 
     pub(crate) fn emit_inline_decor(&mut self, block: usize, line: usize, item: usize) {
@@ -132,6 +135,8 @@ impl<'t> WindowPainter<'t> {
                 self.has_fixed_bg_in_window = true;
             }
             let ctx = bg_context(self.tree, *node, Some((block, line)), self.viewport);
+            let used = (line == 0).then(|| first_line_gradient(self.tree, block, &n.style)).flatten();
+            let style = used.as_ref().unwrap_or(&n.style);
             let border = n.border_box;
             let content_r = n.content_box;
             let fragment_content = Rect::new(
@@ -157,7 +162,7 @@ impl<'t> WindowPainter<'t> {
                         let acc_x: f32 = frags[..idx].iter().map(|(_, _, r)| r.width).sum();
                         let virt = Rect::new(rect.x - acc_x, rect.y, total_w, rect.height);
                         inline_decor_sliced(
-                            &n.style,
+                            style,
                             *rect,
                             fragment_content,
                             virt,
@@ -170,7 +175,7 @@ impl<'t> WindowPainter<'t> {
                     }
                 }
             }
-            decor(&n.style, *rect, fragment_content, false, false, ctx, &mut self.items);
+            decor(style, *rect, fragment_content, false, false, ctx, &mut self.items);
         }
     }
 
@@ -262,6 +267,18 @@ impl<'t> WindowPainter<'t> {
             self.push_state(crate::software::svg_defs_bridge::filter_item(&self.tree.nodes[u], bounds), DisplayItem::PopFilter);
             pushed += 1;
         }
+        // As in `stacking`: a Backdrop Root with a `backdrop-filter` inside and no layer of its
+        // own isolates, and so does a context whose reparented boxes blend.
+        let has_blend = bs.mix_blend_mode != BlendMode::Normal;
+        let own_layer = has_blend || bs.opacity < 1.0 || (include_mask && bs.mask().is_some())
+            || crate::software::svg_defs_bridge::has_filter(bs);
+        let blends = self.index.reparented.get(&u).is_some_and(|cs| {
+            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.mix_blend_mode != BlendMode::Normal)
+        });
+        if (!own_layer && crate::stacking::creates_backdrop_root(bs) && self.index.backdrop_descendant[u]) || (!has_blend && blends) {
+            self.push_state(DisplayItem::PushGroup { blend: BlendMode::Normal, isolate: true }, DisplayItem::PopGroup);
+            pushed += 1;
+        }
         (pushed, cull)
     }
 
@@ -351,8 +368,11 @@ impl<'t> WindowPainter<'t> {
 
     pub(crate) fn inline_content(&mut self, i: usize, cull: Bounds) {
         let n = &self.tree.nodes[i];
-        if let Some(m) = &n.marker {
-            if !self.index.own_bounds[i].intersect(cull).is_empty() {
+        if (n.marker_image.is_some() || n.marker.is_some())
+            && !self.index.own_bounds[i].intersect(cull).is_empty()
+        {
+            emit_marker_image(n, &mut self.items);
+            if let Some(m) = &n.marker {
                 self.text.marker(self.tree, m, &mut self.items);
             }
         }

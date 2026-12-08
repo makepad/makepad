@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Measures visible ink bottom-up and resolves compositing scopes in pre-order. A second walk
 //! emits balanced clip and layer operations, including for malformed or unclosed pushes.
 
@@ -111,7 +112,8 @@ pub fn item_bounds(item: &wt::DisplayItem) -> Option<wt::Rect> {
         PushClip { .. } | PushClipShape(_) | PopClip | PushOpacity(_) | PopOpacity | PushTransform(_)
         | PopTransform | PushScroll { .. } | PopScroll | PushFilter { .. } | PopFilter | BackdropFilter { .. }
         | PushMask { .. } | MaskSource { .. } | PopMask | PushGroup { .. } | PopGroup | PushSvgFilter { .. } | PushSvgClipPath { .. } | PushSvgMask { .. }
-        | PushTransform3D { .. } | PopTransform3D | PushScene3D | BeginPlane3D { .. } | EndPlane3D | PopScene3D => {
+        | PushTransform3D { .. } | PopTransform3D | PushScene3D | BeginPlane3D { .. } | EndPlane3D | PopScene3D
+        | SetImageRendering { .. } => {
             return None;
         }
         FillRect { rect, .. } | FillGradient { rect, .. } | FillImage { rect, .. } | Border { rect, .. } | DrawImage { rect, .. }
@@ -651,6 +653,8 @@ impl<'a> Planner<'a> {
             PopScroll => self.pop(FrameKind::Scroll),
             PopTransform => self.pop(FrameKind::Transform),
             BackdropFilter { rect, radii, ops } => self.backdrop(pos, *rect, *radii, ops),
+            // The GPU plan samples pictures as the painter does; the hint is the rasterizer's.
+            SetImageRendering { .. } => {}
             draw => if let Some(local) = item_bounds(draw) { self.draw(pos, local); },
         }
     }

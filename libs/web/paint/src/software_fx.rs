@@ -1,14 +1,17 @@
+#![forbid(unsafe_code)]
 //! Gradient and decoration sampling, clip coverage and software filter layers.
 
 use super::{intersect, lerp_stops, pixel_bounds, premul, scale, Clip, Frame, Kind, Layer, Px, Raster, Space, DEVICE_COORD_LIMIT};
 use makepad_web_css::map_point;
 use makepad_web_types::{
-    polygon_mask, BorderRadii, ClipShape as BasicShape, Color, CoverageMask, DecorationStyle, FilterOp,
+    BorderRadii, ClipShape as BasicShape, Color, CoverageMask, DecorationStyle, FilterOp,
     GradientFill, Point, Rect, Size, MAX_FILTER_REACH_PX,
 };
 
 #[path = "software_backdrop.rs"]
 mod backdrop;
+#[path = "software_filter_fn.rs"]
+pub(crate) mod filter_fn;
 pub(super) use backdrop::establishes_backdrop_root;
 
 impl Raster<'_> {
@@ -97,6 +100,36 @@ impl Raster<'_> {
     }
 }
 
+/// The coverage of a clip shape over device pixels: a 4×4-sampled mask, or exact coverage
+/// per pixel as SVG paths are rasterized.
+pub(super) enum ShapeMask {
+    Sub4x4(CoverageMask),
+    Exact { bounds: [i32; 4], cov: Vec<f32> },
+}
+
+impl ShapeMask {
+    pub(super) fn bounds(&self) -> [i32; 4] {
+        match self {
+            ShapeMask::Sub4x4(m) => m.bounds,
+            ShapeMask::Exact { bounds, .. } => *bounds,
+        }
+    }
+
+    /// Coverage at device point `(x, y)`, 0 outside the bounds.
+    pub(super) fn coverage(&self, x: f32, y: f32) -> f32 {
+        match self {
+            ShapeMask::Sub4x4(m) => m.coverage(x, y),
+            ShapeMask::Exact { bounds: [l, t, r, b], cov } => {
+                let (px, py) = (x.floor() as i32, y.floor() as i32);
+                if px < *l || px >= *r || py < *t || py >= *b {
+                    return 0.0;
+                }
+                cov.get((py - t) as usize * (r - l) as usize + (px - l) as usize).copied().unwrap_or(0.0)
+            }
+        }
+    }
+}
+
 impl Raster<'_> {
     pub(super) fn open_layer(&mut self, domain: [i32; 4]) -> Clip {
         let mut layer = Layer::new([0; 4], [0.; 4], 1.);
@@ -109,7 +142,7 @@ impl Raster<'_> {
         if self.saturated(Kind::Clip) { return; }
         let bounds = intersect(self.clip.bounds, self.layers.last().unwrap().domain);
         let mask = match (self.space(), shape) {
-            (Some(sp), BasicShape::Ellipse { center, radii }) => super::software_ellipse::coverage_mask(bounds, sp, *center, *radii),
+            (Some(sp), BasicShape::Ellipse { center, radii }) => ShapeMask::Sub4x4(super::software_ellipse::coverage_mask(bounds, sp, *center, *radii)),
             (Some(sp), BasicShape::Polygon { points, even_odd }) => {
                 let mut vertices: Vec<_> = points.iter().map(|&p| map_point(sp.m, p)).collect();
                 // Axis-aligned (rectilinear) polygons under an axis-aligned transform snap
@@ -130,11 +163,16 @@ impl Raster<'_> {
                         }
                     }
                 }
-                polygon_mask(bounds, &vertices, *even_odd)
+                // Rasterized as SVG `<clipPath>` paths are: exact horizontal coverage over
+                // vertical subsamples, so a CSS shape and its SVG twin match pixel for pixel.
+                let poly = makepad_svg::geometry::Polyline { pts: vertices.iter().map(|v| [v.x, v.y]).collect(), closed: true };
+                let identity = Space::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).expect("the identity is invertible");
+                let (bounds, cov) = super::software_svg_geom::raster_subpaths_mask(&[poly], *even_odd, identity, bounds);
+                ShapeMask::Exact { bounds, cov }
             }
-            _ => CoverageMask { bounds: [0; 4], samples: Vec::new() },
+            _ => ShapeMask::Sub4x4(CoverageMask { bounds: [0; 4], samples: Vec::new() }),
         };
-        let outer_clip = self.open_layer(mask.bounds);
+        let outer_clip = self.open_layer(mask.bounds());
         self.push(Frame::Shape { outer_clip, mask });
     }
 }

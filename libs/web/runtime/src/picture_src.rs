@@ -104,7 +104,9 @@ pub(crate) fn responsive(dom: &Dom, img: NodeId) -> bool {
     dom.has_attr(img, "srcset") || dom.parent(img).is_some_and(|p| dom.is_element(p, Namespace::Html, "picture"))
 }
 
-fn choose<'a>(candidates: &'a [SrcsetCandidate], sizes: Option<&str>, vp: &ViewportCtx) -> Option<&'a str> {
+/// The candidate for the viewport's pixel density and its own effective density (a `w`
+/// descriptor's width over the `sizes` slot), never below 0.001.
+fn choose<'a>(candidates: &'a [SrcsetCandidate], sizes: Option<&str>, vp: &ViewportCtx) -> Option<(f32, &'a str)> {
     let slot = eval_sizes(sizes, vp);
     let mut best = None;
     for c in candidates {
@@ -117,10 +119,13 @@ fn choose<'a>(candidates: &'a [SrcsetCandidate], sizes: Option<&str>, vp: &Viewp
         });
         if better { best = Some((density, c.url.as_str())); }
     }
-    best.map(|(_, url)| url)
+    best.map(|(d, url)| (if d.is_finite() { d.max(1e-3) } else { 1.0 }, url))
 }
 
-pub(crate) fn resolve_img_url(dom: &Dom, img: NodeId, base: &Url, vp: &ViewportCtx) -> Option<Url> {
+/// The URL an `<img>` (or its `<picture>`'s `<source>`) selects and the density of that
+/// candidate: the picture's natural size divided by it is the image's (HTML §4.8.4.3.7), so a
+/// 100×50 picture chosen at `0.5x` is 200×100. `src` alone is `1x`.
+pub(crate) fn resolve_img_source(dom: &Dom, img: NodeId, base: &Url, vp: &ViewportCtx) -> Option<(Url, f32)> {
     let el = dom.element_data(img)?;
     let resolve = |raw: &str| {
         let url = Url::parse_with_base(raw.trim(), base).ok()?;
@@ -132,16 +137,17 @@ pub(crate) fn resolve_img_url(dom: &Dom, img: NodeId, base: &Url, vp: &ViewportC
             if source.attr("type").is_some_and(|s| !s.trim().is_empty() && !supports_image_mime(s))
                 || source.attr("media").is_some_and(|s| !s.trim().is_empty() && !parse_media_query_list(&tokenize(s)).matches(vp)) { continue; }
             let candidates = source.attr("srcset").map(parse_srcset).unwrap_or_default();
-            if let Some(raw) = choose(&candidates, source.attr("sizes"), vp) {
-                return resolve(raw);
+            if let Some((density, raw)) = choose(&candidates, source.attr("sizes"), vp) {
+                return resolve(raw).map(|u| (u, density));
             }
         }
     }
     let src = el.attr("src").filter(|s| !s.trim().is_empty());
     let mut candidates = el.attr("srcset").map(parse_srcset).unwrap_or_default();
-    if candidates.is_empty() { return resolve(src?); }
+    if candidates.is_empty() { return resolve(src?).map(|u| (u, 1.0)); }
     if let Some(src) = src.filter(|_| candidates.iter().all(|c| matches!(c.descriptor, SrcsetDescriptor::Density(d) if d != 1.))) {
         candidates.push(SrcsetCandidate { url: src.to_owned(), descriptor: SrcsetDescriptor::Density(1.) });
     }
-    resolve(choose(&candidates, el.attr("sizes"), vp)?)
+    let (density, raw) = choose(&candidates, el.attr("sizes"), vp)?;
+    resolve(raw).map(|u| (u, density))
 }

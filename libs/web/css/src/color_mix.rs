@@ -1,5 +1,6 @@
 //! CSS Color 5 `color-mix()` (2-stop, 1-stop, and variadic 3+-stop) and CSS Images 4
 //! un-gamut-mapped gradient stop interpolation.
+#![forbid(unsafe_code)]
 
 use crate::color::{ColorArg, ColorCtx, ColorValue, HueMethod, Space};
 use crate::color_rcs::{parse_full, ParsedColor, SerialSpace};
@@ -138,10 +139,8 @@ pub(crate) fn parse_color_mix(
         let aw = aw.unwrap_or_else(|| 100.0 - bw.unwrap_or(50.0));
         let bw = bw.unwrap_or(100.0 - aw);
         let sum = aw + bw;
-        if sum == 0.0 {
-            return None;
-        }
-        let (p, q) = (aw / sum, bw / sum);
+        // Percentages summing to zero mix evenly with an alpha multiplier of zero.
+        let (p, q) = if sum == 0.0 { (0.5, 0.5) } else { (aw / sum, bw / sum) };
         let alpha_mul = (sum / 100.0).min(1.0);
         if let Some(core_space) = Space::parse(&space_name) {
             let fill = |x: f64, y: f64| if x.is_nan() { y } else { x };
@@ -394,5 +393,26 @@ fn blend(mode: BlendMode, cb: [f64; 3], cs: [f64; 3]) -> [f64; 3] {
         Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
         Color => set_lum(cs, lum(cb)),
         Luminosity => set_lum(cb, lum(cs)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::color::parse_color_str;
+    use makepad_web_types::Color;
+
+    #[test]
+    fn color_mix_and_rcs_none_powerless_channels() {
+        // Percentages summing to zero mix evenly with an alpha multiplier of zero.
+        let zero = parse_color_str("color-mix(in srgb, red 0%, blue 0%)").expect("zero-sum mix is valid");
+        assert_eq!((zero.r, zero.g, zero.b, zero.a), (128, 0, 128, 0));
+        assert!(parse_color_str("color-mix(in oklch, teal calc(-10%), olive 0%)").is_some(), "clamped calc() sums to zero");
+        // A missing (`none`) channel takes the other color's value.
+        assert_eq!(parse_color_str("color-mix(in srgb, color(srgb none 0 0), blue)"), Some(Color::rgb(0, 0, 128)));
+        // White's hue is powerless, so the mix keeps green's hue: hsl(120deg 50% 75%).
+        let mix = parse_color_str("color-mix(in hsl, white, hsl(120deg 100% 50%))").unwrap();
+        assert!(mix.r.abs_diff(159) <= 1 && mix.g.abs_diff(223) <= 1 && mix.b.abs_diff(159) <= 1, "{mix:?}");
+        // Relative color syntax: `none` is a zero channel once resolved.
+        assert_eq!(parse_color_str("rgb(from red none g b)"), Some(Color::rgb(0, 0, 0)));
     }
 }

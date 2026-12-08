@@ -1,4 +1,5 @@
 //! Style sheet, declaration list, media query and `@supports` parser.
+#![forbid(unsafe_code)]
 
 #[path = "cascade_ext.rs"]
 mod cascade_ext;
@@ -168,6 +169,8 @@ pub struct ContainerRule {
     pub name: Option<String>,
     pub condition: Condition<MediaFeature>,
     pub rules: Vec<CssRule>,
+    /// A `style()` query as written (CSS Conditional 5 §2.3), answered by the parent element.
+    pub(crate) style: Option<Vec<Token>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +189,8 @@ pub struct ImportRule {
     pub layer: Option<Vec<String>>,
     /// Optional import scope. An empty scope uses the stylesheet owner's parent.
     pub scope: Option<(Option<SelectorList>, Option<SelectorList>)>,
+    /// The URL's request modifiers (CSS Values 5 §4.5.4), when it has any.
+    pub request: Option<crate::UrlRequestSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,8 +282,8 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let before = rules.len();
-                    self.parse_qualified_rule(&mut rules);
-                    if rules.len() > before {
+                    // A valid style rule ends the `@import` prefix even with an empty block (`foo{}`).
+                    if self.parse_qualified_rule(&mut rules) || rules.len() > before {
                         imports_allowed = false;
                     }
                 }
@@ -321,13 +326,16 @@ impl<'a> Parser<'a> {
         Parser { t: block, pos: 0 }.parse_rule_list(false)
     }
 
-    fn parse_qualified_rule(&mut self, rules: &mut Vec<CssRule>) {
+    /// Parses one qualified rule; true when its prelude is a valid selector list.
+    fn parse_qualified_rule(&mut self, rules: &mut Vec<CssRule>) -> bool {
         let prelude = self.consume_prelude(false);
         if self.t.get(self.pos).is_none() {
-            return;
+            return false;
         }
         let block = self.consume_block();
+        let valid = crate::selector::parse_selector_list(prelude).is_ok();
         crate::nesting::parse_style_rule(prelude, block, rules);
+        valid
     }
 
     fn parse_at_rule(&mut self, name: &str, rules: &mut Vec<CssRule>, imports_allowed: &mut bool) {
@@ -501,15 +509,12 @@ fn parse_import(prelude: &[Token]) -> Option<ImportRule> {
 
 fn import_condition(prelude: &[Token]) -> Option<(ImportRule, bool)> {
     let p = trim_ws(prelude);
-    let (url, mut rest) = match p {
-        [Token::String(u), rest @ ..] | [Token::Url(u), rest @ ..] => (u.clone(), rest),
-        [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") => {
+    let (url, request, mut rest) = match p {
+        [Token::String(u), rest @ ..] | [Token::Url(u), rest @ ..] => (u.clone(), None, rest),
+        [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src") => {
             let end = block_end(p, 0);
-            let url = p[1..end].iter().find_map(|t| match t {
-                Token::String(u) => Some(u.clone()),
-                _ => None,
-            })?;
-            (url, &p[(end + 1).min(p.len())..])
+            let request = crate::url_mod::parse_url_request(&p[..(end + 1).min(p.len())])?;
+            (request.url.clone(), request.has_modifiers().then_some(request), &p[(end + 1).min(p.len())..])
         }
         _ => return None,
     };
@@ -550,7 +555,7 @@ fn import_condition(prelude: &[Token]) -> Option<(ImportRule, bool)> {
             rest = trim_ws(&rest[end + 1..]);
         }
     }
-    Some((ImportRule { url, media: parse_media_query_list(rest), layer, scope }, supported))
+    Some((ImportRule { url, media: parse_media_query_list(rest), layer, scope, request }, supported))
 }
 
 pub(crate) fn parse_keyframes(prelude: &[Token], block: &[Token]) -> KeyframesRule {
@@ -668,11 +673,15 @@ pub(crate) fn parse_declaration(tokens: &[Token]) -> Option<Declaration> {
         return None;
     }
     let name = if custom { raw_name.clone() } else { raw_name.to_ascii_lowercase() };
-    let val_vec = if custom && value.is_empty() {
+    let mut val_vec = if custom && value.is_empty() {
         vec![Token::Whitespace]
     } else {
         value.to_vec()
     };
+    crate::transform::webkit_unitless_px(&name, &mut val_vec);
+    if !custom {
+        crate::random_fn::canonicalize_random(&name, &mut val_vec);
+    }
     Some(Declaration { name, value: val_vec, important })
 }
 
@@ -723,5 +732,12 @@ mod tests {
         assert_eq!(f.declarations[0].name, "color");
         // The unclosed last rule still parses.
         assert!(matches!(sheet.rules.last(), Some(CssRule::Style(h)) if h.declarations.len() == 1));
+        // End of input closes an open `var(` too (CSS Syntax 3 §5.4.9).
+        let open = parse_stylesheet("div\n{\n    width: var(--prop");
+        let Some(CssRule::Style(d)) = open.rules.first() else { panic!("open var() rule") };
+        assert_eq!(d.declarations.first().map(|d| crate::tokenizer::serialize(&d.value)).as_deref(), Some("var(--prop"));
+        let om = cssom_rules("div\n{\n    width: var(--prop", RuleContext::Sheet, false);
+        let body = om.first().and_then(|r| r.body.as_deref()).unwrap_or("");
+        assert_eq!(crate::cssom::get_inline_property(body, "width"), "var(--prop", "the CSSOM body keeps it open");
     }
 }

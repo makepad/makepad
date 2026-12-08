@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+
 //! Built-in stand-ins for the WPT harness scripts. They keep the upstream
 //! API (`test`, `async_test`, `promise_test`, the `assert_*` family,
 //! `checkLayout`, `test_valid_value`, ...) and report through the same
@@ -82,6 +83,11 @@ const TESTHARNESS_JS: &str = r#"(function (global) {
   Test.prototype.unreached_func = function (d) { var t = this; return t.step_func(function () { assert_unreached(d); }); };
   Test.prototype.step_timeout = function (f, ms) { var t = this; return setTimeout(t.step_func(f), ms); };
   Test.prototype.add_cleanup = function (f) { this.cleanups.push(f); };
+  Test.prototype.get_signal = function () {
+    var c = new AbortController();
+    this.add_cleanup(function () { c.abort(); });
+    return c.signal;
+  };
   Test.prototype.fail_with = function (e) {
     if (this.status !== null) return;
     this.status = 1;
@@ -446,6 +452,7 @@ const AHEM_CSS: &str = "/* Ahem is built into the conformance runner. */\n";
 pub fn always(path: &str) -> Option<(&'static str, &'static str)> {
     match path {
         "resources/testharnessreport.js" => Some((TESTHARNESSREPORT_JS, "text/javascript")),
+        "resources/testdriver-vendor.js" => Some((crate::testdriver::VENDOR, "text/javascript")),
         "fonts/ahem.css" => Some((AHEM_CSS, "text/css")),
         _ => None,
     }
@@ -559,6 +566,49 @@ var HTML5_ELEMENTS = ("a abbr address area article aside audio b base bdi bdo bl
   "option output p param picture pre progress q rp rt ruby s samp script section select slot small source span " +
   "strong style sub summary sup table tbody td template textarea tfoot th thead time title tr track u ul var " +
   "video wbr").split(" ");
+"#,
+        "css/mediaqueries/resources/matchmedia-utils.js" => r#"
+function query_is_css_parseable(query) {
+  var style = document.createElement("style");
+  document.head.appendChild(style);
+  var sheet = style.sheet;
+  try {
+    sheet.insertRule("@media " + query + "{}", 0);
+    return sheet.cssRules.length == 1 && sheet.cssRules[0].media.mediaText != "not all";
+  } finally {
+    while (sheet.cssRules.length) sheet.deleteRule(0);
+    style.remove();
+  }
+}
+function query_is_js_parseable(query) { return window.matchMedia(query).media == query; }
+function query_is_known(query) { return window.matchMedia("(" + query + ") or (not " + query + ")").matches; }
+function query_is_unknown(query) { return !query_is_known(query); }
+function query_should_be_known(query) {
+  test(function () {
+    assert_true(query_is_js_parseable(query), "Can parse with JS");
+    assert_true(query_is_css_parseable(query), "Can parse with CSS");
+    assert_true(query_is_known(query));
+  }, "Should be known: '" + query + "'");
+}
+function query_should_be_unknown(query) {
+  test(function () {
+    assert_true(query_is_js_parseable(query), "Can parse with JS");
+    assert_true(query_is_css_parseable(query), "Can parse with CSS");
+    assert_true(query_is_unknown(query));
+  }, "Should be unknown: '" + query + "'");
+}
+function query_should_be_js_parseable(query) {
+  test(function () { assert_true(query_is_js_parseable(query)); }, "Should be parseable in JS: '" + query + "'");
+}
+function query_should_not_be_js_parseable(query) {
+  test(function () { assert_false(query_is_js_parseable(query)); }, "Should not be parseable in JS: '" + query + "'");
+}
+function query_should_be_css_parseable(query) {
+  test(function () { assert_true(query_is_css_parseable(query)); }, "Should be parseable in CSS: '" + query + "'");
+}
+function query_should_not_be_css_parseable(query) {
+  test(function () { assert_false(query_is_css_parseable(query)); }, "Should not be parseable in CSS: '" + query + "'");
+}
 "#,
         "css/css-conditional/container-queries/support/cq-testcommon.js" => r#"
 function test_cq_condition_unknown(condition) {

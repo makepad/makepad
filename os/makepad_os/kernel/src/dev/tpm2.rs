@@ -9,7 +9,7 @@ use makepad_os_core::{
 };
 
 // Only publishing and looking up the boot-lifetime device disables interrupts.
-static DEVICE: KLock<Option<&'static KMutex<Tpm2Crb<PhysMmio>>>> = KLock::new(None);
+static DEVICE: KLock<Option<&'static KMutex<Tpm2Crb<PhysMmio>, { makepad_os_core::lockdep::rank::KMUTEX_BLK_DEV }>>> = KLock::new(None);
 
 struct CrbClock;
 impl Clock for CrbClock {

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Grid line resolution, item placement and occupied slots.
 
 use crate::box_tree::BoxNode;
@@ -9,6 +10,11 @@ use std::ops::Range;
 /// Track geometry cached on a grid container fragment so any out-of-flow descendant
 /// whose containing block is that grid container can resolve its grid-area CB (Grid 1 §9.1).
 pub(crate) struct GridAbsInfo {
+    /// Logical track sizes and explicit ranges before grid-lanes abspos overrides.
+    pub used_all_tracks: (Vec<f32>, Vec<f32>),
+    pub used_explicit_range: (Range<usize>, Range<usize>),
+    /// Physical x coordinates of an exported vertical grid baseline, relative to its content box.
+    pub block_baselines: [Option<f32>; 2],
     pub inline: crate::grid_subgrid::InlineGroups,
     pub x_start: Vec<f32>,
     pub x_end: Vec<f32>,
@@ -166,15 +172,8 @@ pub(crate) fn abspos_span(
         _ => None,
     };
     let (a, b) = match (line(start, "start"), line(end, "end")) {
-        (Some(a), Some(b)) => {
-            if a > b {
-                (Some(b), Some(a))
-            } else if a == b {
-                (Some(a), None)
-            } else {
-                (Some(a), Some(b))
-            }
-        }
+        (Some(a), Some(b)) if a == b => (Some(a), Some(a.saturating_add(1))),
+        (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
         (Some(a), None) => match end {
             GridLine::Span(k) => (Some(a), Some(a + i32::from((*k).max(1)))),
             GridLine::SpanNamed(k, name) => (Some(a), Some(span_to(names, name, *k, a, true, explicit))),

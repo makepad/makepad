@@ -1,7 +1,13 @@
 //! Cascade rollback boundaries shared by ordinary and custom properties.
+#![forbid(unsafe_code)]
+use crate::container::ContainerScope;
+use crate::scratch::with_scratch;
+use crate::selector::SelectorElement;
 use crate::shorthand::trim;
+use crate::style::{ComputedStyle, ViewportCtx};
 use crate::tokenizer::Token;
 use crate::values::comp_ident;
+use crate::{ShadowStyleCtx, StyleEngine};
 
 pub(crate) fn revert_kind(v: &[Token]) -> Option<RevertKind> {
     match comp_ident(trim(v))? {
@@ -52,5 +58,20 @@ impl Stage {
                     && earlier.important == self.important
             }
         }
+    }
+}
+
+impl StyleEngine {
+    /// The style `el` gets from the user-agent origin alone: the values an author
+    /// `revert` rolls a property back to (CSS Cascade 5 §7.3.3). Presentational hints,
+    /// author and inline declarations are dropped; inheritance still runs from `parent`.
+    pub fn compute_ua_property_style<E: SelectorElement>(&self, el: E, parent: Option<&ComputedStyle>, vp: ViewportCtx) -> ComputedStyle {
+        with_scratch(|scratch| {
+            let shadow = ShadowStyleCtx::default();
+            let flags = self.collect_cascade(el, None, vp, None, None, &shadow, ContainerScope::EMPTY, None, scratch)
+                .expect("an ordinary element always has a computed style");
+            scratch.seq.retain(|entry| entry.1.context == 0);
+            self.compute(el, None, parent, None, vp, None, &shadow, ContainerScope::EMPTY, flags, scratch)
+        })
     }
 }

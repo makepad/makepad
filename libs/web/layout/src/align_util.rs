@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Box Alignment Level 3 resolution helpers shared across Grid, Flexbox,
 //! and positioned layout. Reads the canonical alignment strings preserved on
 //! `StyleExt` (`safe`/`unsafe`, `last baseline`, `start`/`end` vs
@@ -406,8 +407,8 @@ pub(crate) fn flex_justify_dist(bs: &BoxStyle, axes: FlexAxes) -> FlexDist {
         }
         ContentKw::Center => FlexDist::mode(false, false, true, false, false, false, a.safe, rev),
         ContentKw::SpaceBetween => FlexDist::mode(false, false, false, true, false, false, a.safe, rev),
-        ContentKw::SpaceAround => FlexDist::mode(false, false, false, false, true, false, a.safe, rev),
-        ContentKw::SpaceEvenly => FlexDist::mode(false, false, false, false, false, false, a.safe, rev),
+        ContentKw::SpaceAround => FlexDist::mode(false, false, false, false, true, false, true, rev),
+        ContentKw::SpaceEvenly => FlexDist::mode(false, false, false, false, false, false, true, rev),
     }
 }
 
@@ -447,7 +448,10 @@ pub(crate) fn flex_item_cross_offset(a: SelfAlign, room: f32, axes: FlexAxes, it
 pub(crate) fn flex_abspos_main(d: FlexDist, axes: FlexAxes) -> (f32, Option<f32>) {
     let pre = if d.end { 1.0 } else if d.start || d.between { 0.0 } else { 0.5 };
     let phys = if axes.main_flip() { 1.0 - pre } else { pre };
-    (phys, d.safe.then_some(u8::from(start_at_max(axes.ws, axes.main_x)) as f32))
+    // The distributed values locate the sole hypothetical item in its static
+    // rectangle. Only an explicit positional safety applies to the abspos box.
+    let safe = d.safe && (d.start || d.end || d.center);
+    (phys, safe.then_some(u8::from(start_at_max(axes.ws, axes.main_x)) as f32))
 }
 
 pub(crate) fn flex_abspos_cross(item: &ComputedStyle, container: &ComputedStyle, axes: FlexAxes) -> (f32, Option<f32>) {

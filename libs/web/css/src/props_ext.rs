@@ -9,6 +9,7 @@
 //! it differs from the initial value, so elements that never set these
 //! properties pay nothing. Typed accessors for layout and paint live beside
 //! the types they return (`writing_mode.rs`, `sizing_ext.rs`).
+#![forbid(unsafe_code)]
 
 use crate::calc::{parse_integer, parse_length, parse_length_percentage};
 use crate::cssom_serialize::{lp_computed, px};
@@ -24,7 +25,7 @@ pub(crate) struct Val {
     pub(crate) comp: String,
 }
 
-type Comps<'a> = [&'a [Token]];
+pub(crate) type Comps<'a> = [&'a [Token]];
 type ParseFn = fn(&Comps<'_>, &LengthCtx) -> Option<Val>;
 
 pub(crate) struct Def {
@@ -33,15 +34,15 @@ pub(crate) struct Def {
     parse: ParseFn,
 }
 
-fn same(s: String) -> Option<Val> {
+pub(crate) fn same(s: String) -> Option<Val> {
     Some(Val { spec: s.clone(), comp: s })
 }
 
-fn words(c: &Comps<'_>) -> Option<Vec<String>> {
+pub(crate) fn words(c: &Comps<'_>) -> Option<Vec<String>> {
     c.iter().map(|t| comp_ident(t).map(str::to_ascii_lowercase)).collect()
 }
 
-fn one_of(c: &Comps<'_>, list: &[&str]) -> Option<String> {
+pub(crate) fn one_of(c: &Comps<'_>, list: &[&str]) -> Option<String> {
     let [one] = c else { return None };
     let w = comp_ident(one)?.to_ascii_lowercase();
     list.contains(&w.as_str()).then_some(w)
@@ -141,11 +142,35 @@ fn grid_lanes_direction(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
     match ws.as_slice() {
         [n] if n == "normal" => same(n.clone()),
         [axis, rest @ ..] if matches!(axis.as_str(), "row" | "column") => {
-            any_order(rest, &[&["track-reverse"], &["fill-reverse"]])?;
-            same(join(&ws))
+            let [track, fill] = any_order(rest, &[&["track-reverse"], &["fill-reverse"]])?[..] else { return None };
+            // The computed value lists the flags in grammar order: axis, fill, track.
+            let comp = join(std::iter::once(axis.as_str()).chain(fill).chain(track));
+            Some(Val { spec: join(&ws), comp })
         }
         _ => None,
     }
+}
+
+/// `none | <image>`, serialized as `background-image` serializes one layer.
+fn image_or_none(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    let [one] = c else { return None };
+    let cc = crate::color::ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: false };
+    crate::bg_parse::parse_image(one, ctx, cc)?;
+    same(crate::cssom_specified_fx::ser_image_list(one).unwrap_or_else(|| serialize(one)))
+}
+
+/// CSS Shapes 1 `shape-outside`: `none | [<basic-shape> || <shape-box>] | <image>`.
+fn shape_outside(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    if let Some(v) = image_or_none(c, ctx) {
+        return Some(v);
+    }
+    let shape_only = c.iter().all(|p| match comp_ident(p) {
+        Some(w) => ["margin-box", "border-box", "padding-box", "content-box"].iter().any(|b| w.eq_ignore_ascii_case(b)),
+        None => matches!(p, [Token::Function(f), ..] if !f.eq_ignore_ascii_case("url")),
+    });
+    let toks = c.join(&Token::Whitespace);
+    (shape_only && crate::cssom::longhand_valid(PropId::ClipPath, &toks)).then_some(())?;
+    same(crate::clip_shape::ser_clip_path_specified(&toks)?)
 }
 
 fn string_tok(c: &[Token]) -> Option<String> {
@@ -173,6 +198,42 @@ fn integer(c: &[Token], ctx: &LengthCtx) -> Option<(String, i32)> {
     Some((spec, n))
 }
 
+/// `normal | <feature-tag-value>#` (CSS Fonts 4 §6.12): a four-character ASCII `<string>`
+/// with an optional `<integer [0,∞]>` or `on | off`. The computed value leaves out `1`.
+fn font_feature_settings(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    if let Some(w) = one_of(c, &["normal"]) {
+        return same(w);
+    }
+    let (mut spec, mut comp) = (Vec::new(), Vec::new());
+    for item in c.split(|t| matches!(t, [Token::Comma])) {
+        let (tag, rest) = item.split_first()?;
+        let [Token::String(s)] = tag else { return None };
+        if s.len() != 4 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return None;
+        }
+        let tag = string_tok(tag)?;
+        let (s_val, n) = match rest {
+            [] => (None, 1),
+            [one] => match comp_ident(one).map(str::to_ascii_lowercase).as_deref() {
+                Some("on") => (Some("on".to_owned()), 1),
+                Some("off") => (Some("off".to_owned()), 0),
+                Some(_) => return None,
+                None => {
+                    let (s_int, n) = integer(one, ctx)?;
+                    if n < 0 && matches!(one, [Token::Number { .. }]) {
+                        return None;
+                    }
+                    (Some(s_int), n.max(0))
+                }
+            },
+            _ => return None,
+        };
+        spec.push(s_val.map_or_else(|| tag.clone(), |v| format!("{tag} {v}")));
+        comp.push(if n == 1 { tag } else { format!("{tag} {n}") });
+    }
+    Some(Val { spec: spec.join(", "), comp: comp.join(", ") })
+}
+
 fn hyphenate_limit_chars(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     if c.is_empty() || c.len() > 3 {
         return None;
@@ -196,7 +257,7 @@ fn hyphenate_limit_chars(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     Some(Val { spec: join(spec), comp: join(comp) })
 }
 
-fn integer_or(c: &Comps<'_>, ctx: &LengthCtx, kw: &str, min: i32) -> Option<Val> {
+pub(crate) fn integer_or(c: &Comps<'_>, ctx: &LengthCtx, kw: &str, min: i32) -> Option<Val> {
     let [one] = c else { return None };
     if let Some(w) = one_of(c, &[kw]) {
         return same(w);
@@ -204,6 +265,19 @@ fn integer_or(c: &Comps<'_>, ctx: &LengthCtx, kw: &str, min: i32) -> Option<Val>
     let (spec, n) = integer(one, ctx)?;
     (n >= min || !matches!(one, [Token::Number { .. }])).then_some(())?;
     Some(Val { spec, comp: n.max(min).to_string() })
+}
+
+/// MathML Core `math-depth`: `auto-add | add(<integer>) | <integer>`. `add()` and `auto-add`
+/// count from the parent's depth, which this table cannot see, so they keep their written form.
+fn math_depth(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    if let [[Token::Function(f), args @ .., Token::RightParen]] = c {
+        if f.eq_ignore_ascii_case("add") {
+            let args: Vec<Token> = args.iter().filter(|t| **t != Token::Whitespace).cloned().collect();
+            let (spec, _) = integer(&args, ctx)?;
+            return same(format!("add({spec})"));
+        }
+    }
+    integer_or(c, ctx, "auto-add", i32::MIN)
 }
 
 fn hyphenate_limit_lines(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
@@ -256,7 +330,7 @@ fn text_fit(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
 }
 
 fn image_resolution(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
-    let (mut from, mut res, mut snap) = (false, None::<String>, false);
+    let (mut from, mut res, mut snap) = (false, None::<(String, f32)>, false);
     let is_snap = |t: &[Token]| comp_ident(t).is_some_and(|w| w.eq_ignore_ascii_case("snap"));
     // `[from-image || <resolution>] && snap?`: `snap` cannot split the bracketed group.
     let inner = c.iter().skip(1).take(c.len().saturating_sub(2));
@@ -268,28 +342,23 @@ fn image_resolution(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
             Some("from-image") if !from => from = true,
             Some("snap") if !snap => snap = true,
             None if res.is_none() => {
-                crate::calc::parse_resolution(t, ctx)?;
-                res = Some(ser_lp(t).unwrap_or_else(|| serialize(t)));
+                let dppx = crate::calc::parse_resolution(t, ctx)?;
+                res = Some((ser_lp(t).unwrap_or_else(|| serialize(t)), dppx));
             }
             _ => return None,
         }
     }
     (from || res.is_some()).then_some(())?;
-    let mut out = Vec::new();
-    if from { out.push("from-image".to_owned()); }
-    out.extend(res);
-    if snap { out.push("snap".to_owned()); }
-    same(join(out))
-}
-
-fn scroll_marker_group(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
-    let ws = words(c)?;
-    if ws.len() == 1 && ws[0] == "none" {
-        return same("none".to_owned());
-    }
-    let (pos, mode) = (ws.first()?, ws.get(1));
-    let ok = matches!(pos.as_str(), "before" | "after") && ws.len() <= 2 && mode.is_none_or(|m| matches!(m.as_str(), "links" | "tabs"));
-    ok.then(|| join(&ws)).and_then(same)
+    // The computed resolution is absolute, in `dppx` (CSS Values 4 §7.4).
+    let parts = |res: Option<String>| {
+        let mut out = Vec::new();
+        if from { out.push("from-image".to_owned()); }
+        out.extend(res);
+        if snap { out.push("snap".to_owned()); }
+        join(out)
+    };
+    let comp = parts(res.as_ref().map(|(_, dppx)| format!("{}dppx", crate::cssom_serialize::num(*dppx))));
+    Some(Val { spec: parts(res.map(|(spec, _)| spec)), comp })
 }
 
 fn overlay(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
@@ -317,6 +386,17 @@ fn perspective(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     }
     let (spec, v) = length(one, ctx, Some(0.0))?;
     Some(Val { spec, comp: px(v) })
+}
+
+/// A `<number>` of either sign; `calc()` keeps its function form when specified.
+fn number(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    let [one] = c else { return None };
+    let comp = crate::cssom_serialize::num(crate::calc::parse_number(one, ctx)?);
+    let spec = match one {
+        [Token::Function(_), ..] => crate::calc_serialize::serialize_math_fn(one).unwrap_or_else(|| format!("calc({comp})")),
+        _ => comp.clone(),
+    };
+    Some(Val { spec, comp })
 }
 
 fn fit_tolerance(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
@@ -359,6 +439,57 @@ fn view_transition_class(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
     same(join(names?))
 }
 
+keywords! {
+    unicode_bidi = ["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"];
+    list_style_position = ["inside", "outside"];
+}
+
+/// `<blend-mode>#` (Compositing 1 §8.1).
+fn background_blend_mode(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
+    let mut out = Vec::new();
+    for item in c.split(|t| matches!(t, [Token::Comma])) {
+        let [one] = item else { return None };
+        crate::effects::parse_blend_mode(one)?;
+        out.push(comp_ident(one)?.to_ascii_lowercase());
+    }
+    same(out.join(", "))
+}
+
+/// `<color>` whose initial value is `currentcolor`: that keyword is kept
+/// (it computes to itself and resolves against `color` when read).
+fn color_or_current(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
+    let [one] = c else { return None };
+    if let Some(w) = one_of(c, &["currentcolor"]) {
+        return same(w);
+    }
+    let spec = crate::color_serialize::serialize_specified_color(one)?;
+    let parsed = crate::color_rcs::parse_parsed_color(one, crate::color::ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: false })?;
+    Some(Val { spec, comp: parsed.serialize_computed() })
+}
+
+/// `none | <image>` (CSS Lists 3 §3.2).
+fn list_style_image(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    let [one] = c else { return None };
+    if let Some(w) = one_of(c, &["none"]) {
+        return same(w);
+    }
+    let cc = crate::color::ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: false };
+    if !crate::bg_parse::is_image(one) || matches!(crate::bg_parse::parse_image(one, ctx, cc)?, crate::BackgroundImage::None) {
+        return None;
+    }
+    let spec = crate::cssom_specified_fx::ser_image_list(one)?;
+    let comp = crate::extra_props::serialize_bg_images_computed(one, ctx, cc).unwrap_or_else(|| spec.clone());
+    Some(Val { spec, comp })
+}
+
+/// A `color_or_current` longhand as `getComputedStyle` reads it: `currentcolor` resolved.
+pub(crate) fn computed_color(b: &BoxStyle, i: &InheritedStyle, id: PropId) -> String {
+    match computed_str(b, i, id) {
+        "currentcolor" => i.ext.as_ref().and_then(|e| e.color_css.clone()).unwrap_or_else(|| crate::cssom_serialize::color(i.color)),
+        other => other.to_owned(),
+    }
+}
+
 macro_rules! defs {
     ($($id:ident: $initial:literal => $parse:expr,)*) => {
         pub(crate) static DEFS: &[Def] = &[$(Def { id: PropId::$id, initial: $initial, parse: $parse },)*];
@@ -378,6 +509,8 @@ defs! {
     TextAlignAll: "start" => text_align_all,
     TextSpacingTrim: "normal" => text_spacing_trim,
     TextAutospace: "normal" => text_autospace,
+    TextAutospaceSize: "0.125" => number,
+    MathDepth: "0" => math_depth,
     TextFit: "none" => text_fit,
     InterpolateSize: "numeric-only" => interpolate_size,
     ImageOrientation: "from-image" => image_orientation,
@@ -395,25 +528,52 @@ defs! {
     Perspective: "none" => perspective,
     ScrollAxisLock: "auto" => scrollbar_none,
     ScrollTargetGroup: "none" => target_group,
-    ScrollMarkerGroup: "none" => scroll_marker_group,
+    ScrollMarkerGroup: "none" => crate::carousel_props::scroll_marker_group,
     Overlay: "none" => overlay,
     ReadingOrder: "0" => reading_order,
     WrapInside: "auto" => wrap_inside,
     TextGroupAlign: "none" => text_group_align,
     GridLanesDirection: "normal" => grid_lanes_direction,
+    BorderImageSource: "none" => image_or_none,
+    ShapeOutside: "none" => shape_outside,
     GridLanesPack: "normal" => grid_lanes_pack,
     FitTolerance: "normal" => fit_tolerance,
     EmptyCells: "show" => empty_cells,
+    FontFeatureSettings: "normal" => font_feature_settings,
+    MaskBorderSource: "none" => crate::mask_border::source,
+    MaskBorderSlice: "0" => crate::mask_border::slice,
+    MaskBorderWidth: "auto" => crate::mask_border::width,
+    MaskBorderOutset: "0" => crate::mask_border::outset,
+    MaskBorderRepeat: "stretch" => crate::mask_border::repeat,
+    MaskBorderMode: "alpha" => crate::mask_border::mode,
     BlockEllipsis: "no-ellipsis" => |c, _| {
         let [one] = c else { return None };
         same(string_tok(one).or_else(|| one_of(c, &["no-ellipsis", "ellipsis"]))?)
     },
     ScrollbarWidth: "auto" => scrollbar_width,
     Continue: "normal" => continue_prop,
+    MaxLines: "auto" => crate::overflow_props::max_lines,
     FlexLineCount: "1" => |c, ctx| integer_or(c, ctx, "", 1),
     FrameSizing: "auto" => frame_sizing,
     ViewTransitionName: "none" => view_transition_name,
     ViewTransitionClass: "none" => view_transition_class,
+    ListStyleImage: "none" => list_style_image,
+    ListStylePosition: "outside" => list_style_position,
+    WebkitTextFillColor: "currentcolor" => color_or_current,
+    Orphans: "2" => crate::multicol_props::orphans_widows,
+    Widows: "2" => crate::multicol_props::orphans_widows,
+    UnicodeBidi: "normal" => unicode_bidi,
+    BackgroundBlendMode: "normal" => background_blend_mode,
+    ColumnCount: "auto" => crate::multicol_props::column_count,
+    ColumnWidth: "auto" => crate::multicol_props::column_width,
+    ColumnSpan: "none" => crate::multicol_props::column_span,
+    ColumnFill: "balance" => crate::multicol_props::column_fill,
+    ColumnRuleWidth: "3px" => crate::multicol_props::column_rule_width,
+    ColumnRuleStyle: "none" => crate::multicol_props::column_rule_style,
+    ColumnRuleColor: "currentcolor" => color_or_current,
+    BreakBefore: "auto" => crate::multicol_props::break_between,
+    BreakAfter: "auto" => crate::multicol_props::break_between,
+    BreakInside: "auto" => crate::multicol_props::break_inside,
 }
 
 pub(crate) fn def(id: PropId) -> Option<&'static Def> {
@@ -443,8 +603,13 @@ pub(crate) fn computed_str<'a>(b: &'a BoxStyle, i: &'a InheritedStyle, id: PropI
     stored.or_else(|| def(id).map(|d| d.initial)).unwrap_or("")
 }
 
-/// Expands the `contain-intrinsic-size` and `text-spacing` shorthands.
+/// Expands the `contain-intrinsic-size`, `text-spacing`, `columns` and `column-rule` shorthands.
 pub(crate) fn expand_shorthand(name: &str, comps: &[&[Token]], out: &mut Vec<(PropId, Vec<Token>)>) -> Option<bool> {
+    match name {
+        "columns" => return Some(crate::multicol_props::expand_columns(comps, out)),
+        "column-rule" => return Some(crate::multicol_props::expand_column_rule(comps, out)),
+        _ => {}
+    }
     let ids: [PropId; 2] = match name {
         "contain-intrinsic-size" => [PropId::ContainIntrinsicWidth, PropId::ContainIntrinsicHeight],
         "text-spacing" => [PropId::TextSpacingTrim, PropId::TextAutospace],
@@ -515,16 +680,26 @@ pub(crate) fn serialize_specified(canon: &str, toks: &[Token]) -> Option<String>
     }
     let mut out = Vec::new();
     expand_shorthand(canon, &comps, &mut out)?.then_some(())?;
-    let [(a, va), (_, vb)] = out.as_slice() else { return None };
     let ser = |id: PropId, v: &[Token]| def(id).and_then(|d| parse(d, v, &LengthCtx::default())).map(|v| v.spec);
+    match (canon, out.as_slice()) {
+        ("columns", [(a, va), (b, vb)]) => return Some(crate::multicol_props::format_columns(&ser(*a, va)?, &ser(*b, vb)?)),
+        ("column-rule", [(a, va), (b, vb), (c, vc)]) => {
+            return Some(crate::multicol_props::format_column_rule(&ser(*a, va)?, &ser(*b, vb)?, &ser(*c, vc)?));
+        }
+        _ => {}
+    }
+    let [(a, va), (_, vb)] = out.as_slice() else { return None };
     let (sa, sb) = (ser(*a, va)?, ser(out[1].0, vb)?);
     Some(if canon == "text-spacing" { format_text_spacing(&sa, &sb) } else { format_pair(&sa, &sb) })
 }
 
 /// Computed serialization (`getComputedStyle`) of an extended longhand or shorthand.
 pub(crate) fn serialize_computed(b: &BoxStyle, i: &InheritedStyle, key: &str) -> Option<String> {
+    if let Some(s) = crate::multicol_props::serialize_computed(b, i, key) {
+        return Some(s);
+    }
     if let Some(d) = def_named(key) {
-        return Some(computed_str(b, i, d.id).to_owned());
+        return Some(computed_color(b, i, d.id));
     }
     let get = |id| computed_str(b, i, id);
     Some(match key {
@@ -562,13 +737,15 @@ mod tests {
         ok("image-resolution", "snap from-image 0dppx", "from-image 0dppx snap", "from-image 0dppx snap");
         ok("fit-tolerance", "0", "0px", "0px");
         ok("overlay", "auto", "auto", "none");
+        ok("font-feature-settings", "\"vert\" calc(2), \"liga\" on, \"kern\" off", "\"vert\" calc(2), \"liga\" on, \"kern\" off", "\"vert\" 2, \"liga\", \"kern\" 0");
         ok("view-transition-name", "\\33 a", "\\33 a", "\\33 a");
         ok("view-transition-class", "a  b", "a b", "a b");
         assert!(val("view-transition-name", "initial").is_none() && val("view-transition-class", "a none").is_none());
         for (n, v) in [("hanging-punctuation", "force-end allow-end"), ("hanging-punctuation", "none first"),
             ("word-space-transform", "auto-phrase"), ("image-resolution", "3dpi snap from-image"),
-            ("scroll-marker-group", "links after"),
-            ("perspective", "-1px"), ("text-autospace", "insert"), ("writing-mode", "vertical")] {
+            ("scroll-marker-group", "links after"), ("scroll-marker-group", "after link"),
+            ("perspective", "-1px"), ("text-autospace", "insert"), ("writing-mode", "vertical"),
+            ("font-feature-settings", "\"liga\" -1"), ("font-feature-settings", "\"lig\""), ("font-feature-settings", "liga")] {
             assert!(val(n, v).is_none(), "{n}: {v} must be invalid");
         }
         let mut out = Vec::new();

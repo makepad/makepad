@@ -36,7 +36,7 @@ use makepad_os_core::drv::{Clock, Mmio};
 use makepad_os_core::pci::{
     PCI_CLASS_DISPLAY, PCI_CMD_BUS_MASTER, PCI_CMD_MEM_SPACE, PCI_COMMAND, PCI_VENDOR_AMD,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Required alignment for HAL uniform stream slices (16-byte aligned; uploaded at 256-byte `UBO_ALIGN`).
 const UNIFORM_ALIGN: u32 = 16;
@@ -183,16 +183,35 @@ impl PalClock {
     }
 }
 
+/// A word nobody wakes: a bounded sleep is a `futex_wait` on it with a timeout.
+static NEVER_WOKEN: AtomicU32 = AtomicU32::new(0);
+
+/// Below this much time left a wait spins: a sleep would cost about what it saves.
+const SPIN_WAIT_NS: u64 = 15_000;
+
 impl Clock for PalClock {
     fn now_ns(&self) -> u64 {
         (self.pal.monotonic_ns)()
     }
 
+    /// Sleeps in `futex_wait` while at least `SPIN_WAIT_NS` is left, spins for the rest; never
+    /// yields.
     fn wait(&self, ns: u64) {
+        if ns == 0 {
+            return;
+        }
         let start = (self.pal.monotonic_ns)();
-        while (self.pal.monotonic_ns)().wrapping_sub(start) < ns {
-            if ns >= 50_000 {
-                (self.pal.thread_yield)();
+        loop {
+            let elapsed = (self.pal.monotonic_ns)().wrapping_sub(start);
+            if elapsed >= ns {
+                break;
+            }
+            let rem = ns - elapsed;
+            if rem >= SPIN_WAIT_NS {
+                // -EINVAL: the kernel refused the sleep; spin and look at the clock again.
+                if (self.pal.futex_wait)(NEVER_WOKEN.as_ptr(), 0, rem.min(i64::MAX as u64) as i64) == -22 {
+                    core::hint::spin_loop();
+                }
             } else {
                 core::hint::spin_loop();
             }

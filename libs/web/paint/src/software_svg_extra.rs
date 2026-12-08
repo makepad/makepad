@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Clip paths, `<pattern>` tiling, and `<text>`/`<tspan>` rendering for software SVG.
 
 use super::software_svg::{rect_from_bbox4, vb_affine};
@@ -132,12 +133,16 @@ impl Raster<'_> {
                     }
                 }
             }
-            SvgBasicShape::Polygon { even_odd, points } => {
-                let verts: Vec<Point> = points
-                    .iter()
-                    .map(|(px, py)| map_point(sp.m, Point::new(ref_box.x + px.resolve(ref_box.width), ref_box.y + py.resolve(ref_box.height))))
-                    .collect();
-                let mask = polygon_mask(bounds, &verts, *even_odd);
+            SvgBasicShape::Polygon { .. } | SvgBasicShape::Path { .. } => {
+                let (verts, even_odd): (Vec<Point>, bool) = match shape {
+                    SvgBasicShape::Polygon { even_odd, points } => (points.iter()
+                        .map(|(px, py)| Point::new(ref_box.x + px.resolve(ref_box.width), ref_box.y + py.resolve(ref_box.height)))
+                        .collect(), *even_odd),
+                    SvgBasicShape::Path { even_odd, d } => (crate::clip_path_fn::path_polygon(d, Point::new(ref_box.x, ref_box.y)), *even_odd),
+                    _ => unreachable!("polygon or path"),
+                };
+                let verts: Vec<Point> = verts.into_iter().map(|p| map_point(sp.m, p)).collect();
+                let mask = polygon_mask(bounds, &verts, even_odd);
                 for y in y0..y1 {
                     for x in x0..x1 {
                         cov[(y - y0) as usize * w + (x - x0) as usize] = mask.coverage(x as f32 + 0.5, y as f32 + 0.5);
@@ -178,7 +183,7 @@ impl Raster<'_> {
             clip: Clip { bounds, shapes: Vec::new() },
             frames: Vec::new(),
             hidden: 0,
-            res: self.res,
+            res: self.res, pixelated: self.pixelated,
         };
         let mut sub_cache = BboxCache::default();
         for child in &cp.children {
@@ -323,7 +328,7 @@ impl Raster<'_> {
             clip: Clip { bounds, shapes: Vec::new() },
             frames: Vec::new(),
             hidden: 0,
-            res: self.res,
+            res: self.res, pixelated: self.pixelated,
         };
         let pat_to_dev = mul_affine(paint_sp.m, pat_to_local);
         let mut sub_cache = BboxCache::default();
@@ -390,7 +395,7 @@ impl Raster<'_> {
             clip: Clip { bounds, shapes: Vec::new() },
             frames: Vec::new(),
             hidden: 0,
-            res: self.res,
+            res: self.res, pixelated: self.pixelated,
         };
         let mut sub_cache = BboxCache::default();
         for c in &pat.children {

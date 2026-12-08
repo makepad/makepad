@@ -4,6 +4,7 @@
 //! (CSS Text 3 §6.1), `letter-spacing`, `word-spacing` (CSS Text 3 §8) and `tab-size`
 //! (CSS Text 3 §4.2), `text-shadow` (CSS Text Decoration 3 §4) and the legacy line clamp:
 //! `-webkit-line-clamp` with `-webkit-box-orient` (CSS Overflow 4 §5.3).
+#![forbid(unsafe_code)]
 
 use crate::shorthand::{ident_in, ident_tok, kw, parse_lp, set_inh, single, Builder, Longhand};
 use crate::style::{BoxStyle, Display, InheritedStyle, PropId};
@@ -121,29 +122,18 @@ pub struct LineClamp {
     pub ellipsis: Option<Arc<str>>,
 }
 
-/// `none | auto | [<integer [1,inf]> || <block-ellipsis>]`, where the block ellipsis is
-/// `auto | no-ellipsis | <string>`.
-fn parse_line_clamp(v: &[Token]) -> Option<Option<LineClamp>> {
-    if ident_in(v, &["none"]) {
-        return Some(None);
-    }
-    let (mut lines, mut auto, mut ellipsis) = (None, 0, None);
-    for c in split_components(v) {
-        match c {
-            [Token::Number { value, is_integer: true, .. }] if *value >= 1.0 && lines.is_none() => lines = Some(*value as u32),
-            [Token::Ident(w)] if w.eq_ignore_ascii_case("auto") => auto += 1,
-            [Token::Ident(w)] if w.eq_ignore_ascii_case("ellipsis") && ellipsis.is_none() => ellipsis = Some(Some(Arc::from("…"))),
-            [Token::Ident(w)] if w.eq_ignore_ascii_case("no-ellipsis") && ellipsis.is_none() => ellipsis = Some(None),
-            [Token::String(s)] if ellipsis.is_none() => ellipsis = Some(Some(Arc::from(s.as_str()))),
-            _ => return None,
-        }
-    }
-    // One `auto` beside a count is the ellipsis; alone, or first of two, it is the count.
-    let valid = match (lines, auto, &ellipsis) {
-        (Some(_), 0, _) | (Some(_), 1, None) | (None, 0, Some(_)) | (None, 1, _) | (None, 2, None) => true,
-        _ => false,
-    };
-    valid.then(|| Some(LineClamp { lines, ellipsis: ellipsis.unwrap_or_else(|| Some(Arc::from("\u{2026}"))) }))
+/// `line-clamp` as the layout reads it (CSS Overflow 4 §5.2); the grammar
+/// lives in [`crate::overflow_props`]. `None` is invalid, `Some(None)` is `none`.
+fn parse_line_clamp(v: &[Token]) -> Option<Option<(LineClamp, bool)>> {
+    use crate::overflow_props::ClampEllipsis as E;
+    Some(crate::overflow_props::parse_line_clamp_spec(v)?.map(|s| {
+        let ellipsis = match s.ellipsis {
+            E::Ellipsis => Some(Arc::from("\u{2026}")),
+            E::NoEllipsis => None,
+            E::Text(t) => Some(Arc::from(t.as_str())),
+        };
+        (LineClamp { lines: s.lines, ellipsis }, s.legacy)
+    }))
 }
 
 impl BoxStyle {
@@ -311,13 +301,16 @@ impl Builder<'_> {
                 (self.bx.line_clamp, self.bx.std_line_clamp) = (lines, None);
             }
             PropId::LineClamp => {
-                let Some(clamp) = parse_line_clamp(v) else { return false };
+                let Some(parsed) = parse_line_clamp(v) else { return false };
+                let legacy = parsed.as_ref().is_some_and(|(_, l)| *l);
+                let clamp = parsed.map(|(c, _)| c);
                 let marker = clamp.as_ref().and_then(|c| c.ellipsis.as_deref()).map(|s| {
                     if s == "…" { "ellipsis".to_owned() } else { marker_css(s) }
                 });
                 if clamp.is_some() || self.bx.ext.is_some() {
                     let ext = self.bx.ext.get_or_insert_with(Default::default);
-                    ext.set_extra(PropId::Continue, clamp.as_ref().map(|_| "collapse".to_owned()));
+                    let cont = if legacy { "-webkit-legacy" } else { "collapse" };
+                    ext.set_extra(PropId::Continue, clamp.as_ref().map(|_| cont.to_owned()));
                     ext.set_extra(PropId::BlockEllipsis, marker);
                 }
                 (self.bx.std_line_clamp, self.bx.line_clamp) = (clamp, None);

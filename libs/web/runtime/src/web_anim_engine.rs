@@ -398,14 +398,17 @@ impl AnimationEngine {
         raw: Vec<(Option<f32>, Vec<(String, String)>)>,
         dom: &Dom,
         base_styles: &Styles,
+        shown: &Styles,
         engine: &StyleEngine,
         vp: ViewportCtx,
     ) -> bool {
         let Some(a) = self.js_animations.iter_mut().find(|a| a.id == id) else { return false };
         a.keyframes = kfs;
         a.raw_keyframes = raw;
-        if let Some(base) = base_styles.elements.get(&a.node) {
-            let parent = dom.parent(a.node).and_then(|n| base_styles.elements.get(&n));
+        // The base styles are sparse: an element without one shows its base style.
+        let base_of = |n: NodeId| base_styles.elements.get(&n).or_else(|| shown.elements.get(&n));
+        if let Some(base) = base_of(a.node) {
+            let parent = dom.parent(a.node).and_then(base_of);
             let (tracks, custom_tracks) = js_tracks(dom, a.node, engine, &a.keyframes, base, parent, vp);
             a.tracks = tracks;
             a.custom_tracks = custom_tracks;

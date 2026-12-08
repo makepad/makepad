@@ -41,7 +41,8 @@ pub(crate) const PING_CAP_AP_WDT_OK: u32 = 1 << 5;
 const WRITE_CHUNK: usize = 32 * 1024;
 
 fn hotload_ready(detail: u32) -> bool {
-    detail & 7 == 2 && (detail & PING_CAP_REPORTED == 0 || detail & PING_CAP_HOTLOAD_OK != 0)
+    let el_ok = matches!(detail & 7, 2 | 5);
+    el_ok && (detail & PING_CAP_REPORTED == 0 || detail & PING_CAP_HOTLOAD_OK != 0)
 }
 fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
@@ -322,16 +323,9 @@ impl UsbSession {
     }
     pub fn export_fdt_from_adt(adt_bytes: &[u8], dest_dtb: &Path) -> Result<usize> {
         let adt = AdtView::parse(adt_bytes).map_err(|e| InstallerError::Usb(format!("{e:?}")))?;
-        let chosen = adt.find_path("/chosen").ok_or_else(|| InstallerError::Usb("ADT missing /chosen".into()))?;
-        let dram = |k| {
-            chosen
-                .prop(k)
-                .and_then(|v| v.try_into().ok())
-                .map(u64::from_le_bytes)
-                .ok_or_else(|| InstallerError::Usb(format!("missing {k}")))
-        };
+        let dram = adt.os_dram_region().ok_or_else(|| InstallerError::Usb("missing or invalid /chosen dram range".into()))?;
         let mut tree = vec![0; MAX_FDT_SIZE];
-        let n = synthesize_apple_fdt(&adt, None, dram("dram-base")?, dram("dram-size")?, &[], &mut tree)
+        let n = synthesize_apple_fdt(&adt, None, dram.base, dram.size, &[], &mut tree)
             .map_err(|e| InstallerError::Usb(format!("FDT export: {e:?}")))?;
         atomic_write(dest_dtb, &tree[..n], false)?;
         Ok(n)
@@ -375,13 +369,15 @@ impl UsbSession {
             image.resize(h.image_size as usize, 0);
             image.extend(tree)
         }
-        if !self.ping()?.hotload_ready {
-            return Err(InstallerError::Usb("Stage-1 reports hotload unavailable".into()));
+        let ping = self.ping()?;
+        let stage = if ping.raw_detail & 7 == 5 { "Stage-2" } else { "Stage-1" };
+        if !ping.hotload_ready {
+            return Err(InstallerError::Usb(format!("{stage} reports hotload unavailable")));
         }
         self.request(PushKind::KernelKexec, &image, |sent| {
             on_progress((99 * sent / image.len()) as u8, "Sending kernel")
         })?;
-        on_progress(100, "Stage-1 acknowledged");
+        on_progress(100, &format!("{stage} acknowledged"));
         Ok(image.len())
     }
     pub fn reboot(&mut self) -> Result<()> {
@@ -400,6 +396,10 @@ mod tests {
         assert!(hotload_ready(v11 | PING_CAP_HOTLOAD_OK));
         assert!(!hotload_ready(v11 | PING_CAP_AP_WDT_OK));
         assert!(!hotload_ready(v11 | PING_CAP_HOTLOAD_OK | 4));
+        assert!(hotload_ready(0x8132_003d));
+        assert!(!hotload_ready(0x8132_0035));
+        assert!(hotload_ready(0x8132_0005));
+        assert!(!hotload_ready(0x8132_003e));
     }
 
     #[test]
@@ -445,6 +445,40 @@ mod tests {
         session.poll_console(&mut console).unwrap();
         assert_eq!(console, [b"boot".as_slice(), &b"beat".repeat(8)].concat());
     }
+    #[test]
+    fn export_fdt_from_adt_selects_os_dram_from_carveout_memory_map() {
+        fn node(name: &str, props: &[(&str, &[u8])], children: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = (1 + props.len() as u32).to_le_bytes().to_vec();
+            out.extend((children.len() as u32).to_le_bytes());
+            let name = [name.as_bytes(), b"\0"].concat();
+            for (key, value) in std::iter::once(("name", name.as_slice())).chain(props.iter().copied()) {
+                let mut field = [0; 32];
+                field[..key.len()].copy_from_slice(key.as_bytes());
+                out.extend(field);
+                out.extend((value.len() as u32).to_le_bytes());
+                out.extend(value);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+            for child in children { out.extend(child); }
+            out
+        }
+        let os = makepad_os_core::dtb::DtbMemRegion { base: 0x100_0135_4000, size: 0x3_df63_8000 };
+        let pair = [os.base.to_le_bytes(), os.size.to_le_bytes()].concat();
+        let map = node("carveout-memory-map", &[("region-id-24", &pair)], &[]);
+        let chosen = node("chosen", &[
+            ("chip-id", &0x8132u32.to_le_bytes()), ("dram-base", &0x100_0000_0000u64.to_le_bytes()),
+            ("dram-size", &0x4_0000_0000u64.to_le_bytes()),
+        ], &[map]);
+        let dir = crate::TestDir::new();
+        let dest = dir.0.join("override.dtb");
+        let n = UsbSession::export_fdt_from_adt(&node("device-tree", &[], &[chosen]), &dest).unwrap();
+        let bytes = std::fs::read(dest).unwrap();
+        let dtb = DtbView::parse(&bytes).unwrap();
+        assert_eq!((n, dtb.total_size()), (bytes.len(), bytes.len()));
+        assert_eq!(dtb.memory_regions().as_slice(), [os]);
+        assert!(dtb.reserved_regions().is_empty());
+    }
+
     #[test]
     fn sim_session_streams_console_pulls_adt_and_hotloads_16k_image() {
         let dir = crate::TestDir::new();

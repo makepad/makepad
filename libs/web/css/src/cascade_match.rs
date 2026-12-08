@@ -6,7 +6,7 @@ use crate::scoping::{ShadowStyleCtx, Stage};
 use crate::scratch::{Entry, StyleScratch};
 use crate::selector::ComplexSelector;
 use crate::shorthand::Block;
-use crate::{AncestorBloom, ContainerScope, PseudoElement, SelectorElement, ViewportCtx};
+use crate::{AncestorBloom, ContainerScope, PseudoElemState, PseudoElement, SelectorElement, ViewportCtx};
 use std::cmp::Reverse;
 
 /// What candidate matching did with one rule for one element.
@@ -56,15 +56,20 @@ impl StyleEngine {
         self.layer_ranks.get(r.layer as usize).copied().unwrap_or(u32::MAX)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scoped_rules(&self, bucket: &[u32], pseudo: Option<PseudoElement>, vp: ViewportCtx,
         containers: ContainerScope<'_>, media: &mut WorkerMedia, out: &mut Vec<u32>,
-        test: impl Fn(&ComplexSelector) -> bool) {
+        (state, aliases): (PseudoElemState, u32), test: impl Fn(&ComplexSelector) -> bool) {
         if bucket.is_empty() { return; }
         let bits = self.media.bits(vp, media);
+        let aliases = pseudo.map_or(0, |pe| crate::carousel_props::alias_mask(pe, aliases));
         out.extend(bucket.iter().copied().filter(|&i| {
             let r = &self.rules.rules[i as usize];
-            r.selector.pseudo_element == pseudo && matches_media(bits, r.media)
-                && self.container_matches(r.container, containers) && test(&r.selector)
+            let pe_ok = r.selector.pseudo_element == pseudo
+                || r.selector.pseudo_element.is_some_and(|pe| pe.mask() & aliases != 0);
+            pe_ok && matches_media(bits, r.media)
+                && self.container_matches(r.container, containers)
+                && (pseudo.is_none() || r.selector.matches_post_pseudo_state(state)) && test(&r.selector)
         }));
         out.sort_unstable_by_key(|&i| {
             let r = &self.rules.rules[i as usize];
@@ -125,10 +130,12 @@ impl StyleEngine {
         };
         if !s.candidates.is_empty() {
             let bits = self.media.bits(vp, &mut s.media);
+            let state = s.pseudo_state;
             for &i in &s.candidates {
                 let r = &self.rules.rules[i as usize];
                 sink.count(i, SelectorEvent::Candidate);
-                if matches_media(bits, r.media) && self.container_matches(r.container, containers) {
+                if matches_media(bits, r.media) && self.container_matches(r.container, containers)
+                    && (pseudo.is_none() || r.selector.matches_post_pseudo_state(state)) {
                     if !accepts_ancestors(r) {
                         sink.count(i, SelectorEvent::BloomRejected);
                         continue;
@@ -157,10 +164,12 @@ impl StyleEngine {
             (!self.rules.rules[i as usize].block.important.is_empty()).then_some(i)
         }));
         if let Some((e, host)) = shadow.host_engine {
-            e.scoped_rules(&e.rules.host_rules, pseudo, vp, containers, &mut s.host_media, &mut s.host, |r| r.matches(host));
+            e.scoped_rules(&e.rules.host_rules, pseudo, vp, containers, &mut s.host_media, &mut s.host,
+                (s.pseudo_state, s.pseudo_alias_mask), |r| r.matches(host));
         }
         if let Some((e, slot)) = shadow.slotted_engine {
-            e.scoped_rules(&e.rules.slotted_rules, pseudo, vp, containers, &mut s.slot_media, &mut s.slotted, |r| r.matches_slotted(el, slot));
+            e.scoped_rules(&e.rules.slotted_rules, pseudo, vp, containers, &mut s.slot_media, &mut s.slotted,
+                (s.pseudo_state, s.pseudo_alias_mask), |r| r.matches_slotted(el, slot));
         }
         if pseudo.is_some() && s.matched.is_empty() && s.important.is_empty() && s.host.is_empty() && s.slotted.is_empty() {
             return None;

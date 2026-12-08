@@ -7,6 +7,7 @@
 //! [`Bringup::quiesce_store`]): Ethernet, the xHCI controllers, (console), the store and ANS2
 //! with its SART entry, then the secondaries parked.
 use super::apple_aic::AppleAic;
+pub use super::apple_m0_contract::BringupPolicy;
 use super::apple_nvme_hw::AnsStore;
 use super::apple_pcie_hw::PcieHw;
 use super::apple_smp::Smp;
@@ -24,35 +25,47 @@ pub struct Bringup {
     ans: Option<AnsStore>,
     ans_state: String,
     smp: Option<Smp>,
+    smp_disabled: bool,
 }
 
 impl Bringup {
     /// Runs every stage. `smp` was prepared before the AIC (its IPI targets); `aic` pings the
     /// secondaries once they are up.
-    pub fn probe(dtb: &DtbView, chip: u16, aic: Option<&AppleAic>, mut smp: Option<Smp>, log: &mut dyn Write) -> Self {
-        if let Some(s) = smp.as_mut() {
-            s.start(aic, log);
+    pub fn probe(dtb: &DtbView, chip: u16, policy: BringupPolicy, aic: Option<&AppleAic>, smp: Option<Smp>, log: &mut dyn Write) -> Self {
+        let mut hw = Self { smp_disabled: !policy.smp, ..Default::default() };
+        if !policy.smc && !policy.smp && !policy.pcie && !policy.usb_host && !policy.ans_nvme {
+            let _ = writeln!(log, "[bringup] t{chip:04x} M0 safe mode: skipping SMC/SMP/PCIe/USB-host/ANS2");
         }
-        let (pcie, pcie_state) = match PcieHw::probe(dtb, chip, log) {
-            Ok(hw) => (Some(hw), String::new()),
-            Err(e) => {
-                let _ = writeln!(log, "[pcie] offline: {e}");
-                (None, format!("PCIe offline: {e}"))
+        if policy.smp {
+            hw.smp = smp;
+            if let Some(s) = &mut hw.smp { s.start(aic, log); }
+        }
+        if policy.pcie {
+            match PcieHw::probe(dtb, chip, log) {
+                Ok(pcie) => hw.pcie = Some(pcie),
+                Err(e) => {
+                    let _ = writeln!(log, "[pcie] offline: {e}");
+                    hw.pcie_state = format!("PCIe offline: {e}");
+                }
             }
-        };
-        let hosts = AppleUsbHost::probe_all(dtb, chip, log);
-        let host_state = if hosts.is_empty() { String::from("USB-C host: no port up") } else { String::new() };
-        let (ans, ans_state) = match AnsStore::probe(dtb) {
-            Ok(a) => {
-                let _ = writeln!(log, "[ans] {}", a.state);
-                (Some(a), String::new())
+        } else { hw.pcie_state = String::from("PCIe disabled (M0 safe mode)"); }
+        if policy.usb_host {
+            hw.hosts = AppleUsbHost::probe_all(dtb, chip, log);
+            if hw.hosts.is_empty() { hw.host_state = String::from("USB-C host: no port up"); }
+        } else { hw.host_state = String::from("USB-C host disabled (M0 safe mode)"); }
+        if policy.ans_nvme {
+            match AnsStore::probe(dtb) {
+                Ok(a) => {
+                    let _ = writeln!(log, "[ans] {}", a.state);
+                    hw.ans = Some(a);
+                }
+                Err(e) => {
+                    let _ = writeln!(log, "[ans] offline: {e}");
+                    hw.ans_state = format!("ANS2 offline: {e}");
+                }
             }
-            Err(e) => {
-                let _ = writeln!(log, "[ans] offline: {e}");
-                (None, format!("ANS2 offline: {e}"))
-            }
-        };
-        Self { pcie, pcie_state, hosts, host_state, ans, ans_state, smp }
+        } else { hw.ans_state = String::from("ANS2 disabled (M0 safe mode)"); }
+        hw
     }
 
     /// One tick of every polled device; `second` once a second (DART faults, link state).
@@ -96,7 +109,11 @@ impl Bringup {
             Some(a) => format!("ANS2 {}", a.state),
             None => self.ans_state.clone(),
         };
-        let smp = self.smp.as_ref().map_or(String::from("SMP: heap needed"), |s| s.status());
+        let smp = match self.smp.as_ref() {
+            Some(s) => s.status(),
+            None if self.smp_disabled => String::from("SMP disabled (M0 safe mode)"),
+            None => String::from("SMP: heap needed"),
+        };
         [pcie, hosts, ans, smp]
     }
 

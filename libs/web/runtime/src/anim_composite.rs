@@ -150,13 +150,15 @@ fn compose_filters(a: &[Filter], b: &[Filter], op: CompositeOp) -> Vec<Filter> {
     out
 }
 
-fn compose_bg_positions(a: &[BackgroundPosition], b: &[BackgroundPosition]) -> Vec<BackgroundPosition> {
+/// One `background-position-x` / `-y` list added to another, layer by layer over their
+/// least common multiple.
+fn compose_bg_axis(a: &[LengthPercentage], b: &[LengthPercentage]) -> Vec<LengthPercentage> {
     let n = lcm_len(a.len(), b.len());
-    let def = BackgroundPosition::default();
+    let zero = LengthPercentage::Percent(0.0);
     (0..n).map(|i| {
-        let pa = a.get(i % a.len().max(1)).unwrap_or(&def);
-        let pb = b.get(i % b.len().max(1)).unwrap_or(&def);
-        BackgroundPosition { x: add_lp(&pa.x, &pb.x, false), y: add_lp(&pa.y, &pb.y, false) }
+        let pa = a.get(i % a.len().max(1)).unwrap_or(&zero);
+        let pb = b.get(i % b.len().max(1)).unwrap_or(&zero);
+        add_lp(pa, pb, false)
     }).collect()
 }
 
@@ -258,6 +260,9 @@ pub(crate) fn compose_property(
         return kf.clone();
     }
     let mut out = kf.clone();
+    if crate::anim_extra::composite_size_value(prop, underlying, kf, &mut out) {
+        return out;
+    }
     let (ub, kb) = (&underlying.box_style, &kf.box_style);
     let (ui, ki) = (&underlying.inherited, &kf.inherited);
     match prop {
@@ -387,8 +392,9 @@ pub(crate) fn compose_property(
                 y: add_lp(&ub.object_position.y, &kb.object_position.y, false),
             };
         }
-        P::BackgroundPosition => {
-            out.box_style.background_positions = compose_bg_positions(&ub.background_positions, &kb.background_positions);
+        P::BackgroundPositionX | P::BackgroundPositionY => {
+            let is_y = prop == P::BackgroundPositionY;
+            out.box_style.set_bg_position_axis(is_y, compose_bg_axis(&ub.bg_position_axis(is_y), &kb.bg_position_axis(is_y)));
         }
         P::BackgroundSize => {
             out.box_style.background_sizes = compose_bg_sizes(&ub.background_sizes, &kb.background_sizes);
@@ -442,6 +448,17 @@ pub(crate) fn compose_property(
         P::OutlineWidth => out.box_style.outline_width = (ub.outline_width + kb.outline_width).max(0.0),
         P::OutlineColor => out.box_style.outline_color = add_color(ub.outline_color, kb.outline_color),
         P::OutlineOffset => out.box_style.outline_offset = ub.outline_offset + kb.outline_offset,
+        // `none` does not add: the keyframe value replaces it.
+        P::Perspective => {
+            if let (Some(u), Some(k)) = (ub.perspective(), kb.perspective()) {
+                out.box_style.ext.get_or_insert_with(Default::default).set_extra(prop, Some(format!("{}px", u + k)));
+            }
+        }
+        P::MaskBorderSlice | P::MaskBorderWidth | P::MaskBorderOutset => {
+            if let Some(css) = makepad_web_css::mask_border_add(prop, underlying, kf) {
+                makepad_web_css::set_mask_border(&mut out.box_style, prop, css);
+            }
+        }
         _ => {}
     }
     out

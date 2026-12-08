@@ -1,26 +1,13 @@
+#![forbid(unsafe_code)]
 //! Grid baseline groups use physical alignment edges, including when first
 //! and last baselines in opposite writing modes share a track.
 use super::Grid;
-use crate::align_util::{self, SelfKw};
 use crate::grid_size::{Maximum, Minimum};
 use crate::paintable::Frag;
-use crate::writing_flex_pos::{cross_baseline, FlexAxes};
-use makepad_web_css::{Direction, WritingMode};
+use crate::writing_flex_pos::FlexAxes;
+use makepad_web_css::Direction;
+use crate::writing_flex_pos::{item_cross_baseline, VerticalItem};
 use std::ops::Range;
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct BaselineShim {
-    pub track: usize,
-    pub is_last: bool,
-    pub ascent: f32,
-    pub descent: f32,
-}
-
-impl BaselineShim {
-    fn distance(self, high: bool) -> f32 {
-        if high { self.descent } else { self.ascent }
-    }
-}
 
 /// Ignore auto margins and cyclic percentage sizes when collecting and
 /// applying a baseline in an intrinsically sized track.
@@ -38,28 +25,43 @@ pub(crate) fn participates(
         || tracks.iter().all(|t| t.min == Minimum::Fixed && t.max == Maximum::Fixed))
 }
 
-/// A vertical line's alphabetic baseline measured from the left border edge.
-/// The IFC stores line metrics along its logical line-stacking axis. In
-/// vertical-lr the alphabetic under edge of sideways text is line-left.
-fn alphabetic_x(f: &Frag<'_>, last: bool) -> f32 {
-    let wm = f.style.inherited.writing_mode();
-    if let Some(line) = if last { f.lines.last() } else { f.lines.first() } {
-        let start = line.rect.y - f.border.top - f.padding.top;
-        let ascent = line.baseline - line.rect.y;
-        return if wm.is_block_rtl() {
-            f.size.width - f.border.right - f.padding.right - start - ascent
-        } else {
-            f.border.left + f.padding.left + start + line.rect.height - ascent
-        };
+/// The row baseline in horizontal line layout. An orthogonal item synthesizes
+/// this baseline at its border-box under edge. Scrollable overflow clips it.
+pub(crate) fn row_baseline(f: &Frag<'_>, last: bool) -> f32 {
+    if f.style.inherited.writing_space().inline_is_y() {
+        return f.size.height;
     }
-    if wm == WritingMode::SidewaysLr { f.size.width } else { 0.0 }
+    let baseline = if last { f.last_baseline } else { f.first_baseline }.unwrap_or(f.size.height);
+    if f.style.box_style.is_scroll_container() { baseline.clamp(0.0, f.size.height) } else { baseline }
+}
+
+/// An edge-aligned atomic box can enlarge a vertical line beyond its font strut.
+fn atomic_strut_offset(ctx: &mut crate::bfc::Ctx, f: &Frag<'_>, last: bool) -> f32 {
+    use makepad_web_css::{PropId, VerticalAlign, WritingMode};
+    if matches!(f.style.inherited.writing_mode(), WritingMode::SidewaysRl | WritingMode::SidewaysLr)
+        || f.style.inherited.ext.as_ref().and_then(|e| e.extra(PropId::TextOrientation)) == Some("sideways") { return 0.0; }
+    let Some(line) = (if last { f.lines.last() } else { f.lines.first() }) else { return 0.0; };
+    let mut edge = None;
+    let mut thickness = 0.0f32;
+    for item in &line.items {
+        let crate::paintable::FragItem::Atomic { child } = item else { return 0.0; };
+        let f = &f.children[*child];
+        let align = f.style.box_style.vertical_align;
+        if !matches!(align, VerticalAlign::Top | VerticalAlign::Bottom) || edge.is_some_and(|e| e != align) { return 0.0; }
+        edge = Some(align);
+        thickness = thickness.max(f.size.width + f.margin.horizontal());
+    }
+    let Some(edge) = edge else { return 0.0; };
+    let font = crate::inline_segs::font_info(ctx, &f.style);
+    let offset = (thickness - font.above - font.below).max(0.0) * 0.5;
+    if edge == VerticalAlign::Top { offset } else { -offset }
 }
 
 /// Logical alignment edge and distance from that margin edge, for a column
 /// baseline in a horizontal grid. Orthogonal items supply a natural baseline.
 pub(crate) fn inline_metric(
-    g: &Grid<'_>, it: &crate::grid_place::Item<'_>, span: &Range<usize>,
-    e: &crate::sizing::BoxEdges, width: f32, frag: Option<&Frag<'_>>,
+    ctx: &mut crate::bfc::Ctx, g: &Grid<'_>, it: &crate::grid_place::Item<'_>, span: &Range<usize>,
+    e: &crate::sizing::BoxEdges, width: f32, frag: Option<&Frag<'_>>, measured: Option<VerticalItem>,
 ) -> Option<(usize, bool, f32)> {
     let last = it.inline_baseline?;
     if crate::grid_subgrid::template(it.node, 0).is_some() || !participates(it, &g.tracks[0][span.clone()], e, true) {
@@ -67,41 +69,23 @@ pub(crate) fn inline_metric(
     }
     let ws = it.node.style.inherited.writing_space();
     let (right, baseline) = if ws.inline_is_y() {
-        (ws.mode.is_block_rtl() ^ last, frag.map_or(0.0, |f| alphabetic_x(f, last)))
+        let f = frag?;
+        let measured = measured.or_else(|| {
+            let h = (f.size.height - f.border.vertical() - f.padding.vertical()).max(0.0);
+            let stretch = f.definite_height.then_some(h);
+            VerticalItem::measure(ctx, it.node, e, stretch, stretch.unwrap_or(f32::INFINITY), stretch)
+        });
+        let axes = FlexAxes { ws, main_x: false, reverse: false, wrap_reverse: false };
+        let (pos, high) = item_cross_baseline(f, Some(it.node), measured, axes, !last);
+        // With no baseline to export, synthesize at the horizontal grid's line-under edge.
+        let pos = if f.lines.is_empty() && f.children.is_empty() {
+            if ws.mode == makepad_web_css::WritingMode::SidewaysLr { width } else { 0.0 }
+        } else { pos + atomic_strut_offset(ctx, f, last) };
+        (high, pos)
     } else {
         (g.rtl ^ last, if ws.dir == Direction::Rtl { width } else { 0.0 })
     };
     let end = g.rtl ^ right;
     let metric = if right { e.margin.right + width - baseline } else { e.margin.left + baseline };
     Some((if end { span.end - 1 } else { span.start }, end, metric))
-}
-
-/// Resolve the shims in a single traversal of the supplied fragments followed
-/// by one lookup per participating item. Missing fragments do not participate.
-pub(crate) fn compute_baseline_shims(
-    g: &Grid<'_>, axis: usize, frags: &[Option<Frag<'_>>], track_count: usize,
-) -> (Vec<f32>, Vec<[f32; 2]>) {
-    let ws = g.style.inherited.writing_space();
-    let physical_x = (axis == 0) != ws.inline_is_y();
-    let mut groups = vec![[f32::NEG_INFINITY; 2]; track_count];
-    let entries: Vec<_> = g.items.iter().zip(frags).map(|(it, f)| {
-        let f = f.as_ref()?;
-        let s = &it.node.style.box_style;
-        let align = if axis == 0 { align_util::resolve_justify_self(s, &g.style.box_style) }
-            else { align_util::resolve_align_self(s, &g.style.box_style) };
-        let last = match align.kw { SelfKw::FirstBaseline => false, SelfKw::LastBaseline => true, _ => return None };
-        let (pos, high) = cross_baseline(f, None, FlexAxes { ws, main_x: !physical_x, reverse: false, wrap_reverse: false }, !last);
-        let (ascent, descent) = if physical_x {
-            (pos + f.margin.left, f.size.width - pos + f.margin.right)
-        } else { (pos + f.margin.top, f.size.height - pos + f.margin.bottom) };
-        let mut entry = BaselineShim { track: it.area[axis].start, is_last: last, ascent, descent };
-        if entry.is_last { entry.track = it.area[axis].end - 1; }
-        let group = &mut groups[entry.track][usize::from(high)];
-        *group = group.max(entry.distance(high));
-        Some((entry, high))
-    }).collect();
-    let shims = entries.into_iter().map(|m| m.map_or(0.0, |(m, high)| {
-        groups[m.track][usize::from(high)] - m.distance(high)
-    })).collect();
-    (shims, groups)
 }

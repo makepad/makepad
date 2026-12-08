@@ -820,3 +820,29 @@ impl GpuDevice for HalGpuDevice {
         std::mem::take(&mut self.pending_events)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hal_host_auto_and_headless_open_via_hal_ops() {
+        for mode in [HalBackendMode::Headless, HalBackendMode::Auto] {
+            let backend = HalGpuBackend::with_mode_and_limits(mode, GpuLimits::DEFAULT);
+            let mut dev = backend
+                .create_hal_device("https://hal-lib-test.example", Web3dApi::WebGl2)
+                .expect("create device");
+            let buf = dev
+                .create_buffer(GpuBufferDesc {
+                    size: 16,
+                    usage: GpuBufferUsage::STORAGE
+                        .union(GpuBufferUsage::COPY_DST)
+                        .union(GpuBufferUsage::MAP_READ),
+                    label: None,
+                })
+                .expect("create buffer");
+            dev.write_buffer(buf, 0, &[1, 2, 3, 4]).expect("write buffer");
+            assert_eq!(dev.read_buffer(buf, 0, 4).expect("read buffer"), vec![1, 2, 3, 4]);
+        }
+    }
+}

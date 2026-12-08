@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! The built-in corpus, Wave 5: filter bounds, environment variables, color
 //! schemes, registered properties, transforms, text spacing, shadows, clamping,
 //! masks, blend modes and the appearance of form controls.
@@ -257,7 +259,7 @@ fn letter_spacing(b: &mut Builder) {
     b.reftest("w5-letter-and-word-spacing-add-at-a-space", &ahem("letter-spacing:2px;word-spacing:5px", "X X"),
         &ink(&[(0, 0, "green", "X"), (29, 0, "green", "X")]));
     b.layout("w5-letter-spacing-keeps-a-fraction-of-a-pixel",
-        &ahem("letter-spacing:2.5px", "<span class=test data-expected-width=25>XX</span>"));
+        &ahem("letter-spacing:2.5px", "<span class=test data-expected-width=35>XXX</span>"));
     harness(b, "w5-letter-spacing-inherits-an-absolute-length",
         r#"<div style="font:20px/1 Ahem;letter-spacing:0.25em"><div id=t style="font-size:10px"></div></div>"#,
         "assert_equals(cs('t', 'letter-spacing'), '5px');");

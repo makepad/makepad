@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Sizing 4 sizing values that block layout resolves on top of the
 //! Sizing 3 path in `sizing.rs`, including stretch and intrinsic size overrides.
 //!
@@ -6,6 +7,10 @@
 //! `box-sizing`. Where that size is indefinite it behaves as the automatic
 //! size, which is what `LengthOrAuto::is_auto` reports for it, so layout modes
 //! that never call in here keep their `auto` behaviour.
+
+#[path = "sizing_calc_size.rs"]
+mod calc_size;
+pub(crate) use calc_size::{calc_flex_height, calc_size_with_ratio, definite_calc_sizes, calc_with_intrinsics, eval_calc_size};
 
 use crate::box_tree::{BoxKind, BoxNode};
 use makepad_web_css::{BoxSizing, LengthOrAuto};
@@ -58,7 +63,7 @@ pub(crate) fn block_margins(b: &BoxNode<'_>, m: &EdgeSizes) -> AxisMetrics {
         BoxKind::Block | BoxKind::Fieldset | BoxKind::Flex | BoxKind::Grid);
     let intrinsic = if eligible && (bs.ext.is_some() || bs.is_query_container())
         && bs.aspect_ratio.effective(None).is_none() {
-        bs.contained_intrinsic_size(false, b.style.inherited.writing_mode().is_vertical())
+        contained_axis(bs, false, b.style.inherited.writing_mode().is_vertical())
     } else {
         None
     };
@@ -81,6 +86,24 @@ pub(crate) fn stretch_target(v: &LengthOrAuto, cb: Option<f32>) -> Option<f32> {
 /// border, never below zero.
 pub(crate) fn stretch_size(v: &LengthOrAuto, cb: Option<f32>, margins: f32, pb: f32) -> Option<f32> {
     stretch_target(v, cb).map(|t| (t - margins - pb).max(0.0))
+}
+
+/// A bare stretch fills available space. A percentage argument to stretch()
+/// uses the same percentage basis as other lengths on the property.
+pub(crate) fn stretch_in_space(v: &LengthOrAuto, cb: f32, available: f32, margins: f32, pb: f32) -> Option<f32> {
+    let basis = if matches!(v, LengthOrAuto::Stretch(None)) { available } else { cb };
+    stretch_size(v, Some(basis), margins, pb)
+}
+
+pub(crate) fn contained_axis(bs: &makepad_web_css::BoxStyle, width: bool, inline: bool) -> Option<f32> {
+    bs.contained_intrinsic_size(width, inline).or_else(|| {
+        if !bs.skips_contents() { return None; }
+        match bs.contain_intrinsic(width) {
+            makepad_web_css::ContainIntrinsicAxis::AutoLength(px) => Some(px),
+            makepad_web_css::ContainIntrinsicAxis::AutoNone => Some(0.0),
+            _ => None,
+        }
+    })
 }
 
 /// Resolve an axis's limits using the same margin-box rule as its preferred size.

@@ -20,7 +20,6 @@
 //! that was started, by its registers alone, so none writes memory the next kernel owns.
 
 use super::dho900_hw::{push_input_event, KernelClock, KernelMmio};
-use super::rk3399_boot::{soc_mmio, PMU_LOCK};
 use super::{mm_heap, mmu, sched_arm64, timer};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,7 +27,6 @@ use makepad_os_core::abi::VirtioInputEvent;
 use makepad_os_core::drv::{DmaAlloc, DmaMem};
 use makepad_os_core::dtb::DtbView;
 use makepad_os_core::hal::HalError;
-use makepad_os_rk3399_soc::pmu;
 use makepad_os_usb_class::{ControllerCaps, KernelUsbHost, Platform, POLL_NS};
 use rk3399_net_usb::dwc3_xhci::{Dwc3, USB3_HOST_BASE, USB3_OTG_BASE};
 
@@ -53,6 +51,9 @@ static WAKE: AtomicU32 = AtomicU32::new(0);
 pub struct Arm64UsbPlatform;
 
 impl Platform for Arm64UsbPlatform {
+    fn assert_lock_context() {
+        assert_eq!(sched_arm64::thread_is_rt(), 0, "Hard-RT violation: acquired UsbMutex on RT core");
+    }
     fn now_ns() -> u64 {
         timer::monotonic_ns()
     }
@@ -200,17 +201,11 @@ pub fn quiesce() -> bool {
         .fold(true, |ok, (_, &(base, _))| Dwc3::<KernelMmio>::quiesce_mmio(&KernelMmio::new(base), &KernelClock) && ok)
 }
 
-/// Clocks, `PD_USB3`, bus idle and AXI reset of controller `bit` readied and read back (PMU
-/// changes under `PMU_LOCK`). False, with no access to the controller made, when one did not take.
-fn usb3_prepare_and_reachable(bit: usize) -> bool {
-    pmu::usb3_prepare_and_reachable(&soc_mmio(), &PMU_LOCK, bit)
-}
-
+/// Runs the controller on its pinned worker thread.
 extern "C" fn run(arg: *mut u8) {
-    let _kernel = sched_arm64::critical_section();
     let bit = arg as usize;
     let Some(&(base, _)) = BASES.get(bit) else { return };
-    if !usb3_prepare_and_reachable(bit) {
+    if !super::rk3399_boot::usb3_prepare_and_reachable(bit) {
         kprintln!("[usb] PD_USB3 unreachable for the controller at {:#x}: left untouched", base);
         return;
     }
@@ -230,19 +225,23 @@ extern "C" fn run(arg: *mut u8) {
     let mut ctl = match dwc.into_xhci(&mut dma, &KernelClock) {
         Ok(ctl) => Box::new(ctl),
         Err(e) => {
-            kprintln!("[usb] xHCI at {:#x} did not start: {:?}", base, e);
+            {
+                kprintln!("[usb] xHCI at {:#x} did not start: {:?}", base, e);
+            }
             let _ = Dwc3::<KernelMmio>::quiesce_mmio(&KernelMmio::new(base), &KernelClock);
             return;
         }
     };
-    kprintln!(
-        "[usb] DWC3 {:#x} at {:#x}: xHCI {:#x}, {} ports, {} slots",
-        info.release,
-        base,
-        info.hci_version,
-        info.max_ports,
-        info.max_slots
-    );
+    {
+        kprintln!(
+            "[usb] DWC3 {:#x} at {:#x}: xHCI {:#x}, {} ports, {} slots",
+            info.release,
+            base,
+            info.hci_version,
+            info.max_ports,
+            info.max_slots
+        );
+    }
     let push = &mut |event: VirtioInputEvent| push_input_event(event);
     let mut host = KernelUsbHost::<Arm64UsbPlatform>::new(bit as u8, &WAKE);
     while ctl.is_running() {
@@ -250,13 +249,13 @@ extern "C" fn run(arg: *mut u8) {
         if STOP.load(Ordering::Acquire) {
             return; // the machine is being handed on; `quiesce` halts the controller
         }
-        loop {
-            ctl.set_input_room(INPUT_ROOM);
-            if !ctl.pump_with(&mut dma, &KernelClock, &mut *push, &mut host) {
-                break;
-            }
-        }
         let busy = {
+            loop {
+                ctl.set_input_room(INPUT_ROOM);
+                if !ctl.pump_with(&mut dma, &KernelClock, &mut *push, &mut host) {
+                    break;
+                }
+            }
             let mut caps = ControllerCaps { ctl: &mut ctl, dma: &mut dma, clock: &KernelClock, input: &mut *push };
             host.service(&mut caps, &mut |event| push_input_event(event), INPUT_ROOM)
         };

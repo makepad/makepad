@@ -5,7 +5,8 @@
 //! I2C and EDID reads block for up to seconds, and core 0 serves Ethernet.
 
 use super::{mm_heap, mmu, rk3399_boot::{pmu_power_up_and_unidle, soc_mmio, STORE}, sched_arm64, timer};
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::lockdep::rank;
+use super::sched_arm64::KMutex;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::VA_MMIO_BASE;
@@ -548,7 +549,7 @@ fn draw_grid_and_traces(fb: &mut [u32], phase: u32, st: &super::dho900_hw::Scope
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
-static KERNEL_DRAW: makepad_os_core::sync::TicketSpinLock<bool> = makepad_os_core::sync::TicketSpinLock::new(true);
+static KERNEL_DRAW: KMutex<bool, { rank::KMUTEX_HW_BUS }> = KMutex::new(true);
 
 static USER_OWNS_FB: AtomicBool = AtomicBool::new(false);
 
@@ -622,7 +623,7 @@ pub fn update_boot_splash(permille: u16, status: &str, is_error: bool) {
     }
 }
 
-static DUAL: TicketSpinLock<Option<Rk3399DualDisplay<KernelMmio>>> = TicketSpinLock::new(None);
+static DUAL: KMutex<Option<Rk3399DualDisplay<KernelMmio>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 static HDMI_STARTED: AtomicBool = AtomicBool::new(false);
 static HDMI_NEXT_NS: AtomicU64 = AtomicU64::new(0);
 static HDMI_FB_PA: AtomicU64 = AtomicU64::new(0);
@@ -848,10 +849,7 @@ fn start_hdmi_worker() {
 
 extern "C" fn hdmi_worker(_: *mut u8) {
     loop {
-        {
-            let _kernel = sched_arm64::critical_section();
-            tick_hdmi_hotplug();
-        }
+        tick_hdmi_hotplug();
         sched_arm64::futex_wait(HDMI_SLEEP.as_ptr(), 0, HPD_POLL_NS as i64);
     }
 }

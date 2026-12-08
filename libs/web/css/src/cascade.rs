@@ -4,6 +4,7 @@
 //! Cost per element: the rules in the buckets of its id, classes and tag
 //! plus the universal bucket are matched; every declaration of the matching
 //! rules is applied once, in ascending cascade order (see `scoping`).
+#![forbid(unsafe_code)]
 
 use crate::shorthand::*;
 use crate::style::*;
@@ -483,19 +484,24 @@ impl Builder<'_> {
                 let Some((i, blends)) = crate::bg_parse::parse_background_layers(v, &ctx, cc) else { return false };
                 self.bx.background_images = i;
                 let css = crate::extra_props::serialize_bg_images_computed(v, &ctx, cc);
-                if blends.is_some() || css.is_some() || self.bx.ext.is_some() {
+                // `currentcolor` in a gradient computes to itself, so an inheriting child
+                // resolves it against its own `color` (CSS Color 4 §6.4).
+                let deferred = crate::color_rcs::contains_currentcolor(v).then(|| std::sync::Arc::from(v));
+                if blends.is_some() || css.is_some() || deferred.is_some() || self.bx.ext.is_some() {
                     let ext = self.bx.ext.get_or_insert_with(Default::default);
                     ext.bg_cross_fades = blends;
                     ext.set_extra(P::BackgroundImage, css);
+                    ext.set_deferred_color(P::BackgroundImage, deferred);
                 }
             }
             P::BackgroundSize => {
                 let Some(l) = parse_background_sizes(v, &ctx) else { return false };
                 self.bx.background_sizes = l;
             }
-            P::BackgroundPosition => {
-                let Some(l) = parse_background_positions(v, &ctx) else { return false };
-                self.bx.background_positions = l;
+            P::BackgroundPositionX | P::BackgroundPositionY => {
+                let is_y = id == P::BackgroundPositionY;
+                let Some(l) = parse_background_axis(v, &ctx, is_y) else { return false };
+                self.bx.set_bg_position_axis(is_y, l);
             }
             P::BackgroundRepeat => {
                 let Some(l) = parse_background_repeats(v) else { return false };
@@ -549,8 +555,8 @@ impl Builder<'_> {
                 }
             }
             P::ObjectPosition => {
-                let rtl = self.inherited.direction == Direction::Rtl;
-                let Some(p) = crate::bg_parse::parse_position_dir(&split_components(v), &ctx, false, rtl) else { return false };
+                let flow = (self.inherited.writing_mode(), self.inherited.direction);
+                let Some(p) = crate::bg_parse::parse_position_dir(&split_components(v), &ctx, false, flow) else { return false };
                 self.bx.object_position = ObjectPosition { x: p.x, y: p.y };
             }
             P::TextOverflow => {
@@ -802,13 +808,12 @@ impl Builder<'_> {
         self.bx.outline_color = self.outline_color.unwrap_or(color);
         crate::clip_shape::resolve_half_border_box(&mut self.bx);
         // Overflow 3 §3.1: next to a scrolling axis (`hidden`, `scroll`,
-        // `auto`), `visible` computes to `auto` and `clip` computes to `hidden`
-        // (pinned by built-in corpus `overflow-clip-computed*`).
+        // `auto`), `visible` computes to `auto`. `clip` stays `clip` beside a
+        // scroller (CSSWG #5572), so one axis can clip while the other scrolls.
         let (x, y) = (self.bx.overflow_x, self.bx.overflow_y);
         let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
         let fix = |o: Overflow, other: Overflow| match o {
             Overflow::Visible if scrolls(other) => Overflow::Auto,
-            Overflow::Clip if scrolls(other) => Overflow::Hidden,
             o => o,
         };
         self.bx.overflow_x = fix(x, y);

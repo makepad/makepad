@@ -10,7 +10,7 @@ use makepad_web_css::{
     BoxStyle, ComputedStyle, Display, Edges, Filter, LengthOrAuto, LengthPercentage, Overflow,
     Position, TransformOp,
 };
-use makepad_web_layout::{compute_layout, LayoutInputNode};
+use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId, PaintableTree};
 use makepad_web_types::{BorderStyle, Color, FixedTextMeasurer, Point, Size};
 
 #[test]
@@ -276,12 +276,104 @@ fn nested_scroller_sticky_falls_back_to_full_window_rebuild() {
         let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
         let index = PaintIndex::build(&tree);
         let s = tree.set_viewport_scroll(Point::new(0.0, 880.0));
-        let win = build_display_list_windowed(&tree, &index, viewport, overscan);
-        assert!(win.has_nonroot_sticky_in_window, "{case}: flagged");
-        assert!(!win.can_shift_scroll(viewport, Point::new(0.0, s.y + 20.0)), "{case}: no in-place shift");
-        let rebuilt = build_display_list_windowed(&tree, &index, viewport, overscan);
-        let full = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
-        assert_eq!(full.rgba, rasterize_display_list(&rebuilt.list, &Default::default()).rgba, "{case}: the rebuild paints the full walk");
+        let mut win = build_display_list_windowed(&tree, &index, viewport, overscan);
+        let dest = tree.set_viewport_scroll(Point::new(0.0, s.y + 20.0));
+        if case == "in a nested scroller" {
+            assert_shift_pixels(&tree, &index, &mut win, overscan);
+            let inner = tree.index_of(LayoutNodeId(20)).unwrap();
+            tree.nodes[inner].scroll_offset.y = 36.0;
+            win = build_display_list_windowed(&tree, &index, viewport, overscan);
+            assert_shift_pixels(&tree, &index, &mut win, overscan);
+            tree.set_viewport_scroll(Point::new(0.0, dest.y + 10.0));
+            assert_shift_pixels(&tree, &index, &mut win, overscan);
+        } else {
+            assert!(win.has_nonroot_sticky_in_window && !win.can_shift_scroll(viewport, dest), "{case}");
+            let rebuilt = build_display_list_windowed(&tree, &index, viewport, overscan);
+            let full = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
+            assert!(full.rgba == rasterize_display_list(&rebuilt.list, &Default::default()).rgba, "{case}");
+        }
+    }
+}
+
+fn assert_shift_pixels(tree: &PaintableTree, index: &PaintIndex, win: &mut crate::WindowedDisplayList, overscan: Size) -> Vec<u8> {
+    let s = tree.viewport_scroll;
+    assert!(!win.has_nonroot_sticky_in_window && win.can_shift_scroll(tree.viewport, s), "shift eligibility at {s:?}");
+    assert!(win.shift_scroll(s));
+    let fresh = build_display_list_windowed(tree, index, tree.viewport, overscan);
+    let full = build_display_list(tree, tree.viewport);
+    let pixels = rasterize_display_list(&full, &Default::default()).rgba;
+    assert!(pixels == rasterize_display_list(&win.list, &Default::default()).rgba, "shifted pixels at {s:?}");
+    assert!(pixels == rasterize_display_list(&fresh.list, &Default::default()).rgba, "fresh window at {s:?}");
+    pixels
+}
+
+#[test]
+fn windowed_shift_scroll_matches_full_paint_with_overflow_sticky() {
+    let element = |id, tag, display, bs, children| LayoutInputNode::element(id, tag,
+        ComputedStyle { box_style: BoxStyle { display, ..bs }, ..Default::default() }, children);
+    let sticky_style = |top, width, height, color| BoxStyle {
+        position: Position::Sticky,
+        inset: Edges { top: LengthOrAuto::px(top), ..Default::default() },
+        ..sized(Some(width), height, color)
+    };
+    let port = |x, y, w, h| BoxStyle { overflow_x: x, overflow_y: y, ..sized(Some(w), h, Color::WHITE) };
+    let toc = block(3, sticky_style(62.0, 40.0, 12.0, Color::rgb(20, 120, 10)), vec![]);
+    let th = element(7, "th", Display::TableCell, sticky_style(50.0, 160.0, 18.0, Color::rgb(195, 40, 0)),
+        vec![LayoutInputNode::text(8, "Table heading")]);
+    let row = element(6, "tr", Display::TableRow, BoxStyle::default(), vec![th]);
+    let head = element(5, "thead", Display::TableHeaderGroup, BoxStyle::default(), vec![row]);
+    let table = element(4, "table", Display::Table, sized(Some(220.0), 24.0, Color::WHITE), vec![head]);
+    let wrap = block(9, port(Overflow::Auto, Overflow::Auto, 96.0, 36.0), vec![table]);
+    let inline = element(11, "span", Display::Inline, sticky_style(8.0, 24.0, 12.0, Color::rgb(20, 60, 120)),
+        vec![LayoutInputNode::text(12, "Inline")]);
+    let anon_port = block(10, port(Overflow::Auto, Overflow::Auto, 96.0, 32.0), vec![
+        inline, block(13, sized(None, 80.0, Color::TRANSPARENT), vec![]),
+    ]);
+    let page = block(2, port(Overflow::Hidden, Overflow::Auto, 128.0, 120.0), vec![toc, wrap, anon_port]);
+    // At build time this child's outline and fill are entirely above the port's clip.
+    // Scrolling into the section carries them into view along the root-dependent Y axis.
+    let marker = Color::rgb(215, 15, 197);
+    let overflow = block(23, BoxStyle {
+        transform: vec![TransformOp::Translate(LengthPercentage::Px(0.0), LengthPercentage::Px(-16.0))],
+        outline_style: BorderStyle::Solid, outline_width: 1.0, outline_color: marker,
+        ..sized(Some(15.0), 6.0, marker)
+    }, vec![]);
+    let mut both = sticky_style(20.0, 48.0, 20.0, Color::rgb(74, 91, 150));
+    both.inset.left = LengthOrAuto::px(10.0);
+    let mixed = block(21, port(Overflow::Hidden, Overflow::Clip, 100.0, 200.0), vec![block(22, both, vec![overflow])]);
+    let viewport = Size::new(128.0, 112.0);
+    let overscan = Size::new(0.0, 72.0);
+    let root = block(1, sized(None, 480.0, Color::WHITE), vec![page, mixed]);
+    let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+    let index = PaintIndex::build(&tree);
+    let inline = tree.index_of(LayoutNodeId(11)).unwrap();
+    assert!(tree.nodes[tree.nodes[inline].parent.unwrap()].id.is_none(), "sticky inline has an anonymous parent");
+    let wrap = tree.index_of(LayoutNodeId(9)).unwrap();
+    let mixed = tree.index_of(LayoutNodeId(21)).unwrap();
+    tree.nodes[mixed].scroll_offset.x = 7.0;
+    let mut previous = Vec::new();
+    for inner_x in [0.0, 24.0] {
+        tree.nodes[wrap].scroll_offset.x = inner_x;
+        tree.set_viewport_scroll(Point::ZERO);
+        let mut win = build_display_list_windowed(&tree, &index, viewport, overscan);
+        for y in [0.0, 16.0, 52.0] {
+            tree.set_viewport_scroll(Point::new(0.0, y));
+            let pixels = assert_shift_pixels(&tree, &index, &mut win, overscan);
+            if y == 0.0 {
+                if inner_x != 0.0 { assert!(pixels != previous, "inner horizontal scroll moves visible ink"); }
+                previous = pixels;
+            }
+        }
+    }
+    let top = tree.nodes[mixed].border_box.y;
+    tree.set_viewport_scroll(Point::new(0.0, top - 24.0));
+    let mut win = build_display_list_windowed(&tree, &index, viewport, overscan);
+    assert!(win.sticky_transform_slots.iter().any(|slot| slot.base_transform[4] == 17.0));
+    for dy in [-24.0, 8.0, 40.0] {
+        tree.set_viewport_scroll(Point::new(0.0, top + dy));
+        let pixels = assert_shift_pixels(&tree, &index, &mut win, overscan);
+        let visible = pixels.chunks_exact(4).any(|p| p == [215, 15, 197, 255]);
+        assert_eq!(visible, dy > 0.0, "overflowing child visibility after scroll {dy}");
     }
 }
 

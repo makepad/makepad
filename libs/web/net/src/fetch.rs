@@ -146,12 +146,57 @@ impl FetchResponse {
         !self.cross_origin_chain
     }
 }
+// A private cache of validators. Always ask the server before reusing a body.
+// Matching the full request head covers Vary, authorization and cookies.
+#[derive(PartialEq)]
+struct CacheKey {
+    url: String,
+    origin: Origin,
+    credentials: CredentialsMode,
+    headers: Headers,
+}
+#[derive(Default)]
+struct Validators(std::collections::VecDeque<(CacheKey, Arc<RawHttpResponse>)>);
+
+fn no_store(headers: &Headers) -> bool {
+    values(headers, "cache-control").flat_map(|v| v.split(',')).any(|d| d.trim().eq_ignore_ascii_case("no-store"))
+}
+
+impl Validators {
+    fn record(&mut self, key: CacheKey, res: &RawHttpResponse) {
+        self.0.retain(|(old, _)| old != &key);
+        // Keep small representations only. Eviction just makes the next GET unconditional.
+        if res.status != 200 || single(&res.headers, "etag").ok().flatten().is_none()
+            || no_store(&res.headers) || values(&res.headers, "vary").any(|v| v.trim() == "*")
+            || res.body.len() > 1024 * 1024 { return }
+        if self.0.len() == 32 { self.0.pop_front(); }
+        let mut stored = res.clone();
+        remove(&mut stored.headers, "set-cookie");
+        remove(&mut stored.headers, "set-cookie2");
+        self.0.push_back((key, Arc::new(stored)));
+    }
+}
+
+fn revalidated(cached: &RawHttpResponse, update: RawHttpResponse) -> Result<RawHttpResponse, NetError> {
+    if let Some(tag) = single(&update.headers, "etag")? {
+        let old = single(&cached.headers, "etag")?.unwrap_or("");
+        if old.trim_start_matches("W/") != tag.trim_start_matches("W/") {
+            return Err(NetError::InvalidHttp("304 validator mismatch"));
+        }
+    }
+    let mut res = cached.clone();
+    for (name, _) in &update.headers { remove(&mut res.headers, name); }
+    res.headers.extend(update.headers);
+    Ok(res)
+}
+
 pub struct FetchClient<T: NetTransport = SocketTransport> {
     pub transport: T,
     pub cookies: CookieJar,
     pub blobs: BlobRegistry,
     pub limits: NetLimits,
     pub profile: ClientProfile,
+    validators: Validators,
     preflights: Preflights,
 }
 impl Default for FetchClient<SocketTransport> {
@@ -167,6 +212,7 @@ impl<T: NetTransport> FetchClient<T> {
             blobs: BlobRegistry::default(),
             limits: NetLimits::default(),
             profile: ClientProfile::default(),
+            validators: Validators::default(),
             preflights: Preflights::default(),
         }
     }
@@ -180,6 +226,7 @@ impl<T: NetTransport> FetchClient<T> {
         Fetch {
             transport: &self.transport, limits: &self.limits, profile: &self.profile,
             cookies: CookieStore::Exclusive(&mut self.cookies), blobs: Table::Exclusive(&mut self.blobs),
+            validators: Table::Exclusive(&mut self.validators),
             preflights: Table::Exclusive(&mut self.preflights), detail: None,
         }.execute(req, meta)
     }
@@ -193,6 +240,7 @@ pub struct SharedFetchClient<T: NetTransport = SocketTransport> {
     pub blobs: Mutex<BlobRegistry>,
     pub limits: NetLimits,
     pub profile: ClientProfile,
+    validators: Mutex<Validators>,
     preflights: Mutex<Preflights>,
 }
 
@@ -207,7 +255,7 @@ impl<T: NetTransport> SharedFetchClient<T> {
         cookies: Arc<SharedCookieJar>,
         profile: ClientProfile,
     ) -> Self {
-        Self { transport, limits, cookies, profile, blobs: Mutex::default(), preflights: Mutex::default() }
+        Self { transport, limits, cookies, profile, blobs: Mutex::default(), validators: Mutex::default(), preflights: Mutex::default() }
     }
 
     pub fn fetch(&self, req: FetchRequest) -> Result<FetchResponse, NetError> {
@@ -239,6 +287,7 @@ impl<T: NetTransport> SharedFetchClient<T> {
         Fetch {
             transport: &self.transport, limits: &self.limits, profile: &self.profile,
             cookies: CookieStore::Shared(&self.cookies), blobs: Table::Shared(&self.blobs),
+            validators: Table::Shared(&self.validators),
             preflights: Table::Shared(&self.preflights), detail,
         }
     }
@@ -286,6 +335,7 @@ struct Fetch<'a, T> {
     profile: &'a ClientProfile,
     cookies: CookieStore<'a>,
     blobs: Table<'a, BlobRegistry>,
+    validators: Table<'a, Validators>,
     preflights: Table<'a, Preflights>,
     /// Where a detailed fetch records its wire exchange; `None` reads no clock.
     detail: Option<&'a mut WireDetail>,
@@ -570,6 +620,21 @@ impl<T: NetTransport> Fetch<'_, T> {
                 if log_nav {
                     crate::diag::nav_headers(&wire, jar_names.as_deref(), destination, self.profile.wire_profile);
                 }
+                let cacheable = wire.method == "GET" && !no_store(&wire.headers) && !wire.headers.iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("range") || k.to_ascii_lowercase().starts_with("if-"));
+                let cached = if cacheable {
+                    self.validators.with(|c| {
+                        if c.0.is_empty() { return None }
+                        let url = wire.url.without_fragment();
+                        c.0.iter().find(|(k, _)| k.url == url && k.origin == document
+                            && k.credentials == credentials && k.headers == wire.headers).map(|(_, r)| Arc::clone(r))
+                    })
+                } else { None };
+                if let Some(saved) = &cached {
+                    if let Some(tag) = single(&saved.headers, "etag")? {
+                        wire.headers.push(("If-None-Match".into(), tag.into()));
+                    }
+                }
                 let round_trip_res = (|| -> Result<RawHttpResponse, NetError> {
                     let res = if self.detail.is_some() || diag.is_some() {
                         let (res, timing) = self.transport.round_trip_timed(&wire, self.limits)?;
@@ -600,8 +665,23 @@ impl<T: NetTransport> Fetch<'_, T> {
                         let count = values(&res.headers, "set-cookie").count();
                         if count > 0 { crate::diag::emit(format_args!("set-cookie-skipped {} count={count} reason=credentials_omitted", crate::diag::sanitize_url(&wire.url))); }
                     }
+                    let res = match cached.as_deref() {
+                        Some(saved) if res.status == 304 => {
+                            if saved.body.len() > self.limits.max_body_bytes { return Err(NetError::ResponseTooLarge); }
+                            let merged = revalidated(saved, res)?;
+                            check_headers(&merged.headers, self.limits)?;
+                            merged
+                        }
+                        _ => res,
+                    };
                     if cors_chain {
                         check_origin(&res.headers, &wire_origin, credentials)?;
+                    }
+                    if cacheable && (cached.is_some() || values(&res.headers, "etag").next().is_some()) {
+                        let mut head = wire.headers.clone();
+                        remove(&mut head, "if-none-match");
+                        let key = CacheKey { url: wire.url.without_fragment(), origin: document.clone(), credentials, headers: head };
+                        self.validators.with(|c| c.record(key, &res));
                     }
                     Ok(res)
                 })();

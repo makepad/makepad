@@ -125,6 +125,10 @@ type Ctl = Controller<Bar, CountedDma>;
 pub struct UsbPlatform;
 
 impl Platform for UsbPlatform {
+    fn assert_lock_context() {
+        use makepad_os_core::hal::Arch;
+        assert!(!crate::arch::x86_64::X64::in_rt_mode(), "Hard-RT violation: acquired UsbMutex on RT core");
+    }
     fn now_ns() -> u64 {
         monotonic_ns()
     }

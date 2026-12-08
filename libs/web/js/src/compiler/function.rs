@@ -58,10 +58,16 @@ fn collect_annex_b_stmt(ast: &Ast, s: StmtId, enclosing: &mut Vec<Atom>, out: &m
     };
     match ast.stmt(s) {
         Stmt::Block(list) => collect_annex_b_functions(ast, list, enclosing, true, out),
-        Stmt::If(_, then, other) => {
-            collect_annex_b_stmt(ast, *then, enclosing, out);
-            if let Some(o) = other {
-                collect_annex_b_stmt(ast, *o, enclosing, out);
+        Stmt::If(..) => {
+            let mut cur = s;
+            while let Stmt::If(_, then, other) = *ast.stmt(cur) {
+                collect_annex_b_stmt(ast, then, enclosing, out);
+                let Some(next) = other else { break };
+                cur = next;
+                if !matches!(ast.stmt(cur), Stmt::If(..)) {
+                    collect_annex_b_stmt(ast, cur, enclosing, out);
+                    break;
+                }
             }
         }
         Stmt::While(_, body) | Stmt::DoWhile(body, _) | Stmt::Labeled(_, body) | Stmt::With(_, body) => {

@@ -1,4 +1,5 @@
 //! The built-in HTML user-agent style sheet.
+#![forbid(unsafe_code)]
 
 pub const UA_STYLESHEET: &str = r#"
 html { color: canvastext }
@@ -90,5 +91,180 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 fieldset { margin: 0 2px; border: 2px solid gray; padding: 0.35em 0.75em 0.625em }
 legend { padding: 0 2px }
 iframe { border: 2px solid gray }
+/* CSS Overflow 4 §3.1: replaced elements clip their content to the content box. `img` joins
+   once the painter clips a scroll container at its padding box whatever its
+   `overflow-clip-margin`: an `img` showing its alt text may scroll. */
+video, canvas, iframe, embed, object { overflow: clip; overflow-clip-margin: content-box }
+/* HTML §15.3.5: an element with a `dir` attribute takes its directionality as its direction
+   (`dir=auto` resolves from its text) and isolates; `bdi` isolates and `bdo` overrides. */
+[dir]:dir(ltr), bdi:dir(ltr) { direction: ltr }
+[dir]:dir(rtl), bdi:dir(rtl) { direction: rtl }
+[dir="ltr" i], [dir="rtl" i], [dir="auto" i], bdi { unicode-bidi: isolate }
+bdo, bdo[dir] { unicode-bidi: isolate-override }
+/* CSS Position 4 §4: top-layer boxes are fixed and their `overlay` is `auto`. Only a `popover`
+   element can be `:popover-open`; naming the attribute keeps the rule out of the universal bucket. */
+dialog:modal, [popover]:popover-open { position: fixed; overlay: auto }
 slot { display: contents }
 "#;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::{parse_inline_style, serialize_computed_property, ComputedStyle, PseudoState, SelectorElement, StyleEngine};
+
+    /// An element named `tag` under an `<html>` root.
+    #[derive(Clone, Copy)]
+    pub(crate) struct El(pub(crate) &'static str);
+
+    impl SelectorElement for El {
+        fn local_name(&self) -> &str { self.0 }
+        fn id(&self) -> Option<&str> { None }
+        fn has_class(self, _: &str) -> bool { false }
+        fn attr(&self, _: &str) -> Option<&str> { None }
+        fn parent_element(self) -> Option<Self> { (self.0 != "html").then_some(El("html")) }
+        fn prev_element_sibling(self) -> Option<Self> { None }
+        fn next_element_sibling(self) -> Option<Self> { None }
+        fn first_element_child(self) -> Option<Self> { None }
+        fn is_empty(self) -> bool { true }
+        fn is_root(self) -> bool { self.0 == "html" }
+        fn pseudo_state(self) -> PseudoState { PseudoState::default() }
+    }
+
+    /// A top-layer candidate under an `<html>` root: `(tag, has popover attr, modal, popover open)`.
+    #[derive(Clone, Copy)]
+    struct Top(&'static str, bool, bool, bool);
+
+    impl SelectorElement for Top {
+        fn local_name(&self) -> &str { self.0 }
+        fn id(&self) -> Option<&str> { None }
+        fn has_class(self, _: &str) -> bool { false }
+        fn attr(&self, name: &str) -> Option<&str> { (self.1 && name == "popover").then_some("") }
+        fn parent_element(self) -> Option<Self> { (self.0 != "html").then_some(Top("html", false, false, false)) }
+        fn prev_element_sibling(self) -> Option<Self> { None }
+        fn next_element_sibling(self) -> Option<Self> { None }
+        fn first_element_child(self) -> Option<Self> { None }
+        fn is_empty(self) -> bool { true }
+        fn is_root(self) -> bool { self.0 == "html" }
+        fn pseudo_state(self) -> PseudoState { PseudoState::default() }
+        fn is_modal(self) -> bool { self.2 }
+        fn is_popover_open(self) -> bool { self.3 }
+    }
+
+    pub(crate) fn read(s: &ComputedStyle, name: &str) -> String {
+        serialize_computed_property(s, None, None, Default::default(), name)
+    }
+
+    fn style(engine: &StyleEngine, tag: &'static str, css: &str) -> ComputedStyle {
+        let root = engine.compute_style(El("html"), None, &[], Default::default());
+        engine.compute_style(El(tag), Some(&root), &parse_inline_style(css), Default::default())
+    }
+
+    #[test]
+    fn ua_replaced_elements_default_to_clip_content_box_and_top_layer_overlay() {
+        let engine = StyleEngine::new();
+        for tag in ["video", "canvas", "iframe", "embed", "object"] {
+            let s = style(&engine, tag, "");
+            assert_eq!((read(&s, "overflow-x"), read(&s, "overflow-y")), ("clip".into(), "clip".into()), "{tag} clips");
+            assert_eq!(read(&s, "overflow-clip-margin"), "content-box", "{tag} clips at its content box");
+        }
+        let div = style(&engine, "div", "");
+        assert_eq!(read(&div, "overflow-x"), "visible", "non-replaced elements keep visible");
+        // An author `overflow` still overrides the UA default.
+        assert_eq!(read(&style(&engine, "video", "overflow: visible"), "overflow-x"), "visible");
+        // The top-layer rule's declarations are valid, so the UA sheet keeps them.
+        assert!(super::UA_STYLESHEET.contains("dialog:modal, [popover]:popover-open { position: fixed; overlay: auto }"));
+        assert!(crate::validate_declaration("overlay", "auto").is_some(), "overlay: auto parses");
+        let root = engine.compute_style(Top("html", false, false, false), None, &[], Default::default());
+        let top = |el: Top| {
+            let s = engine.compute_style(el, Some(&root), &[], Default::default());
+            (read(&s, "position"), read(&s, "overlay"))
+        };
+        let fixed = ("fixed".to_owned(), "auto".to_owned());
+        let flow = ("static".to_owned(), "none".to_owned());
+        assert_eq!(top(Top("dialog", false, true, false)), fixed, "dialog:modal");
+        assert_eq!(top(Top("dialog", false, false, false)), flow, "a non-modal dialog stays in flow");
+        assert_eq!(top(Top("div", true, false, true)), fixed, "[popover]:popover-open");
+        assert_eq!(top(Top("div", true, false, false)), flow, "a closed popover stays in flow");
+        assert_eq!(top(Top("div", false, true, false)), flow, ":modal alone needs a dialog");
+    }
+
+    /// An element under an `<html>` root with an optional `dir` attribute.
+    #[derive(Clone, Copy)]
+    struct Dir(&'static str, Option<&'static str>);
+
+    impl SelectorElement for Dir {
+        fn local_name(&self) -> &str { self.0 }
+        fn id(&self) -> Option<&str> { None }
+        fn has_class(self, _: &str) -> bool { false }
+        fn attr(&self, name: &str) -> Option<&str> { if name == "dir" { self.1 } else { None } }
+        fn parent_element(self) -> Option<Self> { (self.0 != "html").then_some(Dir("html", None)) }
+        fn prev_element_sibling(self) -> Option<Self> { None }
+        fn next_element_sibling(self) -> Option<Self> { None }
+        fn first_element_child(self) -> Option<Self> { None }
+        fn is_empty(self) -> bool { true }
+        fn is_root(self) -> bool { self.0 == "html" }
+        fn pseudo_state(self) -> PseudoState { PseudoState::default() }
+    }
+
+    #[test]
+    fn ua_dir_rtl_ltr_bdo_bdi_defaults() {
+        let engine = StyleEngine::new();
+        let root = engine.compute_style(Dir("html", None), None, &[], Default::default());
+        let bidi = |tag, dir, css: &str| {
+            let s = engine.compute_style(Dir(tag, dir), Some(&root), &parse_inline_style(css), Default::default());
+            (read(&s, "direction"), read(&s, "unicode-bidi"))
+        };
+        let pair = |d: &str, b: &str| (d.to_owned(), b.to_owned());
+        assert_eq!(bidi("div", None, ""), pair("ltr", "normal"), "no dir attribute");
+        assert_eq!(bidi("div", Some("RTL"), ""), pair("rtl", "isolate"), "dir=rtl matches case-insensitively");
+        assert_eq!(bidi("p", Some("ltr"), ""), pair("ltr", "isolate"), "dir=ltr isolates");
+        assert_eq!(bidi("span", Some("auto"), ""), pair("ltr", "isolate"), "dir=auto without text resolves left to right");
+        assert_eq!(bidi("div", Some("sideways"), ""), pair("ltr", "normal"), "an unknown dir value is ignored");
+        assert_eq!(bidi("bdi", None, ""), pair("ltr", "isolate"), "bdi isolates");
+        assert_eq!(bidi("bdo", None, ""), pair("ltr", "isolate-override"), "bdo overrides");
+        assert_eq!(bidi("bdo", Some("rtl"), ""), pair("rtl", "isolate-override"), "bdo[dir=rtl] keeps the override");
+        assert_eq!(bidi("div", Some("rtl"), "direction: ltr; unicode-bidi: normal"), pair("ltr", "normal"), "author styles win");
+        assert_eq!(read(&style(&engine, "img", ""), "overflow-x"), "visible", "img keeps overflow visible for now");
+    }
+
+    #[test]
+    fn overflow_clip_pairs_with_scroll_without_coercion() {
+        let engine = StyleEngine::new();
+        let pair = |css: &str| {
+            let s = style(&engine, "div", css);
+            (read(&s, "overflow-x"), read(&s, "overflow-y"))
+        };
+        // CSSWG #5572: `clip` stays `clip` beside a scroller; only `visible` becomes `auto`.
+        assert_eq!(pair("overflow-x: clip; overflow-y: scroll"), ("clip".into(), "scroll".into()));
+        assert_eq!(pair("overflow-x: auto; overflow-y: clip"), ("auto".into(), "clip".into()));
+        assert_eq!(pair("overflow-x: visible; overflow-y: hidden"), ("auto".into(), "hidden".into()));
+        assert_eq!(pair("overflow: clip visible"), ("clip".into(), "visible".into()));
+    }
+
+    #[test]
+    fn currentcolor_gradient_defers_across_inherit() {
+        let engine = StyleEngine::new();
+        let root = engine.compute_style(El("html"), None, &[], Default::default());
+        let parent = engine.compute_style(El("div"), Some(&root),
+            &parse_inline_style("color: red; background-image: linear-gradient(currentcolor, blue)"), Default::default());
+        assert_eq!(read(&parent, "background-image"), "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))");
+        let child = engine.compute_style(El("p"), Some(&parent),
+            &parse_inline_style("color: green; background-image: inherit"), Default::default());
+        assert_eq!(read(&child, "background-image"), "linear-gradient(rgb(0, 128, 0), rgb(0, 0, 255))",
+            "an inherited currentcolor stop takes the child's own color");
+        let plain = engine.compute_style(El("p"), Some(&parent), &parse_inline_style("color: green"), Default::default());
+        assert_eq!(read(&plain, "background-image"), "none", "background-image does not inherit by default");
+    }
+
+    #[test]
+    fn first_line_rules_fill_the_style_ext_seam() {
+        let line = |s: &ComputedStyle| s.box_style.ext.as_ref().and_then(|e| e.first_line.clone());
+        assert!(line(&style(&StyleEngine::new(), "p", "")).is_none(), "no ::first-line rule, no style");
+        let mut engine = StyleEngine::new();
+        engine.add_author_stylesheet(crate::parse_stylesheet("p::first-line { color: red }"));
+        let p = style(&engine, "p", "color: green");
+        assert_eq!(read(&p, "color"), "rgb(0, 128, 0)", "the element keeps its own colour");
+        let first = line(&p).expect("a matched ::first-line style");
+        assert_eq!(read(&first, "color"), "rgb(255, 0, 0)", "the ::first-line rule applies to the line");
+        assert!(line(&style(&engine, "div", "")).is_none(), "an unmatched element gets no line style");
+    }
+}

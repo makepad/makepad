@@ -30,23 +30,34 @@ pub(crate) fn svg_filter(bs: &BoxStyle) -> Option<&str> {
 }
 
 /// The id of a `clip-path: url(#id)`. A `url()` into another document is not one.
-pub(crate) fn svg_clip_id(bs: &BoxStyle) -> Option<&str> {
+pub(crate) fn svg_clip_id(bs: &BoxStyle) -> Option<(SvgHandle, &str)> {
     let css = bs.ext.as_deref()?.extra(PropId::ClipPath)?.trim();
     let url = css.strip_prefix("url(")?.strip_suffix(')')?.trim().trim_matches(|c| c == '"' || c == '\'');
-    url.strip_prefix('#').filter(|id| !id.is_empty())
+    svg_ref(url)
 }
 
-/// The id and the read mode (`None`: the `<mask>`'s own `mask-type`) of a single-layer
-/// `mask: url(#id)`.
-pub(crate) fn svg_mask(mask: &MaskStyle) -> Option<(&str, Option<bool>)> {
+/// The document and id of a `url()` reference: `#id` in the page's own `<defs>`, or
+/// `makepad-svg-handle:<handle>#id` in a fetched SVG document the embedder uploaded.
+fn svg_ref(url: &str) -> Option<(SvgHandle, &str)> {
+    let (svg, id) = match url.strip_prefix("makepad-svg-handle:").and_then(|rest| rest.split_once('#')) {
+        Some((handle, id)) => (SvgHandle(handle.parse().ok()?), id),
+        None => (SvgHandle::DOC_DEFS, url.strip_prefix('#')?),
+    };
+    (!id.is_empty()).then_some((svg, id))
+}
+
+/// The document, the id and the read mode (`None`: the `<mask>`'s own `mask-type`) of a
+/// single-layer `mask: url(#id)`. The document is the page's own `<defs>`, or a fetched SVG
+/// document the embedder names as `makepad-svg-handle:<handle>#id`.
+pub(crate) fn svg_mask(mask: &MaskStyle) -> Option<(SvgHandle, &str, Option<bool>)> {
     let [BackgroundImage::Url(url)] = mask.images.as_slice() else { return None };
-    let id = url.trim().strip_prefix('#').filter(|id| !id.is_empty())?;
+    let (svg, id) = svg_ref(url.trim())?;
     let luminance = match mask.modes.first() {
         Some(MaskMode::Alpha) => Some(false),
         Some(MaskMode::Luminance) => Some(true),
         _ => None,
     };
-    Some((id, luminance))
+    Some((svg, id, luminance))
 }
 
 /// True when the box has a `filter`: filter functions, or a `url()`.
@@ -56,7 +67,11 @@ pub(crate) fn has_filter(bs: &BoxStyle) -> bool {
 
 /// True when the box is clipped by `clip-path` (a shape or a `url()`) or the CSS 2 `clip`.
 pub(crate) fn has_clip(bs: &BoxStyle) -> bool {
-    bs.clip_path != makepad_web_css::ClipPath::None || bs.legacy_clip().is_some() || forms_context(bs)
+    bs.clip_path != makepad_web_css::ClipPath::None
+        || bs.legacy_clip().is_some()
+        || svg_clip_id(bs).is_some()
+        || crate::clip_path_fn::has_path_clip(bs)
+        || crate::effects::clip_geometry_box(bs).is_some()
 }
 
 /// True when an SVG reference, a `path()` or a `shape()` makes the box a stacking context
@@ -95,21 +110,34 @@ pub(crate) fn filter_item(n: &PaintNode, bbox: Rect) -> DisplayItem {
 /// `None` without one.
 pub(crate) fn clip_item(tree: &PaintableTree, i: usize, rect: Rect) -> Option<DisplayItem> {
     match svg_clip_id(&tree.nodes[i].style.box_style) {
-        Some(id) => Some(DisplayItem::PushSvgClipPath { bbox: rect, svg: SvgHandle::DOC_DEFS, clip_id: id.to_owned() }),
+        Some((svg, id)) => Some(DisplayItem::PushSvgClipPath { bbox: rect, svg, clip_id: id.to_owned() }),
         None => crate::effects::node_clip_item(tree, i, rect),
     }
 }
 
 /// The push of a `mask: url(#id)` on `n`, `None` for a mask of images and gradients.
 pub(crate) fn mask_item(n: &PaintNode, mask: &MaskStyle) -> Option<DisplayItem> {
-    let (id, luminance) = svg_mask(mask)?;
+    let (svg, id, luminance) = svg_mask(mask)?;
     let b = n.border_box;
-    Some(DisplayItem::PushSvgMask { bounds: crate::mask::mask_ink_bounds(n, b), bbox: b, svg: SvgHandle::DOC_DEFS, mask_id: id.to_owned(), luminance })
+    Some(DisplayItem::PushSvgMask { bounds: crate::mask::mask_ink_bounds(n, b), bbox: b, svg, mask_id: id.to_owned(), luminance })
+}
+
+/// The computed `backdrop-filter` of `bs` when it names an SVG `<filter>` (`url(#f)`), which
+/// the typed list does not hold.
+pub(crate) fn svg_backdrop_filter(bs: &BoxStyle) -> Option<&str> {
+    bs.ext.as_deref().and_then(|ext| ext.backdrop_filter_css.as_deref()).filter(|s| s.contains("url("))
+}
+
+/// Whether `bs` has a backdrop filter of either kind: it makes a stacking context and a
+/// Backdrop Root boundary as `filter` does (Filter Effects 2 §3).
+pub(crate) fn has_backdrop_filter(bs: &BoxStyle) -> bool {
+    !bs.backdrop_filter.is_empty() || svg_backdrop_filter(bs).is_some()
 }
 
 /// An open SVG reference in the rasterizer. `pic` is `None` when the reference did not resolve.
 pub(super) enum BridgeFrame {
-    Filter { outer_clip: Clip, pic: Option<Arc<SvgPicture>>, steps: Vec<SvgFilterStep>, bbox: Rect, basis: (f32, f32), color: (f32, f32, f32, f32) },
+    /// `source_tainted`: a backdrop was read into the filter's source.
+    Filter { outer_clip: Clip, pic: Option<Arc<SvgPicture>>, steps: Vec<SvgFilterStep>, bbox: Rect, basis: (f32, f32), color: (f32, f32, f32, f32), source_tainted: bool },
     Clip { outer_clip: Clip, pic: Option<Arc<SvgPicture>>, id: String, bbox: Rect },
     Mask { outer_clip: Clip, pic: Option<Arc<SvgPicture>>, id: String, bbox: Rect, luminance: Option<bool> },
 }
@@ -181,7 +209,7 @@ impl Raster<'_> {
                 };
                 // The filter region can reach past what the clip shows: the source is read there too.
                 let outer_clip = self.open_layer(if live { union_bounds(domain, visible) } else { [0; 4] });
-                BridgeFrame::Filter { outer_clip, pic, steps, bbox: *bbox, basis, color }
+                BridgeFrame::Filter { outer_clip, pic, steps, bbox: *bbox, basis, color, source_tainted: false }
             }
             DisplayItem::PushSvgClipPath { bbox, svg, clip_id } => {
                 let pic = self.res.svgs.get(svg).cloned().filter(|p| p.doc.defs.clip_paths.contains_key(clip_id));
@@ -206,12 +234,12 @@ impl Raster<'_> {
         let content = self.layers.pop().expect("svg reference layer");
         let (mut budget, mut measurer, basis) = (SvgBudget::default(), AhemTextMeasurer, self.viewport_basis());
         match frame {
-            BridgeFrame::Filter { outer_clip, pic, steps, bbox, basis, color } => {
+            BridgeFrame::Filter { outer_clip, pic, steps, bbox, basis, color, source_tainted } => {
                 self.clip = outer_clip;
                 let target = self.visible();
                 let out = match pic {
                     Some(p) => self.in_user_space(bbox, |r, local| {
-                        r.apply_svg_filters(&p.doc, &steps, local, basis, color, content, target, &mut budget, &mut measurer)
+                        r.apply_svg_filters(&p.doc, &steps, local, basis, color, content, source_tainted, target, &mut budget, &mut measurer)
                     }),
                     None => content,
                 };

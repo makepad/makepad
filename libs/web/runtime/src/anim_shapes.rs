@@ -18,7 +18,14 @@ pub(super) fn interpolate(a: &ComputedStyle, b: &ComputedStyle, p: f32, out: &mu
     } else if bx == by && clip_path_interpolable(ca, cb) {
         out.box_style.clip_path = mix_clip_path(ca, cb, p);
         let rounded = [x, y].into_iter().flatten().any(|s| s.contains(" / ") || s.contains("round ") && s.starts_with("polygon("));
-        if bx == "border-box" && !rounded { None } else {
+        // Both endpoints left the position of their `circle()` / `ellipse()` out.
+        let centered = |s: Option<&str>| s.is_some_and(|s| {
+            (s.starts_with("circle(") || s.starts_with("ellipse(")) && !s.contains(" at ") && !s.contains("(at ")
+        });
+        if centered(x) && centered(y) {
+            let css = makepad_web_css::basic_shape_css(&out.box_style.clip_path, true);
+            Some(if bx == "border-box" { css } else { format!("{css} {bx}") })
+        } else if bx == "border-box" && !rounded { None } else {
             if let Some(e) = &mut out.box_style.ext { e.set_extra(prop, None); }
             let serialize = |style: &ComputedStyle| makepad_web_css::serialize_computed_property(
                 style, None, None, Default::default(), prop.name());

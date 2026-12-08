@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Grid 3 one-dimensional placement. Track sizing precedes placement:
 //! the other dimension has one running position per track rather than grid lines.
 use crate::grid_subgrid as subgrid;
@@ -9,10 +10,12 @@ use crate::grid_size::{
     aligned_offsets, positions, size_intrinsic, Align, Contribution, Maximum, Minimum, Positions,
 };
 use crate::paintable::Frag;
-use makepad_web_css::{BoxStyle, Direction};
+use makepad_web_css::{BoxStyle, Direction, LengthOrAuto};
 use makepad_web_types::{EdgeSizes, Point};
 use std::ops::Range;
 
+#[path = "grid_lane_wm.rs"]
+pub(super) mod lane_wm;
 #[path = "grid_lane_packing.rs"]
 mod packing;
 use packing::Packing;
@@ -20,7 +23,7 @@ use packing::Packing;
 mod reverse;
 use reverse::parse_lane_flow;
 
-pub(super) fn intrinsic_stacking_widths(
+pub(crate) fn intrinsic_stacking_widths(
     ctx: &mut Ctx,
     b: &BoxNode<'_>,
     g: &mut Grid<'_>,
@@ -28,31 +31,44 @@ pub(super) fn intrinsic_stacking_widths(
     bounds: (f32, f32),
 ) -> (f32, f32) {
     let bs = &b.style.box_style;
-    let align = align_util::grid_content_align(align_util::align_content(bs), false, false);
-    let mut groups = [vec![0.0; g.tracks[1].len()], vec![0.0; g.tracks[1].len()]];
-    let p = track_positions(ctx, g, 1, [None, height], bounds, align, bs, &mut groups);
-    let tracks = &g.tracks[1];
+    let axis = usize::from(!g.vertical);
+    let available = lane_wm::physical([None, height], g.vertical);
+    let align = align_util::grid_content_align(if axis == 1 { align_util::align_content(bs) } else { align_util::justify_content(bs) }, false, false);
+    let mut groups = [vec![0.0; g.tracks[axis].len()], vec![0.0; g.tracks[axis].len()]];
+    let p = track_positions(ctx, g, axis, available, bounds, align, bs, &mut groups);
+    let tracks = &g.tracks[axis];
     let flow = parse_lane_flow(bs, b.style.inherited.font_size, height.unwrap_or(p.extent));
-    let mut min = Packing::new(tracks.len(), flow, g.gaps[0]);
-    let mut max = Packing::new(tracks.len(), flow, g.gaps[0]);
+    let mut min = Packing::new(tracks.len(), flow, g.gaps[1-axis]);
+    let mut max = Packing::new(tracks.len(), flow, g.gaps[1-axis]);
     for it in &g.items {
-        let req = it.request[1];
+        let req = it.request[axis];
         for (packing, maximum) in [(&mut min, false), (&mut max, true)] {
             let (span, at) = packing.next(req, tracks);
             let h = Some(p.size(&span));
-            let forced = item_constraint(ctx, it.node, bs, 1, 0.0, h)
+            let forced = item_constraint(ctx, it.node, g, axis, 0.0, h)
                 .forced_height
                 .filter(|_| !stretches_both(it.node, bs))
                 .map(|v| (v - box_edges(&it.node.style, 0.0).pb_height()).max(0.0));
-            let area = [0..1, span.clone()];
-            let (lo, hi) = subgrid::measure_in_area(g, it, &area, [None, Some(&p)], || {
+            let area = lane_wm::physical([0..1, span.clone()], g.vertical);
+            let (lo, hi) = subgrid::measure_in_area(g, it, &area, lane_wm::physical([None, Some(&p)], g.vertical), || {
                 crate::grid_wm::orthogonal_width(ctx, it.node, h, forced).map_or_else(
                     || crate::sizing::outer_intrinsic_widths_with_height(ctx, it.node, h, forced), |w| (w, w))
             });
-            packing.place(req, span, at, if maximum { hi } else { lo }, tracks, &p);
+            // An auto-sized item in the stacking direction is laid out at
+            // its max-content width even while packing a min-content grid.
+            let auto_width = matches!(it.node.style.box_style.width, LengthOrAuto::Auto);
+            packing.place(req, span, at, if maximum || auto_width { hi } else { lo }, tracks, &p);
         }
     }
     (min.extent, max.extent.max(min.extent))
+}
+
+/// The physical block size of a vertical row-lanes grid is the breadth of its
+/// row tracks, including virtual placements of automatically positioned items.
+pub(crate) fn intrinsic_row_width(ctx: &mut Ctx, g: &mut Grid<'_>, height: Option<f32>, bounds: (f32, f32)) -> f32 {
+    let bs = &g.style.box_style;
+    let mut groups = std::array::from_fn(|_| vec![0.0; g.tracks[1].len()]);
+    track_positions(ctx, g, 1, [height, None], bounds, (Align::Start, false), bs, &mut groups).extent
 }
 
 fn baseline_track(span: &Range<usize>, last: bool) -> usize {
@@ -67,6 +83,9 @@ fn sizing_items(
     ctx: &mut Ctx, g: &Grid<'_>, bs: &BoxStyle, axis: usize,
     available: [Option<f32>; 2], groups: &mut [Vec<f32>; 2],
 ) -> Vec<Contribution> {
+    if g.vertical {
+        return lane_wm::sizing_items(ctx, g, axis, available, groups);
+    }
     if axis == 0 {
         return subgrid::column_values(ctx, g, bs.justify_items, bs.align_items, available[1], bs.align_content, None);
     }
@@ -78,10 +97,10 @@ fn sizing_items(
         let starts = if it.request[axis].start.is_some() {
             span.start..span.start + 1
         } else { 0..tracks.len() + 1 - span.len() };
-        if subgrid::template(it.node, axis).is_some() {
+        if subgrid::template(it.node, subgrid::ortho::child_axis(g, it.node, axis)).is_some() {
             ordinary.push(None);
             let width = available[0].unwrap_or_else(|| crate::bfc::outer_intrinsic_widths(ctx, it.node).1);
-            let c = item_constraint(ctx, it.node, bs, axis, width, None);
+            let c = item_constraint(ctx, it.node, g, axis, width, None);
             let (_, nested) = subgrid::layout_item(ctx, g, it, &it.area, [None, None], &c, None);
             for r in nested.into_iter().flatten() {
                 if it.request[axis].start.is_some() {
@@ -101,7 +120,7 @@ fn sizing_items(
         value.span = span.clone();
         let style = &it.node.style;
         let e = box_edges(style, available[0].unwrap_or(0.0));
-        let Some(last) = super::row_baseline_mode(&style.box_style, &[], bs, &e) else {
+        let Some(last) = super::row_baseline_mode(it.node, &[], bs, &e) else {
             ordinary.push(Some(value));
             continue;
         };
@@ -110,7 +129,7 @@ fn sizing_items(
             let span = start..start + span.len();
             let spanned = &tracks[span.clone()];
             if spanned.iter().any(|t| t.collapsed) { continue; }
-            let baseline = super::row_baseline_mode(&style.box_style, spanned, bs, &e)
+            let baseline = super::row_baseline_mode(it.node, spanned, bs, &e)
                 .map(|_| (last, metrics[usize::from(last)]));
             rows.push(subgrid::RowValue { value: Contribution { span, ..value }, baseline });
         }
@@ -118,7 +137,7 @@ fn sizing_items(
     rows.extend(lanes::collect_virtual_items(g, axis, ordinary).into_iter()
         .map(|value| subgrid::RowValue { value, baseline: None }));
     let [first, last] = groups;
-    subgrid::row_values(g, rows, first, last)
+    subgrid::baseline_values(g, axis, rows, first, last)
 }
 
 fn track_positions(
@@ -134,17 +153,21 @@ fn track_positions(
     let fixed = g.tracks[axis]
         .iter()
         .all(|t| t.collapsed || (t.min == Minimum::Fixed && t.max == Maximum::Fixed));
-    let collect_rows = axis == 1 && (g.shared[1].is_some() || g.items.iter().any(|it| subgrid::template(it.node, 1).is_some()));
+    let collect_rows = (g.vertical || axis == 1) && (g.shared[axis].is_some() || g.items.iter().any(|it| subgrid::template(it.node, subgrid::ortho::child_axis(g, it.node, axis)).is_some()));
     let mut values = if fixed && !collect_rows {
         Vec::new()
     } else {
         sizing_items(ctx, g, bs, axis, available, groups)
     };
     if let Some(p) = g.shared[axis].as_ref().and_then(|a| a.positions.as_ref()) { return p.clone(); }
-    let mut size = |g: &mut Grid<'_>, available| {
+    let mut size = |g: &mut Grid<'_>, available: Option<f32>| {
         let gap = g.gaps[axis];
         let tracks = &mut g.tracks[axis];
-        size_intrinsic(tracks, gap, &mut values, 0);
+        let min_content = g.vertical && axis == 0 && available.is_none() && bs.height == makepad_web_css::LengthOrAuto::MinContent;
+        size_intrinsic(tracks, gap, &mut values, u8::from(min_content));
+        let available = available.or_else(|| min_content.then(|| clamp(
+            crate::grid_size::indefinite_size(tracks, gap, &values, false), bounds.0, bounds.1,
+        )));
         positions(tracks, gap, available, bounds.0, bounds.1, align.0, align.1, &values)
     };
     let p = size(g, available[axis]);
@@ -171,19 +194,23 @@ fn stretches_both(node: &BoxNode<'_>, parent: &BoxStyle) -> bool {
 fn item_constraint(
     ctx: &mut Ctx,
     node: &BoxNode<'_>,
-    parent: &BoxStyle,
+    g: &Grid<'_>,
     axis: usize,
     cb_width: f32,
     cb_height: Option<f32>,
 ) -> Constraint {
     let s = &node.style.box_style;
-    let e = box_edges(&node.style, cb_width);
+    let vertical = g.vertical;
+    let parent = &g.style.box_style;
+    let basis = if vertical { cb_height.unwrap_or(0.0) } else { cb_width };
+    let e = subgrid::item_edges(g, node, basis);
     let align = if axis == 0 {
         align_util::resolve_justify_self(s, parent)
     } else {
         align_util::resolve_align_self(s, parent)
     };
-    let opposite_auto = if axis == 0 { s.height.is_auto() } else { s.width.is_auto() };
+    let track_x = (axis == 0) != vertical;
+    let opposite_auto = if track_x { s.height.is_auto() } else { s.width.is_auto() };
     let normal_stretches = !non_stretch_replaced(node) && (opposite_auto || s.aspect_ratio.effective(None).is_none());
     let stretch = align.kw == SelfKw::Stretch || (align.kw == SelfKw::Normal && normal_stretches);
     let mut c = Constraint {
@@ -193,12 +220,12 @@ fn item_constraint(
         forced_height: None,
         independent: true,
     };
-    if axis == 0 && stretch && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
+    if track_x && stretch && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
         let pb = e.pb_width();
         let (min, max) = min_max(&s.min_width, &s.max_width, Some(cb_width), pb, s.box_sizing);
         c.width = WidthMode::Forced(clamp(cb_width - e.margin.horizontal() - pb, min, max) + pb);
     }
-    if axis == 1 && stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
+    if !track_x && stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
         let pb = e.pb_height();
         let (min, max) = min_max(&s.min_height, &s.max_height, cb_height, pb, s.box_sizing);
         c.forced_height = cb_height.map(|h| clamp(h - e.margin.vertical() - pb, min, max) + pb);
@@ -206,7 +233,7 @@ fn item_constraint(
     // Size the inline axis first. A subsequent explicit block-axis stretch
     // must not transfer its imposed height back into an independently
     // stretched inline size through the image's natural aspect ratio.
-    if axis == 1 && c.forced_height.is_some() && stretches_both(node, parent) && !e.auto[3] && !e.auto[1] {
+    if !track_x && c.forced_height.is_some() && stretches_both(node, parent) && !e.auto[3] && !e.auto[1] {
         let size = crate::sizing::replaced_used_size(ctx, node, Some(cb_width), cb_height);
         c.width = WidthMode::Forced(size.width + e.pb_width());
     }
@@ -232,7 +259,7 @@ fn stacking_size(f: &Frag<'_>, axis: usize) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn layout<'a>(
+pub(crate) fn layout<'a>(
     ctx: &mut Ctx,
     b: &'a BoxNode<'a>,
     mut g: Grid<'a>,
@@ -244,6 +271,10 @@ pub(super) fn layout<'a>(
     padding: EdgeSizes,
 ) -> Inner<'a> {
     let bs = &b.style.box_style;
+    let map = crate::grid_wm::GridCoordMap::of(&b.style);
+    let vertical = g.vertical;
+    let track_x = (axis == 0) != vertical;
+    let dim = usize::from(!track_x);
     let rtl = b.style.inherited.direction == Direction::Rtl;
     let reversed = reverse::reversed_axes(bs, axis);
     let content = [
@@ -254,21 +285,31 @@ pub(super) fn layout<'a>(
         align_util::grid_content_align(content[0], rtl, true),
         align_util::grid_content_align(content[1], rtl, false),
     ];
-    let available = [Some(width), height];
-    let bounds = if axis == 1 {
+    let available = lane_wm::physical([Some(width), height], vertical);
+    let bounds = if !track_x {
         (min_h, max_h)
     } else {
         (0.0, f32::INFINITY)
     };
-    let mut groups = std::array::from_fn(|_| vec![0.0; if axis == 1 { g.tracks[1].len() } else { 0 }]);
-    let p = track_positions(ctx, &mut g, axis, available, bounds, align[axis], bs, &mut groups);
-    if axis == 1 && g.shared[1].as_ref().is_some_and(|a| a.positions.is_none()) {
+    let baseline_floor = if vertical { f32::NEG_INFINITY } else { 0.0 };
+    let mut groups = std::array::from_fn(|_| vec![baseline_floor; if vertical || axis == 1 { g.tracks[axis].len() } else { 0 }]);
+    let mut p = track_positions(ctx, &mut g, axis, available, bounds, align[axis], bs, &mut groups);
+    if !vertical && axis == 1 && g.shared[1].as_ref().is_some_and(|a| a.positions.is_none()) {
         let mut inner = Inner::empty();
         inner.height = p.extent;
         return inner;
     }
     let flow = parse_lane_flow(bs, b.style.inherited.font_size, available[axis].unwrap_or(p.extent));
-    let inherited = (axis == 1).then_some((groups[0].as_slice(), groups[1].as_slice()));
+    let track_overflow = if track_x { bs.overflow_x } else { bs.overflow_y };
+    if flow.track_reverse && track_overflow != makepad_web_css::Overflow::Visible && matches!(align[axis].0, Align::Stretch) {
+        if let (Some(avail), Some(&end)) = (available[axis], p.end.last()) {
+            let shift = (avail - end).min(0.0);
+            if shift < 0.0 {
+                for edge in p.start.iter_mut().chain(&mut p.end) { *edge += shift; }
+            }
+        }
+    }
+    let inherited = (!track_x).then_some((groups[0].as_slice(), groups[1].as_slice()));
     let tracks = &g.tracks[axis];
     let mut pack = |gap, previous: Vec<Placed<'a>>| {
         let mut previous = previous.into_iter();
@@ -278,7 +319,7 @@ pub(super) fn layout<'a>(
             let req = it.request[axis];
             let (span, at) = packing.next(req, tracks);
             let breadth = p.size(&span);
-            let (w, h) = if axis == 0 {
+            let (w, h) = if track_x {
                 (breadth, height)
             } else {
                 (width, Some(breadth))
@@ -295,24 +336,24 @@ pub(super) fn layout<'a>(
                     (old.constraint, old.frag)
                 }
                 _ => {
-                    let c = item_constraint(ctx, it.node, bs, axis, w, h);
+                    let c = item_constraint(ctx, it.node, &g, axis, w, h);
                     let f = layout(ctx, &c, span.clone());
                     (c, f)
                 }
             };
-            let outer = stacking_size(&frag, axis);
+            let outer = stacking_size(&frag, dim);
             let original = span.start;
             let (span, at) = packing.place(req, span, at, outer, tracks, &p);
-            if span.start != original && subgrid::template(it.node, axis).is_some() {
+            if span.start != original && subgrid::template(it.node, subgrid::ortho::child_axis(&g, it.node, axis)).is_some() {
                 // Dense backfill fits the item as sized at its normal
                 // placement. The new span can have different interior lines.
-                if axis == 0 { constraint.forced_height = Some(frag.size.height); }
+                if track_x { constraint.forced_height = Some(frag.size.height); }
                 else { constraint.width = WidthMode::Forced(frag.size.width); }
                 frag = layout(ctx, &constraint, span.clone());
             }
-            let baseline = if axis == 1 && subgrid::template(it.node, 1).is_none() {
+            let baseline = if !vertical && axis == 1 && subgrid::template(it.node, 1).is_none() {
                 let e = box_edges(&it.node.style, w);
-                super::row_baseline_mode(&it.node.style.box_style, &tracks[span.clone()], bs, &e)
+                super::row_baseline_mode(it.node, &tracks[span.clone()], bs, &e)
             } else {
                 None
             };
@@ -330,16 +371,17 @@ pub(super) fn layout<'a>(
     };
     let mut gap = g.gaps[1 - axis];
     let (intrinsic, mut placed) = pack(gap, Vec::new());
-    let extent = if axis == 0 {
+    let extent = if track_x {
         height.unwrap_or_else(|| clamp(intrinsic, min_h, max_h))
     } else {
         width
     };
     let mut natural = intrinsic;
-    if axis == 0 && height.is_none() && bs.row_gap.resolve_opt(None).is_none() {
+    let stack_gap = if axis == 0 { &bs.row_gap } else { &bs.column_gap };
+    if track_x && height.is_none() && stack_gap.resolve_opt(None).is_none() {
         // Cyclic gaps contribute zero percentage to the intrinsic size. Pack
         // again against the resolved box, reusing items of the same breadth.
-        let resolved = bs.row_gap.resolve(extent).max(0.0);
+        let resolved = stack_gap.resolve(extent).max(0.0);
         if resolved != gap {
             gap = resolved;
             (natural, placed) = pack(gap, placed);
@@ -368,9 +410,9 @@ pub(super) fn layout<'a>(
     let mut shared: Vec<_> = groups[0].iter().zip(&groups[1]).map(|(&a, &b)| [a,b]).collect();
     let metric = |f: &Frag<'_>, last| {
         if last {
-            f.margin.bottom + f.size.height - f.last_baseline.unwrap_or(f.size.height)
+            f.margin.bottom + f.size.height - super::baseline::row_baseline(f, true)
         } else {
-            f.margin.top + f.first_baseline.unwrap_or(f.size.height)
+            f.margin.top + super::baseline::row_baseline(f, false)
         }
     };
     let first_row = first.iter().position(Option::is_some);
@@ -391,9 +433,14 @@ pub(super) fn layout<'a>(
             }
         }
     }
+    let vertical_baselines = if vertical {
+        lane_wm::BaselineGroups::collect(&g, axis, &placed, &groups)
+    } else {
+        lane_wm::BaselineGroups::default()
+    };
     let mut inline = subgrid::InlineGroups::default();
     let stack_align = align[1 - axis];
-    let lane_end = if content[1 - axis].kw == align_util::ContentKw::Stretch { extent.max(natural) } else { natural };
+    let lane_end = if matches!(stack_align.0, Align::Stretch) { extent.max(natural) } else { natural };
     let room = extent - lane_end;
     let offset = if flow.fill_reverse && (matches!(stack_align.0, Align::Stretch) || (room < 0.0 && stack_align.1)) {
         room
@@ -402,14 +449,14 @@ pub(super) fn layout<'a>(
     };
     let stack_offset = if flow.fill_reverse { room - offset } else { offset };
     let mut inner = Inner::empty();
-    inner.content_min_height = if axis == 0 {
+    inner.content_min_height = if track_x {
         intrinsic
     } else {
-        tracks.iter().map(|t| t.base).sum::<f32>() + crate::grid_size::gutter(tracks, g.gaps[1])
+        tracks.iter().map(|t| t.base).sum::<f32>() + crate::grid_size::gutter(tracks, g.gaps[axis])
     };
-    inner.height = if axis == 0 { extent } else { p.extent };
+    inner.height = if track_x { extent } else { p.extent };
     inner.collapse_through = false;
-    for (it, item) in g.items.iter().zip(placed) {
+    for (index, (it, item)) in g.items.iter().zip(placed).enumerate() {
         let Placed {
             span,
             at,
@@ -422,15 +469,16 @@ pub(super) fn layout<'a>(
         let grid_size = p.size(&span);
         let start = p.start[span.start];
         let slack = (limit.min(lane_end) - stack_end).max(0.0);
-        let stack_size = stacking_size(&frag, axis) + slack;
-        let (w, h) = if axis == 0 {
+        let stack_size = stacking_size(&frag, dim) + slack;
+        let (w, h) = if track_x {
             (grid_size, stack_size)
         } else {
             (stack_size, grid_size)
         };
         let style = &it.node.style;
         let s = &style.box_style;
-        let e = box_edges(style, constraint.cb_width);
+        let basis = if vertical { constraint.cb_height.unwrap_or(0.0) } else { constraint.cb_width };
+        let e = subgrid::item_edges(&g, it.node, basis);
         let justify = align_util::resolve_justify_self(s, bs);
         let align = align_util::resolve_align_self(s, bs);
         let relayout = |ctx: &mut Ctx, c: &Constraint| {
@@ -440,29 +488,43 @@ pub(super) fn layout<'a>(
             positions[axis] = Some(&p);
             subgrid::layout_item(ctx, &g, it, &area, positions, c, inherited).0
         };
-        if slack > 0.0 {
-            if axis == 0 && align.kw == SelfKw::Stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
+        let stack_self = if vertical { align } else { justify };
+        let anon_vertical_rl = vertical && map.block_rev && it.node.id.is_none()
+            && crate::grid_wm::has_vertical_lines(it.node) && stack_self.kw == SelfKw::Normal;
+        if slack > 0.0 && s.aspect_ratio.effective(None).is_none() {
+            if track_x && (if vertical { justify } else { align }).kw == SelfKw::Stretch && s.height.is_auto() && !e.auto[0] && !e.auto[2] {
                 let pb = e.pb_height();
                 let (lo, hi) = min_max(&s.min_height, &s.max_height, height, pb, s.box_sizing);
                 constraint.forced_height = Some(clamp(h - e.margin.vertical() - pb, lo, hi) + pb);
                 frag = relayout(ctx, &constraint);
-            } else if axis == 1 && justify.kw == SelfKw::Stretch && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
+            } else if !track_x && (stack_self.kw == SelfKw::Stretch || (anon_vertical_rl && !non_stretch_replaced(it.node))) && s.width.is_auto() && !e.auto[3] && !e.auto[1] {
                 let pb = e.pb_width();
                 let (lo, hi) = min_max(&s.min_width, &s.max_width, Some(width), pb, s.box_sizing);
                 constraint.width = WidthMode::Forced(clamp(w - e.margin.horizontal() - pb, lo, hi) + pb);
                 frag = relayout(ctx, &constraint);
             }
         }
-        let item_rtl = style.inherited.direction == Direction::Rtl;
-        let (ax, safe_x, end_x) = align_util::grid_self_physical(reverse::self_align(justify, reversed[0]), rtl, item_rtl, true);
-        let (ay, safe_y, _) = align_util::grid_self_physical(reverse::self_align(align, reversed[1]), rtl, item_rtl, false);
+        let item_ws = style.inherited.writing_space();
+        let physical_align = lane_wm::physical([
+            lane_wm::alignment(map, item_ws, reverse::self_align(justify, reversed[0], axis == 1), 0),
+            lane_wm::alignment(map, item_ws, reverse::self_align(align, reversed[1], axis == 0), 1),
+        ], vertical);
+        let [(ax, safe_x, end_x), (ay, safe_y, end_y)] = physical_align;
         let free = w - frag.size.width - e.margin.horizontal();
-        if axis == 0 { inline.collect(&g, it, &span, &e, inner.children.len(), &mut frag); }
-        let dx = if let Some((_, end, _)) = (axis == 0).then(|| super::baseline::inline_metric(&g, it, &span, &e, frag.size.width, Some(&frag))).flatten() {
+        let inline_end = if !vertical && axis == 0 { inline.collect(ctx, &g, it, &span, &e, inner.children.len(), &mut frag) } else { None };
+        if vertical && track_x {
+            let metric = vertical_baselines.aligned_metric(index, map.block_rev);
+            inline.collect_measured(metric, inner.children.len(), &mut frag);
+        }
+        let dx = if let Some(offset) = vertical_baselines.offset(index, track_x, free) {
+            offset
+        } else if let Some(end) = inline_end {
             if end != rtl { free } else { 0.0 }
         } else { margin_offset(free, e.auto[3], e.auto[1], ax, safe_x, end_x) };
         let room = h - frag.size.height - e.margin.vertical();
-        let dy = if let Some(last) = baseline {
+        let dy = if let Some(offset) = vertical_baselines.offset(index, !track_x, room) {
+            offset
+        } else if let Some(last) = baseline {
             let shim = shared[baseline_track(&span, last)][usize::from(last)] - metric(&frag, last);
             if last {
                 room - shim
@@ -470,29 +532,37 @@ pub(super) fn layout<'a>(
                 shim
             }
         } else {
-            margin_offset(room, e.auto[0], e.auto[2], ay, safe_y, false)
+            margin_offset(room, e.auto[0], e.auto[2], ay, safe_y, end_y)
         };
         let stack_start = if flow.fill_reverse { extent - stack_offset - at - stack_size } else { at + stack_offset };
-        let (mut x, y) = if axis == 0 { (start, stack_start) } else { (stack_start, start) };
-        if rtl {
-            x = width - x - if axis == 0 { grid_size } else { w };
-        }
+        let grid_start = lane_wm::physical_start(map, axis, start, grid_size, p.extent);
+        let stack_start = lane_wm::physical_start(map, 1 - axis, stack_start, stack_size, extent);
+        let (x, y) = if track_x { (grid_start, stack_start) } else { (stack_start, grid_start) };
         frag.pos = Point::new(x + e.margin.left + dx, y + e.margin.top + dy);
+        frag.grid_area_size = Some(makepad_web_types::Size::new(w, h));
         inner.children.push(frag);
     }
     let baseline = |i: usize, last: bool| {
         let f = &inner.children[i];
-        let v = if last { f.last_baseline } else { f.first_baseline };
-        f.pos.y + v.unwrap_or(f.size.height)
+        let v = super::baseline::row_baseline(f, last);
+        let clips = f.style.box_style.overflow_y != makepad_web_css::Overflow::Visible;
+        f.pos.y + if clips { v.clamp(0.0, f.size.height) } else { v }
     };
-    if (axis == 0 && flow.fill_reverse) || (axis == 1 && flow.track_reverse) {
+    if (track_x && flow.fill_reverse) || (!track_x && flow.track_reverse) {
         std::mem::swap(&mut first, &mut last);
     }
     let mut first = first.into_iter().flatten();
     let last = last.into_iter().flatten();
-    if axis == 0 {
-        inner.first_baseline = first.map(|i| baseline(i, false)).reduce(f32::min);
-        inner.last_baseline = last.map(|i| baseline(i, true)).reduce(f32::max);
+    if track_x {
+        let real = |i: usize, last| {
+            let f = &inner.children[i];
+            (f.style.inherited.writing_space().inline_is_y()
+                || (if last { f.last_baseline } else { f.first_baseline }).is_some()).then(|| baseline(i, last))
+        };
+        inner.first_baseline = first.clone().filter_map(|i| real(i, false)).reduce(f32::min)
+            .or_else(|| first.map(|i| baseline(i, false)).reduce(f32::min));
+        inner.last_baseline = last.clone().filter_map(|i| real(i, true)).reduce(f32::max)
+            .or_else(|| last.map(|i| baseline(i, true)).reduce(f32::max));
     } else {
         inner.first_baseline = first_participant.or_else(|| first.next()).map(|i| baseline(i, false));
         inner.last_baseline = last_participant.or_else(|| last.last()).map(|i| baseline(i, true));
@@ -505,14 +575,19 @@ pub(super) fn layout<'a>(
     };
     // Keep specified definite template sizes available to computed style on
     // both axes. Only the lane-axis tracks participate in item placement.
-    let used = |i: usize| g.tracks[i][g.explicit[i].clone()].iter().map(|t| t.base).collect();
-    inner.grid_tracks = Some((used(0), used(1)));
+    let used_tracks = g.record_tracks(&mut inner);
     g.explicit[1 - axis] = 0..1;
     g.names[1 - axis].clear();
 
-    let (x, y) = if axis == 0 { (&p, &stack) } else { (&stack, &p) };
+    let (x, y) = if track_x { (&p, &stack) } else { (&stack, &p) };
+    if vertical {
+        let exported = inline.align(&g, &mut inner);
+        crate::grid_wm::abspos(&mut inner, b, map, x, y, &g, padding, used_tracks);
+        if let Some(info) = &mut inner.grid_abspos { info.inline = exported; }
+        return inner;
+    }
     let inline = inline.align(&g, &mut inner);
-    grid_abspos(&mut inner, b, x, y, g.explicit, g.names, padding, inline);
+    grid_abspos(&mut inner, b, x, y, used_tracks, g.explicit, g.names, padding, inline);
     for abs in &mut inner.abs {
         if let Some(a) = &mut abs.static_align {
             let child = &abs.b.style.box_style;
@@ -520,7 +595,12 @@ pub(super) fn layout<'a>(
                 (0, &mut a.x, align_util::resolve_justify_self(child, bs)),
                 (1, &mut a.y, align_util::resolve_align_self(child, bs)),
             ] {
-                if reversed[dim] && matches!(alignment.kw, SelfKw::Normal | SelfKw::Stretch | SelfKw::FlexStart | SelfKw::FlexEnd) {
+                // An absolutely positioned item's default static position is
+                // the flow-start edge, including on a reversed track axis.
+                let auto = if dim == 0 { child.justify_self == makepad_web_css::JustifySelf::Auto }
+                    else { child.align_self == makepad_web_css::AlignSelf::Auto };
+                let flow_start = auto && alignment.kw == SelfKw::Normal;
+                if reversed[dim] && (flow_start || reverse::self_align(alignment, true, dim != axis).kw != alignment.kw) {
                     *factor = 1.0 - *factor;
                 }
             }

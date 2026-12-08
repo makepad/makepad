@@ -11,8 +11,10 @@
 
 extern crate alloc;
 
+pub mod boot_control;
 pub mod cru_grf;
 pub mod dwmmc;
+pub mod ext4_pinned;
 pub mod gpio;
 pub mod i2c;
 pub mod mmio;

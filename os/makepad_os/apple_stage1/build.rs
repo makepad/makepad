@@ -8,6 +8,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=linker/stage1.ld");
     let target = env::var("TARGET").unwrap_or_default();
+    if env::var_os("CARGO_FEATURE_HOST_TEST").is_some() {
+        if target == "aarch64-unknown-none" {
+            panic!("host-test feature is for host unit tests only");
+        }
+        return;
+    }
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
     if target != "aarch64-unknown-none" || !flags.split('\x1f').any(|f| f == "relocation-model=pie") {
         panic!(

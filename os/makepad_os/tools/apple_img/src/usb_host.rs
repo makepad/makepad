@@ -16,7 +16,11 @@ const PING_CAP_AP_WDT_OK: u32 = 1 << 5;
 const WRITE_CHUNK: usize = 32 * 1024;
 
 fn hotload_ready(detail: u32) -> bool {
-    detail & 7 == 2 && (detail & PING_CAP_REPORTED == 0 || detail & PING_CAP_HOTLOAD_OK != 0)
+    let el_ok = matches!(detail & 7, 2 | 5);
+    el_ok && (detail & PING_CAP_REPORTED == 0 || detail & PING_CAP_HOTLOAD_OK != 0)
+}
+fn stage_label(detail: u32) -> &'static str {
+    if detail & 7 == 5 { "Stage-2" } else { "Stage-1" }
 }
 fn retry_io<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
@@ -246,8 +250,8 @@ fn request(port: &mut impl CdcIo, kind: PushKind, data: &[u8]) -> Result<OtaAck>
 }
 
 fn ping_summary(detail: u32, epoch: u32) -> String {
-    format!("Stage-1: chip=0x{:04x} EL={} MMU={} hotload_ready={} ap_wdt={} epoch={} detail={:#x}",
-        detail >> 16, detail & 3, detail & 4 != 0, hotload_ready(detail), detail & PING_CAP_AP_WDT_OK != 0, epoch, detail)
+    format!("{}: chip=0x{:04x} EL={} MMU={} hotload_ready={} ap_wdt={} epoch={} detail={:#x}",
+        stage_label(detail), detail >> 16, detail & 3, detail & 4 != 0, hotload_ready(detail), detail & PING_CAP_AP_WDT_OK != 0, epoch, detail)
 }
 
 pub fn ping(dev: &Path, out: &mut impl Write) -> Result<()> {
@@ -268,11 +272,12 @@ pub fn hotload(dev: &Path, image: &Path, dtb: Option<&Path>, out: &mut impl Writ
     let data = payload(&bytes, tree.as_ref().map(|(_, b)| b.as_slice()))?;
     let mut port = serial::open(dev, true).map_err(|e| e.to_string())?;
     let ping = request(&mut port.0, PushKind::Ping, &[])?;
+    let stage = stage_label(ping.detail);
     if !hotload_ready(ping.detail) {
-        return Err("Stage-1 reports hotload unavailable".into());
+        return Err(format!("{stage} reports hotload unavailable"));
     }
     request(&mut port.0, PushKind::KernelKexec, &data)?;
-    writeln!(out, "Stage-1 acknowledged {} bytes for chainload", data.len()).map_err(|e| e.to_string())
+    writeln!(out, "{stage} acknowledged {} bytes for chainload", data.len()).map_err(|e| e.to_string())
 }
 
 pub fn pull_adt(dev: &Path, dest: &Path) -> Result<()> {
@@ -307,6 +312,18 @@ mod tests {
         assert!(hotload_ready(v11 | PING_CAP_HOTLOAD_OK));
         assert!(!hotload_ready(v11 | PING_CAP_AP_WDT_OK));
         assert!(!hotload_ready(v11 | PING_CAP_HOTLOAD_OK | 4));
+    }
+
+    #[test]
+    fn m1_apple_img_hotload_ready_accepts_stage1_el2_and_stage2_el1() {
+        for detail in [0x8132_003a, 0x8132_003d, 0x8132_0005] {
+            assert!(hotload_ready(detail), "expected ready for {detail:#x}");
+        }
+        for detail in [0x8132_0035, 0x8132_003e, 0x8132_0039] {
+            assert!(!hotload_ready(detail), "expected refusal for {detail:#x}");
+        }
+        assert!(ping_summary(0x8132_003d, 99).starts_with("Stage-2:"));
+        assert!(ping_summary(0x8132_003a, 17).starts_with("Stage-1:"));
     }
 
     #[test]

@@ -588,7 +588,9 @@ impl<'a> Device<'a> {
             }
             Tx::Ack(After::Reboot) => {
                 delay_us(5_000);
-                wdt::reboot(self.wdt.ok_or("missing reset watchdog")?)
+                let r = self.wdt.ok_or("missing reset watchdog")?;
+                crate::clear_pmu_before_reboot();
+                wdt::reboot(r)
             }
             _ => Ok(()),
         }

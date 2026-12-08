@@ -1,5 +1,6 @@
 //! Value parsing: colours, lengths, `calc()`/`min()`/`max()`/`clamp()` and
 //! `var()` substitution.
+#![forbid(unsafe_code)]
 
 use crate::tokenizer::{block_end, Token};
 use std::cell::Cell;
@@ -16,6 +17,8 @@ pub(crate) struct UnitExtras {
     pub(crate) cq_height: Option<f32>,
     pub(crate) sibling_index: Option<u32>,
     pub(crate) sibling_count: Option<u32>,
+    /// Identity of the element for element-scoped `random()` keys.
+    pub(crate) random_element: Option<u64>,
     /// The element's computed `writing-mode` is vertical: `vi`/`vb`/`cqi`/`cqb` swap axes.
     pub(crate) vertical: bool,
 }
@@ -29,6 +32,7 @@ thread_local! {
         cq_height: None,
         sibling_index: None,
         sibling_count: None,
+        random_element: None,
         vertical: false,
     }) };
 }

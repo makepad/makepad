@@ -2,6 +2,7 @@
 //! (`get_inline_property`), preserving `calc()` expressions, `color-mix()`,
 //! relative color syntax (`from <color>`), `alpha()`, `contrast-color()`, and
 //! `light-dark()`.
+#![forbid(unsafe_code)]
 
 use crate::color::{is_system_color_name, ColorCtx};
 use crate::color_rcs::{contains_currentcolor, fmt_c4, parse_parsed_color};
@@ -399,6 +400,10 @@ fn has_relative_calc_unit(tokens: &[Token]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         if let Token::Function(name) = &tokens[i] {
+            // Values known only per element keep the function as written.
+            if ["random", "sibling-index", "sibling-count"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                return true;
+            }
             if crate::calc::is_math_function(name) {
                 let end = block_end(tokens, i);
                 if tokens[i + 1..end.min(tokens.len())].iter().any(|t| {

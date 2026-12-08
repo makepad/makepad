@@ -21,10 +21,12 @@ use dho900_input::{
     uart::{Dw8250, UART0_BASE},
     GpioBus as InputGpioBus, I2cBus as InputI2cBus, I2cError, Pin as InputPin, UartBus,
 };
+use super::sched_arm64::KMutex;
 use makepad_os_core::{
     abi::{PciAddr, PciBar, PciDeviceDesc, VirtioInputEvent, VA_MMIO_BASE},
     drv::{Clock, DmaMem, Mmio},
-    sync::TicketSpinLock,
+    lockdep::rank,
+    sync::RankedIrqSpinLock,
 };
 use makepad_os_rk3399_soc::{
     cru_grf::{hiword, Grf, PinFunc, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
@@ -230,8 +232,8 @@ struct AcqEngine {
     errors: u64,
 }
 
-static ACQ: TicketSpinLock<Option<AcqEngine>> = TicketSpinLock::new(None);
-static LIVE_WAVE: TicketSpinLock<([u16; 1024], usize, u64)> = TicketSpinLock::new(([32768; 1024], 0, 0));
+static ACQ: KMutex<Option<AcqEngine>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
+static LIVE_WAVE: RankedIrqSpinLock<([u16; 1024], usize, u64), super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(([32768; 1024], 0, 0));
 static LAST_ACQ_NS: AtomicU64 = AtomicU64::new(0);
 static USER_OWNS_HW: AtomicBool = AtomicBool::new(false);
 
@@ -282,7 +284,7 @@ impl InputRing {
     }
 }
 
-static INPUT_RING: TicketSpinLock<InputRing> = TicketSpinLock::new(InputRing::new());
+static INPUT_RING: RankedIrqSpinLock<InputRing, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(InputRing::new());
 
 pub fn poll_input_events(out: &mut [VirtioInputEvent]) -> usize {
     INPUT_RING.lock().drain(out)
@@ -357,7 +359,7 @@ impl ScopeUiState {
     }
 }
 
-static UI_STATE: TicketSpinLock<ScopeUiState> = TicketSpinLock::new(ScopeUiState::new());
+static UI_STATE: RankedIrqSpinLock<ScopeUiState, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(ScopeUiState::new());
 
 pub fn snapshot_ui_state() -> ScopeUiState {
     let mut g = UI_STATE.lock();
@@ -368,10 +370,10 @@ pub fn snapshot_ui_state() -> ScopeUiState {
 
 // --- Hardware Driver Handles --------------------------------------------------------------------
 
-static PANEL: TicketSpinLock<Option<FrontPanel<Dw8250<KernelMmio>>>> = TicketSpinLock::new(None);
-static TOUCH: TicketSpinLock<Option<Ft5422<SocI2c2Adapter>>> = TicketSpinLock::new(None);
+static PANEL: KMutex<Option<FrontPanel<Dw8250<KernelMmio>>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
+static TOUCH: KMutex<Option<Ft5422<SocI2c2Adapter>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 static LAST_POLL_NS: AtomicU64 = AtomicU64::new(0);
-static PCI_EP: TicketSpinLock<Option<EndpointBars>> = TicketSpinLock::new(None);
+static PCI_EP: KMutex<Option<EndpointBars>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 static PCIE_UP: AtomicBool = AtomicBool::new(false);
 
 pub fn pci_device_count() -> u32 {
@@ -519,7 +521,9 @@ fn init_front_panel() {
         let mut st = UI_STATE.lock();
         st.mcu_ver = ver.unwrap_or(0);
         st.chrome_dirty = true;
-        sync_panel_leds(&mut panel, &st);
+        let snap = *st;
+        drop(st);
+        sync_panel_leds(&mut panel, &snap);
     }
     let led_mask = panel.leds.0;
     *PANEL.lock() = Some(panel);
@@ -929,7 +933,8 @@ pub fn wait_ready() {
     }
 }
 
-fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut bool) {
+fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut bool) -> u64 {
+    let mut chirp_ms = 0;
     match ev {
         PanelEvent::Key { key, down: true } => {
             match key {
@@ -946,11 +951,11 @@ fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut boo
                     st.trig_y = 0;
                     *led_dirty = true;
                     st.set_event_label("AUTO RESET");
-                    super::rk3399_boot::chirp(15);
+                    chirp_ms = 15;
                 }
                 Key::Power => {
                     st.set_event_label("PWR CANCEL");
-                    super::rk3399_boot::chirp(12);
+                    chirp_ms = 12;
                 }
                 _ => st.set_event_label("PANEL KEY"),
             }
@@ -983,6 +988,7 @@ fn handle_panel_event(ev: PanelEvent, st: &mut ScopeUiState, led_dirty: &mut boo
         }
         _ => {}
     }
+    chirp_ms
 }
 
 fn handle_touch_event(ev: TouchEvent, st: &mut ScopeUiState, led_dirty: &mut bool) {
@@ -1107,22 +1113,16 @@ pub fn poll() {
     // 1. Poll front-panel MCU (keys, knobs, auto-cancel power) only while the kernel owns HW;
     //    once userspace (`makepad-dso`) starts, it owns UART0 directly via `__mkp_dho900_panel_*`.
     if !user_owns {
+        let mut evs = Vec::new();
         if let Some(panel) = PANEL.lock().as_mut() {
-            let mut evs: Vec<PanelEvent> = Vec::new();
             panel.poll(&mut |e| {
                 panel_to_virtio(&e, &mut push_input_event);
                 evs.push(e);
             });
-            if !evs.is_empty() {
-                let mut st = UI_STATE.lock();
-                for e in evs {
-                    handle_panel_event(e, &mut st, &mut led_dirty);
-                }
-                if led_dirty {
-                    sync_panel_leds(panel, &st);
-                    led_dirty = false;
-                }
-            }
+        }
+        for e in evs {
+            let chirp_ms = handle_panel_event(e, &mut UI_STATE.lock(), &mut led_dirty);
+            if chirp_ms != 0 { super::rk3399_boot::chirp(chirp_ms); }
         }
     }
 
@@ -1155,8 +1155,8 @@ pub fn poll() {
 
     if led_dirty {
         if let Some(panel) = PANEL.lock().as_mut() {
-            let st = UI_STATE.lock();
-            sync_panel_leds(panel, &st);
+            let snap = *UI_STATE.lock();
+            sync_panel_leds(panel, &snap);
         }
     }
 

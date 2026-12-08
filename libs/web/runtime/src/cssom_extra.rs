@@ -71,8 +71,9 @@ pub(crate) fn build_computed_style_handler(vm: &mut Vm) -> ObjId {
             return cx.get_prop(target, key, a[2]);
         }
         let name = cx.to_string(a[1])?;
-        if name.parse::<u32>().is_ok() {
-            return Ok(JsValue::UNDEFINED);
+        if let Ok(index) = name.parse::<u32>() {
+            let names = makepad_web_css::computed_longhand_names();
+            return Ok(names.get(index as usize).map_or(JsValue::UNDEFINED, |n| cx.vm.new_string(n)));
         }
         match css_prop_key(&name) {
             Some(css) => crate::cssom_js::computed_property(cx, a[0], &css),
@@ -231,7 +232,7 @@ pub(crate) fn iframe_computed_property(h: &WebHost, n: NodeId, pseudo: u64, key:
         let mut anims = AnimationEngine::default();
         let empty = Styles::default();
         let now = h.clock.anim_now();
-        anims.reconcile(dom, &empty, &base_styles, &styles, &engine, &h.shadow.shadow_engines, vp, now, false, h.config.max_animations);
+        anims.reconcile(dom, &empty, &empty, &base_styles, &styles, &engine, &h.shadow.shadow_engines, vp, now, false, h.config.max_animations);
         anims.sample(dom, &base_styles, &mut styles, &engine, vp, now);
     }
     let base_el = styles.elements.get(&n).cloned().or_else(|| {

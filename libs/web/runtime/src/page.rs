@@ -2,6 +2,7 @@
 use crate::fetch_worker::{NavFetchJob, ResourceKind};
 use crate::js_host::{HostAction, WebHost};
 use crate::session::about_blank;
+use crate::session_ext::CorsSetting;
 use crate::style_parallel::compute_styles_with_table_hints;
 use crate::tree_build::{build_input, layout_id, presentational_hints, table_hints, BuildContext, CssTraits, ImageState, Pictures, Sheets};
 use makepad_web_css::{BackgroundImage, RuleOriginKind, RuleSet, Stylesheet, ViewportCtx};
@@ -13,6 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[path = "page_reconcile.rs"]
 mod page_reconcile;
+#[path = "page_fe_image.rs"]
+pub(crate) mod fe_image;
 use page_reconcile::SheetSpec;
 
 /// A form submission asked for by script (`form.submit()`, `requestSubmit()`,
@@ -124,7 +127,13 @@ pub(crate) struct Page {
     pub sheet_cache: HashMap<String, (String, Url)>,
     pub(crate) requested_css: HashSet<String>,
     pub(crate) image_urls: HashMap<String, usize>,
+    /// Picture entries by `(initiator origin, URL, CORS mode)`: one fetch per distinct request.
+    pub(crate) image_keys: HashMap<(String, String, u8), usize>,
+    /// The document and CORS mode each picture entry is fetched for.
+    pub(crate) image_meta: HashMap<usize, (NodeId, CorsSetting)>,
     pub svg_sources: HashMap<NodeId, String>,
+    /// Published SVG sources whose `<feImage>` pictures are still loading, as written.
+    pub fe_image_pending: HashMap<makepad_web_types::SvgHandle, String>,
     pub inline_svg_nodes: Vec<NodeId>,
     /// `document.referrer`.
     pub referrer: Option<String>,
@@ -162,22 +171,13 @@ impl Page {
             defer_queue: VecDeque::new(), async_scripts: HashMap::new(), ordered_scripts: VecDeque::new(), written_scripts: VecDeque::new(), pending_writes: HashMap::new(), draining_ordered: false, non_force_async: HashSet::new(), script_sources: HashMap::new(), script_integrity: HashMap::new(), script_charset: HashMap::new(),
             doc_write_depth: 0, doc_write_bytes: 0, write_truncated: false, dom_content_loaded: false,
             generation: None, sheets_changed: true, table_hints: None, reconcile_walks: 0, sheet_specs: vec![], scope_roots: vec![], sheet_cache: HashMap::new(),
-            requested_css: HashSet::new(), image_urls: HashMap::new(), svg_sources: HashMap::new(), inline_svg_nodes: Vec::new(),
+            requested_css: HashSet::new(), image_urls: HashMap::new(), image_keys: HashMap::new(), image_meta: HashMap::new(), svg_sources: HashMap::new(), fe_image_pending: HashMap::new(), inline_svg_nodes: Vec::new(),
             referrer: None, referrer_policy: ReferrerPolicy::default(), charset_name: "UTF-8",
             pending_form_submit: None, pending_refresh: None, meta_refresh_checked: false,
             raw_document_html: None, last_layout_passes: 0, warned_container_limit: false,
             dom,
             doc,
         }
-    }
-
-    pub(crate) fn request_image(&mut self, url: Url, actions: &mut Vec<HostAction>) -> usize {
-        *self.image_urls.entry(url.to_string()).or_insert_with(|| {
-            let index = self.pictures.states.len();
-            self.pictures.states.push(ImageState::Pending);
-            actions.push(HostAction::Resource(ResourceKind::Image { key: index as u64 }, url));
-            index
-        })
     }
 
     pub(crate) fn blank() -> Self {
@@ -205,6 +205,59 @@ impl WebHost {
         if !meta.charset_name.is_empty() { self.page.charset_name = meta.charset_name; }
         self.sub.wiz.tt.csp = meta.trusted_types;
         self.worker.set_document_context(Some(self.page.url.clone()), meta.referrer_policy);
+    }
+
+    /// The entry of the top-level document's no-CORS picture at `url`.
+    pub(crate) fn request_image(&mut self, url: Url) -> usize {
+        self.request_image_for(self.page.doc, url, CorsSetting::NoCors)
+    }
+
+    /// The entry of the picture at `url` as `doc` asks for it with `cors`, asking for it the
+    /// first time: entries are shared only by requests with the same origin, URL and CORS
+    /// mode, as their responses (cookies, CORS checks) may differ. A small `data:` picture
+    /// decodes at once, so the layout that follows (a script reading sizes right after the
+    /// parser made the `<img>`) already has its natural size; its pixels reach the renderer
+    /// through `events_out` before the next paint.
+    pub(crate) fn request_image_for(&mut self, doc: NodeId, url: Url, cors: CorsSetting) -> usize {
+        let url_key = url.to_string();
+        let key = (self.document_origin(doc).to_string(), url_key.clone(), cors_key(cors));
+        if let Some(&idx) = self.page.image_keys.get(&key) {
+            return idx;
+        }
+        let idx = self.page.pictures.states.len();
+        self.page.pictures.states.push(ImageState::Pending);
+        self.page.image_keys.insert(key, idx);
+        self.page.image_urls.entry(url_key).or_insert(idx);
+        self.page.image_meta.insert(idx, (doc, cors));
+        let Some(result) = crate::fetch_worker::decode_data_picture(&url) else {
+            self.actions.push(HostAction::Resource(ResourceKind::Image { key: idx as u64 }, url));
+            return idx;
+        };
+        let state = match result {
+            Ok(payload) => {
+                let (state, op) = crate::media_js::decoded_picture_state(self, idx, payload);
+                self.events_out.extend(op.map(crate::RuntimeEvent::Resource));
+                state
+            }
+            Err(_) => ImageState::Failed,
+        };
+        self.page.pictures.states[idx] = state;
+        idx
+    }
+
+    /// The document and CORS mode a queued resource load is made for; `None` drops the load
+    /// of a frame style sheet whose document is gone.
+    pub(crate) fn resource_initiator(&self, kind: ResourceKind) -> Option<(NodeId, CorsSetting)> {
+        match kind {
+            ResourceKind::Image { key } =>
+                Some(self.page.image_meta.get(&(key as usize)).copied().unwrap_or((self.page.doc, CorsSetting::NoCors))),
+            ResourceKind::FrameStylesheet { iframe_id, load_id, slot, .. } => {
+                let frame = self.frames.by_iframe.get(&crate::shadow_js::node_id(iframe_id))
+                    .filter(|f| f.active && f.load_id == load_id)?;
+                Some((frame.doc, frame.render.sheet_cors.get(&slot).copied().unwrap_or(CorsSetting::NoCors)))
+            }
+            _ => Some((self.page.doc, CorsSetting::NoCors)),
+        }
     }
 
     pub(crate) fn has_user_activation(&self) -> bool {
@@ -274,6 +327,7 @@ impl WebHost {
     fn layout(&mut self, measurer: &mut dyn TextMeasurer) {
         // Intermediate container sizes must not clamp away the user's scroll.
         let timed = self.sub.devtools.start();
+        self.dirty.local_layout_roots.clear();
         let viewport_scroll = self.paint_tree.viewport_scroll;
         let scrolled: Vec<(LayoutNodeId, Point)> = self.paint_tree.nodes.iter()
             .filter(|n| n.scroll_offset != Point::ZERO)
@@ -304,13 +358,13 @@ impl WebHost {
         for (id, offset) in scrolled {
             if let Some(clamped) = self.paint_tree.set_scroll_offset(id, offset) {
                 if clamped != offset {
-                    self.smooth_scrolls.queue_scroll(Some(id), true);
+                    self.queue_scroll_events(Some(id), true);
                 }
             }
         }
         let clamped_vp = self.paint_tree.set_viewport_scroll(viewport_scroll);
         if clamped_vp != viewport_scroll {
-            self.smooth_scrolls.queue_scroll(None, true);
+            self.queue_scroll_events(None, true);
         }
         // Child documents lay out at the content boxes the pass above gave their iframes.
         let frames = self.sub.devtools.start();
@@ -496,6 +550,9 @@ impl WebHost {
                 engine.adopt_registry(self.engine.registry(), false);
             }
         }
+        if !self.dirty.style && !self.dirty.attr_nodes.is_empty() {
+            crate::relayout_local::try_fast_attr_restyle(self);
+        }
         let now = self.clock.anim_now();
         if std::mem::take(&mut self.dirty.style) {
             self.restyle(now, true);
@@ -506,16 +563,20 @@ impl WebHost {
             } else {
                 std::collections::HashSet::new()
             };
-            let changed = self.sample_animations(now);
-            self.dirty.layout |= changed;
-            if changed && !self.page.inline_svg_nodes.is_empty() {
-                crate::svg_embed::sync_inline_svgs_for_animations(self, &prev_animated);
+            // Paint-only samples patch the laid-out tree in place.
+            if crate::anim_patch::sample_animations_incremental(self, now) == crate::anim_patch::AnimSampleOutcome::NeedsLayout {
+                self.dirty.layout = true;
+                if !self.page.inline_svg_nodes.is_empty() {
+                    crate::svg_embed::sync_inline_svgs_for_animations(self, &prev_animated);
+                }
             }
         }
     }
 
     fn restyle(&mut self, now: f64, reconcile_animations: bool) {
         let timed = self.sub.devtools.start();
+        self.dirty.attr_nodes.clear();
+        self.dirty.local_layout_roots.clear();
         let vp = self.media_ctx();
         // Mutations a turn kept from reconciliation still count.
         if self.page.table_hints.is_none() || self.page.dom.dirty_flags().contains(makepad_web_dom::DomDirtyFlags::TABLE_HINT) {
@@ -528,14 +589,15 @@ impl WebHost {
             if self.animations.needs_sample(now) {
                 self.animations.sample(&self.page.dom,&self.base_styles,&mut self.styles,&self.engine,vp,now);
             }
-            let prior = if self.base_styles.elements.is_empty() { &self.styles } else { &self.base_styles };
-            self.animations.reconcile(&self.page.dom,prior,&base,&self.styles,&self.engine,&self.shadow.shadow_engines,vp,
-                now,self.has_rendered_once,self.config.max_animations);
+            // An element without a base style showed its base style.
+            self.animations.reconcile(&self.page.dom,&self.base_styles,&self.styles,&base,&self.styles,&self.engine,
+                &self.shadow.shadow_engines,vp,now,self.has_rendered_once,self.config.max_animations);
         }
-        // Static pages use a single style map. Only element styles receive
+        // Static pages use a single style map; an animated one keeps the base styles of
+        // the effects' elements and their descendants only. Only element styles receive
         // animation overrides, so pseudo-element maps never need copying.
         self.base_styles = if self.animations.has_effects() {
-            crate::tree_build::Styles { elements: base.elements.clone(), ..Default::default() }
+            crate::anim_patch::sparse_base(&self.page.dom, &self.animations, &base)
         } else {
             Default::default()
         };
@@ -546,7 +608,9 @@ impl WebHost {
         if self.animations.has_effects() || self.animations.needs_sample(now) {
             self.sample_animations(now);
         }
+        let published = self.events_out.len();
         crate::svg_embed::sync_inline_svgs(self);
+        fe_image::publish_fe_images(self, published);
         self.sub.devtools.lap(timed, |p| &mut p.style_recalc_us);
         if timed.is_some() {
             self.sub.devtools.frame_accum.style_dirty_count = self.styles.elements.len() as u32;
@@ -556,25 +620,40 @@ impl WebHost {
     fn sample_animations(&mut self, now: f64) -> bool {
         let vp = self.media_ctx();
         let changed = self.animations.sample(&self.page.dom, &self.base_styles, &mut self.styles, &self.engine, vp, now);
-        if !self.animations.has_effects() {
-            self.base_styles = Default::default();
-        }
+        crate::anim_patch::release_finished(self);
         changed
     }
 
-    fn prepare_layout(&mut self) -> bool {
+    /// Brings styles up to date; `Some(full)` when a layout is due, `full` false when
+    /// only the subtrees an incremental restyle stashed need one.
+    fn prepare_layout(&mut self) -> Option<bool> {
         self.update_animated_styles();
-        std::mem::take(&mut self.dirty.layout)
+        if std::mem::take(&mut self.dirty.layout) {
+            Some(true)
+        } else {
+            (!self.dirty.local_layout_roots.is_empty()).then_some(false)
+        }
+    }
+
+    /// A full layout, or the stashed subtrees in place when that is exact. Returns
+    /// whether the full layout ran.
+    fn run_layout(&mut self, full: bool, measurer: &mut dyn TextMeasurer) -> bool {
+        if !full && self.layout_stashed_roots(measurer) {
+            return false;
+        }
+        self.layout(measurer);
+        true
     }
 
     pub(crate) fn ensure_layout_for_js(&mut self) {
         // Script read geometry after a change: the restyle and layout it forces are timed as such.
         let forced = self.sub.devtools.start();
-        if !self.prepare_layout() { return; }
+        let Some(full) = self.prepare_layout() else { return };
         let mut cache = std::mem::take(&mut self.text_cache);
         let mut measurer = CachedMeasurer { cache: &mut cache, approximate: false, ahem: self.config.enable_ahem_font };
-        self.layout(&mut measurer);
-        self.dirty.layout_approx = measurer.approximate;
+        let ran_full = self.run_layout(full || self.dirty.layout_approx, &mut measurer);
+        // A splice keeps the approximations of the boxes it left alone.
+        self.dirty.layout_approx = measurer.approximate || (!ran_full && self.dirty.layout_approx);
         if !self.styles.elements.is_empty() { self.has_rendered_once = true; }
         self.dirty.paint = true;
         self.text_cache = cache;
@@ -583,10 +662,11 @@ impl WebHost {
 
     pub(crate) fn flush_layout(&mut self, inner: &mut dyn TextMeasurer) -> bool {
         let layout = self.prepare_layout();
-        if !layout && !self.dirty.layout_approx { return false; }
+        if layout.is_none() && !self.dirty.layout_approx { return false; }
+        let full = layout != Some(false) || self.dirty.layout_approx;
         self.dirty.layout_approx = false;
         let mut cache = std::mem::take(&mut self.text_cache);
-        self.layout(&mut RecordingMeasurer { cache: &mut cache, inner });
+        self.run_layout(full, &mut RecordingMeasurer { cache: &mut cache, inner });
         self.has_rendered_once = true;
         self.text_cache = cache;
         self.dirty.paint = true;
@@ -594,21 +674,78 @@ impl WebHost {
     }
 
     fn register_background_images(&mut self) {
-        let page = &mut self.page;
         let styles = &self.styles;
-        for style in styles.elements.values().chain(styles.before.values()).chain(styles.after.values()).chain(styles.marker.values()) {
-            let bs = &style.box_style;
-            for image in bs.background_images.iter().chain(bs.mask.iter().flat_map(|mask| &mask.images)) {
-                let BackgroundImage::Url(raw) = image else { continue };
-                if raw.trim().is_empty() || page.pictures.background_urls.contains_key(raw) { continue; }
-                if let Ok(url) = Url::parse_with_base(raw, &page.base) {
-                    let index = page.request_image(url, &mut self.actions);
-                    page.pictures.background_urls.insert(raw.clone(), index);
-                }
-            }
+        let all = styles.elements.values().chain(styles.before.values()).chain(styles.after.values()).chain(styles.marker.values());
+        let wanted = wanted_images(&self.page, all);
+        self.request_background_images(wanted);
+        let styles = &self.styles;
+        self.page.pictures.wants_unoriented |= styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
+            .any(|s| s.inherited.image_orientation() == makepad_web_css::ImageOrientation::None);
+        self.upload_unoriented_pictures();
+    }
+
+    /// [`Self::register_background_images`] for the element styles of `nodes` alone.
+    pub(crate) fn register_background_images_for(&mut self, nodes: &[NodeId]) {
+        let wanted = wanted_images(&self.page, nodes.iter().filter_map(|n| self.styles.elements.get(n)));
+        self.request_background_images(wanted);
+        if nodes.iter().filter_map(|n| self.styles.elements.get(n))
+            .any(|s| s.inherited.image_orientation() == makepad_web_css::ImageOrientation::None)
+        {
+            self.page.pictures.wants_unoriented = true;
+            self.upload_unoriented_pictures();
         }
     }
 
+    fn request_background_images(&mut self, wanted: Vec<(String, Url)>) {
+        for (raw, url) in wanted {
+            if self.page.pictures.background_urls.contains_key(&raw) { continue; }
+            let index = self.request_image(url);
+            self.page.pictures.background_urls.insert(raw, index);
+        }
+    }
+
+    /// Uploads the unturned pixels of every EXIF-turned raster picture once some style asks for
+    /// `image-orientation: none` (CSS Images 3 §5.1), from the pixels kept for `drawImage()`.
+    /// Cost: one pass over each such picture's pixels, once.
+    pub(crate) fn upload_unoriented_pictures(&mut self) {
+        let pictures = &mut self.page.pictures;
+        if !pictures.wants_unoriented || pictures.exif.len() == pictures.unoriented.len() {
+            return;
+        }
+        let todo: Vec<(usize, u8)> = pictures.exif.iter().filter(|(i, _)| !pictures.unoriented.contains_key(i)).map(|(&i, &o)| (i, o)).collect();
+        for (idx, orientation) in todo {
+            let Some((w, h, rgba)) = self.page.pictures.raster_rgba.get(&idx).cloned() else { continue };
+            let upright = makepad_image_decode::Decoded { width: w as usize, height: h as usize, frames: vec![rgba], ..Default::default() };
+            let stored = makepad_image_decode::apply_exif_orientation(upright, makepad_image_decode::inverse_exif_orientation(u16::from(orientation)));
+            let handle = makepad_web_types::ImageHandle(self.worker.handle());
+            let (width, height) = (stored.width as u32, stored.height as u32);
+            let rgba = stored.frames.into_iter().next().unwrap_or_default();
+            self.events_out.push(crate::RuntimeEvent::Resource(crate::ResourceOp::PutImageRgba { handle, width, height, rgba }));
+            self.page.pictures.unoriented.insert(idx, handle);
+            self.dirty.layout = true;
+        }
+    }
+}
+
+/// The image URLs `styles` name that the page has not requested yet. A
+/// `::first-letter` style rides on its block's box style.
+fn wanted_images<'a>(page: &Page, styles: impl Iterator<Item = &'a makepad_web_css::ComputedStyle>) -> Vec<(String, Url)> {
+    let mut wanted: Vec<(String, Url)> = Vec::new();
+    for style in styles.flat_map(|s| std::iter::once(s).chain(s.box_style.first_letter.as_deref())) {
+        let bs = &style.box_style;
+        let mut extra: Vec<String> = crate::tree_build::build_images::content_image(bs).map(|s| s.url).into_iter().collect();
+        extra.extend(crate::tree_build::build_images::background_fallbacks(bs).into_iter().flatten().flatten().flat_map(|f| f.urls));
+        extra.extend(crate::tree_build::build_images::remote_document_urls(bs));
+        let urls = bs.background_images.iter().chain(bs.mask.iter().flat_map(|mask| &mask.images))
+            .filter_map(|image| if let BackgroundImage::Url(raw) = image { Some(raw) } else { None });
+        for raw in urls.chain(extra.iter()) {
+            if raw.trim().is_empty() || page.pictures.background_urls.contains_key(raw) { continue; }
+            if let Ok(url) = Url::parse_with_base(raw, &page.base) {
+                wanted.push((raw.clone(), url));
+            }
+        }
+    }
+    wanted
 }
 
 #[cfg(test)]
@@ -661,4 +798,27 @@ mod tests {
         });
         assert_eq!(value.as_deref(), Some("outer|23px|add|allow-discrete|true"));
     }
+
+    /// A small `data:` picture decodes when it is asked for, so an inline script after the
+    /// `<img>` reads its size and `complete` without waiting for a worker.
+    #[test]
+    fn data_url_image_decodes_synchronously_before_inline_script_layout() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAD0lEQVR4nGNgaGAAIRQKAB+VAwEwym9BAAAAAElFTkSuQmCC";
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), MockTransport::default());
+        page.handle_command(PageCommand::LoadHtml { base_url: "https://example.test/".into(), html: format!(r#"<!doctype html>
+            <body style="margin:0"><img id="i" src="{png}"><script>
+                window.seen = [i.naturalWidth, i.naturalHeight, i.complete, i.getBoundingClientRect().width, i.offsetHeight].join("|");
+            </script>"#) }, &mut FixedTextMeasurer);
+        let result = page.handle_command(PageCommand::EvalJs { id: 1, source: "window.seen".into() }, &mut FixedTextMeasurer);
+        let value = result.into_iter().find_map(|e| match e {
+            RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) => Some(value),
+            _ => None,
+        });
+        assert_eq!(value.as_deref(), Some("2|3|true|2|3"), "natural size, complete and laid-out size are known to the inline script");
+    }
+}
+
+/// A hashable key for a CORS settings state.
+fn cors_key(cors: CorsSetting) -> u8 {
+    match cors { CorsSetting::NoCors => 0, CorsSetting::Anonymous => 1, CorsSetting::UseCredentials => 2 }
 }

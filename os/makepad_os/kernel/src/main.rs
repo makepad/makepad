@@ -385,6 +385,9 @@ static KERNEL_HEAP: arch::arm64::mm_heap::KernelHeap = arch::arm64::mm_heap::Ker
 #[cfg(target_arch = "aarch64")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    if arch::arm64::apple_boot::is_active() {
+        arch::arm64::apple_boot::fatal_panic(info);
+    }
     arch::arm64::uart8250::fatal(|w| {
         use makepad_os_core::hal::Arch;
         let _ = writeln!(w, "[PANIC] core {}: {}", arch::CurrentArch::local_core_id(), info);

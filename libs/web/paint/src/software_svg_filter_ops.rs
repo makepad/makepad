@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 //! Pixel kernels & buffer helpers for SVG `<filter>` primitives:
 //! - Separable sliding extrema for rectangular `feMorphology` kernels.
 //! - 3x3 Sobel alpha-bump normals + `feDistantLight` / `fePointLight` / `feSpotLight`.
-//! - Value-noise `feTurbulence`, color-space conversion, transfer functions, compositing, blending.
+//! - Reference Perlin `feTurbulence` (Filter Effects 1 §15.26), color-space conversion, transfer functions, compositing, blending.
 
 use super::software_blend::blend;
 use super::{Layer, Px, Space};
@@ -290,6 +291,79 @@ pub(super) fn eval_lighting(
     }
 }
 
+/// The lattice of the reference Perlin turbulence of Filter Effects 1 §15.26: a shuffled
+/// selector and four channels of unit gradients, drawn from the seeded Park–Miller generator.
+struct PerlinLattice {
+    selector: [usize; 2 * 256 + 2],
+    gradient: [[[f64; 2]; 2 * 256 + 2]; 4],
+}
+
+impl PerlinLattice {
+    fn new(seed: f32) -> Self {
+        const M: i64 = 2_147_483_647;
+        let random = |s: i64| {
+            let r = 16_807 * (s % 127_773) - 2_836 * (s / 127_773);
+            if r <= 0 { r + M } else { r }
+        };
+        // The seed is truncated toward zero, then brought into the generator's range.
+        let mut seed = seed.trunc() as i64;
+        if seed <= 0 {
+            seed = -(seed % (M - 1)) + 1;
+        }
+        seed = seed.min(M - 1);
+        let mut lat = Self { selector: [0; 2 * 256 + 2], gradient: [[[0.0; 2]; 2 * 256 + 2]; 4] };
+        for k in 0..4 {
+            for i in 0..256 {
+                lat.selector[i] = i;
+                for j in 0..2 {
+                    seed = random(seed);
+                    lat.gradient[k][i][j] = ((seed % 512) - 256) as f64 / 256.0;
+                }
+                let g = lat.gradient[k][i];
+                let len = (g[0] * g[0] + g[1] * g[1]).sqrt();
+                if len > 0.0 {
+                    lat.gradient[k][i] = [g[0] / len, g[1] / len];
+                }
+            }
+        }
+        for i in (1..256).rev() {
+            seed = random(seed);
+            lat.selector.swap(i, (seed % 256) as usize);
+        }
+        for i in 0..258 {
+            lat.selector[256 + i] = lat.selector[i];
+            for k in 0..4 {
+                lat.gradient[k][256 + i] = lat.gradient[k][i];
+            }
+        }
+        lat
+    }
+
+    /// Gradient noise of channel `ch` at `v`: 0 on every lattice point.
+    fn noise2(&self, ch: usize, v: [f64; 2]) -> f64 {
+        let axis = |t: f64| {
+            let t = t + 4096.0;
+            let b0 = (t as i64 & 255) as usize;
+            let r0 = t - t.trunc();
+            (b0, (b0 + 1) & 255, r0, r0 - 1.0)
+        };
+        let (bx0, bx1, rx0, rx1) = axis(v[0]);
+        let (by0, by1, ry0, ry1) = axis(v[1]);
+        let (i, j) = (self.selector[bx0], self.selector[bx1]);
+        let g = &self.gradient[ch];
+        let dot = |b: usize, rx: f64, ry: f64| rx * g[b][0] + ry * g[b][1];
+        let curve = |t: f64| t * t * (3.0 - 2.0 * t);
+        let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
+        let (sx, sy) = (curve(rx0), curve(ry0));
+        let a = lerp(sx, dot(self.selector[i + by0], rx0, ry0), dot(self.selector[j + by0], rx1, ry0));
+        let b = lerp(sx, dot(self.selector[i + by1], rx0, ry1), dot(self.selector[j + by1], rx1, ry1));
+        lerp(sy, a, b)
+    }
+}
+
+/// `feTurbulence` by the reference algorithm of Filter Effects 1 §15.26 (without tile
+/// stitching), sampled at pixel centres in the primitive's user space. Each channel is the
+/// octave sum, `(sum + 1) / 2` for fractal noise, straight colour premultiplied by its alpha.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_turbulence(
     sub_bounds: [i32; 4], bfx: f32, bfy: f32, octaves: u32, seed: f32, kind: TurbulenceType, sp: Space, out: &mut FilterBuf,
@@ -297,36 +371,22 @@ pub(super) fn eval_turbulence(
     let [fx0, fy0, fx1, _] = out.bounds;
     let fw = (fx1 - fx0) as usize;
     let [sx0, sy0, sx1, sy1] = sub_bounds;
-    let hash = |ix: i32, iy: i32, ch: u32, s: u32| -> f32 {
-        let mut h = (ix as u32).wrapping_mul(374_761_393) ^ (iy as u32).wrapping_mul(668_265_263)
-            ^ ch.wrapping_mul(2_246_822_519) ^ s.wrapping_mul(3_266_489_917);
-        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-        ((h ^ (h >> 16)) & 0xFFFF) as f32 / 32767.5 - 1.0
-    };
-    let noise2d = |x: f32, y: f32, ch: u32, s: u32| -> f32 {
-        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-        let (tx, ty) = (x - ix as f32, y - iy as f32);
-        let (ux, uy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
-        let a = hash(ix, iy, ch, s) + (hash(ix + 1, iy, ch, s) - hash(ix, iy, ch, s)) * ux;
-        let b = hash(ix, iy + 1, ch, s) + (hash(ix + 1, iy + 1, ch, s) - hash(ix, iy + 1, ch, s)) * ux;
-        a + (b - a) * uy
-    };
-    let (seed_u, octs) = (seed.round() as i32 as u32, octaves.clamp(1, 16));
+    let lattice = PerlinLattice::new(seed);
+    let fractal = kind == TurbulenceType::FractalNoise;
     for y in sy0..sy1 {
         for x in sx0..sx1 {
             let p = sp.local(x as f32 + 0.5, y as f32 + 0.5);
             let mut ch = [0.0f32; 4];
             for (c_idx, slot) in ch.iter_mut().enumerate() {
-                let (mut sum, mut fx, mut fy, mut amp) = (0.0f32, bfx, bfy, 1.0f32);
-                for o in 0..octs {
-                    let v = noise2d(p.x * fx, p.y * fy, c_idx as u32, seed_u.wrapping_add(o));
-                    sum += match kind { TurbulenceType::FractalNoise => v * amp, TurbulenceType::Turbulence => v.abs() * amp };
-                    fx *= 2.0; fy *= 2.0; amp *= 0.5;
+                let (mut sum, mut ratio) = (0.0f64, 1.0f64);
+                let mut v = [f64::from(p.x) * f64::from(bfx), f64::from(p.y) * f64::from(bfy)];
+                for _ in 0..octaves {
+                    let n = lattice.noise2(c_idx, v);
+                    sum += if fractal { n } else { n.abs() } / ratio;
+                    v = [v[0] * 2.0, v[1] * 2.0];
+                    ratio *= 2.0;
                 }
-                *slot = match kind {
-                    TurbulenceType::FractalNoise => (sum * 0.5 + 0.5).clamp(0.0, 1.0),
-                    TurbulenceType::Turbulence => sum.clamp(0.0, 1.0),
-                };
+                *slot = (if fractal { (sum + 1.0) * 0.5 } else { sum }).clamp(0.0, 1.0) as f32;
             }
             let a = ch[3];
             out.px[(y - fy0) as usize * fw + (x - fx0) as usize] = [ch[0] * a, ch[1] * a, ch[2] * a, a];

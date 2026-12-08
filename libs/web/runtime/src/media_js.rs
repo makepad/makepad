@@ -312,6 +312,8 @@ fn new_image_element(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<
         reserve(vm, h, 1)?;
         let n = h.page.dom.create_element(Namespace::Html, "img");
         h.detached_roots.insert(n);
+        let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
+        h.set_owner(n, doc);
         if let Some(w) = w { h.page.dom.set_attr(n, "width", &w.to_string()); }
         if let Some(hd) = h_dim { h.page.dom.set_attr(n, "height", &hd.to_string()); }
         Ok(h.wrap_node(vm, n))
@@ -341,6 +343,32 @@ fn new_option_element(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult
     })
 }
 
+/// The state of picture `idx` once `payload` decoded, and the op that hands its pixels (or SVG
+/// source) to the renderer under a fresh handle. Raster pixels are also kept for
+/// `drawImage()` while they fit the cache.
+pub(crate) fn decoded_picture_state(h: &mut WebHost, idx: usize, payload: DecodedPayload) -> (ImageState, Option<ResourceOp>) {
+    match payload {
+        DecodedPayload::ImageRgba { width, height, rgba, exif_orientation } => {
+            let handle = ImageHandle(h.worker.handle());
+            if exif_orientation > 1 {
+                h.page.pictures.exif.insert(idx, exif_orientation);
+            }
+            if h.media.cached_rgba_bytes.saturating_add(rgba.len()) <= MAX_CACHED_IMAGE_RGBA_BYTES {
+                h.media.cached_rgba_bytes += rgba.len();
+                h.page.pictures.raster_rgba.insert(idx, (width, height, rgba.clone()));
+            }
+            let state = ImageState::Raster { handle, size: Size::new(width as f32, height as f32) };
+            (state, Some(ResourceOp::PutImageRgba { handle, width, height, rgba }))
+        }
+        DecodedPayload::Svg { width, height, intrinsic, source } => {
+            let handle = SvgHandle(h.worker.handle());
+            h.page.pictures.svg_text.insert(idx, source.clone());
+            (ImageState::Svg { handle, size: Size::new(width, height), intrinsic }, Some(ResourceOp::PutSvg { handle, source }))
+        }
+        _ => (ImageState::Failed, None),
+    }
+}
+
 fn img_state(h: &WebHost, n: NodeId) -> Option<(usize, ImageState)> {
     let idx = h.page.pictures.images.get(&n).copied().or_else(|| h.media.node_image.get(&n).copied())?;
     Some((idx, *h.page.pictures.states.get(idx)?))
@@ -350,7 +378,7 @@ fn img_metric(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
         let natural = img_state(h, n).and_then(|(_, st)| match st {
-            ImageState::Raster { size, .. } | ImageState::Svg { size, .. } => Some(size),
+            ImageState::Raster { size, .. } | ImageState::Svg { size, .. } => Some(h.page.pictures.density_scaled(n, size)),
             ImageState::Pending | ImageState::Failed => None,
         });
         match key {
@@ -424,11 +452,16 @@ fn img_decode(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue
 }
 
 fn selected_image_url(h: &WebHost, n: NodeId) -> Option<Url> {
+    selected_image_source(h, n).map(|(url, _)| url)
+}
+
+/// The URL an `<img>` selects and that candidate's density.
+fn selected_image_source(h: &WebHost, n: NodeId) -> Option<(Url, f32)> {
     let doc = h.owner_document(n);
     let base = if doc == h.page.doc && h.page.generation == Some(h.page.dom.generation()) {
         h.page.base.clone()
     } else { h.document_base(doc) };
-    crate::picture_src::resolve_img_url(&h.page.dom, n, &base, &h.media_ctx())
+    crate::picture_src::resolve_img_source(&h.page.dom, n, &base, &h.media_ctx())
 }
 
 /// Frame documents are separate DOM roots. Include the selected resources in their load barrier.
@@ -477,7 +510,7 @@ pub(crate) fn track_responsive(h: &mut WebHost, n: NodeId) {
 
 pub(crate) fn image_src_changed(h: &mut WebHost, n: NodeId) {
     track_responsive(h, n);
-    let Some(url) = selected_image_url(h, n) else {
+    let Some((url, density)) = selected_image_source(h, n) else {
         h.media.node_image.remove(&n);
         h.media.notified.remove(&n);
         h.media.pending_events.retain(|(node, _)| *node != n);
@@ -489,12 +522,17 @@ pub(crate) fn image_src_changed(h: &mut WebHost, n: NodeId) {
         return;
     };
     let key = url.to_string();
-    let idx = h.page.request_image(url, &mut h.actions);
+    let cors = crate::session_ext::CorsSetting::from_attr(h.page.dom.get_attr(n, "crossorigin"));
+    let idx = h.request_image_for(h.owner_document(n), url, cors);
     if h.media.node_image.get(&n) != Some(&idx) {
         h.dirty.layout = true;
         if let Some(f) = h.frames.frame_of_doc(h.owner_document(n)).and_then(|f| h.frames.by_iframe.get_mut(&f)) {
             f.render.dirty_layout = true;
         }
+    }
+    if h.page.pictures.densities.get(&n).copied().unwrap_or(1.0) != density {
+        h.page.pictures.set_density(n, density);
+        h.dirty.layout = true;
     }
     if h.is_in_active_doc(n) {
         h.page.pictures.images.insert(n, idx);
@@ -531,7 +569,8 @@ pub(crate) fn register_link_preload_image(h: &mut WebHost, n: NodeId, url: Url) 
         return;
     }
     h.media.notified.insert(n, key);
-    let idx = h.page.request_image(url, &mut h.actions);
+    let cors = crate::session_ext::CorsSetting::from_attr(h.page.dom.get_attr(n, "crossorigin"));
+    let idx = h.request_image_for(h.owner_document(n), url, cors);
     match h.page.pictures.states.get(idx).copied() {
         Some(ImageState::Pending) => {
             let list = h.media.link_waiters.entry(idx).or_default();
@@ -751,23 +790,14 @@ impl PageSession {
         self.outstanding = self.outstanding.saturating_sub(1);
         let idx = key as usize;
         let state = match result {
-            Ok(DecodedPayload::ImageRgba { width, height, rgba }) => {
-                let handle = ImageHandle(self.handle());
-                if self.host.media.cached_rgba_bytes.saturating_add(rgba.len()) <= MAX_CACHED_IMAGE_RGBA_BYTES {
-                    self.host.media.cached_rgba_bytes += rgba.len();
-                    self.host.page.pictures.raster_rgba.insert(idx, (width, height, rgba.clone()));
+            Ok(payload) => {
+                let (state, op) = decoded_picture_state(&mut self.host, idx, payload);
+                if let Some(op) = op {
+                    events.push(RuntimeEvent::Resource(op));
+                    self.stats.images_loaded += 1;
                 }
-                events.push(RuntimeEvent::Resource(ResourceOp::PutImageRgba { handle, width, height, rgba }));
-                self.stats.images_loaded += 1;
-                ImageState::Raster { handle, size: Size::new(width as f32, height as f32) }
+                state
             }
-            Ok(DecodedPayload::Svg { width, height, intrinsic, source }) => {
-                let handle = SvgHandle(self.handle());
-                events.push(RuntimeEvent::Resource(ResourceOp::PutSvg { handle, source }));
-                self.stats.images_loaded += 1;
-                ImageState::Svg { handle, size: Size::new(width, height), intrinsic }
-            }
-            Ok(_) => ImageState::Failed,
             Err(err) => {
                 console(events, format!("{requested_url}: {err}"));
                 ImageState::Failed
@@ -777,6 +807,8 @@ impl PageSession {
             *slot = state;
             self.host.dirty.layout = true;
         }
+        self.host.upload_unoriented_pictures();
+        crate::page::fe_image::refresh_fe_images(&mut self.host);
         let ok = !matches!(state, ImageState::Failed);
         let decode_waiters = self.host.media.decode_waiters.remove(&idx).unwrap_or_default();
         if !decode_waiters.is_empty() {
@@ -792,7 +824,7 @@ impl PageSession {
         for node in waiters {
             if self.document != doc { break; }
             if self.host.page.dom.node(node).is_some() {
-                self.fire(Some(node), event_name, "Event", false, false, Default::default(), events);
+                self.fire_node(node, event_name, "Event", false, false, Default::default(), events);
             }
         }
         if self.document == doc {
@@ -833,7 +865,7 @@ impl PageSession {
             if self.document != doc || self.pending.is_some() { break; }
             let Some((node, kind)) = self.host.media.pending_events.pop_front() else { break };
             if self.host.page.dom.node(node).is_some() {
-                self.fire(Some(node), kind, "Event", false, false, Default::default(), events);
+                self.fire_node(node, kind, "Event", false, false, Default::default(), events);
             }
         }
     }

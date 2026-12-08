@@ -638,3 +638,85 @@ fn gpu_core_ipc_wire_roundtrip() {
     assert!(decode_request(&[0, 1, 2]).is_err());
     assert!(decode_response(&[]).is_err());
 }
+
+#[test]
+fn gpu_core_headless_and_auto_coexist_with_single_global_hal() {
+    // 1. Explicit Headless backend before Auto must never lock Hal::global() to HEADLESS.
+    let h1 = HalGpuBackend::new_headless();
+    assert_eq!(h1.backend_name(), "hal-headless");
+    let mut hd1 = h1
+        .create_hal_device("https://headless-before.example", Web3dApi::WebGpu)
+        .expect("headless device 1");
+    assert!(hd1.is_headless());
+
+    let src = hd1
+        .create_buffer(GpuBufferDesc {
+            size: 32,
+            usage: GpuBufferUsage::STORAGE
+                .union(GpuBufferUsage::COPY_DST)
+                .union(GpuBufferUsage::COPY_SRC)
+                .union(GpuBufferUsage::MAP_READ),
+            label: None,
+        })
+        .expect("headless src");
+    let dst = hd1
+        .create_buffer(GpuBufferDesc {
+            size: 32,
+            usage: GpuBufferUsage::STORAGE
+                .union(GpuBufferUsage::COPY_DST)
+                .union(GpuBufferUsage::MAP_READ),
+            label: None,
+        })
+        .expect("headless dst");
+    let pat: Vec<u8> = (1u8..=16).collect();
+    hd1.write_buffer(src, 4, &pat).expect("write headless src");
+    hd1.submit(&[
+        GpuCommand::CopyBufferToBuffer { src, src_offset: 4, dst, dst_offset: 8, size: 16 },
+        GpuCommand::ClearBuffer { buffer: dst, offset: 12, size: 4 },
+    ])
+    .expect("headless copy+clear");
+    let got = hd1.read_buffer(dst, 0, 32).expect("read headless dst");
+    let mut expected = vec![0u8; 32];
+    expected[8..24].copy_from_slice(&pat);
+    expected[12..16].fill(0);
+    assert_eq!(got, expected);
+
+    // 2. Auto backend opens cleanly (and gets real GPU on GPU-equipped hosts) after Headless.
+    let auto_backend = HalGpuBackend::new();
+    let mut auto_dev = auto_backend
+        .create_hal_device("https://auto-coexist.example", Web3dApi::WebGpu)
+        .expect("auto device");
+    let ab = auto_dev
+        .create_buffer(GpuBufferDesc {
+            size: 16,
+            usage: GpuBufferUsage::STORAGE
+                .union(GpuBufferUsage::COPY_DST)
+                .union(GpuBufferUsage::MAP_READ),
+            label: None,
+        })
+        .expect("auto buf");
+    auto_dev.write_buffer(ab, 0, &[9, 8, 7, 6]).expect("write auto buf");
+
+    // 3. Dropping an unused Auto backend (parked session) must not disturb an active Auto device.
+    {
+        let unused_auto = HalGpuBackend::new();
+        assert_eq!(unused_auto.backend_name(), auto_backend.backend_name());
+    }
+    assert_eq!(auto_dev.read_buffer(ab, 0, 4).expect("read auto buf after parked drop"), vec![9, 8, 7, 6]);
+
+    // 4. A second explicit Headless backend created after Auto still works cleanly.
+    let h2 = HalGpuBackend::new_headless();
+    assert_eq!(h2.backend_name(), "hal-headless");
+    let mut hd2 = h2
+        .create_hal_device("https://headless-after.example", Web3dApi::WebGl2)
+        .expect("headless device 2");
+    assert!(hd2.is_headless());
+    let hb2 = hd2
+        .create_buffer(GpuBufferDesc {
+            size: 16,
+            usage: GpuBufferUsage::VERTEX.union(GpuBufferUsage::MAP_READ),
+            label: None,
+        })
+        .expect("headless buf 2");
+    assert_eq!(hd2.read_buffer(hb2, 0, 16).expect("read headless buf 2"), vec![0u8; 16]);
+}

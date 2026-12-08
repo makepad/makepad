@@ -30,7 +30,7 @@ impl PageSession {
             dirty_pipeline: dirty.engine
                 || dirty.hints
                 || dirty.style
-                || dirty.layout
+                || dirty.layout_pending()
                 || dirty.paint
                 || dirty.layout_approx,
             pending_observers: self.host.intersection_pending
@@ -274,7 +274,7 @@ impl PageSession {
             return false;
         };
         if self.host.dirty.style
-            || self.host.dirty.layout
+            || self.host.dirty.layout_pending()
             || self.host.dirty.engine
             || self.host.dirty.hints
         {

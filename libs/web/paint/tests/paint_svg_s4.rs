@@ -288,3 +288,83 @@ fn svg_filter_flood_offset_colormatrix_and_feimage() {
     assert_eq!(fb.pixel(15, 15), Color::WHITE, "original flood area shifted out");
     assert_eq!(fb.pixel(45, 45), Color::rgb(0, 128, 0), "offset flood lands at (30..60, 30..60)");
 }
+
+/// A lighting primitive without a light source child is in error: its result is transparent
+/// black, as `effect-reference-lighting-no-light` expects. The filter's sRGB space is
+/// inherited from the root `<svg>`, so the colour matrix's 0.502 green lands as 128.
+#[test]
+fn svg_lighting_without_light_source_renders_spec_fallback() {
+    for prim in ["feDiffuseLighting", "feSpecularLighting"] {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" color-interpolation-filters="sRGB">
+            <filter id="f" x="0" y="0" width="1" height="1">
+                <{prim} lighting-color="blue"/>
+                <feColorMatrix values="1 0 0 0 0, 0 1 0 0 0.502, 0 0 1 0 0, 0 0 0 0 1"/>
+            </filter>
+            <rect width="20" height="20" fill="red" filter="url(#f)"/>
+        </svg>"##);
+        let fb = draw_svg_fb(&svg, 20.0, 20.0, Color::WHITE);
+        assert_eq!(fb.pixel(10, 10), Color::rgb(0, 128, 0), "{prim} without a light: transparent black, then the matrix in sRGB");
+    }
+}
+
+/// `baseFrequency` with one negative axis is an error for the whole attribute: both axes take
+/// the initial 0, so fractal noise is a flat 0.5 grey and turbulence is transparent black.
+#[test]
+fn svg_turbulence_rejects_single_negative_frequency_axis() {
+    for (freq, kind, expect) in [("-1 1", "fractalNoise", 128u8), ("1 -1", "fractalNoise", 128), ("-1 1", "turbulence", 0)] {
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" color-interpolation-filters="sRGB">
+            <filter id="f" x="0" y="0" width="1" height="1">
+                <feTurbulence type="{kind}" baseFrequency="{freq}"/>
+                <feColorMatrix values="1 0 0 0 0, 0 1 0 0 0, 0 0 1 0 0, 0 0 0 0 1"/>
+            </filter>
+            <rect width="20" height="20" fill="red" filter="url(#f)"/>
+        </svg>"##);
+        let fb = draw_svg_fb(&svg, 20.0, 20.0, Color::WHITE);
+        let (a, b) = (fb.pixel(3, 4), fb.pixel(15, 12));
+        assert_eq!(a, b, "{kind} {freq}: no noise along either axis");
+        assert!(a.r.abs_diff(expect) <= 1, "{kind} {freq}: flat level {} (expected {expect})", a.r);
+    }
+}
+
+/// `<foreignObject>` HTML content is styled by the SVG's `<style>` and inline styles, placed at
+/// its `x`/`y` under the viewBox transform, and clipped to its `width × height`.
+#[test]
+fn svg_foreign_object_renders_with_xy_offset_and_clip() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="10 10 40 40">
+        <style>.g { background-color: rgb(0, 128, 0); }</style>
+        <foreignObject x="10" y="20" width="20" height="10">
+            <div xmlns="http://www.w3.org/1999/xhtml" class="g" style="width: 30px; height: 10px"></div>
+        </foreignObject>
+    </svg>"##;
+    let fb = draw_svg_fb(svg, 40.0, 40.0, Color::WHITE);
+    let green = Color::rgb(0, 128, 0);
+    assert_eq!(fb.pixel(1, 11), green, "content starts at (x, y) minus the viewBox origin");
+    assert_eq!(fb.pixel(18, 18), green, "and fills the element's width and height");
+    assert_eq!(fb.pixel(5, 5), Color::WHITE, "nothing above y");
+    assert_eq!(fb.pixel(25, 15), Color::WHITE, "content wider than the element is clipped to it");
+}
+
+/// `<image>` draws an SVG `data:` URL fitted into its rectangle by `preserveAspectRatio`
+/// (default `xMidYMid meet`), and a 3D transform on a child is seen through the parent's
+/// `perspective`: `translateZ(-40px)` under `perspective: 40px` halves the child about the
+/// perspective origin.
+#[test]
+fn svg_image_data_url_fits_and_child_perspective_scales() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+        <image x="0" y="0" width="40" height="20" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='green'/%3E%3C/svg%3E"/>
+    </svg>"##;
+    let fb = draw_svg_fb(svg, 40.0, 40.0, Color::WHITE);
+    let green = Color::rgb(0, 128, 0);
+    assert_eq!(fb.pixel(20, 10), green, "the image is drawn, centred");
+    assert_eq!(fb.pixel(5, 10), Color::WHITE, "meet keeps the square picture square: nothing left of it");
+    assert_eq!(fb.pixel(20, 30), Color::WHITE, "nothing below the image's rectangle");
+
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" style="perspective: 40px">
+        <rect width="40" height="40" fill="green" style="transform: translateZ(-40px)"/>
+    </svg>"##;
+    let fb = draw_svg_fb(svg, 40.0, 40.0, Color::WHITE);
+    assert_eq!(fb.pixel(20, 20), green, "the centre stays covered");
+    assert_eq!(fb.pixel(12, 12), green, "the halved rect spans 10..30");
+    assert_eq!(fb.pixel(5, 5), Color::WHITE, "the corners are uncovered");
+    assert_eq!(fb.pixel(34, 34), Color::WHITE, "on both sides");
+}

@@ -42,6 +42,15 @@ pub mod registry;
 #[cfg(test)]
 #[path = "usb_class/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../arch/arm64/apple_m0_contract.rs"]
+mod apple_m0_contract;
+#[cfg(test)]
+#[path = "../arch/arm64/apple_mmu.rs"]
+mod apple_mmu;
+#[cfg(test)]
+#[path = "../arch/arm64/apple_kexec.rs"]
+mod apple_kexec;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -83,6 +92,7 @@ const HID_ROOM: usize = 64;
 
 /// What the kernel gives this crate: time and futex words.
 pub trait Platform: 'static {
+    fn assert_lock_context() {}
     fn now_ns() -> u64;
     /// Sleeps while `word` holds `seen`, at most `timeout_ns` (`None`: no limit). May return early.
     fn wait(word: &AtomicU32, seen: u32, timeout_ns: Option<u64>);
@@ -244,12 +254,12 @@ impl Bound {
     }
 
     /// The device needs `service` to run on a timer (inputs to poll, streams to pump).
-    fn needs_polling(&self) -> bool {
+    fn needs_polling<P: Platform>(&self) -> bool {
         !self.hid.is_empty()
             || self.midi.is_some()
             || !self.acm.is_empty()
             || self.net.is_some()
-            || self.audio.as_ref().is_some_and(|(_, s)| s.any_open())
+            || self.audio.as_ref().is_some_and(|(_, s)| s.any_open::<P>())
             || self.video.as_ref().is_some_and(|(v, _)| v.stream_info().is_some())
     }
 }
@@ -448,7 +458,7 @@ impl<P: Platform> UsbHostClient for KernelUsbHost<P> {
         if let Some((_, shared)) = &b.net {
             registry::net_detach::<P>(shared);
         }
-        for job in b.jobs.close() {
+        for job in b.jobs.close::<P>() {
             job.finish::<P>(-i64::from(registry::ENODEV));
         }
         registry::remove::<P>(b.id);
@@ -464,12 +474,12 @@ fn has_boot_hid(config: &[u8]) -> bool {
 /// One device's turn on the controller thread, with its capability lent. True when the device
 /// needs polling.
 fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), room: &mut usize) -> bool {
-    while let Some(job) = b.jobs.take() {
+    while let Some(job) = b.jobs.take::<P>() {
         let result = run_job::<P>(b, &job);
         job.finish::<P>(result);
     }
     if let Some((a, streams)) = &mut b.audio {
-        if streams.any_open() {
+        if streams.any_open::<P>() {
             if let Err(usb_audio::AudioError::Disconnected) = a.pump() {
                 a.on_disconnect();
             }
@@ -486,7 +496,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
     if let Some((m, inputs, output, tx)) = &mut b.midi {
         let mut cap = b.cap.clone();
         if let Some(ep) = *output {
-            while let Some(p) = tx.pop() {
+            while let Some(p) = tx.pop::<P>() {
                 if let Some(packet) = MidiPacket::decode(p) {
                     if m.send(&mut cap, ep, packet, CONTROL_MS) == Err(UsbError::Disconnected) {
                         break;
@@ -499,7 +509,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
         for &ep in inputs.iter() {
             let _ = m.poll(&mut cap, ep, POLL_MS, |cable, event| {
                 got = true;
-                registry::midi_push(port_base | u32::from(cable), &event_packets(cable, event));
+                registry::midi_push::<P>(port_base | u32::from(cable), &event_packets(cable, event));
             });
         }
         if got {
@@ -519,7 +529,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
         registry::bump::<P>(&registry::SERIAL_SEQ);
     }
     if let Some((n, shared)) = &mut b.net {
-        while let Some(frame) = shared.take_tx() {
+        while let Some(frame) = shared.take_tx::<P>() {
             if n.transmit(&[&frame]) == Err(UsbError::Disconnected) {
                 break;
             }
@@ -527,7 +537,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
         let mut got = false;
         let _ = n.receive(POLL_MS, |frame| {
             got = true;
-            shared.push_rx(frame);
+            shared.push_rx::<P>(frame);
         });
         if got {
             registry::bump::<P>(&registry::NET_SEQ);
@@ -548,7 +558,7 @@ fn serve<P: Platform>(b: &mut Bound, input: &mut dyn FnMut(VirtioInputEvent), ro
             }
         }
     }
-    b.needs_polling()
+    b.needs_polling::<P>()
 }
 
 /// A decoded MIDI event as the USB-MIDI packets that carry it.
@@ -576,7 +586,13 @@ fn errno(e: UsbError) -> i64 {
 
 /// Runs one PAL caller's job; its result (0, a count or a negative errno).
 fn run_job<P: Platform>(b: &mut Bound, job: &registry::Job) -> i64 {
-    let mut req = job.req.lock();
+    let mut req = job.req.lock::<P>().take();
+    let result = exec_req::<P>(b, &mut req);
+    *job.req.lock::<P>() = req;
+    result
+}
+
+fn exec_req<P: Platform>(b: &mut Bound, req: &mut Option<Req>) -> i64 {
     let hal = |r: Result<(), makepad_os_core::hal::HalError>| r.map_or(-i64::from(registry::EIO), |()| 0);
     match req.as_mut() {
         Some(Req::BlkRead { block, buf }) => match &mut b.msc {
@@ -606,7 +622,7 @@ fn run_job<P: Platform>(b: &mut Bound, job: &registry::Job) -> i64 {
             let req = OpenRequest { dir, rate: cfg.sample_rate, channels: cfg.channels.min(255) as u8, bits: 0 };
             match a.open(req) {
                 Ok((info, ring)) => {
-                    streams.set(dir == Direction::Capture, Some((ring, info.channels)));
+                    streams.set::<P>(dir == Direction::Capture, Some((ring, info.channels)));
                     0
                 }
                 Err(usb_audio::AudioError::AlreadyOpen) => -i64::from(registry::EBUSY),
@@ -617,7 +633,7 @@ fn run_job<P: Platform>(b: &mut Bound, job: &registry::Job) -> i64 {
         }
         Some(Req::AudioClose { capture }) => {
             let Some((a, streams)) = &mut b.audio else { return -i64::from(registry::ENODEV) };
-            streams.set(*capture, None);
+            streams.set::<P>(*capture, None);
             match a.close(if *capture { Direction::Capture } else { Direction::Playback }) {
                 Ok(()) => 0,
                 Err(usb_audio::AudioError::NotOpen) => -i64::from(registry::EBADF),
@@ -630,7 +646,7 @@ fn run_job<P: Platform>(b: &mut Bound, job: &registry::Job) -> i64 {
             let interval = if cfg.fps == 0 { 0 } else { 10_000_000 / cfg.fps };
             match v.start(StreamRequest { format: frame.format, width: frame.width, height: frame.height, interval }) {
                 Ok(info) => {
-                    shared.start(registry::video_format(info.format), info.width, info.height);
+                    shared.start::<P>(registry::video_format(info.format), info.width, info.height);
                     0
                 }
                 Err(usb_video::VideoError::AlreadyStreaming) => -i64::from(registry::EBUSY),

@@ -853,7 +853,7 @@ impl PageSession {
     }
 
     pub(crate) fn build_snapshot_record(&mut self, filter: &WebA11yFilter, record_refs: bool, measurer: &mut dyn TextMeasurer) -> SnapshotRecord {
-        if self.host.dirty.style || self.host.dirty.layout || self.host.dirty.engine || self.host.dirty.hints || self.host.dirty.layout_approx {
+        if self.host.dirty.style || self.host.dirty.layout_pending() || self.host.dirty.engine || self.host.dirty.hints || self.host.dirty.layout_approx {
             self.host.flush_layout(measurer);
         }
         let start_node = filter.root.as_ref().and_then(|loc| self.resolve_locator_target(loc, true, measurer).ok().map(|t| t.dom_node));

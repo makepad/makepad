@@ -3,6 +3,7 @@
 //! [`ComputedStyle`] is an [`InheritedStyle`] shared between an element and
 //! every descendant that changes none of it, a per-element [`BoxStyle`] and
 //! the element's custom properties.
+#![forbid(unsafe_code)]
 
 use crate::layout_props::{AspectRatio, BackgroundClip, BorderCollapse, GridArea, GridAutoFlow, GridLine, JustifyItems, JustifySelf, ObjectFit, ObjectPosition, TableLayout, TrackEntry, TrackSize};
 use crate::transform::{TransformOp, TransformOrigin};
@@ -11,7 +12,7 @@ pub use crate::container::ContainerType;
 pub use crate::counters::ContentItem;
 pub use crate::effects::{ClipPath, Filter, ShapeRadius};
 pub use crate::mask::{MaskComposite, MaskMode, MaskStyle};
-pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, RadialExtent};
+pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, LinearCorner, RadialExtent};
 pub use crate::text_props::{Hyphens, LineClamp, TabSize, TextShadow, TextWrap, MAX_TAB_STOP, MAX_TEXT_SHADOWS};
 use crate::tokenizer::Token;
 use crate::values::{LengthOrAuto, LengthPercentage};
@@ -719,9 +720,13 @@ impl BoxStyle {
 
     /// True when the box is the containing block of its absolutely
     /// positioned and fixed descendants whatever its `position`: a
-    /// transform, a filter or a backdrop filter (Filter Effects 1 §5).
+    /// transform, a filter or a backdrop filter (Filter Effects 1 §5), a
+    /// `perspective` or `transform-style: preserve-3d` (Transforms 2 §4-5),
+    /// or layout or paint containment (Containment 2 §3.2-3.3).
     pub fn establishes_abs_cb(&self) -> bool {
         self.has_transform() || !self.filter.is_empty() || !self.backdrop_filter.is_empty() || self.will_change(true)
+            || self.has_perspective() || self.transform_style_preserve_3d()
+            || self.has_paint_containment() || self.has_layout_containment()
     }
 
     /// True when the box is a query container (Containment 3 §3.1). Such a
@@ -774,4 +779,35 @@ pub fn forms_stacking_context(style: &ComputedStyle, is_inline: bool, parent_is_
         || bs.mix_blend_mode != BlendMode::Normal
         || matches!(bs.position, Position::Fixed | Position::Sticky)
         || (bs.z_index.is_some() && (bs.position != Position::Static || parent_is_flex_or_grid))
+        || bs.has_perspective()
+        || bs.transform_style_preserve_3d()
+        || bs.has_paint_containment()
+        || bs.has_layout_containment()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ua::tests::El;
+    use crate::{parse_inline_style, StyleEngine};
+
+    #[test]
+    fn establishes_abs_cb_includes_perspective_and_preserve_3d() {
+        let engine = StyleEngine::new();
+        let both = |css: &str| {
+            let s = engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+            (s.box_style.establishes_abs_cb(), forms_stacking_context(&s, false, false))
+        };
+        assert_eq!(both(""), (false, false), "a plain box");
+        assert_eq!(both("perspective: none; transform-style: flat; contain: none"), (false, false), "initial values");
+        // Transforms 2 §4-5 and Containment 2 §3.2-3.3: each makes a containing block for
+        // absolutely positioned descendants and a stacking context.
+        for css in [
+            "perspective: 100px", "transform-style: preserve-3d", "contain: paint", "contain: layout",
+            "contain: strict", "contain: content", "content-visibility: auto",
+        ] {
+            assert_eq!(both(css), (true, true), "{css}");
+        }
+        assert_eq!(both("contain: size"), (false, false), "size containment alone does neither");
+    }
 }

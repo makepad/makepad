@@ -11,6 +11,7 @@
 
 use crate::arch::x86_64::percpu::{self, cpu};
 use crate::arch::x86_64::time::monotonic_ns;
+use crate::arch::x86_64::uaccess;
 use crate::arch::x86_64::{cpuid, halt_forever, hardware_reboot, idt, outb, rdtsc, vmm as hv_vmm, RacyCell};
 use crate::dev::{console, input, net, pci, xhci::UsbPlatform};
 use makepad_os_core::abi::{
@@ -52,6 +53,7 @@ const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EACCES: i32 = 13;
 const EFAULT: i32 = 14;
+const _: () = assert!(uaccess::EFAULT == -EFAULT);
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
@@ -339,10 +341,24 @@ extern "C" fn futex_wait(addr: *const u32, expected: u32, timeout_ns: i64) -> i3
     if addr.is_null() || addr as usize % 4 != 0 {
         return -EINVAL;
     }
-    let word = unsafe { &*(addr as *const AtomicU32) };
-    // Touch the word before the bucket lock is taken: a page that is not there comes in now.
-    let _ = word.load(Ordering::Relaxed);
-    sleep_on(word, expected, u64::try_from(timeout_ns).ok())
+    sleep_on_user(addr as usize, expected, u64::try_from(timeout_ns).ok())
+}
+
+fn sleep_on_user(addr: usize, expected: u32, timeout_ns: Option<u64>) -> i32 {
+    if !uaccess::user_range_ok(addr, 4) {
+        return -EFAULT;
+    }
+    sched::with_current_jit(|jit| jit.wait_addr.store(addr as u64, Ordering::Release));
+    let result = if kicked() { None } else { Some(futex::futex_wait_user(addr, expected, timeout_ns)) };
+    sched::with_current_jit(|jit| jit.wait_addr.store(0, Ordering::Release));
+    match result {
+        None => -EINTR,
+        Some(Err(e)) => e,
+        Some(Ok(FutexWaitResult::Mismatch)) => -EAGAIN,
+        Some(Ok(FutexWaitResult::TimedOut)) => -ETIMEDOUT,
+        Some(Ok(FutexWaitResult::Woken)) if kicked() => -EINTR,
+        Some(Ok(FutexWaitResult::Woken)) => 0,
+    }
 }
 
 /// The sleep of every entry that waits: on `word` while it holds `expected`, for at most
@@ -376,10 +392,10 @@ fn remaining(deadline: Option<u64>) -> Result<Option<u64>, ()> {
 
 extern "C" fn futex_wake(addr: *const u32, count: u32) -> u32 {
     probe_stack();
-    if addr.is_null() || addr as usize % 4 != 0 {
+    if addr as usize % 4 != 0 || !uaccess::user_range_ok(addr as usize, 4) {
         return 0;
     }
-    futex::futex_wake(unsafe { &*(addr as *const AtomicU32) }, count)
+    futex::futex_wake_addr(addr as usize, count)
 }
 
 extern "C" fn thread_set_sched(class: u32, core_pref: u32) -> i32 {
@@ -477,6 +493,7 @@ extern "C" fn kernel_exit(code: i32) -> ! {
     // CPUID.1:ECX[31] is set by every hypervisor and clear on real hardware.
     if kvm || cpuid(1, 0).2 & (1 << 31) != 0 {
         kprintln!("[jit] the JIT image exited with {}", code);
+        crate::dev::console::flush_serial_bounded(50_000_000);
         outb(EXIT_PORT, if code == 0 { EXIT_PASS } else { EXIT_FAIL });
         if kvm {
             halt_forever()
@@ -826,7 +843,7 @@ macro_rules! usb_pal_list {
         extern "C" fn $name(out: *mut $t, cap: usize) -> usize {
             probe_stack();
             // Safety: the PAL contract, `out` holds `cap` records.
-            unsafe { usb_raw::$f(out, cap) }
+            unsafe { usb_raw::$f::<UsbPlatform>(out, cap) }
         }
     )*};
 }

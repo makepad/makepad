@@ -1,7 +1,7 @@
 //! One worker owns the UDP endpoint and all HTTP/3 streams for a pooled connection.
 #![forbid(unsafe_code)]
-use super::{client::H3_REQUEST_REJECTED, H3Connection, H3Event};
-use crate::quic::{Connection, QuicEndpoint};
+use super::{client::H3_REQUEST_REJECTED, error::REQUEST_CANCELLED, H3Connection, H3Event};
+use crate::quic::QuicEndpoint;
 use crate::timing::{header_bytes, micros};
 use crate::{Headers, HttpProtocol, NetError, NetLimits, NetTiming, RawHttpRequest, RawHttpResponse};
 use std::collections::{BTreeMap, VecDeque};
@@ -13,7 +13,6 @@ const IDLE_FOR: Duration = Duration::from_secs(60);
 const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const POLL_DELAY: Duration = Duration::from_millis(1);
-const CANCELLED: u64 = 0x010c;
 
 pub(super) struct ExchangeError {
     pub head_received: bool,
@@ -144,9 +143,14 @@ struct Worker {
     in_flight: BTreeMap<u64, Stream>,
 }
 
-fn cancel(c: &mut Connection, id: u64) {
-    let _ = c.reset_stream(id, CANCELLED);
-    let _ = c.stop_sending(id, CANCELLED);
+fn unwrap_validation_error(e: io::Error) -> Result<NetError, io::Error> {
+    if e.get_ref().and_then(|inner| inner.downcast_ref::<NetError>())
+        .is_some_and(|err| !matches!(err, NetError::Io(_)))
+    {
+        Ok(*e.into_inner().unwrap().downcast::<NetError>().unwrap())
+    } else {
+        Err(e)
+    }
 }
 
 impl Worker {
@@ -201,6 +205,16 @@ impl Worker {
                     stream.req.finish(result);
                 }
             }
+            H3Event::MessageError { id, reason } => {
+                if let Some(stream) = self.in_flight.remove(&id) {
+                    stream.req.finish(Err(ExchangeError::new(stream.head.is_some(), NetError::InvalidHttp(reason))));
+                }
+            }
+            H3Event::HeadersTooLarge(id) => {
+                if let Some(stream) = self.in_flight.remove(&id) {
+                    stream.req.finish(Err(ExchangeError::new(stream.head.is_some(), NetError::HeadersTooLarge)));
+                }
+            }
             H3Event::Reset(id, code) => {
                 if let Some(stream) = self.in_flight.remove(&id) {
                     let seen = stream.head.is_some();
@@ -219,7 +233,7 @@ impl Worker {
 
     fn cancel(&mut self, id: u64, err: NetError) {
         if let Some(stream) = self.in_flight.remove(&id) {
-            if let Some(c) = self.ep.connection() { cancel(c, id); }
+            if let Some(c) = self.ep.connection() { self.h3.cancel_stream(c, id, REQUEST_CANCELLED); }
             stream.req.finish(Err(ExchangeError::new(stream.head.is_some(), err)));
         }
     }
@@ -253,7 +267,13 @@ impl Worker {
                     opened = true;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => { self.pending.push_front(req); break; }
-                Err(e) => req.finish(Err(ExchangeError::unprocessed(e))),
+                Err(e) => {
+                    let error = match unwrap_validation_error(e) {
+                        Ok(net_err) => ExchangeError::new(false, net_err),
+                        Err(io_err) => ExchangeError::unprocessed(io_err),
+                    };
+                    req.finish(Err(error));
+                }
             }
         }
         if opened { self.poll()?; }

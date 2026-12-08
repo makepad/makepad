@@ -77,7 +77,10 @@ impl Board<'_> {
                 }
                 Some(PushKind::ReadPstore) => {
                     let (cap, read): (usize, fn(&mut [u8]) -> usize) = match payload {
-                        b"console" => (pstore_console::CONSOLE_SIZE, pstore_console::console_read_snapshot),
+                        b"console" => {
+                            super::uart8250::try_drain(0);
+                            (pstore_console::CONSOLE_SIZE, pstore_console::console_read_snapshot)
+                        }
                         b"" => (pstore_console::CRASH_RECORD_SIZE, pstore_console::crash_read_snapshot),
                         _ => return Err(OtaStatus::BadPayload),
                     };
@@ -293,6 +296,7 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
     }
     loop {
         sched_arm64::yield_if_requested();
+        super::uart8250::try_drain(256);
         board.poll_work(&mut link);
         board.poll_self_update(&mut link);
         if tx_len.is_none() { tx_len = RAW_TX.pop(&mut tx); }
@@ -366,13 +370,16 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
 // The responder is the sole owner of both GMAC descriptor rings. Application
 // readers/writers share software rings and never race it for a maintenance frame.
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use makepad_os_core::sync::{SpscByteRing, TicketSpinLock};
+use makepad_os_core::sync::{SpscByteRing, RankedIrqSpinLock};
+use makepad_os_core::lockdep::rank;
+use super::sched_arm64::KMutex;
+use super::vectors::uaccess::{guest_range_ok, try_copy_from_guest, try_copy_to_guest, EFAULT};
 use super::sched_arm64;
 
 static RAW_RX: SpscByteRing = SpscByteRing::new();
 static RAW_TX: SpscByteRing = SpscByteRing::new();
-static READER: TicketSpinLock<()> = TicketSpinLock::new(());
-static WRITER: TicketSpinLock<()> = TicketSpinLock::new(());
+static READER: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
+static WRITER: KMutex<(), { rank::KMUTEX_HW_BUS }> = KMutex::new(());
 static RX_SEQ: AtomicU32 = AtomicU32::new(0);
 static MAC: AtomicU64 = AtomicU64::new(0);
 static RX_ATTACHED: AtomicBool = AtomicBool::new(false);
@@ -397,14 +404,15 @@ pub extern "C" fn net_mac(out: *mut u8) -> i32 {
     let mac = MAC.load(Ordering::Acquire);
     if mac == 0 { return -19; }
     if out.is_null() { return -22; }
-    unsafe { core::ptr::copy_nonoverlapping(mac.to_le_bytes().as_ptr(), out, 6) };
-    0
+    unsafe { try_copy_to_guest(out as usize, &mac.to_le_bytes()[..6]) }.err().unwrap_or(0)
 }
 
 pub extern "C" fn net_tx_frame(frame: *const u8, len: usize) -> i32 {
     if MAC.load(Ordering::Acquire) == 0 { return -19; }
     if frame.is_null() || !(net::ETH_HDR_LEN..=ETH_MAX_FRAME).contains(&len) { return -22; }
-    let data = unsafe { core::slice::from_raw_parts(frame, len) };
+    let mut buf = [0; ETH_MAX_FRAME];
+    let data = &mut buf[..len];
+    if let Err(e) = unsafe { try_copy_from_guest(data, frame as usize) } { return e; }
     let _writer = WRITER.lock();
     if RAW_TX.push(&[data]) { 0 } else { -11 }
 }
@@ -412,14 +420,22 @@ pub extern "C" fn net_tx_frame(frame: *const u8, len: usize) -> i32 {
 pub extern "C" fn net_rx_frame(out: *mut u8, cap: usize, timeout_ns: i64) -> i64 {
     if MAC.load(Ordering::Acquire) == 0 { return -19; }
     if out.is_null() { return -22; }
+    let copy_cap = cap.min(ETH_MAX_FRAME);
+    if copy_cap != 0 && !guest_range_ok(out as usize, copy_cap) { return i64::from(EFAULT); }
     RX_ATTACHED.store(true, Ordering::Release);
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let mut staging = [0; ETH_MAX_FRAME];
     let end = u64::try_from(timeout_ns).ok().map(|ns| timer::monotonic_ns().saturating_add(ns));
     loop {
         let seq = RX_SEQ.load(Ordering::Acquire);
-        {
+        let frame = {
             let _reader = READER.lock();
-            if let Some(n) = RAW_RX.pop(dst).or_else(|| RAW_RX.peek_len()) { return n as i64; }
+            RAW_RX.pop(&mut staging[..copy_cap]).map(|n| (n, true)).or_else(|| RAW_RX.peek_len().map(|n| (n, false)))
+        };
+        if let Some((n, popped)) = frame {
+            if popped {
+                if let Err(e) = unsafe { try_copy_to_guest(out as usize, &staging[..n]) } { return i64::from(e); }
+            }
+            return n as i64;
         }
         let left = end.map_or(-1, |end| end.saturating_sub(timer::monotonic_ns()) as i64);
         if left == 0 { return 0; }
@@ -452,24 +468,20 @@ pub(super) fn start_usb_after_net(dtb: DtbMemRegion) {
 }
 
 extern "C" fn boot_panel_async(_: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     super::dho900_display::finish_panel_on();
 }
 
 extern "C" fn boot_hw_async(done_ptr: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     super::dho900_hw::init();
     // SAFETY: `done_ptr` points to a `'static AtomicBool` owned by `boot_peripherals_and_jit`.
     unsafe { &*(done_ptr as *const AtomicBool) }.store(true, Ordering::Release);
 }
 
 extern "C" fn boot_app_hw_async(_: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     super::dho900_hw::init_for_app();
 }
 
 extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     let PeriphBoot { epoch, boot_ms, cpu_mc, dtb } = *unsafe { Box::from_raw(arg.cast::<PeriphBoot>()) };
     start_usb_after_net(dtb);
     let has_boot_elf = with_store(|s| s.stat_kv(ota::DEFAULT_JIT_KEY.as_bytes()).map(|v| v.is_some())).unwrap_or(false);
@@ -668,7 +680,6 @@ struct Work {
 }
 
 extern "C" fn do_work(arg: *mut u8) {
-    let _kernel = super::sched_arm64::critical_section();
     let work = unsafe { Box::from_raw(arg.cast::<Work>()) };
     let result = ota::verify_frame(&work.frame).and_then(|(header, payload)| {
         authorize_ota_header(Some(&work.key), &header)?;
@@ -907,8 +918,8 @@ const SU_ETIMEDOUT: i32 = 110;
 const REQUEST_TAKEN_NS: u64 = 30_000_000_000;
 const PENDING: u32 = u32::MAX;
 
-static SELF_UPDATE_KEY_MATERIAL: TicketSpinLock<Option<[u8; 32]>> = TicketSpinLock::new(None);
-static BOOTED: TicketSpinLock<Option<UpdateHandoff>> = TicketSpinLock::new(None);
+static SELF_UPDATE_KEY_MATERIAL: RankedIrqSpinLock<Option<[u8; 32]>, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(None);
+static BOOTED: RankedIrqSpinLock<Option<UpdateHandoff>, super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(None);
 static SELF_UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
 /// When the running trial must have committed (monotonic ns), 0 = no trial running.
 static TRIAL_DEADLINE_NS: AtomicU64 = AtomicU64::new(0);

@@ -17,6 +17,7 @@ pub mod rtc;
 pub mod smp;
 pub mod svm;
 pub mod time;
+pub mod uaccess;
 pub mod vmm;
 pub mod vmx;
 pub mod watchdog;
@@ -80,6 +81,10 @@ pub const RFLAGS_IF: u64 = 1 << 9;
 
 /// The kernel's interrupt-safe lock.
 pub type KLock<T> = makepad_os_core::sync::IrqSpinLock<T, X64>;
+
+#[allow(dead_code)]
+pub type RankedKLock<T, const RANK: u8, const FLAGS: u8 = { makepad_os_core::sync::LOCK_FLAG_NO_ALLOC }> =
+    makepad_os_core::sync::RankedIrqSpinLock<T, X64, RANK, FLAGS>;
 
 /// A `static` cell for state that has its own access rule (one core, or boot-time only).
 pub struct RacyCell<T>(UnsafeCell<T>);
@@ -270,12 +275,13 @@ pub fn rflags() -> u64 {
 
 #[inline]
 pub fn cli() {
-    unsafe { asm!("cli", options(nomem, nostack)) }
+    // Keep CPU-local memory accesses on the masked side of the interrupt boundary.
+    unsafe { asm!("cli", options(nostack)) }
 }
 
 #[inline]
 pub fn sti() {
-    unsafe { asm!("sti", options(nomem, nostack)) }
+    unsafe { asm!("sti", options(nostack)) }
 }
 
 /// Enables interrupts and halts in one step: an interrupt that arrives between the two cannot
@@ -313,6 +319,18 @@ impl Arch for X64 {
 
     fn read_timestamp_ticks() -> u64 {
         rdtsc()
+    }
+    #[inline(always)]
+    fn spin_wait_hook() {
+        crate::mm::vmm::service_shootdown_if_pending();
+    }
+    #[inline(always)]
+    fn lock_state() -> Option<&'static makepad_os_core::lockdep::LockCheckState> {
+        percpu::try_cpu_local().map(|c| &c.lock_state)
+    }
+    #[inline(always)]
+    fn in_rt_mode() -> bool {
+        percpu::try_cpu_local().is_some_and(|c| c.in_rt_mode.load(Ordering::Acquire))
     }
     fn pause() {
         core::hint::spin_loop()

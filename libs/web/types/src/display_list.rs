@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::geom::{BorderRadii, BorderStyle, Color, EdgeSizes, Point, Rect, Size};
 use crate::media::VideoHandle;
 use crate::text::FontSpec;
@@ -246,6 +247,12 @@ pub enum DisplayItem {
     },
     PushOpacity(f32),
     PopOpacity,
+    /// Sets how the following `DrawImage`/`FillImage` pictures are resampled: nearest
+    /// neighbour when `pixelated` (CSS Images 3 `image-rendering: pixelated | crisp-edges`),
+    /// smooth otherwise. Emitted only around pixelated pictures and always reset after them.
+    SetImageRendering {
+        pixelated: bool,
+    },
     /// A masked group. The items up to `MaskSource` are its content, drawn into a layer clipped
     /// to `bounds`. The items from `MaskSource` to `PopMask` draw the mask into a second layer,
     /// and the content shows through it: scaled by the mask's alpha, or by its luminance.

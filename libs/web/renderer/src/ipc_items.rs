@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Display-list and display-item wire encoding and decoding.
 
 use crate::domain_ipc::{
@@ -173,6 +174,10 @@ fn put_item(out: &mut Vec<u8>, item: &DisplayItem) {
         }
         DisplayItem::EndPlane3D => put_u8(out, 36),
         DisplayItem::PopScene3D => put_u8(out, 37),
+        DisplayItem::SetImageRendering { pixelated } => {
+            put_u8(out, 38);
+            put_bool(out, *pixelated);
+        }
         DisplayItem::PushScroll { id, offset } => {
             put_u8(out, 6);
             put_u64(out, id.0);
@@ -465,6 +470,7 @@ fn get_item(r: &mut Reader) -> Result<DisplayItem, IpcError> {
         }
         36 => DisplayItem::EndPlane3D,
         37 => DisplayItem::PopScene3D,
+        38 => DisplayItem::SetImageRendering { pixelated: r.bool()? },
         6 => DisplayItem::PushScroll { id: ScrollId(r.u64()?), offset: r.point()? },
         7 => DisplayItem::PopScroll,
         8 => DisplayItem::FillRect { rect: r.rect()?, color: r.color()?, radii: r.radii()? },

@@ -16,12 +16,76 @@ set -eu
 case "$#:${1:-raw}" in 0:raw|1:raw|1:macho) ;; *) echo 'Use the exact installer path for the intended volume.' >&2; exit 2;; esac
 exec /bin/sh "${0%/*}/install-1tr.sh" "${1:-raw}"
 "#;
-const PAIRED_1TR_WHY_AND_STEPS: &str = r#"        'Why: kmutil configure-boot requires paired One True Recovery (1TR); a warm Restart or post-panic boot enters Fallback RecoveryOS (or normal macOS) instead of 1TR.' \
-        'Steps:' '  1. Do a full Shut Down (NOT Restart) and wait ~2 seconds.' '  2. Hold Power until "Loading startup options..." appears.' '  3. Choose Options -> Utilities -> Terminal, then rerun this script.'
+const UI_PREAMBLE: &str = r#"C_RST='' C_BOLD='' C_DIM='' C_RED='' C_GRN='' C_YEL='' C_BLU='' C_CYN='' C_BCYN=''
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    _ESC=$(printf '\033')
+    C_RST="${_ESC}[0m"
+    C_BOLD="${_ESC}[1m"
+    C_DIM="${_ESC}[2m"
+    C_RED="${_ESC}[1;31m"
+    C_GRN="${_ESC}[1;32m"
+    C_YEL="${_ESC}[1;33m"
+    C_BLU="${_ESC}[1;34m"
+    C_CYN="${_ESC}[36m"
+    C_BCYN="${_ESC}[1;36m"
+fi
+fail() { _r=''; _b=''; _n=''; if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then _e=$(printf '\033'); _r="${_e}[1;31m"; _b="${_e}[1m"; _n="${_e}[0m"; fi; printf '\n%s+==================================================================+%s\n%s|%s %s[ERROR]%s %s%s%s\n' "$_r" "$_n" "$_r" "$_n" "$_r" "$_n" "$_b" "${1:-Error}" "$_n" >&2; [ "$#" -eq 0 ] || shift; if [ "$#" -gt 0 ]; then printf '%s+------------------------------------------------------------------+%s\n' "$_r" "$_n" >&2; while [ "$#" -gt 0 ]; do printf '%s|%s %s\n' "$_r" "$_n" "$1" >&2; shift; done; fi; printf '%s+==================================================================+%s\n\n' "$_r" "$_n" >&2; exit 1; }
+ui_banner() {
+    _c=$C_CYN; _r=$C_RST
+    printf '\n%s+==================================================================+%s\n' "$_c" "$_r"
+    printf '%s|%s%66s%s|%s\n' "$_c" "$_r" '' "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '   __  __    _    _  __ _____ ____    _    ____   ' "$_r" "$C_BOLD" '  ___   ____    ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  |  \/  |  / \  | |/ /| ____|  _ \  / \  |  _ \  ' "$_r" "$C_BOLD" ' / _ \ / ___|   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  | |\/| | / _ \ |  <  |  _| | |_) |/ _ \ | | | | ' "$_r" "$C_BOLD" '| | | |\___ \   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  | |  | |/ ___ \| . \ | |___|  __// ___ \| |_| | ' "$_r" "$C_BOLD" '| |_| | ___) |  ' "$_r" "$_c" "$_r"
+    printf '%s|%s%s%s%s%s%s%s%s|%s\n' "$_c" "$_r" "$C_BCYN" '  |_|  |_/_/   \_\_|\_\|_____|_|  /_/   \_\____/  ' "$_r" "$C_BOLD" ' \___/ |____/   ' "$_r" "$_c" "$_r"
+    printf '%s|%s%66s%s|%s\n' "$_c" "$_r" '' "$_c" "$_r"
+    printf '%s|%s           %s%s%s            %s|%s\n' "$_c" "$_r" "$C_BOLD" 'MakepadOS  -  Apple Silicon Boot Activation' "$_r" "$_c" "$_r"
+    printf '%s+==================================================================+%s\n' "$_c" "$_r"
+    printf '  %sTarget :%s %s%s%s\n' "$C_DIM" "$_r" "$C_BOLD" "$1" "$_r"
+    printf '  %sScope  :%s %s\n' "$C_DIM" "$_r" "$2"
+    printf '%s--------------------------------------------------------------------%s\n' "$C_DIM" "$_r"
+}
+ui_step() { printf '\n%s[%s/5]%s %s%s%s\n' "${C_BLU:-}" "$1" "${C_RST:-}" "${C_BOLD:-}" "$2" "${C_RST:-}"; }
+ui_ok() { printf '  %s[OK]%s %s\n' "${C_GRN:-}" "${C_RST:-}" "$1"; }
+ui_box() {
+    _c=$1; _h=$2; shift 2
+    printf '\n%s+------------------------------------------------------------------+%s\n' "$_c" "${C_RST:-}"
+    printf '%s|%s %s%s%s\n' "$_c" "${C_RST:-}" "${C_BOLD:-}" "$_h" "${C_RST:-}"
+    while [ "$#" -gt 0 ]; do
+        printf '%s|%s   %s\n' "$_c" "${C_RST:-}" "$1"
+        shift
+    done
+    printf '%s+------------------------------------------------------------------+%s\n' "$_c" "${C_RST:-}"
+}
+ui_done() {
+    printf '\n%s+==================================================================+%s\n' "${C_GRN:-}" "${C_RST:-}"
+    printf '%s|%s %s[OK]%s %sMakepadOS Boot Activation Complete!%s\n' "${C_GRN:-}" "${C_RST:-}" "${C_GRN:-}" "${C_RST:-}" "${C_BOLD:-}" "${C_RST:-}"
+    printf '%s+------------------------------------------------------------------+%s\n' "${C_GRN:-}" "${C_RST:-}"
+    printf '%s|%s %sVerified :%s Permissive Security + custom kernel hash (coih)\n' "${C_GRN:-}" "${C_RST:-}" "${C_DIM:-}" "${C_RST:-}"
+    printf '%s|%s %sTarget   :%s %s (main macOS volume untouched)\n' "${C_GRN:-}" "${C_RST:-}" "${C_DIM:-}" "${C_RST:-}" "$1"
+    printf '%s+==================================================================+%s\n\n' "${C_GRN:-}" "${C_RST:-}"
+}
 "#;
-const REBOOT_COUNTDOWN: &str = r#"echo 'Hold Power at startup to choose macOS.'
+
+const PAIRED_1TR_WHY_AND_STEPS: &str = r#"        '' \
+        'Why: kmutil configure-boot requires paired One True Recovery (1TR);' \
+        '     a warm Restart or post-panic boot enters Fallback RecoveryOS' \
+        '     (or normal macOS) instead of 1TR.' \
+        '' \
+        'Steps:' \
+        '  1. Do a full Shut Down (NOT Restart) and wait ~2 seconds.' \
+        '  2. Hold Power until "Loading startup options..." appears.' \
+        '  3. Choose Options -> Utilities -> Terminal, then rerun this script.'
+"#;
+
+const REBOOT_COUNTDOWN: &str = r#"printf '%s  ' "${C_DIM:-}"
+echo 'Hold Power at startup to choose macOS.'
+printf '%s%s  ' "${C_RST:-}" "${C_GRN:-}"
 echo 'MakepadOS is ready! Rebooting into MakepadOS in 3...'; sleep 1
+printf '  '
 echo '2...'; sleep 1
+printf '  '
 echo '1...'; sleep 1
 reboot
 "#;
@@ -120,10 +184,11 @@ pub fn generate_install_1tr_script(p: &ScriptParams) -> String {
         return "#!/bin/sh\necho 'Invalid or protected target identity' >&2\nexit 1\n".into();
     }
     let mut script = format!(
-        r#"#!/bin/sh
-set -eu
-export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
-fail() {{ printf '%s\n' "$@" >&2; exit 1; }}
+        "#!/bin/sh\nset -eu\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C\n{UI_PREAMBLE}"
+    );
+    script.push_str(&format!(
+        r#"ui_banner '{}' 'Dedicated MakepadOS volume only (macOS untouched)'
+ui_step 1 'Verifying target volume & Stage-1 payload (SHA-256)...'
 NEW_VG_UUID='{}'
 HOST_VG_UUID='{}'
 NEW_SYS_UUID='{}'
@@ -142,12 +207,13 @@ DATA_VOL=$(mounted "$DATA_UUID")
 [ "$(info "$SYS_VOL" Internal)" = true ] || exit 1
 [ "$(info "$SYS_VOL" APFSContainerReference)" = "$(info "$DATA_VOL" APFSContainerReference)" ] || exit 1
 "#,
+        t.volume_name,
         group.to_ascii_uppercase(),
         p.host_group_uuid.to_ascii_uppercase(),
         t.system_uuid.to_ascii_uppercase(),
         p.data_uuid.to_ascii_uppercase(),
         t.volume_name
-    );
+    ));
     if !t.group_uuid.is_empty() {
         script.push_str(
             r#"[ "$(info "$SYS_VOL" APFSVolumeGroupID)" = "$NEW_VG_UUID" ] || exit 1
@@ -174,10 +240,14 @@ esac
     );
     script += SHA256_HELPER;
     script += "verify_sha256 \"$IMG\" \"$SHA\" 'Stage-1 SHA-256 mismatch.'\n";
+    script += "ui_ok \"Target volume & Stage-1 payload verified ($SYS_VOL).\"\n";
+    script += "ui_step 2 'Checking paired One True Recovery (1TR) environment...'\n";
     script += ENVIRONMENT_GUARD;
     script += PAIRED_1TR_WHY_AND_STEPS;
     script += "fi\n";
+    script += "ui_ok 'Paired One True Recovery (1TR) confirmed.'\n";
     if cloning {
+        script += "ui_step 3 'Preparing Preboot/Recovery firmware & LocalPolicy...'\n";
         script += &format!(
             "PREBOOT_UUID='{}'\nRECOVERY_UUID='{}'\n",
             p.preboot_uuid.to_ascii_uppercase(),
@@ -199,13 +269,22 @@ verify_sha256 "$DIR/stub-stage/{name}" '{}' 'Recovery artifact SHA-256 mismatch:
             script += "USE_IPSW=1\n";
         }
         script += crate::stub::CLONE_PROLOGUE;
+        script += "ui_ok 'Preboot & Recovery firmware prepared.'\n";
+    } else {
+        script += "ui_step 3 'Checking LocalPolicy security mode...'\n";
     }
     append_non_dedicated_bputil_and_kmutil(&mut script, "$NEW_VG_UUID", "$SYS_VOL", &t.volume_name);
     script
 }
 
 fn append_non_dedicated_bputil_and_kmutil(out: &mut String, vg_var: &str, sys_var: &str, vol_name: &str) {
-    out.push_str(&format!(r#"POLICY=$(bputil -d -v "{vg_var}" 2>/dev/null || true)
+    out.push_str(&format!(r#"ui_box "${{C_YEL:-}}" 'SECURITY NOTE -- PARTITION-ONLY CHANGE' \
+    'Apple Silicon stores boot security per OS volume/partition.' \
+    'Reduced / Permissive Security applies ONLY to the target' \
+    "MakepadOS volume ({sys_var}). Your main macOS volume" \
+    '(Macintosh HD) is never modified and keeps its existing' \
+    'Full Security policy.'
+POLICY=$(bputil -d -v "{vg_var}" 2>/dev/null || true)
 if [ -n "$POLICY" ]; then
     if has_in "$POLICY" 'Security Mode:[[:space:]]*Full([[:space:]]|$)'; then
         bputil -n -v "{vg_var}" || bputil -g -v "{vg_var}" ||
@@ -214,12 +293,21 @@ if [ -n "$POLICY" ]; then
         fail 'Unrecognized LocalPolicy security mode.'
     fi
 fi
-echo 'kmutil now asks for a Mac administrator: type its user name, then its password.'
+ui_ok 'LocalPolicy ready for custom boot configuration.'
+ui_step 4 'Configuring custom Stage-1 boot image (kmutil)...'
+ui_box "${{C_YEL:-}}" 'ACTION REQUIRED -- ADMIN AUTHENTICATION' \
+    'kmutil now prompts for credentials to sign the boot policy:' \
+    'Mac administrator: type its user name, then its password.' \
+    '(Password characters are hidden as you type; press Return.)'
 kmutil configure-boot -v "{sys_var}" -c "$IMG" "$@"
+ui_ok 'Custom boot image installed.'
+ui_step 5 'Verifying Permissive policy & kernel image hash (coih)...'
 POLICY=$(bputil -d -v "{vg_var}")
 has_in "$POLICY" 'Security Mode:[[:space:]]*Permissive([[:space:]]|$)' &&
     has_in "$POLICY" 'fuOS Image4 Hash[[:space:]]+\(coih\):[[:space:]]*[[:xdigit:]]{{96}}[[:space:]]*$' ||
     fail 'The permissive policy and custom boot image hash could not be verified.'
+ui_ok 'Permissive Security + custom kernel hash (coih) verified.'
+ui_done "{sys_var}"
 STARTUP=$(bless --getBoot 2>/dev/null) || STARTUP=
 STARTUP_ID=
 if [ -n "$STARTUP" ]; then
@@ -228,7 +316,7 @@ if [ -n "$STARTUP" ]; then
 fi
 if [ -n "$STARTUP_ID" ] && [ "$STARTUP_ID" = "{vg_var}" ]; then
 {REBOOT_COUNTDOWN}else
-    echo 'MakepadOS is ready! Shut down, then hold Power at startup and choose "{vol_name}".'
+    printf '  %sMakepadOS is ready! Shut down, then hold Power at startup and choose "{vol_name}".%s\n\n' "${{C_GRN:-}}${{C_BOLD:-}}" "${{C_RST:-}}"
 fi
 "#));
 }
@@ -253,11 +341,11 @@ pub fn generate_step2_script(p: &Step2Params) -> String {
     {
         return "#!/bin/sh\necho 'Invalid stub identity' >&2\nexit 1\n".into();
     }
-    let mut script = format!("#!/bin/sh\nset -eu\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C\nSTUB_SYS_UUID='{}'\nSTUB_VG_UUID='{}'\nHOST_VG_UUID='{}'\nRAW_SHA='{}'\nMACHO_SHA='{}'\n",
+    let mut script = format!("#!/bin/sh\nset -eu\nexport PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C\nSTUB_SYS_UUID='{}'\nSTUB_VG_UUID='{}'\nHOST_VG_UUID='{}'\nRAW_SHA='{}'\nMACHO_SHA='{}'\n{UI_PREAMBLE}",
         p.system_uuid.to_uppercase(), p.stub_vg_uuid.to_uppercase(), p.host_vg_uuid.to_uppercase(), hex(&p.raw_sha256),
         p.macho_sha256.as_ref().map(|d| hex(d)).unwrap_or_default());
-    script.push_str(r#"
-fail() { printf '%s\n' "$@" >&2; exit 1; }
+    script.push_str(r#"ui_banner 'MakepadOS (dedicated stub)' 'Dedicated MakepadOS partition only (macOS untouched)'
+ui_step 1 'Verifying dedicated MakepadOS stub & payload (SHA-256)...'
 [ "$STUB_VG_UUID" != "$HOST_VG_UUID" ] || fail 'Refusing to change the host volume group.'
 info() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
 SYS_MOUNT=$(info "$STUB_SYS_UUID" MountPoint)
@@ -279,6 +367,8 @@ esac
 "#);
     script.push_str(SHA256_HELPER);
     script.push_str(r#"verify_sha256 "$IMG" "$SHA" 'Stage-1 SHA-256 mismatch.'
+ui_ok "Dedicated stub & Stage-1 payload verified ($SYS_MOUNT)."
+ui_step 2 'Checking Startup Disk & paired 1TR environment...'
 STARTUP=$(bless --getBoot)
 [ "$(info "$STARTUP" APFSVolumeGroupID)" = "$STUB_VG_UUID" ] || fail 'Select MakepadOS in Startup Disk, shut down, then hold Power for Options.'
 POLICY=$(bputil -d -v "$STUB_VG_UUID")
@@ -291,18 +381,40 @@ if ! has 'OS Pairing Status[[:space:]]*:[[:space:]]*Paired[[:space:]]*$' || ! ha
 "#);
     script.push_str(PAIRED_1TR_WHY_AND_STEPS);
     script.push_str(r#"fi
+printf '  %s[OK]%s Paired One True Recovery (1TR) confirmed.\n' "${C_GRN:-}" "${C_RST:-}"
+printf '\n%s[3/5]%s %sChecking LocalPolicy security mode...%s\n' "${C_BLU:-}" "${C_RST:-}" "${C_BOLD:-}" "${C_RST:-}"
+printf '\n%s+------------------------------------------------------------------+%s\n' "${C_YEL:-}" "${C_RST:-}"
+printf '%s|%s %sSECURITY NOTE -- PARTITION-ONLY CHANGE%s\n' "${C_YEL:-}" "${C_RST:-}" "${C_BOLD:-}" "${C_RST:-}"
+for _s in \
+    'Apple Silicon stores boot security per OS volume/partition.' \
+    'Reduced / Permissive Security applies ONLY to this dedicated' \
+    "MakepadOS partition (${SYS_MOUNT:-MakepadOS}). Your main macOS" \
+    'partition (Macintosh HD) is never modified and keeps its existing' \
+    'Full Security policy.'; do
+    printf '%s|%s   %s\n' "${C_YEL:-}" "${C_RST:-}" "$_s"
+done
+printf '%s+------------------------------------------------------------------+%s\n' "${C_YEL:-}" "${C_RST:-}"
 if has 'Security Mode:[[:space:]]*Full[[:space:]]'; then
     bputil -n -v "$STUB_VG_UUID" || bputil -g -v "$STUB_VG_UUID" ||
         fail 'Open Utilities > Startup Security Utility, select MakepadOS, choose Reduced Security and rerun go.sh.'
 elif ! has 'Security Mode:[[:space:]]*(Reduced|Permissive)[[:space:]]'; then
     fail 'Unrecognized LocalPolicy security mode.'
 fi
-echo 'kmutil now asks for a Mac administrator: type its user name, then its password.'
+ui_ok 'LocalPolicy ready for custom boot configuration.'
+ui_step 4 'Configuring custom Stage-1 boot image (kmutil)...'
+ui_box "${C_YEL:-}" 'ACTION REQUIRED -- ADMIN AUTHENTICATION' \
+    'kmutil now prompts for credentials to sign the boot policy:' \
+    'Mac administrator: type its user name, then its password.' \
+    '(Password characters are hidden as you type; press Return.)'
 kmutil configure-boot -v "$SYS_MOUNT" -c "$IMG" "$@"
+ui_ok 'Custom boot image installed.'
+ui_step 5 'Verifying Permissive policy & kernel image hash (coih)...'
 POLICY=$(bputil -d -v "$STUB_VG_UUID")
 has 'Security Mode:[[:space:]]*Permissive[[:space:]]' &&
     has 'fuOS Image4 Hash[[:space:]]+\(coih\):[[:space:]]*[[:xdigit:]]{96}[[:space:]]*$' ||
     fail 'The permissive policy and custom boot image hash could not be verified.'
+ui_ok 'Permissive Security + custom kernel hash (coih) verified.'
+ui_done "$SYS_MOUNT"
 "#);
     script.push_str(REBOOT_COUNTDOWN);
     script
@@ -435,6 +547,38 @@ mod tests {
             let result = Command::new("/bin/sh").args(["-c", &sh]).env("MOCK_POLICY", policy).output().unwrap();
             assert_eq!(result.status.code(), Some(if ok { 0 } else { 1 }), "{policy}");
             if !ok { assert!(String::from_utf8_lossy(&result.stderr).contains("full Shut Down (NOT Restart)")); }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn generated_scripts_render_68_col_banner_tty_guards_and_partition_security_note() {
+        use std::process::Command;
+        let step = generate_step2_script(&step2());
+        let legacy_script = generate_install_1tr_script(&legacy());
+        for (label, script, scope_phrase) in [
+            ("step2", &step, "Reduced / Permissive Security applies ONLY to this dedicated"),
+            ("install-1tr", &legacy_script, "Reduced / Permissive Security applies ONLY to the target"),
+        ] {
+            let syntax = Command::new("/bin/sh").args(["-n", "-c", script]).output().unwrap();
+            assert!(syntax.status.success(), "{label}: {}", String::from_utf8_lossy(&syntax.stderr));
+            assert!(script.contains("[ -t 1 ]") && script.contains("[ -t 2 ]") && script.contains("NO_COLOR"), "{label}");
+            assert!(script.contains("SECURITY NOTE -- PARTITION-ONLY CHANGE"), "{label}");
+            assert!(script.contains(scope_phrase), "{label}");
+            assert!(script.contains("never modified and keeps its existing"), "{label}");
+            assert!(script.contains("Full Security policy"), "{label}");
+            let ui = &script[script.find("C_RST=").unwrap()..script.find("ui_banner '").unwrap()];
+            let render = format!(
+                "set -eu\n{ui}\nui_banner 'MakepadOS' 'Dedicated MakepadOS partition only (macOS untouched)'\n"
+            );
+            let out = Command::new("/bin/sh").args(["-c", &render]).output().unwrap();
+            assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(!text.contains('\x1b'), "{label}: non-TTY banner must not emit ANSI escapes");
+            assert!(text.contains("MakepadOS  -  Apple Silicon Boot Activation"), "{label}");
+            for line in text.lines() {
+                assert!(line.len() <= 68, "{label}: line exceeds 68 cols ({}): {line}", line.len());
+            }
         }
     }
 }

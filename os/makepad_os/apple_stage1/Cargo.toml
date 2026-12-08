@@ -15,6 +15,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+default = []
+host-test = []
+pmu-ro-only = []
+
 # Only the zero-dependency core, by rule.
 [dependencies]
 makepad-os-core = { path = "../core" }

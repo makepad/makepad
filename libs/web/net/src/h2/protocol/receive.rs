@@ -209,14 +209,6 @@ impl Protocol {
             }
             return Ok(());
         }
-        if status == 205 && section.length.is_some_and(|length| length != 0) {
-            return self.reset(
-                w,
-                id,
-                PROTOCOL_ERROR,
-                NetError::InvalidHttp("205 with nonempty content"),
-            );
-        }
         stream.content_length = if stream.head_request || matches!(status, 204 | 205 | 304) {
             Some(0)
         } else {

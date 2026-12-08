@@ -114,7 +114,7 @@ pub struct AdtAnsNvme {
     pub nvme: Region,
     pub asc: Region,
     pub sart: Option<Region>,
-    /// SARTv3 (separate size registers): M1 Pro and every SoC after M1. SARTv2: M1 (t8103).
+    /// SARTv3 uses separate size registers. Prefer the controller's explicit version.
     pub sart_v3: bool,
     pub pmgr_ps_reg: Option<u64>,
 }
@@ -262,11 +262,15 @@ impl AdtView<'_> {
         let Some((n, p)) = self.io_child(|name| name == "ans")? else { return Ok(None) };
         let sart = self.io_child(|name| name == "sart-ans")?;
         let coastguard = sart.is_some_and(|(s, _)| s.compats().any(|c| c.contains("coastguard")));
+        let sart_v3 = match sart.and_then(|(s, _)| s.u32("sart-version")) {
+            Some(v) => v >= 3,
+            None => !coastguard && self.chip_id()? != 0x8103,
+        };
         Ok(Some(AdtAnsNvme {
             nvme: reg(&n, &p, ANS_REG_NVME)?,
             asc: reg(&n, &p, ANS_REG_ASC)?,
             sart: sart.map(|(s, q)| reg(&s, &q, 0)).transpose()?,
-            sart_v3: !coastguard && self.chip_id()? != 0x8103,
+            sart_v3,
             pmgr_ps_reg: pmgr_dev_id(&n).and_then(|id| self.resolve_pmgr_ps_reg(id)),
         }))
     }

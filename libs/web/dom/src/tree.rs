@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::dirty::{attr_flags, DomDirtyFlags, InDocCache};
+use crate::dirty::{attr_flags, DirtyAttrSet, DomDirtyFlags, InDocCache};
 use crate::events::{EventState, MutationKind, MutationRecord};
 use crate::node::{
     is_form_associated, Attr, AttrNamespace, DoctypeData, DomError, ElementData, FormControlState,
@@ -24,6 +24,8 @@ pub struct Dom {
     pub(crate) generation: u64,
     /// What the mutations since the last `take_dirty_flags` may have changed.
     pub(crate) dirty_flags: DomDirtyFlags,
+    /// The elements whose attributes or state alone changed since the last `take_dirty`.
+    pub(crate) dirty_attr_nodes: DirtyAttrSet,
     /// Which slots are in one document's host-including tree, rebuilt lazily.
     pub(crate) in_doc: InDocCache,
     /// Elements by their `id` attribute, connected or not. A lookup keeps the
@@ -45,6 +47,7 @@ impl Dom {
             free: Vec::new(),
             generation: 0,
             dirty_flags: DomDirtyFlags::ALL,
+            dirty_attr_nodes: DirtyAttrSet::overflowed(),
             in_doc: InDocCache::default(),
             id_index: HashMap::new(),
             manual_slots: HashMap::new(),
@@ -721,7 +724,7 @@ impl Dom {
                 self.id_index.entry(value.to_string()).or_default().push(el);
             }
         }
-        self.bump(flags);
+        self.bump_attr(el, flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
@@ -749,7 +752,7 @@ impl Dom {
         if removed.ns == AttrNamespace::None && name == "id" {
             self.unindex_id(&old, el);
         }
-        self.bump(flags);
+        self.bump_attr(el, flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
@@ -778,7 +781,7 @@ impl Dom {
         if ns == AttrNamespace::None && name == "id" {
             self.unindex_id(&old, el);
         }
-        self.bump(flags);
+        self.bump_attr(el, flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
@@ -826,7 +829,9 @@ impl Dom {
             let before = data.pseudo;
             data.pseudo.set(state, on);
             if data.pseudo != before {
-                self.bump(DomDirtyFlags::ATTR);
+                // `:focus-within` reaches the ancestors: no one-element entry for focus.
+                let focus = state.0 & (PseudoState::FOCUS.0 | PseudoState::FOCUS_WITHIN.0) != 0;
+                if focus { self.bump(DomDirtyFlags::ATTR) } else { self.bump_attr(el, DomDirtyFlags::ATTR) }
             }
         }
     }
@@ -834,7 +839,7 @@ impl Dom {
     /// The form control state of a form-associated element, for the runtime
     /// to edit. Counts as a mutation.
     pub fn form_state_mut(&mut self, el: NodeId) -> Option<&mut FormControlState> {
-        self.bump(DomDirtyFlags::ATTR);
+        self.bump_attr(el, DomDirtyFlags::ATTR);
         self.element_mut(el)?.form.as_mut()
     }
 

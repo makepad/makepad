@@ -3,6 +3,7 @@
 //! The layers are kept in the background layer types, so painting sizes, places and tiles a mask
 //! layer with the code that does a background layer. The `mask` shorthand is expanded beside
 //! `background`, in `bg_parse`.
+#![forbid(unsafe_code)]
 
 use crate::bg_parse::{
     layer_list, parse_background_images, parse_background_repeats, parse_background_sizes,
@@ -190,7 +191,11 @@ impl Builder<'_> {
 
     pub(crate) fn copy_mask(&mut self, id: PropId, sb: &BoxStyle) {
         use PropId as P;
-        if self.bx.mask.is_none() && sb.mask.is_none() {
+        // `exclude`, `subtract` and the SVG boxes live only in `ext`, so a box without
+        // a mask layer can still carry a value to copy.
+        let ext_css = sb.ext.as_ref().is_some_and(|e| e.extra(id).is_some() || e.mask_composites_css.is_some())
+            || self.bx.ext.as_ref().is_some_and(|e| e.extra(id).is_some() || e.mask_composites_css.is_some());
+        if self.bx.mask.is_none() && sb.mask.is_none() && !ext_css {
             return;
         }
         let from = sb.mask.as_deref().cloned().unwrap_or_default();
@@ -234,11 +239,15 @@ impl Builder<'_> {
     }
 }
 
-/// Reconstructs the canonical `mask` shorthand from its 8 longhands:
-/// `[image, position, size, repeat, origin, clip, composite, mode]`.
+/// Reconstructs the canonical `mask` shorthand from its longhands:
+/// `[image, position, size, repeat, origin, clip, composite, mode]`, then the
+/// six mask-border longhands, which must hold their initial values.
 pub(crate) fn rebuild_mask(values: &[String]) -> String {
     let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
-    if values.len() != 8 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+    if values.len() != 14 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+        return String::new();
+    }
+    if values[8..] != crate::mask_border::INITIAL {
         return String::new();
     }
     let split = |s: &str| -> Vec<String> {

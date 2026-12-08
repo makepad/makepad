@@ -116,6 +116,22 @@ pub trait Arch {
     const PAGE_SHIFT: usize; // 12 or 14
 
     fn read_timestamp_ticks() -> u64;
+    /// Runs on each contended IRQ-lock spin with local interrupts disabled. x86_64 services
+    /// pending TLB shootdowns here. ARM64 broadcasts its invalidations in hardware.
+    #[inline(always)]
+    fn spin_wait_hook() {}
+    /// This CPU's lock validator, once its per-CPU state has been installed.
+    /// A ranked guard must finish within the same phase of per-CPU initialization.
+    #[inline(always)]
+    fn lock_state() -> Option<&'static crate::lockdep::LockCheckState> {
+        None
+    }
+    /// Whether this CPU is executing Hard-RT work. Kernels can install the global
+    /// RT-mode hook or read their per-CPU flag directly.
+    #[inline(always)]
+    fn in_rt_mode() -> bool {
+        crate::sync::in_rt_mode()
+    }
     fn pause();
     fn halt();
     fn disable_irqs() -> usize;

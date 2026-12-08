@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS `mask` / `mask-image` / `mask-mode` / `mask-position` / `mask-size` / `mask-repeat`
 //! / `mask-origin` / `mask-clip` / `mask-composite` support for software SVG elements.
 
@@ -178,7 +179,7 @@ impl Raster<'_> {
                     let mut sub = Raster {
                         layers: vec![Layer::new(bounds, [0.0; 4], 1.0)], backdrop_hosts: Vec::new(), inline_svg: self.inline_svg,
                         transform: self.transform, clip: Clip { bounds, shapes: Vec::new() },
-                        frames: Vec::new(), hidden: 0, res: self.res,
+                        frames: Vec::new(), hidden: 0, res: self.res, pixelated: self.pixelated,
                     };
                     let layers = Layers::mask(mask);
                     if let BackgroundImage::Url(url) = image {
@@ -237,7 +238,7 @@ impl Raster<'_> {
         let mut sub = Raster {
             layers: vec![Layer::new(bounds, [0.0; 4], 1.0)], backdrop_hosts: Vec::new(), inline_svg: self.inline_svg,
             transform: self.transform, clip: Clip { bounds, shapes: Vec::new() },
-            frames: Vec::new(), hidden: 0, res: self.res,
+            frames: Vec::new(), hidden: 0, res: self.res, pixelated: self.pixelated,
         };
         if let Some(sp) = sub.space() {
             let clip_b = pixel_bounds(sp.snapped(mask_rect).unwrap_or_else(|| sp.device_rect(mask_rect)), 0.0);

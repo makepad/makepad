@@ -14,7 +14,7 @@
 
 use makepad_hal::{backend_id, dialect};
 use makepad_os_core::abi::{FramebufferInfo, KernelPalTable, PixelFormat};
-use makepad_os_core::boot_splash::{self, DirectFbGate};
+use makepad_os_core::boot_splash::{self, DirectFbGate, GateWait};
 use makepad_os_core::jit_manifest::{auto_cache_budget_bytes, CacheProbeOutcome, JitBootManifest, JIT_FLAG_HAS_O3_AHEAD};
 use makepad_os_jit_host::jit_cache;
 use makepad_os_std_shim as shim;
@@ -25,7 +25,7 @@ use relax_compiler::owner;
 use relax_compiler::program::{DefId, DefKind, Program};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -482,6 +482,27 @@ static PROGRESS: OnceLock<Arc<BootProgressChannel>> = OnceLock::new();
 
 static APP_FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 static FB_GATE: DirectFbGate = DirectFbGate::new();
+
+/// `FB_GATE`'s sleeps on the kernel futex; a thread the kernel refuses (`-EINVAL`: an RT thread
+/// or none) or a missing PAL yields instead.
+struct PalGateWait<'a>(Option<&'a KernelPalTable>);
+
+impl GateWait for PalGateWait<'_> {
+    fn wait(&self, word: &AtomicU32, expected: u32) {
+        if let Some(pal) = self.0 {
+            let rc = (pal.futex_wait)(word.as_ptr(), expected, -1);
+            if rc != -22 {
+                return;
+            }
+        }
+        std::thread::yield_now();
+    }
+    fn wake_all(&self, word: &AtomicU32) {
+        if let Some(pal) = self.0 {
+            (pal.futex_wake)(word.as_ptr(), u32::MAX);
+        }
+    }
+}
 static SPLASH_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SPLASH_PERMILLE: AtomicU16 = AtomicU16::new(0);
 
@@ -519,7 +540,8 @@ fn with_pal_fb(pal: &KernelPalTable, f: impl FnOnce(&mut [u32], &FramebufferInfo
         return false;
     }
     let run = || {
-        FB_GATE.with_exclusive(
+        FB_GATE.with_exclusive_wait(
+            &PalGateWait(Some(pal)),
             || {
                 // SAFETY: the PAL maps these checked, aligned pixels. The gate excludes other
                 // writers until handoff, and the x86 GOP lock also excludes presenter snapshots.
@@ -528,6 +550,7 @@ fn with_pal_fb(pal: &KernelPalTable, f: impl FnOnce(&mut [u32], &FramebufferInfo
             },
             dma_barrier,
         )
+        .is_some()
     };
     #[cfg(target_arch = "x86_64")]
     {
@@ -562,7 +585,7 @@ pub fn splash_fail(pal: &KernelPalTable, error: &str) {
 
 fn notify_first_frame(ns: u64) {
     APP_FIRST_FRAME.store(true, Ordering::Release);
-    FB_GATE.close();
+    FB_GATE.close_wait(&PalGateWait(BOOT_PAL.get().copied()));
     if let Some(p) = PROGRESS.get() {
         p.notify_app_first_frame(ns);
     }

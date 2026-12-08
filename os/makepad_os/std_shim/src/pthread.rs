@@ -15,6 +15,7 @@
 //! registers a handler sees and may change. The others read as zero in the `ucontext_t`.
 
 use crate::heap;
+use crate::sync::{RawFutexMutex, RawFutexRwLock};
 use crate::{fail, pal, Lock, Racy, EAGAIN, EINTR, EINVAL, ESRCH, ETIMEDOUT};
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
@@ -37,9 +38,16 @@ const KEYS: usize = 128;
 /// What the kernel puts below a thread's stack.
 const STACK_GUARD: usize = 64 << 10;
 
+/// `ThreadRec::state`: what the thread is (bits 0..1), and who may free its record.
+const STATE_MASK: u32 = 0x3;
 const JOINABLE: u32 = 0;
 const DETACHED: u32 = 1;
 const FINISHED: u32 = 2;
+/// `pthread_create` still has the record in hand (it publishes the id after the spawn):
+/// whoever else is done with the record leaves freeing it to the creator.
+const CREATOR_PIN: u32 = 1 << 8;
+/// The record is done with and goes as soon as `CREATOR_PIN` is clear.
+const REAP_WANTED: u32 = 1 << 9;
 
 type StartFn = extern "C" fn(*mut c_void) -> *mut c_void;
 type Destructor = unsafe extern "C" fn(*mut c_void);
@@ -52,9 +60,10 @@ struct ExitCall {
 }
 
 /// This library's record of one thread. The thread itself is the only writer of the plain
-/// cells; `pending` and `state` are what other threads touch.
+/// cells; `tid`, `pending` and `state` are what other threads touch.
 pub(crate) struct ThreadRec {
-    tid: Cell<u64>,
+    /// The kernel's thread id, published by the thread itself and by its creator.
+    tid: AtomicU64,
     sched_nice: Cell<c_int>,
     sched_policy: Cell<c_int>,
     start: Cell<Option<StartFn>>,
@@ -81,6 +90,9 @@ pub(crate) struct ThreadRec {
     /// path without a slash at the end, `fs_cap_len` bytes of `fs_cap`. 0: not held to any.
     fs_cap_len: Cell<u8>,
     fs_cap: UnsafeCell<[u8; FS_CAP_MAX]>,
+    /// The thread's `malloc` magazines (`heap::TlsAllocCache`): on from the moment the record
+    /// is behind `fs` until the thread's end gives them back.
+    alloc_cache: UnsafeCell<heap::TlsAllocCache>,
 }
 
 /// The longest folder path a thread can be held to.
@@ -89,7 +101,7 @@ pub(crate) const FS_CAP_MAX: usize = 128;
 impl ThreadRec {
     const fn new() -> Self {
         Self {
-            tid: Cell::new(0),
+            tid: AtomicU64::new(0),
             sched_nice: Cell::new(0),
             sched_policy: Cell::new(0),
             start: Cell::new(None),
@@ -107,6 +119,7 @@ impl ThreadRec {
             exit_calls: Cell::new(core::ptr::null_mut()),
             fs_cap_len: Cell::new(0),
             fs_cap: UnsafeCell::new([0; FS_CAP_MAX]),
+            alloc_cache: UnsafeCell::new(heap::TlsAllocCache::new()),
         }
     }
 }
@@ -145,6 +158,18 @@ unsafe fn set_tcb_word(offset: usize, value: usize) {
 #[inline]
 fn rec() -> *mut ThreadRec {
     tcb_word(JIT_TCB_USER) as *mut ThreadRec
+}
+
+/// The calling thread's `malloc` magazines; `None` on a thread that has no record yet. Only
+/// this thread touches them, and only with signals held.
+#[inline]
+pub(crate) fn current_alloc_cache() -> Option<*mut heap::TlsAllocCache> {
+    let rec = rec();
+    if rec.is_null() {
+        None
+    } else {
+        Some(unsafe { (*rec).alloc_cache.get() })
+    }
 }
 
 pub(crate) fn current_sched_nice() -> c_int {
@@ -206,15 +231,20 @@ pub fn current_domain_fs_cap(buf: &mut [u8; FS_CAP_MAX]) -> Option<&str> {
     core::str::from_utf8(&buf[..len]).ok()
 }
 
+/// Keeps signal handlers off the calling thread until the matching `release_signals`. The
+/// fences keep the compiler from moving the lock's own accesses across the depth's update:
+/// the kernel's upcall reads `lock_depth` on this thread, between any two instructions.
 #[inline]
 pub(crate) fn hold_signals() {
     let rec = rec();
     if !rec.is_null() {
         let depth = unsafe { &(*rec).lock_depth };
         depth.set(depth.get() + 1);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
+/// Ends a `hold_signals`. The last one runs a kick that was put off meanwhile, here and now.
 #[inline]
 pub(crate) fn release_signals() {
     let rec = rec();
@@ -222,30 +252,68 @@ pub(crate) fn release_signals() {
         return;
     }
     let rec = unsafe { &*rec };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     let depth = rec.lock_depth.get() - 1;
     rec.lock_depth.set(depth);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     if depth == 0 && rec.kick_deferred.replace(false) {
-        // The kick that was put off comes again, at the thread's next interrupt.
-        (pal().thread_kick)(rec.tid.get());
+        run_pending_now();
     }
 }
 
 pub(crate) unsafe fn init_main_thread() {
     let rec = MAIN_THREAD.get();
-    (*rec).tid.set(tcb_word(JIT_TCB_TID) as u64);
+    (*rec).tid.store(tcb_word(JIT_TCB_TID) as u64, Ordering::Release);
     (*rec).stack.set((tcb_word(JIT_TCB_STACK_LO), tcb_word(JIT_TCB_STACK_HI)));
+    (*(*rec).alloc_cache.get()).enabled = true;
     set_tcb_word(JIT_TCB_USER, rec as usize);
     THREADS.lock().push(RecPtr(rec));
 }
 
-fn find_thread(tid: u64) -> *mut ThreadRec {
-    THREADS.lock().iter().map(|r| r.0).find(|&r| unsafe { (*r).tid.get() } == tid).unwrap_or(core::ptr::null_mut())
+/// Moves a joinable thread's state to `to` (`FINISHED` or `DETACHED`), leaving the record's
+/// ownership bits as they are. `Err` with the state it found otherwise.
+fn transition_joinable(state: &AtomicU32, to: u32) -> Result<(), u32> {
+    let mut s = state.load(Ordering::Acquire);
+    loop {
+        if (s & STATE_MASK) != JOINABLE {
+            return Err(s & STATE_MASK);
+        }
+        let next = (s & !STATE_MASK) | to;
+        match state.compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(now) => s = now,
+        }
+    }
 }
 
-unsafe fn forget_thread(rec: *mut ThreadRec) {
+/// The record of thread `tid`; null for none, or for one on its way out.
+fn find_thread(tid: u64) -> *mut ThreadRec {
+    if tid == 0 {
+        return core::ptr::null_mut();
+    }
+    THREADS
+        .lock()
+        .iter()
+        .map(|r| r.0)
+        .find(|&r| unsafe {
+            (*r).tid.load(Ordering::Acquire) == tid && ((*r).state.load(Ordering::Acquire) & REAP_WANTED) == 0
+        })
+        .unwrap_or(core::ptr::null_mut())
+}
+
+unsafe fn do_forget_thread(rec: *mut ThreadRec) {
     THREADS.lock().retain(|r| r.0 != rec);
     if rec != MAIN_THREAD.get() {
         heap::free(rec as *mut c_void);
+    }
+}
+
+/// Done with `rec`: it goes now, or when its creator lets go of it (`CREATOR_PIN`). The two
+/// read-modify-writes of `state` are ordered, so exactly one side frees it.
+unsafe fn forget_thread(rec: *mut ThreadRec) {
+    let prev = (*rec).state.fetch_or(REAP_WANTED, Ordering::AcqRel);
+    if (prev & (CREATOR_PIN | REAP_WANTED)) == 0 {
+        do_forget_thread(rec);
     }
 }
 
@@ -338,8 +406,10 @@ extern "C" fn thread_main(arg: *mut u8) {
     let rec_ptr = arg as *mut ThreadRec;
     unsafe {
         let rec = &*rec_ptr;
-        rec.tid.set(tcb_word(JIT_TCB_TID) as u64);
+        // Published here too, so the thread finds its own record before its creator is back.
+        rec.tid.store(tcb_word(JIT_TCB_TID) as u64, Ordering::Release);
         rec.stack.set((tcb_word(JIT_TCB_STACK_LO), tcb_word(JIT_TCB_STACK_HI)));
+        (*rec.alloc_cache.get()).enabled = true;
         set_tcb_word(JIT_TCB_USER, rec_ptr as usize);
         if let Some(start) = rec.start.take() {
             rec.result.set(start(rec.arg.get()));
@@ -347,7 +417,7 @@ extern "C" fn thread_main(arg: *mut u8) {
         run_thread_exit(rec);
         // No signal reaches the thread from here on.
         rec.blocked.set(u64::MAX);
-        if rec.state.compare_exchange(JOINABLE, FINISHED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if transition_joinable(&rec.state, FINISHED).is_err() {
             // Detached: nobody else will look at the record.
             set_tcb_word(JIT_TCB_USER, 0);
             forget_thread(rec_ptr);
@@ -373,18 +443,22 @@ pub unsafe extern "C" fn pthread_create(out: *mut u64, attr: *const Attr, start:
         *rec.fs_cap.get() = *(*me).fs_cap.get();
     }
     let stack_size = if attr.is_null() { 0 } else { (*attr).stack_size };
-    // The list is held across the spawn, so nobody looks the thread up before its id is in
-    // the record.
-    let mut threads = THREADS.lock();
+    // Listed before the spawn, with no id yet (nobody finds it by id 0) and pinned: the list's
+    // lock is not held across the kernel's spawn, and the record outlives a thread that ends
+    // and is detached before its id is back here.
+    rec.state.store(JOINABLE | CREATOR_PIN, Ordering::Relaxed);
+    THREADS.lock().push(RecPtr(rec_ptr));
     let tid = (pal().thread_spawn)(thread_main, rec_ptr as *mut u8, stack_size, 0);
     if tid == 0 {
-        drop(threads);
-        heap::free(rec_ptr as *mut c_void);
+        // The thread never started: nobody else has seen the record.
+        do_forget_thread(rec_ptr);
         return EAGAIN;
     }
-    rec.tid.set(tid);
-    threads.push(RecPtr(rec_ptr));
-    drop(threads);
+    rec.tid.store(tid, Ordering::Release);
+    let prev = rec.state.fetch_and(!CREATOR_PIN, Ordering::AcqRel);
+    if (prev & REAP_WANTED) != 0 {
+        do_forget_thread(rec_ptr);
+    }
     if !out.is_null() {
         out.write(tid);
     }
@@ -397,7 +471,7 @@ pub unsafe extern "C" fn pthread_join(thread: u64, result: *mut *mut c_void) -> 
     if rec.is_null() {
         return ESRCH;
     }
-    if (*rec).state.load(Ordering::Acquire) == DETACHED || thread == pthread_self() {
+    if ((*rec).state.load(Ordering::Acquire) & STATE_MASK) == DETACHED || thread == pthread_self() {
         return EINVAL;
     }
     let joined = (pal().thread_join)(thread);
@@ -417,7 +491,7 @@ pub unsafe extern "C" fn pthread_detach(thread: u64) -> c_int {
     if rec.is_null() {
         return ESRCH;
     }
-    match (*rec).state.compare_exchange(JOINABLE, DETACHED, Ordering::AcqRel, Ordering::Acquire) {
+    match transition_joinable(&(*rec).state, DETACHED) {
         Ok(_) => {
             (pal().thread_detach)(thread);
             0
@@ -525,7 +599,8 @@ pub unsafe extern "C" fn __cxa_thread_atexit_impl(run: Destructor, object: *mut 
 }
 
 /// A thread's end: the registered calls, newest first, then the keys' destructors; again
-/// while either leaves something behind, as a destructor may store a new value.
+/// while either leaves something behind, as a destructor may store a new value. Then the
+/// thread's `malloc` magazines go back to the shared lists, and what it frees afterwards too.
 unsafe fn run_thread_exit(rec: &ThreadRec) {
     for _ in 0..8 {
         let mut ran = false;
@@ -554,6 +629,7 @@ unsafe fn run_thread_exit(rec: &ThreadRec) {
             break;
         }
     }
+    heap::flush_thread_cache(rec.alloc_cache.get());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -600,25 +676,17 @@ pub(crate) fn sleep_ns(ns: u64) {
     }
 }
 
-/// 0 free, 1 held, 2 held with a thread waiting: the first word of a `pthread_mutex_t`,
-/// whose static initialiser is all zero.
+/// The first word of a `pthread_mutex_t` (whose static initialiser is all zero) is a
+/// `RawFutexMutex`: 0 free, 1 held, 2 held with a thread waiting.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut c_void) -> c_int {
-    let word = &*(mutex as *const AtomicU32);
-    if word.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        while word.swap(2, Ordering::Acquire) != 0 {
-            futex_wait(word.as_ptr(), 2, -1);
-        }
-    }
+    RawFutexMutex::from_word(mutex as *const u32).lock_raw();
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut c_void) -> c_int {
-    let word = &*(mutex as *const AtomicU32);
-    if word.swap(0, Ordering::Release) == 2 {
-        futex_wake(word.as_ptr(), 1);
-    }
+    RawFutexMutex::from_word(mutex as *const u32).unlock_raw();
     0
 }
 
@@ -661,46 +729,23 @@ pub unsafe extern "C" fn pthread_once(once: *mut c_int, run: extern "C" fn()) ->
     }
 }
 
-/// First word of a `pthread_rwlock_t` (static initialiser is all zero):
-/// 0 unlocked, `1..=0x7FFF_FFFE` reader count, `u32::MAX` write-locked.
+/// The first word of a `pthread_rwlock_t` (whose static initialiser is all zero) is a
+/// writer-fair `RawFutexRwLock`: a waiting writer holds off new readers.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_rdlock(rwlock: *mut c_void) -> c_int {
-    let word = &*(rwlock as *const AtomicU32);
-    loop {
-        let state = word.load(Ordering::Acquire);
-        if state != u32::MAX && state < 0x7FFF_FFFE {
-            if word.compare_exchange_weak(state, state + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return 0;
-            }
-        } else {
-            futex_wait(word.as_ptr(), state, -1);
-        }
-    }
+    RawFutexRwLock::from_word(rwlock as *const u32).read_lock_raw();
+    0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_wrlock(rwlock: *mut c_void) -> c_int {
-    let word = &*(rwlock as *const AtomicU32);
-    loop {
-        if word.compare_exchange_weak(0, u32::MAX, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return 0;
-        }
-        let state = word.load(Ordering::Acquire);
-        if state != 0 {
-            futex_wait(word.as_ptr(), state, -1);
-        }
-    }
+    RawFutexRwLock::from_word(rwlock as *const u32).write_lock_raw();
+    0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(rwlock: *mut c_void) -> c_int {
-    let word = &*(rwlock as *const AtomicU32);
-    if word.load(Ordering::Acquire) == u32::MAX {
-        word.store(0, Ordering::Release);
-        futex_wake(word.as_ptr(), u32::MAX);
-    } else if word.fetch_sub(1, Ordering::Release) == 1 {
-        futex_wake(word.as_ptr(), 1);
-    }
+    RawFutexRwLock::from_word(rwlock as *const u32).unlock_raw();
     0
 }
 
@@ -841,7 +886,7 @@ pub unsafe extern "C" fn pthread_sigmask(how: c_int, set: *const [u64; 16], old:
         });
         if rec.pending.load(Ordering::Acquire) & !rec.blocked.get() != 0 {
             // A signal that waited behind the mask is taken at the thread's next interrupt.
-            (pal().thread_kick)(rec.tid.get());
+            (pal().thread_kick)(rec.tid.load(Ordering::Acquire));
         }
     }
     0
@@ -876,10 +921,14 @@ pub unsafe extern "C" fn pthread_kill(thread: u64, signal: c_int) -> c_int {
     if !(0..=SIGMAX).contains(&signal) {
         return EINVAL;
     }
+    if thread == 0 {
+        return ESRCH;
+    }
     // Found and marked under the list's lock: the record cannot be freed in between.
     let threads = THREADS.lock();
-    let Some(rec) = threads.iter().map(|r| r.0).find(|&r| (*r).tid.get() == thread) else { return ESRCH };
-    if (*rec).state.load(Ordering::Acquire) == FINISHED {
+    let Some(rec) = threads.iter().map(|r| r.0).find(|&r| (*r).tid.load(Ordering::Acquire) == thread) else { return ESRCH };
+    let st = (*rec).state.load(Ordering::Acquire);
+    if (st & STATE_MASK) == FINISHED || (st & REAP_WANTED) != 0 {
         return ESRCH;
     }
     if signal != 0 {
@@ -1125,8 +1174,12 @@ unsafe fn run_pending(rec: &ThreadRec, context: &mut FaultContext) -> bool {
     }
 }
 
-/// The same from ordinary code (a sleep that a kick ended): the handlers see this place as
-/// the interrupted one, and a register they change is not followed.
+/// The same from ordinary code (a sleep that a kick ended, or the release of the last lock
+/// a kick was put off behind): the handlers see this place as the interrupted one, and a
+/// register they change is not followed. Out of line: its signal frames stay off the stack
+/// of every lock release.
+#[cold]
+#[inline(never)]
 fn run_pending_now() {
     let rec = rec();
     if rec.is_null() {

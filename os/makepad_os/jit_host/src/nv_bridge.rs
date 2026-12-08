@@ -5324,6 +5324,8 @@ fn s6a_swap(pal: &'static KernelPalTable, tx: &'static PalNvTransport) -> Result
             // A multiple of three, so the last frame is the third colour whatever the timing.
             while (drawn < S6A_FRAMES || live.load(Ordering::Acquire) < S6A_LIVE_FRONTS || drawn % 3 != 0) && !stop.load(Ordering::Acquire) {
                 let colour = S6A_SWAP_COLOURS[(drawn % 3) as usize];
+                // A back buffer frees up when the compositor shows a front: it wakes `live`.
+                let seen_live = live.load(Ordering::Acquire);
                 let back = with_bridge(|st| {
                     let Some(back) = st.swap_acquire(owner, swap).map_err(errno("acquiring the back buffer"))? else { return Ok(None) };
                     st.submit_3d(owner, &s6a_half(&back, colour, false)).map_err(errno("the top half"))?;
@@ -5335,12 +5337,12 @@ fn s6a_swap(pal: &'static KernelPalTable, tx: &'static PalNvTransport) -> Result
                     if tx.monotonic_ns() > deadline {
                         return Err(format!("frame {drawn}: no back buffer within the time limit"));
                     }
-                    std::thread::yield_now();
+                    let _ = (tx.pal.futex_wait)(live.as_ptr(), seen_live, 250_000);
                     continue;
                 };
                 // The bridge is free here and the frame is half drawn: a compositor that read
                 // this buffer now would show two colours.
-                std::thread::yield_now();
+                tx.delay_us(50);
                 with_bridge(|st| {
                     let f = st.submit_3d(owner, &s6a_half(&back, colour, true)).map_err(errno("the bottom half"))?;
                     let taken = st.swap_commit(owner, swap, f).map_err(errno("the commit"))?;
@@ -5372,12 +5374,14 @@ fn s6a_swap(pal: &'static KernelPalTable, tx: &'static PalNvTransport) -> Result
             if present_swap(swap, x, y)? {
                 look(&mut composed, &mut seen, &mut half);
                 live.store(composed, Ordering::Release);
+                (pal.futex_wake)(live.as_ptr(), 1);
             }
             ensure(tx.monotonic_ns() <= deadline, || format!("the renderer did not finish within the time limit ({composed} frames composed)"))?;
         }
         Ok(())
     })();
     stop.store(true, Ordering::Release);
+    (pal.futex_wake)(live.as_ptr(), 1);
     let rendered = renderer.join().map_err(|p| format!("the render thread panicked: {}", crate::panic_text(&*p)));
     composing?;
     let (drawn, skipped) = rendered??;
@@ -5984,7 +5988,7 @@ pub(crate) mod display_gate {
         loop {
             if let Some(result) = attempt()? { return Ok(result) }
             ensure(start.elapsed() < Duration::from_secs(10), || format!("timed out waiting for {name}"))?;
-            std::thread::yield_now();
+            TX.get().unwrap().delay_us(200);
         }
     }
 

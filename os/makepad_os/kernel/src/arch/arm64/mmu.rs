@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{VA_DMA_BASE, VA_HHDM_BASE, VA_KERNEL_BASE, VA_MMIO_BASE};
 use makepad_os_core::arm64::{block_desc, desc_is_valid, desc_pa, page_desc, table_desc, va_index, va_is_canonical, va_is_high, PteFlags, BLOCK_2M, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, PAGE_SIZE};
 use makepad_os_core::hal::HalError;
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::sync::{IrqGuard, IrqSpinLock};
 
 pub const OFF_L0_LO: usize = 0x0000;
 pub const OFF_L1_LO: usize = 0x1000;
@@ -65,7 +65,9 @@ static KERNEL_END_VA: AtomicU64 = AtomicU64::new(0);
 /// Set once the direct map covers RAM.
 static HHDM_READY: AtomicU64 = AtomicU64::new(0);
 
-static LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+/// Guards every table walk and change. IRQs and FIQs stay masked while it is held, so an
+/// interrupt handler on this core can never spin on it against its own holder.
+static LOCK: IrqSpinLock<(), super::Arm64> = IrqSpinLock::new(());
 
 extern "C" {
     static __kernel_end: u8;
@@ -277,9 +279,14 @@ pub fn protect_range_batched(base: u64, len: u64, flags: Option<PteFlags>, on_fr
     };
     let pages = len.div_ceil(PAGE_SIZE);
     if pages < BATCH_TLBI_THRESHOLD_PAGES {
+        // One locked walk per page: no unlocked check that another core could invalidate
+        // before `protect_page` takes the lock.
         for page in 0..pages {
             let va = base + page * PAGE_SIZE;
-            if translate(va).is_some() { protect_page(va, flags)?; }
+            match protect_page(va, flags) {
+                Ok(()) | Err(HalError::NotMapped) => {}
+                Err(e) => return Err(e),
+            }
         }
         return Ok(());
     }
@@ -315,6 +322,15 @@ pub fn protect_range_batched(base: u64, len: u64, flags: Option<PteFlags>, on_fr
 
 /// The physical address `va` translates to, from the tables (not the TLB).
 pub fn translate(va: u64) -> Option<u64> {
+    let guard = LOCK.lock();
+    translate_locked(&guard, va)
+}
+
+/// `translate` with `LOCK` already held: no other core can free a table mid-walk.
+fn translate_locked(_guard: &IrqGuard<'_, (), super::Arm64>, va: u64) -> Option<u64> {
+    if !va_is_canonical(va) {
+        return None;
+    }
     let mut table = root_pa(va);
     for level in 0..4 {
         // SAFETY: walking live tables.
@@ -330,6 +346,41 @@ pub fn translate(va: u64) -> Option<u64> {
         table = desc_pa(d);
     }
     None
+}
+
+/// Calls `f(va, pa)` for each mapped page of the `pages` pages from `va_start` (aligned down).
+/// The walk runs under `LOCK` in chunks of `WALK_CHUNK` pages; `f` runs after each chunk with
+/// the lock dropped (IRQs and FIQs back on), so it may take other locks or fault.
+pub fn for_each_mapped_page(va_start: u64, pages: usize, mut f: impl FnMut(u64, u64)) {
+    const WALK_CHUNK: usize = 32;
+    let base = va_start & !(PAGE_SIZE - 1);
+    let mut first = 0;
+    while first < pages {
+        let mut found = [(0u64, 0u64); WALK_CHUNK];
+        let mut n = 0;
+        let end = pages.min(first + WALK_CHUNK);
+        let mut wrapped = false;
+        {
+            let guard = LOCK.lock();
+            for i in first..end {
+                let Some(va) = (i as u64).checked_mul(PAGE_SIZE).and_then(|off| base.checked_add(off)) else {
+                    wrapped = true;
+                    break;
+                };
+                if let Some(pa) = translate_locked(&guard, va) {
+                    found[n] = (va, pa);
+                    n += 1;
+                }
+            }
+        }
+        for &(va, pa) in &found[..n] {
+            f(va, pa);
+        }
+        if wrapped {
+            return;
+        }
+        first = end;
+    }
 }
 
 /// Maps `[va, va + len)` to `[pa, ..)`: 2 MiB blocks where both are aligned, pages elsewhere.
@@ -369,8 +420,11 @@ pub fn map_mmio(pa: u64, len: u64) -> Result<u64, HalError> {
     let end = (pa + len).next_multiple_of(PAGE_SIZE);
     let mut p = start;
     while p < end {
-        if translate(mmio_va(p)).is_none() {
-            map_page(mmio_va(p), p, PteFlags::DeviceMmio)?;
+        // `map_page` checks under the lock: a page or a 2 MiB device-window block already
+        // there answers `AlreadyMapped`, which keeps it.
+        match map_page(mmio_va(p), p, PteFlags::DeviceMmio) {
+            Ok(()) | Err(HalError::AlreadyMapped) => {}
+            Err(e) => return Err(e),
         }
         p += PAGE_SIZE;
     }

@@ -1,12 +1,17 @@
+#![forbid(unsafe_code)]
 //! Box backgrounds, gradient tiles, borders, shadows and outlines.
 
 use crate::background_clip::{border_area_mask_item, ext_clip_at, has_special_bg_clip, text_mask_items, ExtBgClip, TextClipScope};
 use crate::painter::visible;
 use makepad_web_css::{
     BackgroundClip, BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BgPicture, BoxStyle, ComputedStyle,
-    CrossFade, CrossFadeSource, Direction, Display, FlexWrap, LengthPercentage, MaskStyle, PropId, RepeatAxis,
+    CrossFade, Direction, Display, FlexWrap, LengthPercentage, MaskStyle, PropId, RepeatAxis,
 };
-use makepad_web_types::{BorderRadii, BorderStyle, Color, DisplayItem, EdgeSizes, GradientFill, Point, Rect, ScrollId, Size};
+use crate::software::software_fx::filter_fn;
+use makepad_web_types::{BlendMode, BorderRadii, BorderStyle, Color, DisplayItem, EdgeSizes, PictureRef, Point, Rect, ScrollId, Size};
+
+#[path = "background_fade.rs"]
+mod fade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BgAttachment {
@@ -48,7 +53,7 @@ pub(crate) fn attachment_at(bs: &BoxStyle, i: usize) -> BgAttachment {
     }
 }
 
-fn union_rect(a: Rect, b: Rect) -> Rect {
+pub(super) fn union_rect(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
     let x1 = a.right().max(b.right());
@@ -166,6 +171,11 @@ pub(crate) struct Layers<'a> {
     sizes: &'a [BackgroundSize],
     positions: &'a [BackgroundPosition],
     repeats: &'a [BackgroundRepeat],
+    /// The computed image list as text, when the style keeps one: it names `filter()` layers.
+    extra_css: Option<&'a str>,
+    current_color: Color,
+    /// `image-rendering: pixelated | crisp-edges` on the box.
+    pixelated: bool,
 }
 
 impl<'a> Layers<'a> {
@@ -174,11 +184,27 @@ impl<'a> Layers<'a> {
             images: &bs.background_images, pictures: &bs.background_pictures, sizes: &bs.background_sizes,
             fades: bs.ext.as_deref().and_then(|e| e.bg_cross_fades.as_deref()).unwrap_or_default(),
             positions: &bs.background_positions, repeats: &bs.background_repeats,
+            extra_css: bs.ext.as_deref().and_then(|e| e.extra(PropId::BackgroundImage)),
+            current_color: Color::BLACK, pixelated: false,
         }
     }
 
     pub(crate) fn mask(m: &'a MaskStyle) -> Self {
-        Self { images: &m.images, fades: &[], pictures: &m.pictures, sizes: &m.sizes, positions: &m.positions, repeats: &m.repeats }
+        Self {
+            images: &m.images, fades: &[], pictures: &m.pictures, sizes: &m.sizes, positions: &m.positions, repeats: &m.repeats,
+            extra_css: None, current_color: Color::BLACK, pixelated: false,
+        }
+    }
+
+    /// The layers of `style`'s box: `currentcolor` and `image-rendering` come from it, and a
+    /// mask's image list text (`mask-image`) from its box extras.
+    pub(crate) fn styled(mut self, style: &'a ComputedStyle, mask: bool) -> Self {
+        self.current_color = style.inherited.color;
+        self.pixelated = crate::painter_box::pixelated(style);
+        if mask {
+            self.extra_css = style.box_style.ext.as_deref().and_then(|e| e.extra(PropId::MaskImage));
+        }
+        self
     }
 }
 
@@ -242,91 +268,12 @@ pub(crate) fn layer_tile(bs: Layers, i: usize, origin: Rect, natural: Option<Siz
     Some((Rect::new(x.start, y.start, x.size, y.size), Size::new(x.pitch, y.pitch)))
 }
 
-/// CSS Images 4 distributes the unassigned percentage equally, normalizes an
-/// overfull sum and leaves an underfull sum transparent. Nested blends use
-/// their own percentages before contributing to the outer image.
-fn fade_gradients(fade: &CrossFade, weight: f64, tile: Size, fills: &mut Vec<(GradientFill, f64)>) -> Option<()> {
-    let specified: f64 = fade.items.iter().filter_map(|item| item.pct.map(f64::from)).sum();
-    let omitted = fade.items.iter().filter(|item| item.pct.is_none()).count();
-    let share = (100.0 - specified).max(0.0) / omitted.max(1) as f64;
-    for item in &fade.items {
-        let w = weight * item.pct.map_or(share, f64::from) / specified.max(100.0);
-        if w == 0.0 { continue; }
-        match &item.source {
-            CrossFadeSource::Nested(nested) => fade_gradients(nested, w, tile, fills)?,
-            CrossFadeSource::Image(BackgroundImage::Gradient(g)) => {
-                let mut fill = g.resolve(tile);
-                if g.repeating && !fill.repeating {
-                    let color = g.stops.last()?.color;
-                    for stop in &mut fill.stops { stop.color = color; }
-                }
-                fills.push((fill, w));
-            }
-            CrossFadeSource::Image(BackgroundImage::None) => {}
-            _ => return None,
-        }
-    }
-    Some(())
-}
-
-fn fade_layer(fade: &CrossFade, tile: Rect, pitch: Size, rect: Rect, radii: BorderRadii,
-    out: &mut Vec<DisplayItem>) -> bool {
-    let mut fills = Vec::new();
-    if fade_gradients(fade, 1.0, Size::new(tile.width, tile.height), &mut fills).is_none() { return false; }
-    if fills.is_empty() { return true; }
-    let solid = |f: &GradientFill| f.stops.first().is_some_and(|s| f.stops.iter().all(|t| t.color == s.color));
-    let template = fills.iter().find(|(f, _)| !solid(f)).unwrap_or(&fills[0]);
-    let draw = |fill| DisplayItem::FillGradient { rect, radii, tile, pitch, fill };
-    let aligned = fills.iter().all(|(f, _)| solid(f) || (f.kind == template.0.kind && f.repeating == template.0.repeating
-        && f.stops.len() == template.0.stops.len() && f.stops.iter().zip(&template.0.stops).all(|(a,b)| a.offset == b.offset)));
-    if aligned {
-        // Premultiplied stop interpolation commutes with the weighted sum.
-        let mut result = template.0.clone();
-        let solids: Vec<_> = fills.iter().map(|(f, _)| solid(f)).collect();
-        for (i, stop) in result.stops.iter_mut().enumerate() {
-            let mut premul = [0.0; 4];
-            for ((f, w), solid) in fills.iter().zip(&solids) {
-                let c = f.stops[if *solid { 0 } else { i }].color;
-                let alpha = f64::from(c.a) * w;
-                for (j, v) in [c.r, c.g, c.b].into_iter().enumerate() { premul[j] += f64::from(v) * alpha; }
-                premul[3] += alpha;
-            }
-            let ch = |n: usize| (premul[n] / premul[3]).round() as u8;
-            stop.color = Color::rgba(ch(0), ch(1), ch(2), premul[3].round() as u8);
-        }
-        out.push(draw(result));
-        return true;
-    }
-    // Constant-alpha images may have unrelated geometry. Within one isolated
-    // group source-over with opacity w/(w + previous) gives a weighted mean.
-    if fills.iter().any(|(f, _)| f.stops.first().is_none_or(|s| f.stops.iter().any(|t| t.color.a != s.color.a))) {
-        return false;
-    }
-    let total: f64 = fills.iter().map(|(f, w)| f64::from(f.stops[0].color.a) * w / 255.0).sum();
-    if total == 0.0 { return true; }
-    out.push(DisplayItem::PushClip { rect, radii });
-    out.push(DisplayItem::PushOpacity(total as f32));
-    let mut sum = 0.0;
-    for (mut fill, weight) in fills {
-        let w = weight * f64::from(fill.stops[0].color.a) / 255.0;
-        if w == 0.0 { continue; }
-        for stop in &mut fill.stops { stop.color.a = 255; }
-        sum += w;
-        out.push(DisplayItem::PushOpacity((w / sum) as f32));
-        out.push(DisplayItem::FillGradient { rect, radii: BorderRadii::ZERO, tile, pitch, fill });
-        out.push(DisplayItem::PopOpacity);
-    }
-    out.push(DisplayItem::PopOpacity);
-    out.push(DisplayItem::PopClip);
-    true
-}
-
 /// One display item per layer, regardless of how many tiles it paints.
 pub(crate) fn image_layer(bs: Layers, i: usize, origin: Rect, rect: Rect, radii: BorderRadii, out: &mut Vec<DisplayItem>) {
     if rect.width <= 0.0 || rect.height <= 0.0 { return; }
     if let Some(Some(fade)) = bs.fades.get(i) {
         if let Some((tile, pitch)) = layer_tile(bs, i, origin, None) {
-            if fade_layer(fade, tile, pitch, rect, radii, out) { return; }
+            if fade::fade_layer(fade, tile, pitch, rect, radii, out) { return; }
         }
     }
     let item = match &bs.images[i] {
@@ -352,7 +299,48 @@ pub(crate) fn image_layer(bs: Layers, i: usize, origin: Rect, rect: Rect, radii:
         }
         BackgroundImage::None => return,
     };
-    out.push(item);
+    let pixelated = bs.pixelated && matches!(item, DisplayItem::FillImage { picture: PictureRef::Image(_), .. });
+    if pixelated {
+        out.push(DisplayItem::SetImageRendering { pixelated: true });
+    }
+    match bs.extra_css.and_then(|css| filter_fn::layer_filters(css, i)) {
+        Some(filters) => filter_fn::push_filtered(item, &filters, bs.current_color, out),
+        None => out.push(item),
+    }
+    if pixelated {
+        out.push(DisplayItem::SetImageRendering { pixelated: false });
+    }
+}
+
+fn blend_mode_at(bs: &BoxStyle, i: usize) -> BlendMode {
+    let Some(list) = bs.ext.as_deref().and_then(|e| e.extra(PropId::BackgroundBlendMode)) else {
+        return BlendMode::Normal;
+    };
+    match list.split(',').cycle().nth(i).map(str::trim) {
+        Some("multiply") => BlendMode::Multiply, Some("screen") => BlendMode::Screen,
+        Some("overlay") => BlendMode::Overlay, Some("darken") => BlendMode::Darken,
+        Some("lighten") => BlendMode::Lighten, Some("color-dodge") => BlendMode::ColorDodge,
+        Some("color-burn") => BlendMode::ColorBurn, Some("hard-light") => BlendMode::HardLight,
+        Some("soft-light") => BlendMode::SoftLight, Some("difference") => BlendMode::Difference,
+        Some("exclusion") => BlendMode::Exclusion, Some("hue") => BlendMode::Hue,
+        Some("saturation") => BlendMode::Saturation, Some("color") => BlendMode::Color,
+        Some("luminosity") => BlendMode::Luminosity, _ => BlendMode::Normal,
+    }
+}
+
+pub(crate) fn has_bg_blend(bs: &BoxStyle) -> bool {
+    bs.ext.as_deref().and_then(|e| e.extra(PropId::BackgroundBlendMode)).is_some()
+        && (0..bs.background_images.len()).any(|i| blend_mode_at(bs, i) != BlendMode::Normal)
+}
+
+fn group(out: &mut Vec<DisplayItem>, blend: BlendMode, isolate: bool, paint: impl FnOnce(&mut Vec<DisplayItem>)) {
+    if isolate || blend != BlendMode::Normal {
+        out.push(DisplayItem::PushGroup { blend, isolate });
+        paint(out);
+        out.push(DisplayItem::PopGroup);
+    } else {
+        paint(out);
+    }
 }
 
 /// Propagated canvas background (CSS Backgrounds 3 §2.11.2): painted across `canvas`,
@@ -369,21 +357,30 @@ pub(crate) fn canvas_background(
         return;
     }
     let bs = &src.style.box_style;
-    if include_color && bs.background_color.a > 0 {
-        out.push(DisplayItem::FillRect { rect: canvas, color: bs.background_color, radii: BorderRadii::ZERO });
-    }
-    for i in (0..bs.background_images.len()).rev() {
-        let origin = if attachment_at(bs, i) == BgAttachment::Fixed {
-            viewport_origin
-        } else {
-            layer_box(&root.style, bs.background_origins[i % bs.background_origins.len()], root.border_box, root.content_box).0
-        };
-        image_layer(Layers::background(bs), i, origin, canvas, BorderRadii::ZERO, out);
-    }
+    let blended = has_bg_blend(bs);
+    group(out, BlendMode::Normal, blended, |out| {
+        if (include_color || blended) && bs.background_color.a > 0 {
+            out.push(DisplayItem::FillRect { rect: canvas, color: bs.background_color, radii: BorderRadii::ZERO });
+        }
+        for i in (0..bs.background_images.len()).rev() {
+            let origin = if attachment_at(bs, i) == BgAttachment::Fixed {
+                viewport_origin
+            } else {
+                layer_box(&root.style, bs.background_origins[i % bs.background_origins.len()], root.border_box, root.content_box).0
+            };
+            group(out, blend_mode_at(bs, i), false, |out| image_layer(Layers::background(bs).styled(&src.style, false), i, origin, canvas, BorderRadii::ZERO, out));
+        }
+    });
 }
 
 /// Background color and image layers only, positioned relative to `rect`/`content`.
 pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgContext<'_>, out: &mut Vec<DisplayItem>) {
+    group(out, BlendMode::Normal, has_bg_blend(&style.box_style), |out| {
+        background_layers(style, rect, content, ctx, out)
+    });
+}
+
+fn background_layers(style: &ComputedStyle, rect: Rect, content: Rect, ctx: BgContext<'_>, out: &mut Vec<DisplayItem>) {
     let bs = &style.box_style;
     let background_box = |edge| layer_box(style, edge, rect, content);
     let local_boxes = ctx.local.map(|l| (l, local_scroll_boxes(style, l)));
@@ -423,7 +420,7 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
         match attachment_at(bs, i) {
             BgAttachment::Fixed => {
                 let origin = ctx.fixed_origin.unwrap_or_else(|| background_box(origin_edge).0);
-                image_layer(Layers::background(bs), i, origin, clip_rect, clip_radii, out);
+                image_layer(Layers::background(bs).styled(style, false), i, origin, clip_rect, clip_radii, out);
             }
             BgAttachment::Local if local_boxes.is_some() => {
                 let (l, (scroll_border, scroll_pad, scroll_content)) = local_boxes.unwrap();
@@ -434,12 +431,12 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
                 };
                 let clip = local_clip(clip_edge, l, scroll_pad, scroll_content);
                 with_local_scroll(l, out, |out| {
-                    image_layer(Layers::background(bs), i, origin, clip, BorderRadii::ZERO, out);
+                    image_layer(Layers::background(bs).styled(style, false), i, origin, clip, BorderRadii::ZERO, out);
                 });
             }
             _ => {
                 let (origin, _) = background_box(origin_edge);
-                image_layer(Layers::background(bs), i, origin, clip_rect, clip_radii, out);
+                image_layer(Layers::background(bs).styled(style, false), i, origin, clip_rect, clip_radii, out);
             }
         }
     };
@@ -461,7 +458,7 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
         }
         for i in (0..bs.background_images.len()).rev() {
             let clip_edge = bs.background_clips[i % bs.background_clips.len()];
-            paint_edge(clip_edge, out, &mut |cr, r, out| emit_layer(i, cr, r, clip_edge, out));
+            group(out, blend_mode_at(bs, i), false, |out| paint_edge(clip_edge, out, &mut |cr, r, out| emit_layer(i, cr, r, clip_edge, out)));
         }
         return;
     }
@@ -494,7 +491,7 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
                 for &(_, entry) in &entries[idx..end] {
                     match entry {
                         Entry::Color => emit_color(cr, r, edge, out),
-                        Entry::Layer(i) => emit_layer(i, cr, r, edge, out),
+                        Entry::Layer(i) => group(out, blend_mode_at(bs, i), false, |out| emit_layer(i, cr, r, edge, out)),
                     }
                 }
             }
@@ -524,22 +521,37 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
                     // Use `BorderRadii::ZERO` on the masked content because the border-area mask
                     // itself already carries `outer` radii (avoiding double-antialiased corners).
                     let paint_rect = if clip == ExtBgClip::BorderArea { rect } else { bounds };
-                    let mark = out.len();
-                    out.push(DisplayItem::PushMask { bounds });
-                    let inner = out.len();
-                    for &(_, entry) in &entries[idx..end] {
-                        match entry {
-                            Entry::Color => emit_color(paint_rect, BorderRadii::ZERO, BackgroundClip::BorderBox, out),
-                            Entry::Layer(i) => emit_layer(i, paint_rect, BorderRadii::ZERO, BackgroundClip::BorderBox, out),
+                    let masked = |entries: &[(ExtBgClip, Entry)], blend_inside: bool, out: &mut Vec<DisplayItem>| {
+                        out.push(DisplayItem::PushMask { bounds });
+                        for &(_, entry) in entries {
+                            match entry {
+                                Entry::Color => emit_color(paint_rect, BorderRadii::ZERO, BackgroundClip::BorderBox, out),
+                                Entry::Layer(i) => {
+                                    let mode = if blend_inside { blend_mode_at(bs, i) } else { BlendMode::Normal };
+                                    group(out, mode, false, |out| emit_layer(i, paint_rect, BorderRadii::ZERO, BackgroundClip::BorderBox, out));
+                                }
+                            }
+                        }
+                        out.push(DisplayItem::MaskSource { luminance: false });
+                        out.extend(mask_items.iter().cloned());
+                        out.push(DisplayItem::PopMask);
+                    };
+                    // A shared bottom mask preserves edge coverage. Higher blended layers
+                    // must see the already-painted backdrop when their mask is composited.
+                    let mut start = idx;
+                    if idx > 0 {
+                        for k in idx..end {
+                            if let Entry::Layer(i) = entries[k].1 {
+                                let mode = blend_mode_at(bs, i);
+                                if mode != BlendMode::Normal {
+                                    if start < k { masked(&entries[start..k], false, out); }
+                                    group(out, mode, false, |out| masked(&entries[k..=k], false, out));
+                                    start = k + 1;
+                                }
+                            }
                         }
                     }
-                    if out.len() == inner {
-                        out.truncate(mark);
-                    } else {
-                        out.push(DisplayItem::MaskSource { luminance: false });
-                        out.extend(mask_items);
-                        out.push(DisplayItem::PopMask);
-                    }
+                    if start < end { masked(&entries[start..end], idx == 0, out); }
                 }
             }
         }
@@ -547,189 +559,9 @@ pub(crate) fn paint_background(style: &ComputedStyle, rect: Rect, content: Rect,
     }
 }
 
-pub(crate) fn outer_shadows(style: &ComputedStyle, rect: Rect, outer: BorderRadii, out: &mut Vec<DisplayItem>) {
-    for s in style.box_style.box_shadow.iter().rev().filter(|s| !s.inset) {
-        if rect.width + 2.0 * s.spread <= 0.0 || rect.height + 2.0 * s.spread <= 0.0 {
-            continue;
-        }
-        out.push(DisplayItem::BoxShadow {
-            rect,
-            offset: Point::new(s.offset_x, s.offset_y),
-            blur: s.blur,
-            spread: s.spread,
-            color: s.color,
-            radii: outer,
-            inset: false,
-        });
-    }
-}
-
-pub(crate) fn inset_shadows(style: &ComputedStyle, rect: Rect, outer: BorderRadii, out: &mut Vec<DisplayItem>) {
-    let bs = &style.box_style;
-    let w = bs.border_width;
-    let padding_rect = Rect::new(
-        rect.x + w.left,
-        rect.y + w.top,
-        (rect.width - w.horizontal()).max(0.0),
-        (rect.height - w.vertical()).max(0.0),
-    );
-    for s in bs.box_shadow.iter().rev().filter(|s| s.inset) {
-        out.push(DisplayItem::BoxShadow {
-            rect: padding_rect,
-            offset: Point::new(s.offset_x, s.offset_y),
-            blur: s.blur,
-            spread: s.spread,
-            color: s.color,
-            radii: inner_radii(style, outer),
-            inset: true,
-        });
-    }
-}
-
-/// Shadows, background and borders of a box or inline box fragment.
-pub(crate) fn decor(
-    style: &ComputedStyle,
-    rect: Rect,
-    content: Rect,
-    skip_background: bool,
-    is_root: bool,
-    ctx: BgContext<'_>,
-    out: &mut Vec<DisplayItem>,
-) {
-    if !visible(style) {
-        return;
-    }
-    let bs = &style.box_style;
-    let empty = rect.width <= 0.0 && rect.height <= 0.0;
-    let outer = if empty { BorderRadii::ZERO } else { radii(style, rect) };
-    // The first shadow in the list is the topmost. An empty box can still cast a spread shadow.
-    outer_shadows(style, rect, outer, out);
-    if empty {
-        return;
-    }
-    // Filter Effects 2 §3: backdrop-filter on the root element has no backdrop to filter.
-    if !is_root {
-        backdrop_with_color(bs, rect, outer, style.inherited.color, out);
-    }
-    if !skip_background {
-        paint_background(style, rect, content, ctx, out);
-    }
-    inset_shadows(style, rect, outer, out);
-    let w = bs.border_width;
-    let widths = [w.top, w.right, w.bottom, w.left];
-    let drawn = (0..4).any(|i| {
-        widths[i] > 0.0
-            && !matches!(bs.border_style[i], BorderStyle::None | BorderStyle::Hidden)
-            && bs.border_color[i].a > 0
-    });
-    if drawn {
-        out.push(DisplayItem::Border {
-            rect,
-            widths: w,
-            colors: bs.border_color,
-            styles: bs.border_style,
-            radii: outer,
-        });
-    }
-}
-
-/// CSS Break 3 §5.4 (`box-decoration-break: slice`) for a multi-line inline fragment:
-/// shadows are computed on the unbroken virtual strip and sliced at fragment breaks.
-pub(crate) fn inline_decor_sliced(
-    style: &ComputedStyle,
-    rect: Rect,
-    content: Rect,
-    virt: Rect,
-    is_first: bool,
-    is_last: bool,
-    ctx: BgContext<'_>,
-    out: &mut Vec<DisplayItem>,
-) {
-    if !visible(style) {
-        return;
-    }
-    let bs = &style.box_style;
-    if rect.width <= 0.0 && rect.height <= 0.0 {
-        return;
-    }
-    let x0 = if is_first { -1.0e6 } else { rect.x };
-    let x1 = if is_last { 1.0e6 } else { rect.right() };
-    let slice_clip = Rect::new(x0, -1.0e6, (x1 - x0).max(0.0), 2.0e6);
-    let virt_outer = radii(style, virt);
-    if bs.box_shadow.iter().any(|s| !s.inset) {
-        out.push(DisplayItem::PushClip { rect: slice_clip, radii: BorderRadii::ZERO });
-        outer_shadows(style, virt, virt_outer, out);
-        out.push(DisplayItem::PopClip);
-    }
-    backdrop_with_color(bs, rect, radii(style, rect), style.inherited.color, out);
-    let virtual_content = Rect::new(virt.x + content.x - rect.x, content.y,
-        (virt.width - (rect.width - content.width)).max(0.0), content.height);
-    let start = out.len();
-    out.push(DisplayItem::PushClip { rect, radii: BorderRadii::ZERO });
-    paint_background(style, virt, virtual_content, ctx, out);
-    inset_shadows(style, virt, virt_outer, out);
-    let w = bs.border_width;
-    let widths = [w.top, w.right, w.bottom, w.left];
-    if (0..4).any(|i| widths[i] > 0.0 && !matches!(bs.border_style[i], BorderStyle::None | BorderStyle::Hidden)
-        && bs.border_color[i].a > 0) {
-        out.push(DisplayItem::Border { rect: virt, widths: w, colors: bs.border_color, styles: bs.border_style, radii: virt_outer });
-    }
-    if out.len() == start + 1 { out.pop(); } else { out.push(DisplayItem::PopClip); }
-}
-
-pub(crate) fn has_outline(style: &ComputedStyle) -> bool {
-    let bs = &style.box_style;
-    bs.outline_width > 0.0 && bs.outline_color.a > 0 && visible(style)
-        && !matches!(bs.outline_style, BorderStyle::None | BorderStyle::Hidden)
-}
-
-pub(crate) fn backdrop(bs: &BoxStyle, rect: Rect, radii: BorderRadii, out: &mut Vec<DisplayItem>) {
-    backdrop_with_color(bs, rect, radii, Color::BLACK, out);
-}
-
-pub(crate) fn backdrop_with_color(bs: &BoxStyle, rect: Rect, radii: BorderRadii, color: Color, out: &mut Vec<DisplayItem>) {
-    if let Some(css) = bs.ext.as_deref().and_then(|ext| ext.backdrop_filter_css.as_ref()).filter(|s| s.contains("url(")) {
-        // Capture the backdrop as SourceGraphic inside the SVG filter. Clip its result,
-        // including pixels generated by a flood outside the original source.
-        out.push(DisplayItem::PushGroup { blend: makepad_web_types::BlendMode::Normal, isolate: false });
-        out.push(DisplayItem::PushClip { rect, radii });
-        out.push(DisplayItem::PushSvgFilter { bounds: rect, bbox: rect, svg: makepad_web_types::SvgHandle::DOC_DEFS,
-            filter: css.clone(), current_color: color });
-        out.push(DisplayItem::BackdropFilter { rect, radii: BorderRadii::ZERO, ops: vec![makepad_web_types::FilterOp::Blur(0.0)] });
-        out.push(DisplayItem::PopFilter);
-        out.push(DisplayItem::PopClip);
-        out.push(DisplayItem::PopGroup);
-    } else if !bs.backdrop_filter.is_empty() {
-        out.push(DisplayItem::BackdropFilter { rect, radii, ops: crate::effects::filter_ops(&bs.backdrop_filter) });
-    }
-}
-
-pub(crate) fn outline(style: &ComputedStyle, rect: Rect, out: &mut Vec<DisplayItem>) {
-    let bs = &style.box_style;
-    let outer = radii(style, rect);
-    let outset = bs.outline_offset + bs.outline_width;
-    let corner = |radius: f32| if radius > 0.0 { (radius + outset).max(0.0) } else { 0.0 };
-    out.push(DisplayItem::Border {
-        rect: Rect::new(rect.x - outset, rect.y - outset,
-                        (rect.width + 2.0 * outset).max(0.0), (rect.height + 2.0 * outset).max(0.0)),
-        widths: EdgeSizes::all(bs.outline_width),
-        colors: [bs.outline_color; 4],
-        styles: [bs.outline_style; 4],
-        radii: BorderRadii { tl: corner(outer.tl), tr: corner(outer.tr), br: corner(outer.br), bl: corner(outer.bl) },
-    });
-}
-
-pub(crate) fn content_radii_of(outer: BorderRadii, border: Rect, content: Rect) -> BorderRadii {
-    let (left, top) = (content.x - border.x, content.y - border.y);
-    let (right, bottom) = (border.right() - content.right(), border.bottom() - content.bottom());
-    let inner = |r: f32, a: f32, b: f32| (r - a.max(b)).max(0.0);
-    BorderRadii {
-        tl: inner(outer.tl, top, left),
-        tr: inner(outer.tr, top, right),
-        br: inner(outer.br, bottom, right),
-        bl: inner(outer.bl, bottom, left),
-    }
-}
+#[path = "background_decor.rs"]
+mod bg_decor;
+pub(crate) use bg_decor::*;
 
 #[cfg(test)]
 mod tests {
@@ -877,5 +709,39 @@ mod tests {
         assert_eq!(*tile, vp, "fixed background positions against the viewport");
         assert!(!fill.repeating && fill.stops.iter().all(|s| s.color == Color::rgb(0, 0, 255)),
             "CSS Images 4 §3.6: zero-period repeating gradient paints the last stop color");
+    }
+
+    /// A `local` background's positioning area is the scrollable overflow area, which grows
+    /// toward the start of a reversed axis: leftward in RTL or a row-reverse flex box (the two
+    /// cancel), upward in a column-reverse one.
+    #[test]
+    fn background_attachment_local_rtl_and_flex_reverse_scroll_origin() {
+        use makepad_web_css::FlexDirection;
+        let boxes = |direction: Direction, display: Display, flex: FlexDirection, overflow: Rect| {
+            let mut style = ComputedStyle::default();
+            std::sync::Arc::make_mut(&mut style.inherited).direction = direction;
+            style.box_style.display = display;
+            style.box_style.flex_direction = flex;
+            style.box_style.border_width = EdgeSizes::all(5.0);
+            local_scroll_boxes(&style, LocalScroll {
+                scroll_id: ScrollId(1), scroll_offset: Point::ZERO, padding_box: Rect::new(0.0, 0.0, 100.0, 100.0),
+                padding_radii: BorderRadii::ZERO, overflow_rect: overflow, content_box: Rect::new(10.0, 10.0, 80.0, 80.0),
+            })
+        };
+        let (ltr, rtl) = (Direction::Ltr, Direction::Rtl);
+        let (block, flex) = (Display::Block, Display::Flex);
+        let right = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let left = Rect::new(-100.0, 0.0, 200.0, 100.0);
+        let (border, pad, content) = boxes(ltr, block, FlexDirection::Row, right);
+        assert_eq!((pad, content, border), (right, Rect::new(10.0, 10.0, 180.0, 80.0), Rect::new(-5.0, -5.0, 210.0, 110.0)),
+            "LTR overflow grows to the right; padding and border wrap the scrolled area");
+        assert_eq!(boxes(rtl, block, FlexDirection::Row, left).1, left, "RTL overflow grows to the left");
+        assert_eq!(boxes(rtl, block, FlexDirection::Row, left).2, Rect::new(-90.0, 10.0, 180.0, 80.0), "the content box follows it");
+        assert_eq!(boxes(ltr, flex, FlexDirection::RowReverse, left).1, left, "row-reverse starts at the right like RTL");
+        assert_eq!(boxes(rtl, flex, FlexDirection::RowReverse, right).1, right, "RTL and row-reverse cancel");
+        assert_eq!(boxes(rtl, block, FlexDirection::RowReverse, right).1, Rect::new(0.0, 0.0, 100.0, 100.0),
+            "row-reverse only reverses a flex box: RTL ignores overflow to the right");
+        let up = Rect::new(0.0, -100.0, 100.0, 200.0);
+        assert_eq!(boxes(ltr, flex, FlexDirection::ColumnReverse, up).1, up, "column-reverse overflow grows upward");
     }
 }

@@ -20,17 +20,20 @@
 use super::context::{fpu_restore, fpu_save, FpuState};
 use super::gdt::{FAULT_STACK_SIZE, KERNEL_CS, NMI_STACK_SIZE};
 use super::percpu::{self, cpu_local};
-use super::{apic, cli, cpuid, read_cr2, read_cr3, sti, RacyCell};
+use super::uaccess::{self, VA_LOW_END};
+use super::{apic, cli, cpuid, read_cr2, read_cr3, sti, RacyCell, X64};
 use core::arch::{asm, naked_asm};
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::{FaultContext, PalFaultAction, PalFaultHandler, FAULT_VEC_KICK, JIT_FAULT_STACK, JIT_TCB_STACK_HI, JIT_TCB_STACK_LO};
 use makepad_os_core::hal::RtFaultReason;
+use makepad_os_core::lockdep::IrqDepthGuard;
 
 pub const VEC_BREAKPOINT: u64 = 0x03;
 pub const VEC_NMI: u64 = 0x02;
 pub const VEC_DOUBLE_FAULT: u64 = 0x08;
+pub const VEC_GENERAL_PROTECTION: u64 = 0x0D;
 pub const VEC_PAGE_FAULT: u64 = 0x0E;
 pub const VEC_TIMER: u8 = 0x30;
 /// IOAPIC pin `gsi` arrives on vector `VEC_IRQ_BASE + gsi` (see `PlatformIrqController::enable`).
@@ -329,9 +332,6 @@ pub fn load() {
     unsafe { asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags)) }
 }
 
-/// End of the lower half of the address space, where the resident JIT image and the code it
-/// compiles live.
-const VA_LOW_END: u64 = 0x0000_8000_0000_0000;
 /// What System V code may keep below its stack pointer.
 const RED_ZONE: u64 = 128;
 const FRAME_BYTES: u64 = core::mem::size_of::<TrapFrame>() as u64;
@@ -466,10 +466,16 @@ fn image_takes(frame: &TrapFrame) -> bool {
 }
 
 fn exception(frame: &mut TrapFrame) -> Exception {
+    let _irq = IrqDepthGuard::<X64>::enter();
     match frame.vector {
         VEC_PAGE_FAULT => page_fault(frame),
         VEC_NMI | VEC_DOUBLE_FAULT => fatal_exception(frame),
         _ if image_takes(frame) => Exception::ToImage,
+        VEC_GENERAL_PROTECTION if percpu::ready_here() && !cpu_local().in_rt_mode.load(Ordering::Acquire) => {
+            let Some(fixup) = uaccess::lookup_fixup_gp(frame.rip) else { fatal_exception(frame) };
+            frame.rip = fixup;
+            Exception::Done
+        }
         VEC_BREAKPOINT => {
             BP_HIT_COUNT.fetch_add(1, Ordering::AcqRel);
             Exception::Done
@@ -535,11 +541,13 @@ fn interrupt(frame: &mut TrapFrame) {
             reschedules = true;
         }
         v if v == VEC_TLB_SHOOTDOWN as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
             cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
             crate::mm::vmm::service_shootdown();
             apic::eoi();
         }
         v if v == VEC_WATCHDOG as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
             cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
             apic::eoi();
             crate::sched::rt::rt_fault_safe_stop(RtFaultReason::WatchdogDeadlineMissed);
@@ -551,16 +559,19 @@ fn interrupt(frame: &mut TrapFrame) {
             reschedules = true;
         }
         v if v == VEC_ICACHE_SYNC as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
             cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
             cpuid(0, 0); // serialising: nothing decoded before the patch survives
             apic::eoi();
         }
         v if v == VEC_HV_SYNC as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
             cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
             super::vmm::service_hv_sync_ipi();
             apic::eoi();
         }
         v if v == VEC_HALT as u64 => {
+            let _irq = IrqDepthGuard::<X64>::enter();
             apic::eoi();
             if super::smp::shutdown_halt_requested() {
                 super::smp::park_this_core_forever();
@@ -569,13 +580,16 @@ fn interrupt(frame: &mut TrapFrame) {
         }
         v if v == VEC_SPURIOUS as u64 => {} // no EOI for the spurious vector
         v if (VEC_IRQ_BASE as u64..VEC_IRQ_BASE as u64 + IRQ_LINES as u64).contains(&v) => {
-            match IRQ_HANDLERS[(v - VEC_IRQ_BASE as u64) as usize].load(Ordering::Acquire) {
-                0 => {
-                    UNCLAIMED_IRQS.fetch_add(1, Ordering::Relaxed);
-                }
-                handler => {
-                    let handler: fn() = unsafe { core::mem::transmute(handler) };
-                    handler();
+            {
+                let _irq = IrqDepthGuard::<X64>::enter();
+                match IRQ_HANDLERS[(v - VEC_IRQ_BASE as u64) as usize].load(Ordering::Acquire) {
+                    0 => {
+                        UNCLAIMED_IRQS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    handler => {
+                        let handler: fn() = unsafe { core::mem::transmute(handler) };
+                        handler();
+                    }
                 }
             }
             apic::eoi();
@@ -584,15 +598,18 @@ fn interrupt(frame: &mut TrapFrame) {
             reschedules = true;
         }
         v if (VEC_MSIX_BASE as u64..VEC_MSIX_BASE as u64 + MSIX_VECTORS as u64).contains(&v) => {
-            let i = (v - VEC_MSIX_BASE as u64) as usize;
-            match MSIX_HANDLERS[i].load(Ordering::Acquire) {
-                // Free, or claimed/released right now: nobody to call yet (or any more).
-                MSIX_STATE_FREE | MSIX_STATE_BUSY => {
-                    UNCLAIMED_IRQS.fetch_add(1, Ordering::Relaxed);
-                }
-                handler => {
-                    let handler: fn(u32) = unsafe { core::mem::transmute(handler) };
-                    handler(MSIX_CTX[i].load(Ordering::Acquire));
+            {
+                let _irq = IrqDepthGuard::<X64>::enter();
+                let i = (v - VEC_MSIX_BASE as u64) as usize;
+                match MSIX_HANDLERS[i].load(Ordering::Acquire) {
+                    // Free, or claimed/released right now: nobody to call yet (or any more).
+                    MSIX_STATE_FREE | MSIX_STATE_BUSY => {
+                        UNCLAIMED_IRQS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    handler => {
+                        let handler: fn(u32) = unsafe { core::mem::transmute(handler) };
+                        handler(MSIX_CTX[i].load(Ordering::Acquire));
+                    }
                 }
             }
             apic::eoi();
@@ -621,6 +638,13 @@ fn page_fault(frame: &mut TrapFrame) -> Exception {
     if cpu.in_rt_mode.load(Ordering::Acquire) {
         crate::sched::rt::rt_fault_safe_stop(RtFaultReason::PageFaultInRtMode);
     }
+    // A futex recheck holds its bucket. Resume it before acquiring any paging lock.
+    if cr2 < VA_LOW_END {
+        if let Some(fixup) = uaccess::lookup_fixup_no_demand(frame.rip, frame.error_code) {
+            frame.rip = fixup;
+            return Exception::Done;
+        }
+    }
     // A page that is not there, inside a demand-paged reservation: give it a frame and return
     // to the faulting instruction. One table walk and one frame; no I/O, no sleeping.
     let mut why = "";
@@ -630,7 +654,21 @@ fn page_fault(frame: &mut TrapFrame) -> Exception {
             DemandFault::NotDemand => {}
             DemandFault::Guard => why = "guard page hit: ",
             // No frame for a page that should be there: nothing the image's handler could do.
-            DemandFault::OutOfMemory => fatal_exception_why(frame, "out of memory while paging in: "),
+            DemandFault::OutOfMemory => {
+                if cr2 < VA_LOW_END {
+                    if let Some(fixup) = uaccess::lookup_fixup_demand(frame.rip, frame.error_code) {
+                        frame.rip = fixup;
+                        return Exception::Done;
+                    }
+                }
+                fatal_exception_why(frame, "out of memory while paging in: ");
+            }
+        }
+    }
+    if cr2 < VA_LOW_END {
+        if let Some(fixup) = uaccess::lookup_fixup_demand(frame.rip, frame.error_code) {
+            frame.rip = fixup;
+            return Exception::Done;
         }
     }
     // A guarded probe set a recovery address: record the fault and resume there with rax = 1.

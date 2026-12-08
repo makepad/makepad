@@ -9,6 +9,7 @@ use crate::arch::x86_64::gdt::{KERNEL_CS, TSS_SEL};
 use crate::arch::x86_64::idt::{self, BP_HIT_COUNT, VEC_PAGE_FAULT};
 use crate::arch::x86_64::percpu::{self, cpu, cpu_local, CPU_LOCALS};
 use crate::arch::x86_64::time::monotonic_ns;
+use crate::arch::x86_64::{uaccess, KLock};
 use crate::arch::x86_64::{rdmsr, read_cr0, read_cs, read_tr, sfence, watchdog, CR0_WP, EFER_NXE, MSR_EFER, MSR_PAT};
 use crate::arch::CurrentArch;
 use crate::dev::gop::{self, Framebuffer};
@@ -19,7 +20,7 @@ use crate::dev::virtio_net;
 use crate::dev::virtio_input;
 use crate::mm::vmm::VmaKind;
 use crate::mm::{self, heap, phys_to_virt, vmm};
-use crate::sched::futex::{futex_wait, futex_wake, FutexWaitResult};
+use crate::sched::futex::{futex_wait, futex_wait_user, futex_wake, futex_wake_addr, FutexWaitResult};
 use crate::sched::{self, rt, JoinHandle};
 use crate::{net_safe, store};
 use alloc::vec::Vec;
@@ -456,6 +457,205 @@ fn futex_wake_cross_core_ok(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+fn test_x86_tlb_shootdown_under_klock_contention_no_deadlock(_: &BootInfo) -> TestResult {
+    if percpu::cpu_count() < 2 {
+        return Ok(());
+    }
+    const ROUNDS: u32 = 1000;
+    static LOCK: KLock<u64> = KLock::new(0);
+    static START: AtomicU32 = AtomicU32::new(0);
+    static IRQ_OFF: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    fn contender(_: usize) {
+        for round in 1..=ROUNDS {
+            while START.load(Ordering::Acquire) != round {
+                core::hint::spin_loop();
+            }
+            let saved = CurrentArch::disable_irqs();
+            IRQ_OFF.store(round, Ordering::Release);
+            *LOCK.lock() += 1;
+            CurrentArch::restore_irqs(saved);
+            DONE.store(round, Ordering::Release);
+        }
+    }
+    let task = sched::spawn(contender, 0, Some(1)).ok_or_else(|| Reason::new(format_args!("could not start lock contender")))?;
+    let before = cpu(1).tlb_shootdown_count.load(Ordering::Acquire);
+    for round in 1..=ROUNDS {
+        let guard = LOCK.lock();
+        START.store(round, Ordering::Release);
+        while IRQ_OFF.load(Ordering::Acquire) != round {
+            vmm::service_shootdown_if_pending();
+            core::hint::spin_loop();
+        }
+        vmm::flush_tlb_range_non_rt(&START as *const _ as u64, mm::PAGE_SIZE);
+        drop(guard);
+        while DONE.load(Ordering::Acquire) != round {
+            core::hint::spin_loop();
+        }
+    }
+    task.join();
+    check!(*LOCK.lock() == u64::from(ROUNDS), "contender missed a lock handoff");
+    check!(cpu(1).tlb_shootdown_count.load(Ordering::Acquire) - before >= u64::from(ROUNDS), "contender missed an invalidation");
+    check!(vmm::shootdown_remaining() == 0, "unfinished shootdown after contention");
+    Ok(())
+}
+
+fn with_anon_page(prot: PageFlags, test: impl FnOnce(u64) -> TestResult) -> TestResult {
+    let page = vmm::vma_reserve_anon(0, mm::PAGE_SIZE, prot, false, false)?;
+    let result = test(page);
+    vmm::vma_unmap(page, mm::PAGE_SIZE)?;
+    result
+}
+
+fn test_x86_3core_arena_free_shootdown_cross_klock(_: &BootInfo) -> TestResult {
+    if percpu::cpu_count() < 3 {
+        return Ok(());
+    }
+    const ROUNDS: usize = 256;
+    static LOCK: KLock<u64> = KLock::new(0);
+    static START: AtomicU32 = AtomicU32::new(0);
+    static FINISHED: AtomicU32 = AtomicU32::new(0);
+    fn decommit_worker(_: usize) {
+        let result = with_anon_page(PageFlags::READ.union(PageFlags::WRITE), |page| {
+            while START.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            for _ in 0..ROUNDS {
+                unsafe { (page as *mut u8).write_volatile(1) };
+                let mut guard = LOCK.lock();
+                check!(vmm::vma_decommit_range(page, mm::PAGE_SIZE)? == 1, "private page was not decommitted");
+                *guard += 1;
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            FINISHED.fetch_add(1, Ordering::Release);
+        }
+    }
+    let workers = [sched::spawn(decommit_worker, 0, Some(1)), sched::spawn(decommit_worker, 0, Some(2))];
+    START.store(1, Ordering::Release);
+    let layout = Layout::from_size_align(128 << 10, mm::PAGE_SIZE as usize).unwrap();
+    let mut allocations = 0;
+    for _ in 0..ROUNDS {
+        let ptr = heap::alloc_in(PoolKind::OsJit, layout);
+        if ptr.is_null() {
+            break;
+        }
+        unsafe {
+            ptr.write_volatile(1); // commit a frame so arena_free must shoot it down
+            heap::dealloc(ptr, layout);
+        }
+        allocations += 1;
+    }
+    for worker in workers.into_iter().flatten() {
+        worker.join();
+    }
+    check!(allocations == ROUNDS, "arena allocated {} of {} blocks", allocations, ROUNDS);
+    check!(FINISHED.load(Ordering::Acquire) == 2 && *LOCK.lock() == (2 * ROUNDS) as u64, "private decommit workers did not finish");
+    check!(vmm::shootdown_remaining() == 0, "unfinished shootdown after arena free");
+    Ok(())
+}
+
+fn test_futex_wait_unmapped_addr_returns_efault_no_panic(_: &BootInfo) -> TestResult {
+    const SAMPLE: [u8; 4] = *b"word";
+    static WAITER_RESULT: AtomicU32 = AtomicU32::new(0);
+    fn waiter(addr: usize) {
+        let result = futex_wait_user(addr, u32::from_ne_bytes(SAMPLE), Some(100_000_000));
+        WAITER_RESULT.store(if result == Ok(FutexWaitResult::Woken) { 1 } else { 2 }, Ordering::Release);
+    }
+    for addr in [0x1000, 0xffff_ffff_0000_0000, 0x0000_8000_0000_1000] {
+        check!(futex_wait_user(addr, 0, None) == Err(uaccess::EFAULT), "invalid futex {:#x} did not return EFAULT", addr);
+        let mut buf = SAMPLE;
+        check!(unsafe { uaccess::try_copy_from_user(&mut buf, addr) } == Err(uaccess::EFAULT) && buf == [0; 4], "invalid read {:#x} did not clear the buffer", addr);
+        check!(unsafe { uaccess::try_copy_to_user(addr, &SAMPLE) } == Err(uaccess::EFAULT), "invalid write {:#x} did not return EFAULT", addr);
+    }
+    with_anon_page(PageFlags(0), |page| {
+        let addr = page as usize;
+        check!(futex_wait_user(addr, 0, None) == Err(uaccess::EFAULT), "PROT_NONE futex did not return EFAULT");
+        vmm::vma_protect(page, mm::PAGE_SIZE, PageFlags::READ.union(PageFlags::WRITE))?;
+        check!(vmm::translate(page).is_none(), "copy destination was already present");
+        check!(unsafe { uaccess::try_copy_to_user(addr, &SAMPLE) }.is_ok(), "demand-paged copy failed");
+        let mut buf = [0; 4];
+        check!(unsafe { uaccess::try_copy_from_user(&mut buf, addr) }.is_ok() && buf == SAMPLE, "copy round trip changed the word");
+        vmm::vma_protect(page, mm::PAGE_SIZE, PageFlags::READ)?;
+        check!(unsafe { uaccess::try_copy_to_user(addr, &[0; 4]) } == Err(uaccess::EFAULT), "present read-only page allowed a write");
+
+        // Use the very word that faulted under PROT_NONE, so its bucket is identical.
+        let task = sched::spawn(waiter, addr, Some(1 % percpu::cpu_count())).ok_or_else(|| Reason::new(format_args!("could not start user waiter")))?;
+        let mut woke = 0;
+        while WAITER_RESULT.load(Ordering::Acquire) == 0 && woke == 0 {
+            woke = futex_wake_addr(addr, 1);
+            sched::yield_now();
+        }
+        task.join();
+        check!(woke == 1 && WAITER_RESULT.load(Ordering::Acquire) == 1, "wait/wake on recovered futex failed");
+        Ok(())
+    })
+}
+
+fn test_futex_wait_demand_paged_addr_faults_before_bucket_lock(_: &BootInfo) -> TestResult {
+    with_anon_page(PageFlags::READ.union(PageFlags::WRITE), |page| {
+        check!(vmm::translate(page).is_none(), "fresh reservation already has a frame");
+        let saved = CurrentArch::disable_irqs();
+        let cold_read = unsafe { uaccess::try_read_user_u32(page as usize, false) };
+        CurrentArch::restore_irqs(saved);
+        check!(cold_read == Err(uaccess::EAGAIN_FAULT) && vmm::translate(page).is_none(), "no-demand read committed the page or returned {:?}", cold_read);
+        let result = futex_wait_user(page as usize, 0, Some(2_000_000));
+        check!(result == Ok(FutexWaitResult::TimedOut) && vmm::translate(page).is_some(), "demand-paged futex wait returned {:?}", result);
+        Ok(())
+    })
+}
+
+fn test_futex_wait_concurrent_unmap_no_deadlock(_: &BootInfo) -> TestResult {
+    // Hold each protection through one observation, then let both threads race freely.
+    const DONE: u32 = 5;
+    const FAILED: u32 = 6;
+    static PHASE: AtomicU32 = AtomicU32::new(0);
+    fn protect_worker(addr: usize) {
+        let page = addr as u64;
+        let result = (|| -> Result<(), HalError> {
+            for round in 0..200 {
+                vmm::vma_protect(page, mm::PAGE_SIZE, PageFlags(0))?;
+                if round == 0 {
+                    PHASE.store(1, Ordering::Release);
+                    while PHASE.load(Ordering::Acquire) == 1 { sched::yield_now(); }
+                }
+                vmm::vma_protect(page, mm::PAGE_SIZE, PageFlags::READ.union(PageFlags::WRITE))?;
+                if round == 0 {
+                    PHASE.store(3, Ordering::Release);
+                    while PHASE.load(Ordering::Acquire) == 3 { sched::yield_now(); }
+                }
+                vmm::vma_decommit_range(page, mm::PAGE_SIZE)?;
+            }
+            Ok(())
+        })();
+        PHASE.store(if result.is_ok() { DONE } else { FAILED }, Ordering::Release);
+    }
+    with_anon_page(PageFlags::READ.union(PageFlags::WRITE), |page| {
+        let addr = page as usize;
+        let task = sched::spawn(protect_worker, addr, Some(1 % percpu::cpu_count())).ok_or_else(|| Reason::new(format_args!("could not start protection worker")))?;
+        let (mut valid, mut faults, mut unexpected) = (0, 0, 0);
+        loop {
+            let phase = PHASE.load(Ordering::Acquire);
+            if phase >= DONE { break; }
+            match futex_wait_user(addr, 0, Some(50_000)) {
+                Ok(FutexWaitResult::Mismatch | FutexWaitResult::Woken | FutexWaitResult::TimedOut) => valid += 1,
+                Err(uaccess::EFAULT) => faults += 1,
+                Err(_) => unexpected += 1,
+            }
+            futex_wake_addr(addr, 1);
+            if phase == 1 || phase == 3 {
+                PHASE.store(phase + 1, Ordering::Release);
+            }
+            sched::yield_now();
+        }
+        task.join();
+        check!(PHASE.load(Ordering::Acquire) == DONE && unexpected == 0, "concurrent protection or futex returned an unexpected error");
+        check!(valid != 0 && faults != 0, "concurrent wait observed {} valid and {} EFAULT results", valid, faults);
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // 7. rt_core_no_ipi_and_in_rt_mode_trap_ok
 // ---------------------------------------------------------------------------------------------
@@ -521,6 +721,54 @@ fn rt_trap_job(_: usize) {
         bits |= 16; // the job runs under its deadline
     }
     RT_JOB_RESULT.store(bits | RT_JOB_DONE, Ordering::Release);
+}
+
+// Both classes bypass magazines. Each returned address must be the one
+// transferred across cores, and flushing the final handoff restores both pools.
+static REMOTE_SLOTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn remote_free_rt_job(warm: usize) {
+    let _mode = RtModeGuard::enter(&cpu_local().in_rt_mode);
+    for (index, slot) in REMOTE_SLOTS.iter().enumerate() {
+        let layout = Layout::from_size_align(1024 << index, 16).unwrap();
+        let ptr = heap::alloc_in(PoolKind::HardRt, layout);
+        slot.store(ptr as u64, Ordering::Release);
+        if !ptr.is_null() && warm != 0 { unsafe { heap::dealloc(ptr, layout) }; }
+    }
+}
+
+fn hard_rt_remote_free_no_lock_contention_ok(_: &BootInfo) -> TestResult {
+    if percpu::cpu_count() < 2 { return Ok(()); }
+    let handle = spawn_rt(&RtThreadConfig::new(SmtPolicy::AllowOsSibling), noop_rt_entry)
+        .map_err(|e| Reason::new(format_args!("RT spawn: {:?}", e)))?;
+    let core = rt_handle_core(handle).unwrap();
+    let dispatch = |warm| -> Result<[u64; 2], Reason> {
+        check!(rt::rt_dispatch(core, remote_free_rt_job, warm), "RT mailbox busy");
+        rt::rt_wait_done(core);
+        Ok(REMOTE_SLOTS.each_ref().map(|slot| slot.load(Ordering::Acquire)))
+    };
+    let free_on_os = |slots: [u64; 2]| heap::with_hard_rt_pool_locked(|| {
+        for (index, ptr) in slots.into_iter().enumerate() {
+            if ptr != 0 {
+                unsafe { heap::dealloc(ptr as *mut u8, Layout::from_size_align(1024 << index, 16).unwrap()) };
+            }
+        }
+    });
+    let result = (|| {
+        check!(dispatch(1)?.iter().all(|&p| p != 0), "RT warmup allocation failed");
+        heap::flush_local_cache();
+        let before = heap::pool_stats(PoolKind::HardRt);
+        let first = dispatch(0)?;
+        free_on_os(first);
+        let reclaimed = dispatch(0)?;
+        free_on_os(reclaimed);
+        heap::flush_local_cache();
+        check!(first.iter().all(|&p| p != 0) && first == reclaimed, "RT core did not reclaim the transferred slots");
+        check!(heap::pool_stats(PoolKind::HardRt) == before, "remote frees lost RT pool capacity");
+        Ok(())
+    })();
+    rt::destroy(handle).map_err(|e| Reason::new(format_args!("RT destroy: {:?}", e)))?;
+    result
 }
 
 fn rt_core_no_ipi_and_in_rt_mode_trap_ok(_bi: &BootInfo) -> TestResult {
@@ -1782,6 +2030,48 @@ fn console_ring_wraps_and_fatal_reclaims_ok(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+fn console_write_max_irq_off_latency_ok(_: &BootInfo) -> TestResult {
+    use crate::arch::x86_64::{rflags, RFLAGS_IF};
+    use crate::dev::console;
+    use core::cell::Cell;
+    struct Burst(Cell<bool>);
+    impl fmt::Display for Burst {
+        fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            for _ in 0..64 {
+                self.0.set(self.0.get() && rflags() & RFLAGS_IF != 0);
+                out.write_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?;
+            }
+            Ok(())
+        }
+    }
+    let burst = Burst(Cell::new(rflags() & RFLAGS_IF != 0));
+    let longest = console::measure_print_irq_off_ns(|| kprintln!("{}", burst));
+    check!(burst.0.get() && rflags() & RFLAGS_IF != 0, "console formatting masked interrupts");
+    check!(longest != 0 && longest < 50_000, "console IRQ-off interval {} ns", longest);
+    Ok(())
+}
+
+fn console_fatal_write_without_begin_preserves_live_cores_ok(_: &BootInfo) -> TestResult {
+    use crate::dev::console;
+    const LOCAL: &str = "[core-local watchdog record]";
+    const LIVE: &str = "[normal console after local stop]";
+    console::fatal_write(LOCAL, false);
+    check!(!console::fatal_active(), "a core-local record claimed the terminal console");
+    kprintln!("{}", LIVE);
+    let found = console::with_ring(|older, newer| {
+        let contains = |needle: &[u8]| (0..(older.len() + newer.len()).saturating_sub(needle.len()) + 1).any(|start| {
+            (0..needle.len()).all(|i| {
+                let at = start + i;
+                let b = if at < older.len() { older.get(at) } else { newer.get(at - older.len()) };
+                b == Some(&needle[i])
+            })
+        });
+        contains(LOCAL.as_bytes()) && contains(LIVE.as_bytes())
+    });
+    check!(found && !console::fatal_active(), "missing core-local record or subsequent live output");
+    Ok(())
+}
+
 /// Free-list nodes of a made-up machine, kept by frame number.
 struct SparseNodes(core::cell::RefCell<alloc::collections::BTreeMap<usize, makepad_os_core::buddy::BuddyNode>>);
 
@@ -2377,14 +2667,22 @@ const RT_TESTS: [(&str, fn(&BootInfo) -> TestResult); 3] = [
     ("smt_disable_global_ok", smt_disable_global_ok),
 ];
 
-const TESTS: [(&str, fn(&BootInfo) -> TestResult); 8] = [
+const TESTS: [(&str, fn(&BootInfo) -> TestResult); 16] = [
     ("boot_gdt_idt_ok", boot_gdt_idt_ok),
     ("mm_buddy_and_slab_ok", mm_buddy_and_slab_ok),
     ("wx_dual_view_jit_emit_and_exec_ok", wx_dual_view_jit_emit_and_exec_ok),
     ("wx_write_to_rx_page_faults_cleanly", wx_write_to_rx_page_faults_cleanly),
     ("smp_4_cores_online_ok", smp_4_cores_online_ok),
     ("futex_wake_cross_core_ok", futex_wake_cross_core_ok),
+    ("test_x86_tlb_shootdown_under_klock_contention_no_deadlock", test_x86_tlb_shootdown_under_klock_contention_no_deadlock),
+    ("test_x86_3core_arena_free_shootdown_cross_klock", test_x86_3core_arena_free_shootdown_cross_klock),
+    ("test_futex_wait_unmapped_addr_returns_efault_no_panic", test_futex_wait_unmapped_addr_returns_efault_no_panic),
+    ("test_futex_wait_demand_paged_addr_faults_before_bucket_lock", test_futex_wait_demand_paged_addr_faults_before_bucket_lock),
+    ("test_futex_wait_concurrent_unmap_no_deadlock", test_futex_wait_concurrent_unmap_no_deadlock),
     ("rt_core_no_ipi_and_in_rt_mode_trap_ok", rt_core_no_ipi_and_in_rt_mode_trap_ok),
+    ("hard_rt_remote_free_no_lock_contention_ok", hard_rt_remote_free_no_lock_contention_ok),
+    ("console_write_max_irq_off_latency_ok", console_write_max_irq_off_latency_ok),
+    ("console_fatal_write_without_begin_preserves_live_cores_ok", console_fatal_write_without_begin_preserves_live_cores_ok),
     ("gop_framebuffer_draw_ok", gop_framebuffer_draw_ok),
 ];
 
@@ -2466,7 +2764,7 @@ fn run_devices(bi: &BootInfo) -> bool {
 
 /// Runs every test in order; false at the first failure.
 pub fn run(bi: &BootInfo) -> bool {
-    TESTS.iter().all(|&(name, test)| run_one(name, test, bi))
+    let passed = TESTS.iter().all(|&(name, test)| run_one(name, test, bi))
         && RT_TESTS.iter().all(|&(name, test)| run_one(name, test, bi))
         && (bi.boot_flags & BOOT_FLAG_KEXEC == 0 || run_one("kexec_hot_swap_ok", kexec_hot_swap_ok, bi))
         && run_one("vmm_demand_paged_vma_and_large_heap_ok", vmm_demand_paged_vma_and_large_heap_ok, bi)
@@ -2476,7 +2774,9 @@ pub fn run(bi: &BootInfo) -> bool {
         && run_one("pci_mmio_huge_and_msix_bounds_ok", pci_mmio_huge_and_msix_bounds_ok, bi)
         && PLATFORM_TESTS.iter().all(|&(name, test)| run_one(name, test, bi))
         && hv_smoke_test(bi)
-        && run_devices(bi)
+        && run_devices(bi);
+    if !passed { crate::dev::console::flush_serial_bounded(50_000_000); }
+    passed
 }
 
 /// The lines a test harness greps for: the first as Slice 0 printed it, the second for what
@@ -2495,4 +2795,5 @@ pub fn print_verdict(bi: &BootInfo) {
         if bi.boot_flags & BOOT_FLAG_KEXEC != 0 { "ok" } else { "none" },
         bi.boot_epoch
     );
+    crate::dev::console::flush_serial_bounded(50_000_000);
 }

@@ -271,7 +271,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
                     if let Some(timing) = timing { timing.set_connect(dial, reused); }
                     return Ok(response);
                 }
-                Err(e) if !e.head_received && (safe || e.unprocessed) => {
+                Err(e) if !e.head_received && (e.unprocessed || (safe && matches!(e.err, NetError::Io(_)))) => {
                     session.retire();
                     if !reused || retried { return Err(Attempt::Fallback(io_error(e.err))); }
                     retried = true;
@@ -355,6 +355,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Serve {
         Answer(&'static [u8]),
+        ValidationCases,
         /// Resets the request stream with this code as soon as the request head arrives.
         Reset(u64),
     }
@@ -383,7 +384,11 @@ mod tests {
         let flags = Arc::new(Flags::default());
         let f = flags.clone();
         let thread = std::thread::spawn(move || -> io::Result<()> {
-            let mut h3 = H3Connection::default();
+            let mut settings = crate::h3::H3SettingsConfig::webtransport();
+            if matches!(serve, Serve::ValidationCases) {
+                settings.max_field_section_size = Some(256);
+            }
+            let mut h3 = H3Connection::with_settings(NetLimits::default(), settings);
             let mut announced = false;
             while !f.stop.load(Relaxed) {
                 ep.poll()?;
@@ -396,6 +401,29 @@ mod tests {
                                 f.requests.fetch_add(1, Relaxed);
                                 c.reset_stream(id, code)?;
                                 c.stop_sending(id, code)?;
+                            }
+                            (H3Event::Headers { id, fields }, Serve::ValidationCases) => {
+                                use crate::h3::{frame, qpack};
+                                f.requests.fetch_add(1, Relaxed);
+                                let path = fields.iter().find(|(k, _)| k == ":path").unwrap().1.as_str();
+                                match path {
+                                    "/bad-204" => {
+                                        let fields = vec![(":status".into(), "204".into()), ("content-length".into(), "5".into())];
+                                        let block = qpack::encode(&fields).map_err(io::Error::other)?;
+                                        c.send_stream(id, &frame::encode(frame::HEADERS, &block)?, true)?;
+                                    }
+                                    "/many-headers" => {
+                                        let extra = (0..4).map(|i| (format!("x-{i}"), "a".into())).collect();
+                                        h3.respond(c, id, 200, &extra, true)?;
+                                    }
+                                    "/huge-header" => {
+                                        h3.respond(c, id, 200, &vec![("x-huge".into(), "0123456789".repeat(60))], true)?;
+                                    }
+                                    _ => {
+                                        h3.respond(c, id, 200, &vec![], false)?;
+                                        h3.data(c, id, if path == "/ok" { b"healthy" } else { b"ok" }, true)?;
+                                    }
+                                }
                             }
                             (H3Event::Finished(id), Serve::Answer(body)) => {
                                 f.requests.fetch_add(1, Relaxed);
@@ -528,4 +556,59 @@ mod tests {
         assert_eq!((fourth.body.as_slice(), dials.load(Relaxed)), (b"from b".as_slice(), 2), "a healthy idle connection is reused");
         stop(vec![a, b])
     }
+
+    fn assert_session_reused(
+        t: &AltSvcTransport<MockTransport>, dials: &AtomicUsize, limits: &NetLimits,
+        path: &str, body: &[u8],
+    ) -> io::Result<()> {
+        let req = request("GET", path);
+        let res = t.round_trip(&req, limits).map_err(io::Error::other)?;
+        assert_eq!((res.status, res.body.as_slice()), (200, body));
+        assert_eq!(dials.load(Relaxed), 1);
+        assert!(t.alternative(&req.url.origin()).is_some());
+        assert_eq!((t.last_fallback(), t.inner.requests().len()), (None, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn h3_local_message_error_surfaces_invalid_http_and_keeps_session_not_broken() -> io::Result<()> {
+        let a = server(Serve::ValidationCases)?;
+        let (t, dials) = transport(&[("GET", "/seed", b"seed")], &[&a]);
+        let limits = NetLimits::default();
+        t.round_trip(&request("GET", "/seed"), &limits).map_err(io::Error::other)?;
+        let bad = t.round_trip(&request("GET", "/bad-204"), &limits);
+        assert!(matches!(bad, Err(NetError::InvalidHttp("forbidden content-length"))), "{bad:?}");
+        assert_session_reused(&t, &dials, &limits, "/ok", b"healthy")?;
+        stop(vec![a])
+    }
+
+    #[test]
+    fn h3_request_and_response_header_limits_preserve_live_session() -> io::Result<()> {
+        let a = server(Serve::ValidationCases)?;
+        let (t, dials) = transport(&[("GET", "/seed", b"seed")], &[&a]);
+        let limits = NetLimits { max_headers: 4, max_head_bytes: 256, ..NetLimits::default() };
+        t.round_trip(&request("GET", "/seed"), &limits).map_err(io::Error::other)?;
+        assert_session_reused(&t, &dials, &limits, "/warm", b"ok")?;
+        for method in ["GET", "POST"] {
+            let mut req = request(method, "/big");
+            req.headers.push(("x-big".into(), "a".repeat(300)));
+            let result = t.round_trip(&req, &limits);
+            assert!(matches!(result, Err(NetError::HeadersTooLarge)), "{method}: {result:?}");
+        }
+        let mut ctrl = request("GET", "/ctrl");
+        ctrl.headers.push(("x-ctrl".into(), "\x01".into()));
+        for req in [request("CONNECT", "/tunnel"), ctrl] {
+            let result = t.round_trip(&req, &limits);
+            assert!(matches!(result, Err(NetError::InvalidHttp(_))), "{result:?}");
+        }
+        assert_eq!(a.1.requests.load(Relaxed), 1, "local validation kept all four requests off the wire");
+        assert_session_reused(&t, &dials, &limits, "/after", b"ok")?;
+        for path in ["/many-headers", "/huge-header"] {
+            let result = t.round_trip(&request("GET", path), &limits);
+            assert!(matches!(result, Err(NetError::HeadersTooLarge)), "{path}: {result:?}");
+        }
+        assert_session_reused(&t, &dials, &limits, "/ok", b"healthy")?;
+        stop(vec![a])
+    }
+
 }

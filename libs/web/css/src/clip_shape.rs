@@ -2,6 +2,7 @@
 //! `shape()`, `<geometry-box>` (including `half-border-box`), `url()`,
 //! elliptical `inset(... round h / v)`, `xywh()`, `rect()`, 1-radius `ellipse()`,
 //! and `polygon(round ...)`.
+#![forbid(unsafe_code)]
 
 use crate::bg_parse::url_value;
 use crate::calc::{parse_angle_ctx, parse_length, parse_length_percentage};
@@ -265,7 +266,20 @@ pub(crate) fn parse_shape_fn(args: &[Token], ctx: &LengthCtx, computed: bool) ->
             }
             "hline" | "vline" => {
                 let [_, d, v] = c.as_slice() else { return None };
-                format!("{cmd} {} {}", dir_kw(d)?, ser_coord(v)?)
+                let direction = dir_kw(d)?;
+                // CSS Shapes 2 §3.2.1: `to` also takes a side keyword of the line's axis.
+                let sides: &[&str] = if cmd == "hline" {
+                    &["left", "center", "right", "x-start", "x-end"]
+                } else {
+                    &["top", "center", "bottom", "y-start", "y-end"]
+                };
+                let side = comp_ident(v).filter(|_| direction == "to")
+                    .and_then(|w| sides.iter().find(|k| w.eq_ignore_ascii_case(k)));
+                let target = match side {
+                    Some(side) => (*side).to_owned(),
+                    None => ser_coord(v)?,
+                };
+                format!("{cmd} {direction} {target}")
             }
             "curve" | "smooth" => {
                 let [_, d, tail @ ..] = c.as_slice() else { return None };
@@ -548,4 +562,45 @@ pub(crate) fn resolve_half_border_box(bx: &mut crate::style::BoxStyle) {
         ref other => other.clone(),
     });
     bx.clip_path = crate::style::ClipPath::Inset { edges, radii };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ua::tests::{read, El};
+    use crate::{parse_inline_style, BackgroundImage, ComputedStyle, GradientShape, StyleEngine};
+    use makepad_web_types::Color;
+
+    #[test]
+    fn filter_image_function_and_shape_hline_vline_center() {
+        let engine = StyleEngine::new();
+        let style = |css: &str| -> ComputedStyle { engine.compute_style(El("div"), None, &parse_inline_style(css), Default::default()) };
+        let bg = |css: &str| {
+            let s = style(&format!("background-image: {css}"));
+            (s.box_style.background_images.first().cloned().unwrap_or_default(), read(&s, "background-image"))
+        };
+        // The layer keeps the inner image; the computed value keeps the whole function.
+        let (img, css) = bg("filter(url(a.png), blur(5px))");
+        assert_eq!(img, BackgroundImage::Url("a.png".into()), "filter() paints its inner url");
+        assert_eq!(css, "filter(url(\"a.png\"), blur(5px))");
+        let (img, css) = bg("filter(\"b.png\", invert(1) opacity(50%))");
+        assert_eq!(img, BackgroundImage::Url("b.png".into()), "a string names a url");
+        assert_eq!(css, "filter(\"b.png\", invert(1) opacity(0.5))");
+        let (img, _) = bg("filter(filter(linear-gradient(red, blue), blur(1px)), sepia(1))");
+        assert!(matches!(img, BackgroundImage::Gradient(_)), "nested filter() unwraps to its gradient");
+        let (img, _) = bg("filter(image-set(\"a.x\" type(\"image/x-unknown\")), blur(1px))");
+        let BackgroundImage::Gradient(g) = img else { panic!("an empty inner image paints transparent") };
+        assert_eq!((&g.shape, g.stops.len(), g.stops[0].color), (&GradientShape::Linear { angle_deg: 180.0 }, 1, Color::TRANSPARENT));
+        for bad in ["filter(none, blur(1px))", "filter(url(a.png), none)", "filter(url(a.png))", "filter(url(a.png), bogus(1))"] {
+            assert_eq!(bg(bad), (BackgroundImage::None, "none".into()), "{bad} is invalid");
+        }
+        // `hline`/`vline ... to` take a side keyword of their own axis.
+        let clip = |css: &str| read(&style(&format!("clip-path: {css}")), "clip-path");
+        assert_eq!(
+            clip("shape(from 0 0, hline to center, vline to Y-END, hline to x-start, vline to top, close)"),
+            "shape(from 0px 0px, hline to center, vline to y-end, hline to x-start, vline to top, close)",
+        );
+        for bad in ["shape(from 0 0, hline to top)", "shape(from 0 0, vline to left)", "shape(from 0 0, hline by center)"] {
+            assert_eq!(clip(bad), "none", "{bad} is invalid");
+        }
+    }
 }

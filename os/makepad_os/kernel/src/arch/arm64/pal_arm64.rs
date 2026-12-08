@@ -7,8 +7,11 @@
 //! `wx_protect_rx` set) at its address, read+write `WX_ALIAS_DELTA` above it; never both at one
 //! address.
 
-use super::rk3399_boot::with_store;
-use super::vectors::{TrapFrame, FRAME_SIZE};
+use super::rk3399_boot::{with_store, StoreDev};
+use super::sched_arm64::KMutex;
+use super::vectors::uaccess::{guest_range_ok, try_copy_from_guest, try_copy_to_guest};
+use makepad_os_core::store::{ExtentEntry, Store, STORE_BLOCK_SIZE, STORE_MAX_KEY_LEN};
+use super::vectors::{self, SavedFaultFrame, TrapFrame, FAULT_STACK_HEADROOM, SAVED_FAULT_FRAME_SIZE};
 use super::{mm_heap, mmu, ota_safe, psci, sched_arm64, timer, uart8250};
 use makepad_os_core::elf::{ElfTlsInfo, ParsedElf64, EM_AARCH64, PF_W, PF_X};
 use alloc::alloc::{alloc_zeroed, dealloc, realloc, Layout};
@@ -22,12 +25,18 @@ use makepad_os_rk3399_soc::{i2c::I2c, rk808_rtc};
 use makepad_os_core::ota::OtaPatchMeta;
 use makepad_os_core::arm64::PteFlags;
 use makepad_os_core::hal::HalError;
-use makepad_os_core::sync::{IrqSpinLock, TicketSpinLock};
+use makepad_os_core::lockdep::rank;
+use makepad_os_core::sync::{IrqGuard, IrqSpinLock, RankedIrqSpinLock, LOCK_FLAG_NO_ALLOC, LOCK_FLAG_RT_SAFE};
 use makepad_os_usb_class::raw as usb_raw;
 use super::dwc3_usb::Arm64UsbPlatform as UsbPlatform;
 
 const PAGE: u64 = 4096;
 const BLOCK_2M: u64 = 2 << 20;
+
+const EFAULT: i32 = 14;
+const _: () = assert!(vectors::uaccess::EFAULT == -EFAULT);
+const EXT_IO_CHUNK: usize = 64 << 10;
+const _: () = assert!(EXT_IO_CHUNK % STORE_BLOCK_SIZE == 0);
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -79,7 +88,61 @@ struct Region {
     kind: Kind,
 }
 
-static REGIONS: TicketSpinLock<Vec<Region>> = TicketSpinLock::new(Vec::new());
+/// Lock order: `REGIONS -> {HEAP, mmu::LOCK} -> BUDDY`. Taken only through `lock_regions`.
+static REGIONS: IrqSpinLock<Vec<Region>, super::Arm64> = IrqSpinLock::new(Vec::new());
+/// The core holding `REGIONS`, `u32::MAX` when none. A fault this core takes while it holds
+/// the lock (a recursive `page_in`) panics with a report instead of spinning on itself.
+static REGIONS_OWNER: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// `REGIONS` held, with `REGIONS_OWNER` set to this core and IRQs+FIQs masked throughout.
+struct RegionsGuard {
+    guard: Option<IrqGuard<'static, Vec<Region>, super::Arm64>>,
+    saved: usize,
+}
+
+impl core::ops::Deref for RegionsGuard {
+    type Target = Vec<Region>;
+    fn deref(&self) -> &Vec<Region> {
+        self.guard.as_deref().unwrap()
+    }
+}
+
+impl core::ops::DerefMut for RegionsGuard {
+    fn deref_mut(&mut self) -> &mut Vec<Region> {
+        self.guard.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for RegionsGuard {
+    fn drop(&mut self) {
+        REGIONS_OWNER.store(u32::MAX, Ordering::Release);
+        drop(self.guard.take());
+        <super::Arm64 as makepad_os_core::hal::Arch>::restore_irqs(self.saved);
+    }
+}
+
+/// Takes `REGIONS`. IRQs and FIQs go off before this core's index is read, so the thread
+/// cannot migrate between reading it and checking or setting `REGIONS_OWNER`. `diag`: the
+/// faulting access `(va, write, exec)` when called from `page_in`, for the panic report.
+fn lock_regions_checked(diag: Option<(u64, bool, bool)>) -> RegionsGuard {
+    let saved = <super::Arm64 as makepad_os_core::hal::Arch>::disable_irqs();
+    let me = super::core_index() as u32;
+    if REGIONS_OWNER.load(Ordering::Acquire) == me {
+        <super::Arm64 as makepad_os_core::hal::Arch>::restore_irqs(saved);
+        if let Some((va, write, exec)) = diag {
+            panic!("[pal] recursive page_in while core {} holds REGIONS (va={:#x} write={} exec={})", me, va, write, exec);
+        } else {
+            panic!("[pal] recursive REGIONS lock on core {}", me);
+        }
+    }
+    let guard = REGIONS.lock();
+    REGIONS_OWNER.store(me, Ordering::Release);
+    RegionsGuard { guard: Some(guard), saved }
+}
+
+fn lock_regions() -> RegionsGuard {
+    lock_regions_checked(None)
+}
 static NEXT_UNIT: AtomicU64 = AtomicU64::new(VA_JIT_RX_BASE);
 static NEXT_MMAP: AtomicU64 = AtomicU64::new(VA_MMAP_BASE);
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(VA_SFI_BASE);
@@ -133,7 +196,7 @@ fn release_pages(base: u64, len: u64) {
 /// Demand paging: maps a zeroed frame at the page of `va` if a region holds it. `false` if no
 /// region does, or the access is not one the region allows.
 fn page_in(va: u64, write: bool, exec: bool) -> bool {
-    let regions = REGIONS.lock();
+    let regions = lock_regions_checked(Some((va, write, exec)));
     let Some(r) = find(&regions, va) else { return false };
     let page = va & !(PAGE - 1);
     // The two views of a code page share one frame.
@@ -202,7 +265,7 @@ pub(super) struct StackMapping { base: u64, len: u64 }
 impl StackMapping {
     pub fn new(size: usize, commit: bool) -> Option<Self> {
         let len = (size as u64).checked_next_multiple_of(PAGE)?.checked_add(STACK_GUARD)?;
-        let mut regions = REGIONS.lock();
+        let mut regions = lock_regions();
         let mut base = VA_STACK_BASE;
         loop {
             let end = base.checked_add(len)?;
@@ -228,7 +291,7 @@ impl StackMapping {
 }
 impl Drop for StackMapping {
     fn drop(&mut self) {
-        let mut regions = REGIONS.lock();
+        let mut regions = lock_regions();
         release_pages(self.lo(), self.hi() - self.lo());
         regions.retain(|r| !(r.base == self.base && r.kind == Kind::Stack));
     }
@@ -263,7 +326,7 @@ extern "C" fn wx_reserve_unit(at_hint: u64, code_len: usize, rest_len: usize, ou
             break;
         }
     }
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     if code != 0 {
         regions.push(Region { base, len: code, kind: Kind::Code(2) });
         regions.push(Region { base: base + WX_ALIAS_DELTA, len: code, kind: Kind::Alias { rest } });
@@ -284,7 +347,7 @@ extern "C" fn wx_protect_rx(rx_addr: u64, len: usize, prot: u8) -> i32 {
         return -EINVAL;
     }
     let Some((base, len)) = page_span(rx_addr, len) else { return -EINVAL };
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     // The whole range must be code.
     let mut va = base;
     while va < base + len {
@@ -308,7 +371,7 @@ extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
     let Some(total) = code.checked_add(rest) else { return };
     if rx_base < VA_JIT_RX_BASE || rx_base.checked_add(total).is_none_or(|end| end > VA_JIT_RW_BASE) { return; }
     let alias = rx_base + WX_ALIAS_DELTA;
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     let matches_unit = if code != 0 {
         regions.iter().any(|r| r.base == alias && r.len == code && r.kind == Kind::Alias { rest })
     } else {
@@ -322,9 +385,24 @@ extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
 }
 
 extern "C" fn icache_sync(rx_addr: u64, len: usize) {
-    // The writes went through the alias: clean those lines, then the code view's I-cache.
-    if (VA_JIT_RX_BASE..VA_JIT_RW_BASE).contains(&rx_addr) && mmu::translate(rx_addr + WX_ALIAS_DELTA).is_some() {
-        mmu::dcache_clean_range(rx_addr + WX_ALIAS_DELTA, len);
+    // The writes went through the alias: clean those lines via the direct-map PA (PIPT D-cache,
+    // never faults even if the alias VA is concurrently unmapped), then sync the code view's I-cache.
+    if len != 0
+        && rx_addr >= VA_JIT_RX_BASE
+        && rx_addr.checked_add(len as u64).is_some_and(|end| end <= VA_JIT_RW_BASE)
+    {
+        let alias_start = rx_addr + WX_ALIAS_DELTA;
+        let alias_end = alias_start + len as u64;
+        let page_base = alias_start & !(PAGE - 1);
+        let pages = ((alias_end.next_multiple_of(PAGE) - page_base) / PAGE) as usize;
+        mmu::for_each_mapped_page(page_base, pages, |page_va, page_pa| {
+            let seg_start = page_va.max(alias_start);
+            let seg_end = (page_va + PAGE).min(alias_end);
+            if seg_end > seg_start {
+                let direct_va = mmu::phys_to_virt(page_pa) + (seg_start - page_va);
+                mmu::dcache_clean_range(direct_va, (seg_end - seg_start) as usize);
+            }
+        });
     }
     mmu::icache_sync_range(rx_addr, len);
 }
@@ -333,7 +411,7 @@ extern "C" fn vm_map_anon(hint: u64, len: usize, prot: u32, flags: u32) -> u64 {
     let Some((_, len)) = page_span(0, len) else { return 0 };
     if prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) == (PAL_PROT_WRITE | PAL_PROT_EXEC) { return 0; }
     let fixed = flags & (PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE) != 0;
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     let base = if fixed {
         if hint % PAGE != 0 {
             return 0;
@@ -383,7 +461,7 @@ extern "C" fn vm_map_anon(hint: u64, len: usize, prot: u32, flags: u32) -> u64 {
 extern "C" fn vm_unmap(addr: u64, len: usize) -> i32 {
     let Some((base, len)) = page_span(addr, len) else { return -EINVAL };
     if base != addr || !mutable_window(base, len) { return -EINVAL; }
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     split_at(&mut regions, base);
     split_at(&mut regions, base + len);
     regions.retain(|r| !(r.base >= base && r.base < base + len && matches!(r.kind, Kind::Anon(_))));
@@ -400,7 +478,7 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
         return wx_protect_rx(base, len as usize, view);
     }
     if !mutable_window(base, len) { return -EINVAL; }
-    let mut regions = REGIONS.lock();
+    let mut regions = lock_regions();
     let mut at = base;
     while at < base + len {
         let Some(r) = find(&regions, at).filter(|r| matches!(r.kind, Kind::Anon(_))) else { return -EINVAL };
@@ -418,7 +496,7 @@ extern "C" fn vm_reserve_arena_4g() -> u64 {
     let Ok(base) = NEXT_ARENA.try_update(Ordering::AcqRel, Ordering::Acquire, |base| {
         base.checked_add(SFI_ARENA_STRIDE).filter(|end| *end <= VA_DOM_STATIC_BASE)
     }) else { return 0 };
-    REGIONS.lock().push(Region { base, len: SFI_ARENA_SIZE, kind: Kind::Anon(PAL_PROT_READ | PAL_PROT_WRITE) });
+    lock_regions().push(Region { base, len: SFI_ARENA_SIZE, kind: Kind::Anon(PAL_PROT_READ | PAL_PROT_WRITE) });
     base
 }
 
@@ -426,10 +504,12 @@ extern "C" fn vm_reserve_arena_4g() -> u64 {
 
 // Use the same precommitted 64-page HardRt slab budget as the x86 PAL. RT
 // allocations and cross-core frees never grow it or enter the ordinary heap.
-use makepad_os_core::{hal::VirtAddr, slab::{class_for, PoolKind, SlabPageSource, SlabPool}};
+use makepad_os_core::{hal::VirtAddr, slab::{class_for, pool_of, PoolKind, RemoteFreeStacks, SlabPageSource, SlabPool, SLAB_CLASS_COUNT}};
 const RT_POOL_ORDER: usize = 6;
 const RT_POOL_BYTES: usize = (PAGE as usize) << RT_POOL_ORDER;
-static RT_POOL: TicketSpinLock<SlabPool<4096>> = TicketSpinLock::new(SlabPool::new(PoolKind::HardRt, 0));
+static RT_POOL: RankedIrqSpinLock<SlabPool<4096>, super::Arm64, { rank::SLAB_POOL }, { LOCK_FLAG_NO_ALLOC | LOCK_FLAG_RT_SAFE }> =
+    RankedIrqSpinLock::new(SlabPool::new(PoolKind::HardRt, 0));
+static RT_REMOTE_FREE: RemoteFreeStacks = RemoteFreeStacks::new();
 static RT_POOL_BASE: AtomicU64 = AtomicU64::new(0);
 
 struct FixedPages;
@@ -455,14 +535,39 @@ extern "C" fn heap_alloc(size: usize, align: usize) -> *mut u8 {
     let Some(l) = layout(size, align) else { return ptr::null_mut() };
     if thread_is_rt() == 0 { return unsafe { alloc_zeroed(l) }; }
     let Some(class) = class_for(l.size(), l.align()) else { return ptr::null_mut() };
-    let Ok(slot) = RT_POOL.lock().alloc_slot(class, &mut FixedPages, super::core_index() as u16) else { return ptr::null_mut() };
-    unsafe { ptr::write_bytes(slot as *mut u8, 0, l.size()) };
-    slot as *mut u8
+    let list = RT_REMOTE_FREE.drain_all(class);
+    let slot = if list.is_null() {
+        let core = super::core_index() as u16;
+        let mut pool = RT_POOL.lock();
+        let mut slot = pool.alloc_slot(class, &mut FixedPages, core);
+        if matches!(slot, Err(HalError::OutOfMemory)) {
+            for class in 0..SLAB_CLASS_COUNT {
+                unsafe { RemoteFreeStacks::for_each_drained(RT_REMOTE_FREE.drain_all(class), |p| pool.free_slot(p as usize, &mut FixedPages)) };
+            }
+            slot = pool.alloc_slot(class, &mut FixedPages, core);
+        }
+        let Ok(slot) = slot else { return ptr::null_mut() };
+        slot as *mut u8
+    } else {
+        let tail = unsafe { list.cast::<*mut u8>().read() };
+        if !tail.is_null() {
+            let mut pool = RT_POOL.lock();
+            unsafe { RemoteFreeStacks::for_each_drained(tail, |p| pool.free_slot(p as usize, &mut FixedPages)) };
+        }
+        list
+    };
+    unsafe { ptr::write_bytes(slot, 0, l.size()) };
+    slot
 }
 
 extern "C" fn heap_dealloc(ptr: *mut u8, size: usize, align: usize) {
     if inside_rt_pool(ptr) {
-        unsafe { RT_POOL.lock().free_slot(ptr as usize, &mut FixedPages) };
+        if thread_is_rt() == 0 {
+            let Some((PoolKind::HardRt, class)) = (unsafe { pool_of::<4096>(ptr) }) else { return };
+            unsafe { RT_REMOTE_FREE.push(class, ptr) };
+        } else {
+            unsafe { RT_POOL.lock().free_slot(ptr as usize, &mut FixedPages) };
+        }
         return;
     }
     if let (false, Some(l)) = (ptr.is_null(), layout(size, align)) {
@@ -489,8 +594,9 @@ extern "C" fn heap_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size
 
 // --- threads and clocks ---------------------------------------------------------------------------
 
-static IMAGE_TLS: TicketSpinLock<ElfTlsInfo> = TicketSpinLock::new(ElfTlsInfo::NONE);
-use sched_arm64::{futex_wait, futex_wake, rt_kick_watchdog, rt_thread_destroy, rt_thread_join, rt_thread_stop,
+static IMAGE_TLS: KMutex<ElfTlsInfo, { rank::KMUTEX_DMA }> = KMutex::new(ElfTlsInfo::NONE);
+// The guest's futex entries guard every user-word read; kernel callers use `sched_arm64::futex_*`.
+use sched_arm64::{futex_wait_user as futex_wait, futex_wake_user as futex_wake, rt_kick_watchdog, rt_thread_destroy, rt_thread_join, rt_thread_stop,
     thread_cpu_ns, thread_current, thread_current_cpu, thread_detach, thread_get_name, thread_is_rt, thread_join, thread_kick,
     thread_set_name, thread_set_sched, yield_now as thread_yield};
 
@@ -531,9 +637,20 @@ extern "C" fn install_fault_hook(cb: PalFaultHandler) {
 }
 
 extern "C" fn console_write(ptr: *const u8, len: usize) {
-    if !ptr.is_null() {
-        // SAFETY: the caller's bytes.
-        uart8250::write_bytes(unsafe { core::slice::from_raw_parts(ptr, len) });
+    if ptr.is_null() || len == 0 || (ptr as usize).checked_add(len).is_none() { return; }
+    let mut buf = [0; 256];
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(buf.len());
+        if unsafe { try_copy_from_guest(&mut buf[..n], ptr as usize + off) }.is_err() { break; }
+        let mut emit = n;
+        if off + n < len {
+            if let Err(e) = core::str::from_utf8(&buf[..n]) {
+                if e.error_len().is_none() && e.valid_up_to() != 0 { emit = e.valid_up_to(); }
+            }
+        }
+        uart8250::write_bytes(&buf[..emit]);
+        off += emit;
     }
 }
 
@@ -549,7 +666,7 @@ extern "C" fn kernel_exit(code: i32) -> ! {
 
 /// From the vectors: demand paging for the regions above, then the image's fault hook for a
 /// fault in its own code (lower half). `true`: handled, return to the frame.
-pub fn try_fault_hook(frame: &mut TrapFrame) -> bool {
+pub fn try_fault_hook(frame: &mut TrapFrame, kind: u64) -> bool {
     let ec = frame.esr >> 26;
     let iss = frame.esr & 0x1FF_FFFF;
     let is_abort = matches!(ec, 0x20 | 0x21 | 0x24 | 0x25);
@@ -569,155 +686,180 @@ pub fn try_fault_hook(frame: &mut TrapFrame) -> bool {
         0x2C => FAULT_VEC_SIMD,
         _ => FAULT_VEC_GENERAL_PROTECTION,
     };
-    deliver_fault(frame, vector)
+    redirect_to_fault_hook(frame, vector, kind)
 }
 
 pub fn deliver_kick(frame: &mut TrapFrame) {
-    let _ = deliver_fault(frame, FAULT_VEC_KICK);
+    let _ = redirect_to_fault_hook(frame, FAULT_VEC_KICK, 0);
 }
 
-fn deliver_fault(frame: &mut TrapFrame, vector: u64) -> bool {
+/// Sends a guest thread to its fault hook instead of calling it here, on `SP_EL1` with IRQs
+/// masked: saves the interrupted context as a `SavedFaultFrame` on the thread's guest fault
+/// stack and rewrites `frame` so the `eret` enters `mkp_arm64_fault_trampoline` there, in EL1t
+/// with IRQs and FIQs enabled. `false`: no hook, not guest code, or no room on that stack.
+pub fn redirect_to_fault_hook(frame: &mut TrapFrame, vector: u64, kind: u64) -> bool {
     let hook = FAULT_HOOK.load(Ordering::Acquire);
-    if hook == 0 || frame.elr >> 48 != 0 { return false; }
-    let banked = frame.spsr & 1 == 0;
-    let sp = if banked { frame.sp_el0 } else { frame as *mut TrapFrame as u64 + FRAME_SIZE as u64 };
-    let mut ctx = FaultContext { vector, error_code: frame.esr, cr2: frame.far, rip: frame.elr, rsp: sp, rbp: frame.x[29], rdi: frame.x[0], rsi: frame.x[1] };
-    // SAFETY: the hook the image installed, with the PAL's signature.
-    let hook: PalFaultHandler = unsafe { core::mem::transmute::<usize, PalFaultHandler>(hook) };
-    match hook(&mut ctx) {
-        PalFaultAction::Die => false,
-        PalFaultAction::Retry => true,
-        PalFaultAction::Ignore => {
-            if vector == FAULT_VEC_BREAKPOINT { frame.elr += 4; }
-            true
-        }
-        PalFaultAction::Resume => {
-            if banked { frame.sp_el0 = ctx.rsp; } else if ctx.rsp != sp {
-                // The frame lives on that stack: moving it is not possible from here.
-                return false;
-            }
-            frame.elr = ctx.rip;
-            frame.x[29] = ctx.rbp;
-            frame.x[0] = ctx.rdi;
-            frame.x[1] = ctx.rsi;
-            true
-        }
+    // Guest code only: the lower half, in exactly EL1t (SP_EL0).
+    if hook == 0 || frame.elr >> 48 != 0 || (frame.spsr & 0x1F) != 0x04 { return false; }
+    let Some((fault_lo, fault_hi)) = sched_arm64::current_fault_stack() else { return false };
+    // A handler that overflowed into the fault stack's guard: starting again at the top would
+    // overwrite the frames of the hooks still running.
+    if frame.sp_el0 >= fault_lo.saturating_sub(STACK_GUARD) && frame.sp_el0 <= fault_lo {
+        return false;
     }
+    // A fault inside a running hook nests below its frame.
+    let from = if frame.sp_el0 > fault_lo && frame.sp_el0 <= fault_hi { frame.sp_el0 } else { fault_hi };
+    let Some(target) = from.checked_sub(SAVED_FAULT_FRAME_SIZE as u64) else { return false };
+    let target = target & !15;
+    if target < fault_lo + FAULT_STACK_HEADROOM { return false; }
+    let saved = SavedFaultFrame {
+        trap: *frame,
+        ctx: FaultContext { vector, error_code: frame.esr, cr2: frame.far, rip: frame.elr, rsp: frame.sp_el0, rbp: frame.x[29], rdi: frame.x[0], rsi: frame.x[1] },
+        hook: hook as u64,
+        kind,
+    };
+    // SAFETY: `target` is 16-byte aligned inside the current thread's pre-committed fault
+    // stack, which only this thread uses, below every frame a running hook still needs.
+    unsafe { (target as *mut SavedFaultFrame).write(saved) };
+    frame.x[0] = target;
+    frame.sp_el0 = target;
+    frame.elr = vectors::fault_trampoline_pc();
+    // Keep M[3:0] = EL1t; clear DAIF.I and DAIF.F, IL and SS.
+    frame.spsr &= !((0b11 << 6) | (1 << 20) | (1 << 21));
+    true
 }
 
 // --- the store ---------------------------------------------------------------------------------------
 
-fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if ptr.is_null() || len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller's buffer.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
-    }
+fn staging(len: usize) -> Result<Vec<u8>, HalError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| HalError::OutOfMemory)?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
-fn bytes_mut<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
-    if ptr.is_null() || len == 0 {
-        &mut []
-    } else {
-        // SAFETY: the caller's buffer.
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+fn copy_store_result(result: Result<(usize, Vec<u8>), HalError>, out: *mut u8) -> i64 {
+    match result {
+        Err(e) => -i64::from(errno(e)),
+        Ok((need, buf)) => {
+            if !buf.is_empty() {
+                if let Err(e) = unsafe { try_copy_to_guest(out as usize, &buf) } { return i64::from(e); }
+            }
+            need as i64
+        }
     }
 }
 
 extern "C" fn store_get(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> i64 {
-    let key = bytes(key, key_len);
-    match with_store(|s| {
-        let rec = s.stat_kv(key)?.ok_or(HalError::NotFound)?;
-        let need = rec.byte_len as usize;
-        if need <= cap {
-            s.get_kv(key, bytes_mut(out, cap))?;
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -i64::from(ENOENT); }
+    let mut key_buf = [0; STORE_MAX_KEY_LEN];
+    let key_buf = &mut key_buf[..key_len];
+    if let Err(e) = unsafe { try_copy_from_guest(key_buf, key as usize) } { return i64::from(e); }
+    let result = with_store(|s| {
+        let need = s.stat_kv(key_buf)?.ok_or(HalError::NotFound)?.byte_len as usize;
+        let mut buf = Vec::new();
+        if need != 0 && need <= cap {
+            buf = staging(need)?;
+            s.get_kv(key_buf, &mut buf)?;
         }
-        Ok(need)
-    }) {
-        Ok(n) => n as i64,
-        Err(e) => -(errno(e) as i64),
-    }
+        Ok((need, buf))
+    });
+    copy_store_result(result, out)
 }
 
 extern "C" fn store_put(key: *const u8, key_len: usize, data: *const u8, data_len: usize) -> i32 {
-    let key = bytes(key, key_len);
-    if ota_safe::reserved_key(key) { return -EINVAL; }
-    status(with_store(|s| s.put_kv(key, bytes(data, data_len))))
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -EINVAL; }
+    if data_len > makepad_os_core::ota::STORE_PUT_MAX_BYTES { return -ENOMEM; }
+    let mut key_buf = [0; STORE_MAX_KEY_LEN];
+    let key_buf = &mut key_buf[..key_len];
+    if let Err(e) = unsafe { try_copy_from_guest(key_buf, key as usize) } { return e; }
+    if ota_safe::reserved_key(key_buf) { return -EINVAL; }
+    if data_len != 0 && !guest_range_ok(data as usize, data_len) { return -EFAULT; }
+    let Ok(mut buf) = staging(data_len) else { return -ENOMEM };
+    if let Err(e) = unsafe { try_copy_from_guest(&mut buf, data as usize) } { return e; }
+    status(with_store(|s| s.put_kv(key_buf, &buf)))
 }
 
 extern "C" fn store_delete(key: *const u8, key_len: usize) -> i32 {
-    let key = bytes(key, key_len);
-    if ota_safe::reserved_key(key) { return -EINVAL; }
-    status(with_store(|s| s.delete_kv(key)))
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -EINVAL; }
+    let mut key_buf = [0; STORE_MAX_KEY_LEN];
+    let key_buf = &mut key_buf[..key_len];
+    if let Err(e) = unsafe { try_copy_from_guest(key_buf, key as usize) } { return e; }
+    if ota_safe::reserved_key(key_buf) { return -EINVAL; }
+    status(with_store(|s| s.delete_kv(key_buf)))
 }
 
-/// The keys under `prefix`, each NUL-terminated; returns the bytes they need and copies them
-/// only if that fits `cap`.
 extern "C" fn store_list(prefix: *const u8, prefix_len: usize, out: *mut u8, cap: usize) -> i64 {
-    let prefix = bytes(prefix, prefix_len);
-    let out = bytes_mut(out, cap);
-    match with_store(|s| {
-        let mut need = 0usize;
-        s.for_each_kv(prefix, |r| need += r.key().len() + 1)?;
-        if need <= out.len() {
-            let mut at = 0;
-            s.for_each_kv(prefix, |r| {
-                let k = r.key();
-                out[at..at + k.len()].copy_from_slice(k);
-                out[at + k.len()] = 0;
-                at += k.len() + 1;
-            })?;
-        }
-        Ok(need)
-    }) {
-        Ok(n) => n as i64,
-        Err(e) => -(errno(e) as i64),
+    if prefix_len > STORE_MAX_KEY_LEN {
+        if !guest_range_ok(prefix as usize, prefix_len) { return -i64::from(EFAULT); }
+        return i64::from(status(with_store(|_| Ok(()))));
     }
+    let mut buf = [0; STORE_MAX_KEY_LEN];
+    let buf = &mut buf[..prefix_len];
+    if let Err(e) = unsafe { try_copy_from_guest(buf, prefix as usize) } { return i64::from(e); }
+    let result = with_store(|s| {
+        let mut need = 0;
+        s.for_each_kv(buf, |r| need += r.key().len() + 1)?;
+        let mut staged = Vec::new();
+        if need != 0 && need <= cap {
+            staged.try_reserve_exact(need).map_err(|_| HalError::OutOfMemory)?;
+            s.for_each_kv(buf, |r| { staged.extend_from_slice(r.key()); staged.push(0); })?;
+        }
+        Ok((need, staged))
+    });
+    copy_store_result(result, out)
 }
 
 extern "C" fn store_alloc_ext(id: u64, bytes: u64, align_2m: u32, kind: u8, out_lba: *mut u64) -> i32 {
+    if !out_lba.is_null() && !guest_range_ok(out_lba as usize, size_of::<u64>()) { return -EFAULT; }
     match with_store(|s| s.alloc_extent(id, bytes, align_2m != 0, kind)) {
-        Ok(e) => {
-            if !out_lba.is_null() {
-                // SAFETY: the caller's out pointer.
-                unsafe { out_lba.write(e.start_block) };
-            }
-            0
-        }
         Err(e) => -errno(e),
+        Ok(e) if !out_lba.is_null() => unsafe { try_copy_to_guest(out_lba as usize, &e.start_block.to_ne_bytes()) }.err().unwrap_or(0),
+        Ok(_) => 0,
     }
+}
+
+fn extent_for_io(s: &mut Store<'_, StoreDev>, start: u64, len: usize) -> Result<(ExtentEntry, u64), HalError> {
+    let mut found = None;
+    s.for_each_extent(|e| {
+        if let Some(rel) = start.checked_sub(e.start_block).filter(|&n| n < e.block_count) {
+            found = Some((*e, rel));
+        }
+    })?;
+    let (e, rel) = found.ok_or(HalError::NotFound)?;
+    if (len / STORE_BLOCK_SIZE) as u64 > e.block_count - rel { return Err(HalError::InvalidArg); }
+    Ok((e, rel))
 }
 
 extern "C" fn store_read_ext(start_lba: u64, dst: *mut u8, len: usize) -> i32 {
-    let dst = bytes_mut(dst, len);
-    status(with_store(|s| {
-        let mut found = None;
-        s.for_each_extent(|e| {
-            if start_lba >= e.start_block && start_lba < e.start_block + e.block_count {
-                found = Some(*e);
-            }
-        })?;
-        let e = found.ok_or(HalError::NotFound)?;
-        s.read_extent(&e, start_lba - e.start_block, dst)
-    }))
+    if len % STORE_BLOCK_SIZE != 0 { return -EINVAL; }
+    if len != 0 && !guest_range_ok(dst as usize, len) { return -EFAULT; }
+    let Ok(mut buf) = staging(len.min(EXT_IO_CHUNK)) else { return -ENOMEM };
+    let mut off = 0;
+    loop {
+        let n = (len - off).min(buf.len());
+        let res = with_store(|s| {
+            let (e, rel) = extent_for_io(s, start_lba, len)?;
+            s.read_extent(&e, rel + (off / STORE_BLOCK_SIZE) as u64, &mut buf[..n])
+        });
+        if let Err(e) = res { return -errno(e); }
+        if let Err(e) = unsafe { try_copy_to_guest(dst as usize + off, &buf[..n]) } { return e; }
+        off += n;
+        if off == len { return 0; }
+    }
 }
 
 extern "C" fn store_find_extent(id: u64, out_lba: *mut u64, out_blocks: *mut u64, out_byte_len: *mut u64) -> i32 {
-    match with_store(|s| s.find_extent(id)?.ok_or(HalError::NotFound)) {
-        Ok(e) => {
-            // SAFETY: the caller's out pointers, each optional.
-            unsafe {
-                for (p, v) in [(out_lba, e.start_block), (out_blocks, e.block_count), (out_byte_len, e.byte_len)] {
-                    if !p.is_null() {
-                        p.write(v);
-                    }
-                }
-            }
-            0
+    let e = match with_store(|s| s.find_extent(id)?.ok_or(HalError::NotFound)) {
+        Ok(e) => e,
+        Err(e) => return -errno(e),
+    };
+    for (p, value) in [(out_lba, e.start_block), (out_blocks, e.block_count), (out_byte_len, e.byte_len)] {
+        if !p.is_null() {
+            if let Err(e) = unsafe { try_copy_to_guest(p as usize, &value.to_ne_bytes()) } { return e; }
         }
-        Err(e) => -errno(e),
     }
+    0
 }
 
 // --- not on this board yet ------------------------------------------------------------------------------
@@ -747,11 +889,12 @@ extern "C" fn input_poll_events(out: *mut VirtioInputEvent, cap: usize, _timeout
     super::dho900_hw::poll_input_events(slice) as i64
 }
 static WALL_CLOCK: AtomicWallClock = AtomicWallClock::new_fallback();
-static CLOCK_WRITER: IrqSpinLock<(), super::Arm64> = IrqSpinLock::new(());
+static CLOCK_WRITER: RankedIrqSpinLock<(), super::Arm64, { rank::IRQ_DEV }> = RankedIrqSpinLock::new(());
 // Only boot and ordinary PAL threads use I2C0. Keep interrupts enabled during bus transactions.
-static RTC: TicketSpinLock<Option<I2c<super::rk3399_boot::PhysMmio>>> = TicketSpinLock::new(None);
+static RTC: KMutex<Option<I2c<super::rk3399_boot::PhysMmio>>, { rank::KMUTEX_HW_BUS }> = KMutex::new(None);
 
 pub(super) fn init_rtc(bus: I2c<super::rk3399_boot::PhysMmio>, secs: Option<u64>) {
+    *RTC.lock() = Some(bus);
     let _writer = CLOCK_WRITER.lock();
     let now = timer::monotonic_ns();
     if let Some(s) = secs.filter(|s| (WALL_CLOCK_MIN_VALID_SECS..=WALL_CLOCK_MAX_VALID_SECS).contains(s)) {
@@ -759,7 +902,6 @@ pub(super) fn init_rtc(bus: I2c<super::rk3399_boot::PhysMmio>, secs: Option<u64>
     } else {
         WALL_CLOCK.seed(WALL_CLOCK_FALLBACK_SECS * NS_PER_SEC, 0, WallClockSource::Fallback, true);
     }
-    *RTC.lock() = Some(bus);
 }
 
 extern "C" fn wall_clock_secs() -> u64 { wall_clock_ns() / NS_PER_SEC }
@@ -809,7 +951,7 @@ macro_rules! usb_pal_list {
     ($($name:ident: $t:ty => $f:ident;)*) => {$(
         extern "C" fn $name(out: *mut $t, cap: usize) -> usize {
             // SAFETY: the PAL contract, `out` holds `cap` records.
-            unsafe { usb_raw::$f(out, cap) }
+            unsafe { usb_raw::$f::<UsbPlatform>(out, cap) }
         }
     )*};
 }
@@ -905,7 +1047,7 @@ extern "C" fn pci_irq_wait(_handle: u32, _last_seq: u32, _timeout_ns: i64) -> i6
 
 // --- DMA: contiguous frames, Normal non-cacheable (the RK3399's masters do not snoop) -------------------
 
-static DMA: TicketSpinLock<Vec<(u64, u64, usize)>> = TicketSpinLock::new(Vec::new()); // (va, pa, order)
+static DMA: KMutex<Vec<(u64, u64, usize)>, { rank::KMUTEX_DMA }> = KMutex::new(Vec::new()); // (va, pa, order)
 
 extern "C" fn dma_alloc(len: usize, flags: u32, out_va: *mut u64, out_dma: *mut u64) -> i32 {
     if len == 0 || out_va.is_null() || out_dma.is_null() {
@@ -1028,23 +1170,18 @@ extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush:
     if len % (PAGE as usize) != 0 || (len != 0 && src.is_null()) {
         return -EINVAL;
     }
-    let data = bytes(src, len);
-    status(with_store(|s| {
-        if !data.is_empty() {
-            let mut found = None;
-            s.for_each_extent(|e| {
-                if start_lba >= e.start_block && start_lba < e.start_block + e.block_count {
-                    found = Some(*e);
-                }
-            })?;
-            let e = found.ok_or(HalError::NotFound)?;
-            s.write_extent(&e, start_lba - e.start_block, data)?;
-        }
-        if flush != 0 {
-            s.flush()?;
-        }
-        Ok(())
-    }))
+    if len == 0 { return status(with_store(|s| if flush != 0 { s.flush() } else { Ok(()) })); }
+    if !guest_range_ok(src as usize, len) { return -EFAULT; }
+    let Ok(mut buf) = staging(len.min(EXT_IO_CHUNK)) else { return -ENOMEM };
+    for off in (0..len).step_by(EXT_IO_CHUNK) {
+        let n = (len - off).min(buf.len());
+        if let Err(e) = unsafe { try_copy_from_guest(&mut buf[..n], src as usize + off) } { return e; }
+        if let Err(e) = with_store(|s| {
+            let (e, rel) = extent_for_io(s, start_lba, len)?;
+            s.write_extent(&e, rel + (off / STORE_BLOCK_SIZE) as u64, &buf[..n])
+        }) { return -errno(e); }
+    }
+    if flush != 0 { status(with_store(|s| s.flush())) } else { 0 }
 }
 
 // --- the table --------------------------------------------------------------------------------------------
@@ -1053,7 +1190,7 @@ extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush:
 // Every PAL entry fits the AAPCS64 argument registers. Switch stack banks in an
 // assembly veneer before Rust can acquire an allocator, MMU or store lock. A
 // page-in on the caller's stack must never recursively acquire one of those locks.
-// An entry called from an exception hook is already on SP_EL1.
+// An entry called from kernel code is already on SP_EL1.
 core::arch::global_asm!(r#"
     .text
     .balign 4
@@ -1135,7 +1272,11 @@ static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(super) fn boot_epoch() -> u64 {
     BOOT_EPOCH.load(Ordering::Acquire)
 }
-static HOST_TID: TicketSpinLock<Option<u64>> = TicketSpinLock::new(None);
+/// The resident JIT host: `HOST_TID_NONE`, `HOST_TID_STARTING` while one launch owns the slot,
+/// then its first thread's id. Lockless, so no lock is held across the launch's waits.
+const HOST_TID_NONE: u64 = 0;
+const HOST_TID_STARTING: u64 = u64::MAX;
+static HOST_TID_STATE: AtomicU64 = AtomicU64::new(HOST_TID_NONE);
 
 pub fn init(ram: u64, epoch: u64) {
     if let Some(pa) = mm_heap::alloc_frames(RT_POOL_ORDER) {
@@ -1178,15 +1319,30 @@ struct ImageMapping {
 
 impl Drop for ImageMapping {
     fn drop(&mut self) {
-        let mut regions = REGIONS.lock();
+        let mut regions = lock_regions();
         release_pages(self.base, self.mapped);
         regions.retain(|r| !(r.base == self.base && matches!(r.kind, Kind::Image(_))));
     }
 }
 
 pub fn start_jit_host_from_bytes(elf: &[u8], source: &str) -> Result<u64, &'static str> {
-    let mut resident = HOST_TID.lock();
-    if resident.is_some() { return Err("resident JIT is already running"); }
+    if HOST_TID_STATE
+        .compare_exchange(HOST_TID_NONE, HOST_TID_STARTING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("resident JIT is already running");
+    }
+    /// Gives the slot back on a failed launch. Declared before `mappings`, so on an error
+    /// return the partial `ImageMapping`s are unmapped (under `REGIONS`) before the slot frees.
+    struct HostLaunchGuard(bool);
+    impl Drop for HostLaunchGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                HOST_TID_STATE.store(HOST_TID_NONE, Ordering::Release);
+            }
+        }
+    }
+    let mut launch_guard = HostLaunchGuard(true);
     let parsed = ParsedElf64::parse_in_range(elf, EM_AARCH64, VA_JIT_HOST_BASE, VA_JIT_HOST_END)
         .map_err(|_| "invalid static AArch64 JIT image")?;
     if parsed.entry_va & 3 != 0 { return Err("unaligned AArch64 entry"); }
@@ -1208,7 +1364,7 @@ pub fn start_jit_host_from_bytes(elf: &[u8], source: &str) -> Result<u64, &'stat
         let flags = anon_flags(prot).unwrap();
         let file_end = seg.vaddr + seg.filesz;
         {
-            let mut regions = REGIONS.lock();
+            let mut regions = lock_regions();
             if regions.iter().any(|r| r.base < hi && lo < r.base + r.len)
                 || (lo..hi).step_by(PAGE as usize).any(|p| mmu::translate(p).is_some()) {
                 return Err("JIT image overlaps an existing mapping");
@@ -1264,7 +1420,8 @@ pub fn start_jit_host_from_bytes(elf: &[u8], source: &str) -> Result<u64, &'stat
     core::mem::forget(table);
     core::mem::forget(headers);
     for m in mappings { core::mem::forget(m); }
-    *resident = Some(tid);
+    launch_guard.0 = false;
+    HOST_TID_STATE.store(tid, Ordering::Release);
     kprintln!("[jit] {} at {:#x}, {} KiB, tid {}", source, parsed.entry_va, (end - base) >> 10, tid);
     Ok(tid)
 }

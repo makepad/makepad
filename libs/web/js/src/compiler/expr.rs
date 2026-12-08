@@ -262,71 +262,76 @@ impl Compiler<'_> {
             Expr::Unary(op, operand) => self.unary(*op, *operand)?,
             Expr::Update(inc, prefix, target) => self.update(*inc, *prefix, *target)?,
             Expr::Binary(..) => {
-                // A long `a + b + c + ...` chain leans left; walk its spine in
-                // a loop so the native stack stays flat.
-                let mut spine = Vec::new();
-                let mut cur = id;
-                while let Expr::Binary(op, left, right) = ast.expr(cur) {
-                    spine.push((*op, *right));
-                    cur = *left;
-                }
-                self.expr(cur)?;
-                for (op, right) in spine.into_iter().rev() {
-                    self.expr(right)?;
-                    self.emit(binary_opcode(op));
+                enum Step { Eval(ExprId), Emit(BinOp) }
+                let mut work = vec![Step::Eval(id)];
+                while let Some(step) = work.pop() {
+                    match step {
+                        Step::Emit(op) => { self.emit(binary_opcode(op)); }
+                        Step::Eval(eid) => match *ast.expr(eid) {
+                            Expr::Binary(op, left, right) => {
+                                work.push(Step::Emit(op));
+                                work.push(Step::Eval(right));
+                                work.push(Step::Eval(left));
+                            }
+                            _ => self.expr(eid)?,
+                        },
+                    }
                 }
             }
-            Expr::Template { tag, cooked, raw, values } => {
-                if let Some(tag) = tag {
-                    self.compile_tagged_template(*tag, cooked, raw, values, false)?;
-                } else {
-                    for (i, chunk) in cooked.iter().enumerate() {
-                        if i > 0 {
-                            self.expr(values[i - 1])?;
-                            self.emit(Op::ToString);
-                            self.emit(Op::Add);
+            Expr::Template { tag: None, cooked, values, .. } => {
+                for (i, chunk) in cooked.iter().enumerate() {
+                    if i > 0 {
+                        self.expr(values[i - 1])?;
+                        self.emit(Op::ToString);
+                        self.emit(Op::Add);
+                    }
+                    let k = match chunk.as_ref().expect("cooked untagged template") {
+                        crate::wtf16::LiteralStr::Utf8(s) => self.str_const(s),
+                        crate::wtf16::LiteralStr::Utf16(u) => {
+                            let id = self.heap.alloc_utf16(u);
+                            let f = self.f();
+                            f.consts.push(ConstEntry::Str(id));
+                            f.consts.len() as u32 - 1
                         }
-                        let k = match chunk.as_ref().expect("cooked untagged template") {
-                            crate::wtf16::LiteralStr::Utf8(s) => self.str_const(s),
-                            crate::wtf16::LiteralStr::Utf16(u) => {
-                                let id = self.heap.alloc_utf16(u);
-                                let f = self.f();
-                                f.consts.push(ConstEntry::Str(id));
-                                f.consts.len() as u32 - 1
-                            }
-                        };
-                        self.emit(Op::PushConst(k));
-                        if i > 0 {
-                            self.emit(Op::Add);
-                        }
+                    };
+                    self.emit(Op::PushConst(k));
+                    if i > 0 {
+                        self.emit(Op::Add);
                     }
                 }
             }
             Expr::OptionalChain { base, parts } => self.optional_chain(*base, parts, false, false)?,
-            Expr::LogicalAssign(op, target, rhs) => self.logical_assign(*op, *target, *rhs)?,
-            Expr::Logical(op, left, right) => {
-                self.expr(*left)?;
-                self.emit(Op::Dup);
-                let skip = match op {
-                    LogOp::Nullish => self.emit(Op::JumpIfNotNullish(0)),
-                    LogOp::And => self.emit(Op::JumpIfFalse(0)),
-                    LogOp::Or => self.emit(Op::JumpIfTrue(0)),
-                };
-                self.emit(Op::Pop);
-                self.expr(*right)?;
-                self.patch(skip);
+            Expr::Logical(..) => {
+                enum Step { Eval(ExprId), Branch(LogOp, ExprId), Patch(usize) }
+                let mut work = vec![Step::Eval(id)];
+                while let Some(step) = work.pop() {
+                    match step {
+                        Step::Eval(eid) => match *ast.expr(eid) {
+                            Expr::Logical(op, left, right) => {
+                                work.push(Step::Branch(op, right));
+                                work.push(Step::Eval(left));
+                            }
+                            _ => self.expr(eid)?,
+                        },
+                        Step::Branch(op, right) => {
+                            self.emit(Op::Dup);
+                            let skip = match op {
+                                LogOp::Nullish => self.emit(Op::JumpIfNotNullish(0)),
+                                LogOp::And => self.emit(Op::JumpIfFalse(0)),
+                                LogOp::Or => self.emit(Op::JumpIfTrue(0)),
+                            };
+                            self.emit(Op::Pop);
+                            work.push(Step::Patch(skip));
+                            work.push(Step::Eval(right));
+                        }
+                        Step::Patch(skip) => self.patch(skip),
+                    }
+                }
             }
-            Expr::Assign(op, target, value) => self.assign(*op, *target, *value)?,
-            Expr::Cond(test, then, other) => {
-                self.expr(*test)?;
-                let skip = self.emit(Op::JumpIfFalse(0));
-                self.expr(*then)?;
-                let end = self.emit(Op::Jump(0));
-                self.patch(skip);
-                self.expr(*other)?;
-                self.patch(end);
+            Expr::Assign(..) | Expr::LogicalAssign(..) | Expr::Cond(..) => self.assign_chain(id)?,
+            Expr::Member(..) | Expr::Index(..) | Expr::Call(..) | Expr::Template { tag: Some(_), .. } => {
+                self.compile_postfix(id)?;
             }
-            Expr::Call(callee, args) => self.compile_call(id, *callee, args, false)?,
             Expr::New(callee, args) => {
                 self.expr(*callee)?;
                 self.emit(Op::PushUndefined);
@@ -334,15 +339,6 @@ impl Compiler<'_> {
                 self.set_line(ast.expr_lines[id.0 as usize]);
                 self.note_callee(*callee);
                 self.emit(argc.map_or(Op::ConstructSpread, Op::Construct));
-            }
-            Expr::Member(obj, name) => {
-                self.expr(*obj)?;
-                self.emit_get_prop(*name);
-            }
-            Expr::Index(obj, key) => {
-                self.expr(*obj)?;
-                self.expr(*key)?;
-                self.emit(self.element_op(*key, false));
             }
             Expr::SuperMember(name) => {
                 self.compile_this();
@@ -540,6 +536,102 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    fn compile_postfix(&mut self, id: ExprId) -> CResult<()> {
+        enum PostfixTarget {
+            Plain,
+            Method(Atom),
+            Index(ExprId),
+        }
+        enum PostfixStep<'a> {
+            Member(Atom),
+            Index(ExprId),
+            Call { target: PostfixTarget, id: ExprId, callee: ExprId, args: &'a [ExprId] },
+            Tag {
+                target: PostfixTarget,
+                tag: ExprId,
+                cooked: &'a [Option<crate::wtf16::LiteralStr>],
+                raw: &'a [Rc<str>],
+                values: &'a [ExprId],
+            },
+        }
+        let ast = self.ast;
+        let split_target = |t: ExprId| match ast.expr(t) {
+            Expr::Member(obj, name) => Some((PostfixTarget::Method(*name), *obj)),
+            Expr::Index(obj, key) => Some((PostfixTarget::Index(*key), *obj)),
+            Expr::Call(..) | Expr::Template { tag: Some(_), .. } => Some((PostfixTarget::Plain, t)),
+            _ => None,
+        };
+        let mut steps = Vec::new();
+        let mut cur = id;
+        loop {
+            match ast.expr(cur) {
+                Expr::Member(obj, name) => {
+                    steps.push(PostfixStep::Member(*name));
+                    cur = *obj;
+                }
+                Expr::Index(obj, key) => {
+                    steps.push(PostfixStep::Index(*key));
+                    cur = *obj;
+                }
+                Expr::Call(callee, args) => match split_target(*callee) {
+                    Some((target, next)) => {
+                        steps.push(PostfixStep::Call { target, id: cur, callee: *callee, args });
+                        cur = next;
+                    }
+                    None => {
+                        self.compile_call(cur, *callee, args, false)?;
+                        break;
+                    }
+                },
+                Expr::Template { tag: Some(tag), cooked, raw, values } => match split_target(*tag) {
+                    Some((target, next)) => {
+                        steps.push(PostfixStep::Tag { target, tag: *tag, cooked, raw, values });
+                        cur = next;
+                    }
+                    None => {
+                        self.compile_tagged_template(*tag, cooked, raw, values, false)?;
+                        break;
+                    }
+                },
+                _ => {
+                    self.expr(cur)?;
+                    break;
+                }
+            }
+        }
+        let emit_target = |c: &mut Self, target: PostfixTarget| -> CResult<()> {
+            match target {
+                PostfixTarget::Plain => { c.emit(Op::PushUndefined); }
+                PostfixTarget::Method(name) => { c.emit_get_method(name); }
+                PostfixTarget::Index(key) => {
+                    c.emit(Op::Dup);
+                    c.expr(key)?;
+                    c.emit(c.element_op(key, false));
+                    c.emit(Op::Swap);
+                }
+            }
+            Ok(())
+        };
+        for step in steps.into_iter().rev() {
+            match step {
+                PostfixStep::Member(name) => { self.emit_get_prop(name); }
+                PostfixStep::Index(key) => {
+                    self.expr(key)?;
+                    self.emit(self.element_op(key, false));
+                }
+                PostfixStep::Call { target, id, callee, args } => {
+                    emit_target(self, target)?;
+                    self.finish_call(id, callee, args, false)?;
+                }
+                PostfixStep::Tag { target, tag, cooked, raw, values } => {
+                    emit_target(self, target)?;
+                    self.finish_tagged_template(tag, cooked, raw, values, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn call_target(&mut self, callee: ExprId) -> CResult<()> {
         match self.ast.expr(callee) {
             Expr::OptionalChain { base, parts } => self.optional_chain(*base, parts, false, true)?,
@@ -699,57 +791,72 @@ impl Compiler<'_> {
             && !f.control.iter().any(|c| matches!(c, Control::Try | Control::Finally { .. } | Control::Iterator { .. }))
     }
 
-    pub(super) fn expr_tail(&mut self, id: ExprId) -> CResult<()> {
+    pub(super) fn expr_tail(&mut self, mut id: ExprId) -> CResult<()> {
         let ast = self.ast;
-        self.set_line(ast.expr_lines[id.0 as usize]);
-        match ast.expr(id) {
-            Expr::Logical(op, left, right) => {
-                self.expr(*left)?;
-                self.emit(Op::Dup);
-                let skip = match op {
-                    LogOp::Nullish => self.emit(Op::JumpIfNotNullish(0)),
-                    LogOp::And => self.emit(Op::JumpIfFalse(0)),
-                    LogOp::Or => self.emit(Op::JumpIfTrue(0)),
-                };
-                self.emit(Op::Pop);
-                self.expr_tail(*right)?;
-                self.patch(skip);
-                self.emit(Op::Return);
-            }
-            Expr::Cond(test, then, other) => {
-                self.expr(*test)?;
-                let skip = self.emit(Op::JumpIfFalse(0));
-                self.expr_tail(*then)?;
-                self.patch(skip);
-                self.expr_tail(*other)?;
-            }
-            Expr::Seq(items) if !items.is_empty() => {
-                let last = items.len() - 1;
-                for &e in &items[..last] {
-                    self.expr(e)?;
+        let mut short_returns = Vec::new();
+        loop {
+            self.set_line(ast.expr_lines[id.0 as usize]);
+            match ast.expr(id) {
+                Expr::Logical(op, left, right) => {
+                    let (op, left, right) = (*op, *left, *right);
+                    self.expr(left)?;
+                    self.emit(Op::Dup);
+                    short_returns.push(match op {
+                        LogOp::Nullish => self.emit(Op::JumpIfNotNullish(0)),
+                        LogOp::And => self.emit(Op::JumpIfFalse(0)),
+                        LogOp::Or => self.emit(Op::JumpIfTrue(0)),
+                    });
                     self.emit(Op::Pop);
+                    id = right;
                 }
-                self.expr_tail(items[last])?;
+                Expr::Cond(test, then, other) => {
+                    let (test, then, other) = (*test, *then, *other);
+                    self.expr(test)?;
+                    let skip = self.emit(Op::JumpIfFalse(0));
+                    self.expr_tail(then)?;
+                    self.patch(skip);
+                    id = other;
+                }
+                Expr::Seq(items) if !items.is_empty() => {
+                    let last = items.len() - 1;
+                    for &e in &items[..last] {
+                        self.expr_discard(e)?;
+                    }
+                    id = items[last];
+                }
+                Expr::Call(callee, args) => {
+                    self.compile_call(id, *callee, args, true)?;
+                    self.emit(Op::Return);
+                    break;
+                }
+                Expr::Template { tag: Some(tag), cooked, raw, values } => {
+                    self.compile_tagged_template(*tag, cooked, raw, values, true)?;
+                    self.emit(Op::Return);
+                    break;
+                }
+                _ => {
+                    self.expr(id)?;
+                    self.emit(Op::Return);
+                    break;
+                }
             }
-            Expr::Call(callee, args) => {
-                self.compile_call(id, *callee, args, true)?;
-                self.emit(Op::Return);
+        }
+        if !short_returns.is_empty() {
+            for skip in short_returns {
+                self.patch(skip);
             }
-            Expr::Template { tag: Some(tag), cooked, raw, values } => {
-                self.compile_tagged_template(*tag, cooked, raw, values, true)?;
-                self.emit(Op::Return);
-            }
-            _ => {
-                self.expr(id)?;
-                self.emit(Op::Return);
-            }
+            self.emit(Op::Return);
         }
         Ok(())
     }
 
     fn compile_call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId], tail: bool) -> CResult<()> {
-        let ast = self.ast;
         self.call_target(callee)?;
+        self.finish_call(id, callee, args, tail)
+    }
+
+    fn finish_call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId], tail: bool) -> CResult<()> {
+        let ast = self.ast;
         let argc = self.call_args(args)?;
         self.set_line(ast.expr_lines[id.0 as usize]);
         if matches!(ast.expr(callee), Expr::Ident(Atom::EVAL)) {
@@ -792,6 +899,17 @@ impl Compiler<'_> {
         tail: bool,
     ) -> CResult<()> {
         self.call_target(tag)?;
+        self.finish_tagged_template(tag, cooked, raw, values, tail)
+    }
+
+    fn finish_tagged_template(
+        &mut self,
+        tag: ExprId,
+        cooked: &[Option<crate::wtf16::LiteralStr>],
+        raw: &[Rc<str>],
+        values: &[ExprId],
+        tail: bool,
+    ) -> CResult<()> {
         let c = cooked
             .iter()
             .map(|s| {

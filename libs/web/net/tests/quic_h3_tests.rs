@@ -535,9 +535,15 @@ fn h3_settings_omits_draft_webtransport_and_emits_grease_setting_and_stream() ->
 }
 
 #[test]
-fn h3_session_multiplexes_concurrent_requests_on_single_quic_connection() -> io::Result<()> {
+fn h3_post_empty_nonempty_204_and_multiplexed_session() -> io::Result<()> {
     use makepad_web_net::{MockTransport, NetTransport, RawHttpRequest, RawHttpResponse};
     use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
+    let cases: [(&str, &str, &[u8], u16, &[u8]); 4] = [
+        ("POST", "/gen_204", b"", 204, b""),
+        ("POST", "/beacon", b"payload=1234", 204, b""),
+        ("POST", "/upload", b"hello-h3", 200, b"hello-h3"),
+        ("GET", "/asset", b"", 200, b"ok"),
+    ];
     let (cc, sc) = identity();
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let addr = socket.local_addr()?;
@@ -547,18 +553,45 @@ fn h3_session_multiplexes_concurrent_requests_on_single_quic_connection() -> io:
         let deadline = Instant::now() + timeout;
         let mut h3 = H3Connection::default();
         let mut ids = Vec::new();
+        let mut requests = std::collections::BTreeMap::new();
         while Instant::now() < deadline {
             ep.poll()?;
             if let Some(c) = ep.connection().filter(|c| c.connected()) {
                 h3.start(c)?;
                 h3.poll(c)?;
                 while let Some(e) = h3.next_event() {
-                    if let H3Event::Finished(id) = e { ids.push(id); }
+                    match e {
+                        H3Event::Headers { id, fields } => {
+                            let path = &fields.iter().find(|(k, _)| k == ":path").unwrap().1;
+                            let case = cases.iter().position(|v| v.1 == path).unwrap();
+                            let (method, _, body, _, _) = cases[case];
+                            assert!(fields.contains(&(":method".into(), method.into())));
+                            if method == "POST" {
+                                assert!(fields.contains(&("content-length".into(), body.len().to_string())));
+                            }
+                            if case == 0 {
+                                assert!(fields.contains(&("origin".into(), "https://localhost".into())));
+                                assert!(fields.contains(&("content-type".into(), "text/plain;charset=UTF-8".into())));
+                            }
+                            requests.insert(id, (case, Vec::new()));
+                        }
+                        H3Event::Data { id, bytes } => requests.get_mut(&id).unwrap().1.extend(bytes),
+                        H3Event::Finished(id) => ids.push(id),
+                        _ => {}
+                    }
                 }
                 // No response can complete until four distinct streams are open together.
                 if ids.len() == 4 {
                     ids.sort();
-                    for &id in &ids { h3.respond(c, id, 200, &vec![], true)?; }
+                    for &id in &ids {
+                        let (case, body) = requests.remove(&id).unwrap();
+                        let (_, _, expected, status, response) = cases[case];
+                        assert_eq!(body, expected);
+                        let response = if case == 2 { body.as_slice() } else { response };
+                        let fields = vec![("content-length".into(), response.len().to_string())];
+                        h3.respond(c, id, status, &fields, response.is_empty())?;
+                        if !response.is_empty() { h3.data(c, id, response, true)?; }
+                    }
                     ep.poll()?;
                     return Ok(ids);
                 }
@@ -567,11 +600,10 @@ fn h3_session_multiplexes_concurrent_requests_on_single_quic_connection() -> io:
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "server did not see four concurrent streams"))
     });
-    let get = |path| RawHttpRequest {
-        method: "GET".into(), url: Url::parse(&format!("https://localhost/{path}")).unwrap(),
+    let first = RawHttpRequest {
+        method: "GET".into(), url: Url::parse("https://localhost/seed").unwrap(),
         headers: vec![], body: vec![],
     };
-    let first = get(0);
     let mut mock = MockTransport::default();
     let mut advertised = RawHttpResponse::new(200, vec![]);
     advertised.headers.push(("alt-svc".into(), format!("h3=\":{}\"", addr.port())));
@@ -587,8 +619,14 @@ fn h3_session_multiplexes_concurrent_requests_on_single_quic_connection() -> io:
     transport.round_trip(&first, &limits).map_err(io::Error::other)?;
     let gate = Barrier::new(4);
     let results = std::thread::scope(|scope| {
-        let threads: Vec<_> = (1..=4).map(|path| {
-            let req = get(path);
+        let threads: Vec<_> = cases.iter().map(|&(method, path, body, _, _)| {
+            let req = RawHttpRequest {
+                url: Url::parse(&format!("https://localhost{path}")).unwrap(),
+                method: method.into(), body: body.to_vec(),
+                headers: if path == "/gen_204" {
+                    vec![("Origin".into(), "https://localhost".into()), ("Content-Type".into(), "text/plain;charset=UTF-8".into())]
+                } else { vec![] },
+            };
             let (gate, t, limits) = (&gate, &transport, &limits);
             scope.spawn(move || { gate.wait(); t.round_trip(&req, limits) })
         }).collect();
@@ -596,7 +634,12 @@ fn h3_session_multiplexes_concurrent_requests_on_single_quic_connection() -> io:
     });
     assert_eq!(server.join().unwrap()?, [0, 4, 8, 12]);
     assert_eq!(dials.load(Ordering::Relaxed), 1);
-    for result in results { assert_eq!(result.map_err(io::Error::other)?.status, 200); }
+    for (result, (_, path, _, status, body)) in results.into_iter().zip(cases) {
+        let response = result.map_err(io::Error::other)?;
+        assert_eq!((response.status, response.body.as_slice()), (status, body), "{path}");
+    }
+    assert!(transport.alternative(&first.url.origin()).is_some());
+    assert_eq!((transport.last_fallback(), transport.inner.requests().len()), (None, 1));
     Ok(())
 }
 
@@ -636,4 +679,131 @@ fn h3_single_flight_failure_falls_back_for_all_waiters() -> io::Result<()> {
     assert_eq!(t.last_fallback(), Some(io::ErrorKind::TimedOut));
     assert!(t.alternative(&request.url.origin()).is_none());
     Ok(())
+}
+
+#[test]
+fn h3_status_content_length_matrix_204_205_304_1xx_and_data_rejection() -> io::Result<()> {
+    use h3::frame::{encode, DATA, HEADERS};
+
+    let (cc, sc) = identity();
+    let mut pair = QuicPair::new(cc, sc, Default::default())?;
+    handshake(&mut pair)?;
+    let (mut client, mut server) = (H3Connection::default(), H3Connection::default());
+    client.start(&mut pair.client)?;
+    server.start(pair.server.as_mut().unwrap())?;
+    let cases = [
+        (204, Some("0"), None, None),
+        (204, Some("5"), None, Some("forbidden content-length")),
+        (205, Some("5"), None, Some("forbidden content-length")),
+        (204, Some("0"), Some(b"bad".as_slice()), Some("HTTP/3 body exceeds content-length")),
+        (205, None, Some(b"bad".as_slice()), Some("HTTP/3 body exceeds content-length")),
+        (304, Some("512"), Some(b"bad".as_slice()), Some("HTTP/3 body exceeds content-length")),
+        (204, Some("0, 0"), Some(b"".as_slice()), None),
+        (205, Some("0"), None, None),
+        (304, Some("512"), None, None),
+        (103, Some("0"), Some(b"ok".as_slice()), None),
+    ];
+    for (status, length, data, error) in cases {
+        let id = client.request(&mut pair.client, &fields("GET", "/"), true)?;
+        let mut heads = Vec::new();
+        let mut content = Vec::new();
+        let mut done = None;
+        for _ in 0..100 {
+            pair.step(1)?;
+            let s = pair.server.as_mut().unwrap();
+            server.poll(s)?;
+            while let Some(event) = server.next_event() {
+                if event != H3Event::Finished(id) { continue; }
+                let mut fields: Headers = length.map(|v| ("content-length".into(), v.into())).into_iter().collect();
+                if error.is_some() {
+                    fields.insert(0, (":status".into(), status.to_string()));
+                    let block = h3::qpack::encode(&fields).map_err(io::Error::other)?;
+                    let mut raw = encode(HEADERS, &block)?;
+                    if let Some(bytes) = data { raw.extend(encode(DATA, bytes)?); }
+                    s.send_stream(id, &raw, true)?;
+                } else {
+                    server.respond(s, id, status, &fields, data.is_none())?;
+                    if status == 103 { server.respond(s, id, 200, &vec![], false)?; }
+                    if let Some(bytes) = data { server.data(s, id, bytes, true)?; }
+                }
+            }
+            client.poll(&mut pair.client)?;
+            while let Some(event) = client.next_event() {
+                match event {
+                    H3Event::Headers { id: stream, fields } if stream == id => {
+                        heads.push(fields.iter().find(|(k, _)| k == ":status").unwrap().1.parse::<u16>().unwrap());
+                    }
+                    H3Event::Data { id: stream, bytes } if stream == id => content.extend(bytes),
+                    H3Event::MessageError { id: stream, reason } if stream == id => done = Some(Some(reason)),
+                    H3Event::Finished(stream) if stream == id => done = Some(None),
+                    H3Event::Settings => {}
+                    other => panic!("unexpected stream event for {status}: {other:?}"),
+                }
+            }
+            if done.is_some() { break; }
+        }
+        assert_eq!(done, Some(error), "status {status}, length {length:?}");
+        if error.is_none() {
+            assert_eq!(heads, if status == 103 { vec![103, 200] } else { vec![status] });
+            assert_eq!(content.as_slice(), data.unwrap_or_default());
+        } else {
+            assert!(content.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn quic_reset_stream_after_fin_emits_no_reset_frame_but_aborts_unsent_upload() -> io::Result<()> {
+    let (cc, sc) = identity();
+    let params = TransportParams { bidi_remote: 1024, ..Default::default() };
+    let mut pair = QuicPair::new(cc, sc, params)?;
+    let mut now = 0;
+    while !pair.client.connected() || pair.server.as_ref().is_none_or(|s| !s.connected()) {
+        assert!(now < 1000, "QUIC handshake did not finish");
+        pair.step(1)?;
+        now += 1;
+    }
+    let complete = pair.client.open_stream(false)?;
+    assert_eq!(complete, 0);
+    pair.client.send_stream(complete, b"done", true)?;
+    let mut got_fin = false;
+    for _ in 0..40 {
+        pair.step(1)?;
+        now += 1;
+        while let Some(event) = pair.server.as_mut().unwrap().next_event() {
+            if let quic::Event::Stream { id, data, fin } = event {
+                assert_eq!((id, data.as_slice(), fin), (complete, b"done".as_slice(), true));
+                got_fin = true;
+            }
+        }
+    }
+    assert!(got_fin);
+    assert!(pair.client.transmit(now)?.is_none(), "connection should be idle before reset");
+    pair.client.reset_stream(complete, 0x10e)?;
+    assert!(pair.client.transmit(now)?.is_none(), "reset queued a packet after FIN");
+
+    let upload = pair.client.open_stream(false)?;
+    assert_eq!(upload, 4);
+    pair.client.send_stream(upload, &[b'a'; 8192], true)?;
+    let mut received = 0;
+    for _ in 0..100 {
+        pair.step(1)?;
+        while let Some(event) = pair.server.as_mut().unwrap().next_event() {
+            match event {
+                quic::Event::Stream { id, data, fin } if id == upload => {
+                    assert!(!fin);
+                    received += data.len();
+                    if received == data.len() { pair.client.reset_stream(upload, 0x10c)?; }
+                }
+                quic::Event::Reset { id, code } => {
+                    assert_eq!((id, code), (upload, 0x10c));
+                    assert!((1..8192).contains(&received));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("partially transmitted upload did not reset");
 }

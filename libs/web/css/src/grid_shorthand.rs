@@ -1,5 +1,6 @@
-//! CSS Grid Layout Level 1 §7.2.4 (`grid-template`) and §7.4 (`grid`)
+//! CSS Grid Layout Level 1 §7.2.4 (`grid-template`), §7.4 (`grid`) and Grid 3 `grid-lanes`
 //! shorthand parsing, validation, expansion, and canonical CSSOM serialization.
+#![forbid(unsafe_code)]
 
 use crate::layout_props::{parse_grid_template_areas_dims, parse_line_names, parse_template, parse_track_size, parse_track_sizes};
 use crate::prop_id::PropId;
@@ -435,11 +436,123 @@ pub(crate) fn rebuild_grid(rows: &str, cols: &str, areas: &str, flow: &str, auto
     }
 }
 
-/// Canonical specified-value serialization for `grid-template` or `grid` directly from tokens.
+/// The cells of one `grid-template-areas` row string: name runs and `.` runs.
+fn area_cells(row: &str) -> Vec<&str> {
+    let mut cells = Vec::new();
+    let mut start = None;
+    let mut dots = false;
+    for (i, ch) in row.char_indices() {
+        let kind = (!ch.is_whitespace()).then_some(ch == '.');
+        if start.is_some() && kind != Some(dots) {
+            cells.push(&row[start.take().unwrap_or(i)..i]);
+        }
+        if let (None, Some(d)) = (start, kind) {
+            start = Some(i);
+            dots = d;
+        }
+    }
+    cells.extend(start.map(|i| &row[i..]));
+    cells
+}
+
+fn quoted(s: &str) -> String {
+    serialize(&[Token::String(s.to_owned())])
+}
+
+/// Expands Grid 3 `grid-lanes`: `<'grid-template-areas'>? || <track-list>? ||
+/// <'grid-lanes-direction'>?` into `[GridTemplateColumns, GridTemplateRows, GridTemplateAreas,
+/// GridLanesDirection]`. The tracks size the lanes' axis: rows for `row`, otherwise columns, and
+/// a `row` lane's one area string turns into one single-cell row per cell.
+pub(crate) fn expand_grid_lanes(value: &[Token], out: &mut Vec<Longhand>) -> bool {
+    use PropId as P;
+    let v = trim(value);
+    let comps = split_components(v);
+    if comps.is_empty() {
+        return false;
+    }
+    let none = ident_tok("none");
+    let (mut areas, mut tracks, mut dir): (Option<String>, Vec<&[Token]>, Vec<&[Token]>) = (None, Vec::new(), Vec::new());
+    let (mut seen, mut last) = ([false; 3], usize::MAX);
+    if !ident_in(v, &["none"]) {
+        for c in &comps {
+            let kind = match (c, comp_ident(c).map(str::to_ascii_lowercase).as_deref()) {
+                ([Token::String(s)], _) => {
+                    areas = Some(s.clone());
+                    0
+                }
+                (_, Some("normal" | "row" | "column" | "fill-reverse" | "track-reverse")) => 2,
+                (_, Some("none" | "subgrid")) => return false,
+                _ => 1,
+            };
+            // Each component group is written once, as one run (`||`).
+            if kind != last && std::mem::replace(&mut seen[kind], true) || kind == 0 && last == 0 {
+                return false;
+            }
+            last = kind;
+            match kind {
+                1 => tracks.push(c),
+                2 => dir.push(c),
+                _ => {}
+            }
+        }
+    }
+    let join = |parts: &[&[Token]]| parts.join(&Token::Whitespace);
+    let dir = if dir.is_empty() { ident_tok("column") } else { join(&dir) };
+    let tracks = if tracks.is_empty() { none.clone() } else { join(&tracks) };
+    let areas_tok = areas.as_ref().map(|s| vec![Token::String(s.clone())]);
+    if !crate::cssom::longhand_valid(P::GridLanesDirection, &dir)
+        || !crate::cssom::longhand_valid(P::GridTemplateColumns, &tracks)
+        || areas_tok.as_ref().is_some_and(|a| !crate::cssom::longhand_valid(P::GridTemplateAreas, a))
+    {
+        return false;
+    }
+    let row = matches!(dir.first(), Some(Token::Ident(d)) if d.eq_ignore_ascii_case("row"));
+    let areas = match areas {
+        None => none.clone(),
+        Some(s) if row => {
+            let strings: Vec<Vec<Token>> = area_cells(&s).into_iter().map(|c| vec![Token::String(c.to_owned())]).collect();
+            strings.join(&Token::Whitespace)
+        }
+        Some(s) => vec![Token::String(s)],
+    };
+    let (cols, rows) = if row { (none, tracks) } else { (tracks, none) };
+    out.extend([(P::GridTemplateColumns, cols), (P::GridTemplateRows, rows), (P::GridTemplateAreas, areas), (P::GridLanesDirection, dir)]);
+    true
+}
+
+/// Serializes `grid-lanes` from its longhands as `<areas>? <tracks>? <direction>`, or `""` when
+/// the areas are not one string along the lanes' axis.
+pub(crate) fn format_grid_lanes_shorthand(cols: &str, rows: &str, areas: &str, dir: &str) -> String {
+    let row = dir.split_whitespace().next() == Some("row");
+    let tracks = if row { rows } else { cols };
+    let mut parts = Vec::new();
+    if areas != "none" {
+        let strings: Vec<String> = tokenize(areas)
+            .into_iter()
+            .filter_map(|t| if let Token::String(s) = t { Some(s) } else { None })
+            .collect();
+        let cells: Vec<Vec<&str>> = strings.iter().map(|s| area_cells(s)).collect();
+        let joined = match cells.as_slice() {
+            [one] if !row => one.join(" "),
+            _ if row && cells.iter().all(|c| c.len() == 1) => cells.iter().map(|c| c[0]).collect::<Vec<_>>().join(" "),
+            _ => return String::new(),
+        };
+        parts.push(quoted(&joined));
+    }
+    if tracks != "none" {
+        parts.push(tracks.to_owned());
+    }
+    parts.push(dir.to_owned());
+    parts.join(" ")
+}
+
+/// Canonical specified-value serialization for `grid-template`, `grid` or `grid-lanes` directly from tokens.
 pub(crate) fn serialize_grid_shorthand(prop: &str, toks: &[Token]) -> Option<String> {
     let mut expanded = Vec::new();
     let ok = if prop == "grid-template" {
         expand_grid_template(toks, &mut expanded)
+    } else if prop == "grid-lanes" {
+        expand_grid_lanes(toks, &mut expanded)
     } else {
         expand_grid(toks, &mut expanded)
     };
@@ -460,6 +573,10 @@ pub(crate) fn serialize_grid_shorthand(prop: &str, toks: &[Token]) -> Option<Str
         let a = ser_one(expanded[2].0, &expanded[2].1);
         return Some(rebuild_grid_template(&r, &c, &a));
     }
+    if prop == "grid-lanes" && expanded.len() == 4 {
+        let v: Vec<String> = expanded.iter().map(|(id, v)| ser_one(*id, v)).collect();
+        return Some(format_grid_lanes_shorthand(&v[0], &v[1], &v[2], &v[3]));
+    }
     if prop == "grid" && expanded.len() == 6 {
         let r = ser_one(expanded[0].0, &expanded[0].1);
         let c = ser_one(expanded[1].0, &expanded[1].1);
@@ -470,4 +587,36 @@ pub(crate) fn serialize_grid_shorthand(prop: &str, toks: &[Token]) -> Option<Str
         return Some(rebuild_grid(&r, &c, &a, &f, &ar, &ac));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ua::tests::{read, El};
+    use crate::{get_inline_property, parse_inline_style, StyleEngine};
+
+    #[test]
+    fn grid_lanes_expands_along_its_axis_and_serializes_canonically() {
+        let get = |decl: &str, prop: &str| get_inline_property(decl, prop);
+        let decl = r#"grid-lanes: row fill-reverse 20% 40% "b a""#;
+        let longhands = ["grid-template-columns", "grid-template-rows", "grid-template-areas", "grid-lanes-direction"];
+        let expanded: Vec<String> = longhands.iter().map(|p| get(decl, p)).collect();
+        assert_eq!(expanded, ["none", "20% 40%", r#""b" "a""#, "row fill-reverse"], "a row lane transposes its areas");
+        assert_eq!(get(decl, "grid-lanes"), r#""b a" 20% 40% row fill-reverse"#, "specified shorthand order");
+        assert_eq!(get("grid-lanes: 100px 200px", "grid-template-columns"), "100px 200px", "column is the default axis");
+        assert_eq!(get("grid-lanes: none", "grid-lanes-direction"), "column");
+        let combined = r#"grid-template-rows: 10% 20% 40%; grid-template-columns: none; grid-template-areas: "a" "b" "c"; grid-lanes-direction: row fill-reverse track-reverse"#;
+        assert_eq!(get(combined, "grid-lanes"), r#""a b c" 10% 20% 40% row fill-reverse track-reverse"#, "from longhands");
+        let multi_row = r#"grid-template-columns: 1fr; grid-template-rows: none; grid-template-areas: "a" "b"; grid-lanes-direction: column"#;
+        assert_eq!(get(multi_row, "grid-lanes"), "", "areas off the lanes' axis have no shorthand form");
+        for bad in [r#""a a" 1fr normal track-reverse"#, r#"10px 20px "a a" "b b" row"#, "[one] 10px [two] [three]", "10px row 20px", "fit-content(-10px)"] {
+            assert_eq!(get(&format!("grid-lanes: {bad}"), "grid-lanes"), "", "{bad} is invalid");
+        }
+        let computed = |decl: &str| {
+            let s = StyleEngine::new().compute_style(El("div"), None, &parse_inline_style(decl), Default::default());
+            (read(&s, "grid-lanes"), read(&s, "grid-lanes-direction"))
+        };
+        assert_eq!(computed("grid-lanes: 8px column track-reverse fill-reverse"),
+            ("8px column fill-reverse track-reverse".into(), "column fill-reverse track-reverse".into()), "computed flag order");
+        assert_eq!(computed(r#"grid-lanes: "a b c" row track-reverse 1fr 2fr 3fr"#).0, r#""a b c" 1fr 2fr 3fr row track-reverse"#);
+    }
 }

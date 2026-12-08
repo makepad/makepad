@@ -250,7 +250,8 @@ fn elem_animate(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
             start_time: Some(now), hold_time: None, playback_rate: 1.0,
             paused: false, canceled: false, finished: false, tracks: Vec::new(), custom_tracks: Vec::new(),
         };
-        h.animations.add_js_animation(js_anim, &h.page.dom, &h.base_styles, &h.engine, vp, h.config.max_animations);
+        h.animations.add_js_animation(js_anim, &h.page.dom, &h.base_styles, &h.styles, &h.engine, vp, h.config.max_animations);
+        crate::anim_patch::seed_base_styles(h, id);
         h.animations.pending_ready.push(id);
         h.dirty.style = true;
         h.dirty.layout = true;
@@ -319,7 +320,8 @@ fn new_animation(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVa
                         spec: rec.spec.clone(), composite, start_time: None, hold_time: None,
                         playback_rate: 1.0, paused: true, canceled: false, finished: false, tracks: Vec::new(), custom_tracks: Vec::new(),
                     };
-                    h.animations.add_js_animation(js_anim, &h.page.dom, &h.base_styles, &h.engine, vp, h.config.max_animations);
+                    h.animations.add_js_animation(js_anim, &h.page.dom, &h.base_styles, &h.styles, &h.engine, vp, h.config.max_animations);
+                    crate::anim_patch::seed_base_styles(h, id);
                     h.dirty.style = true;
                 }
                 if let Some(eo) = eff_val.as_obj() { h.web_anim.anim_to_effect.insert(id, eo); }
@@ -704,7 +706,7 @@ fn eff_set_keyframes(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         }
         if let Some(id) = aid {
             let vp = h.media_ctx();
-            h.animations.update_js_keyframes(id, kfs, raw, &h.page.dom, &h.base_styles, &h.engine, vp);
+            h.animations.update_js_keyframes(id, kfs, raw, &h.page.dom, &h.base_styles, &h.styles, &h.engine, vp);
             h.dirty.style = true;
             h.dirty.layout = true;
             h.update_animated_styles();

@@ -9,10 +9,12 @@ use super::thread::Thread;
 use super::{park_current, prepare_to_block, rt, wake};
 use crate::arch::x86_64::percpu::{self, cpu_local};
 use crate::arch::x86_64::time::monotonic_ns;
+use crate::arch::x86_64::uaccess;
 use crate::arch::x86_64::KLock;
 use crate::arch::CurrentArch;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use makepad_os_core::hal::{Arch, RtFaultReason};
+use makepad_os_core::sync::IrqGuard;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FutexWaitResult {
@@ -95,25 +97,63 @@ fn bucket_of(addr: usize) -> &'static KLock<Bucket> {
     &TABLE[((addr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) % BUCKETS]
 }
 
-/// Sleeps while `*addr == expected`, until a `futex_wake` on `addr` or the timeout.
-pub fn futex_wait(addr: &AtomicU32, expected: u32, timeout_ns: Option<u64>) -> FutexWaitResult {
+fn blocking_in_rt_mode() -> bool {
     if percpu::ready() && cpu_local().in_rt_mode.load(Ordering::Acquire) {
         rt::rt_fault_trap(RtFaultReason::BlockingLockInRtMode);
-        return FutexWaitResult::Mismatch; // reached only under a test's trap hook
+        return true; // reached only under a test's trap hook
+    }
+    false
+}
+
+fn deadline(timeout_ns: Option<u64>) -> u64 {
+    timeout_ns.map_or(0, |ns| monotonic_ns().saturating_add(ns).max(1))
+}
+
+/// Trusted kernel words stay mapped while the caller owns the reference.
+pub fn futex_wait(addr: &AtomicU32, expected: u32, timeout_ns: Option<u64>) -> FutexWaitResult {
+    if blocking_in_rt_mode() {
+        return FutexWaitResult::Mismatch;
     }
     let key = addr as *const AtomicU32 as usize;
+    let deadline_ns = deadline(timeout_ns);
+    let bucket = bucket_of(key).lock();
+    if addr.load(Ordering::Acquire) != expected {
+        return FutexWaitResult::Mismatch;
+    }
+    enqueue_and_wait(bucket, key, deadline_ns)
+}
+
+/// Page in a user word before locking, then verify it under the bucket without entering
+/// the VMM. A concurrent decommit between the reads retries against the original deadline.
+pub fn futex_wait_user(addr: usize, expected: u32, timeout_ns: Option<u64>) -> Result<FutexWaitResult, i32> {
+    const MAX_UACCESS_RETRIES: usize = 8;
+    if blocking_in_rt_mode() {
+        return Ok(FutexWaitResult::Mismatch);
+    }
+    let deadline_ns = deadline(timeout_ns);
+    for _ in 0..MAX_UACCESS_RETRIES {
+        if unsafe { uaccess::try_read_user_u32(addr, true)? } != expected {
+            return Ok(FutexWaitResult::Mismatch);
+        }
+        let bucket = bucket_of(addr).lock();
+        match unsafe { uaccess::try_read_user_u32(addr, false) } {
+            Ok(v) if v == expected => return Ok(enqueue_and_wait(bucket, addr, deadline_ns)),
+            Ok(_) => return Ok(FutexWaitResult::Mismatch),
+            Err(_) => drop(bucket),
+        }
+    }
+    Ok(FutexWaitResult::Mismatch)
+}
+
+fn enqueue_and_wait(mut bucket: IrqGuard<'_, Bucket, CurrentArch>, key: usize, deadline_ns: u64) -> FutexWaitResult {
     let mut waiter = Waiter {
         addr: key,
         thread: core::ptr::null(),
-        deadline_ns: timeout_ns.map_or(0, |ns| monotonic_ns().saturating_add(ns).max(1)),
+        deadline_ns,
         result: AtomicU8::new(PENDING),
         prev: core::ptr::null_mut(),
         next: core::ptr::null_mut(),
     };
-    let mut bucket = bucket_of(key).lock();
-    if addr.load(Ordering::Acquire) != expected {
-        return FutexWaitResult::Mismatch;
-    }
     if waiter.deadline_ns != 0 {
         TIMED_WAITERS.fetch_add(1, Ordering::AcqRel);
     }
@@ -135,7 +175,11 @@ pub fn futex_wait(addr: &AtomicU32, expected: u32, timeout_ns: Option<u64>) -> F
 
 /// Wakes up to `max_count` threads waiting on `addr`; returns how many.
 pub fn futex_wake(addr: &AtomicU32, max_count: u32) -> u32 {
-    let key = addr as *const AtomicU32 as usize;
+    futex_wake_addr(addr as *const AtomicU32 as usize, max_count)
+}
+
+/// Wake by address alone, including after the page holding a user word has been unmapped.
+pub fn futex_wake_addr(key: usize, max_count: u32) -> u32 {
     let bucket = bucket_of(key);
     let mut woken = 0;
     while woken < max_count {

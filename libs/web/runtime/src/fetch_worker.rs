@@ -113,7 +113,7 @@ struct QueuedJob {
 
 const MAX_QUEUED_BEACONS: usize = 64;
 
-fn destination(kind: ResourceKind) -> RequestDestination {
+pub(crate) fn destination(kind: ResourceKind) -> RequestDestination {
     match kind {
         ResourceKind::Document => RequestDestination::Document,
         // A child browsing context's document: `Sec-Fetch-Dest: iframe`, never a top-level load.
@@ -132,7 +132,8 @@ pub enum DecodedPayload {
         bytes: Vec<u8>, headers: Vec<(String, String)>, content_type: Option<String>,
         final_url: Url, status: u16, redirected: bool, manual_redirect: bool, same_origin_chain: bool,
     },
-    ImageRgba { width: u32, height: u32, rgba: Vec<u8> },
+    /// Upright pixels, and the EXIF orientation (1-8) they were turned from.
+    ImageRgba { width: u32, height: u32, rgba: Vec<u8>, exif_orientation: u8 },
     Svg { width: f32, height: f32, intrinsic: crate::svg_embed::SvgIntrinsic, source: String },
 }
 
@@ -368,13 +369,23 @@ impl PoolState {
     /// Sends a beacon and drops its answer; nothing waits for it.
     fn send_beacon(&self, beacon: BeaconJob) {
         let BeaconJob { url, origin, referrer, referrer_policy, headers, body, mode } = beacon;
+        let diag_url = makepad_web_net::diag::diag_enabled().then(|| url.clone());
         let job = FetchJob {
             nav_id: NavId(0), fetch_id: FetchId(0), kind: ResourceKind::JsFetch { fetch_id: FetchId(0) },
             url, origin: Some(origin), allow_file: false, method: "POST".into(), headers, body, mode,
             credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
         let meta = FetchMetadata { destination: RequestDestination::Empty, referrer, referrer_policy, user_activated: false };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None)));
+        if let Some(url) = diag_url {
+            use makepad_web_net::diag::resource_failure;
+            match &outcome {
+                Ok(Ok(DecodedPayload::Bytes { status, final_url, .. })) if *status >= 400 => resource_failure("beacon", final_url, &status.to_string()),
+                Ok(Err(err)) => resource_failure("beacon", &url, err),
+                Err(_) => resource_failure("beacon", &url, "panic"),
+                Ok(Ok(_)) => {}
+            }
+        }
         let mut q = self.queue.lock().unwrap();
         q.busy_pool_workers -= 1;
         self.ready.notify_one();
@@ -638,7 +649,24 @@ fn is_svg(bytes: &[u8], content_type: Option<&str>) -> bool {
         && head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
 }
 
-fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragment: Option<&str>) -> Result<DecodedPayload, String> {
+/// A `data:` URL picture up to this many bytes decodes on the caller's thread when asked for,
+/// so a document reads its size at once; a larger one goes through the workers like any URL.
+pub(crate) const SYNC_DATA_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Decodes a small `data:` URL picture on the caller's thread: `None` when `url` is not a
+/// `data:` URL or is too large to decode inline.
+pub(crate) fn decode_data_picture(url: &Url) -> Option<Result<DecodedPayload, String>> {
+    if url.scheme() != "data" || url.as_str().len() > SYNC_DATA_PICTURE_BYTES * 4 / 3 + 1024 {
+        return None;
+    }
+    let (bytes, mime) = match parse_data_url_whatwg(&url.as_str(), SYNC_DATA_PICTURE_BYTES) {
+        Ok(parsed) => parsed,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(decode_picture(bytes, Some(&mime), url.fragment()))
+}
+
+pub(crate) fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragment: Option<&str>) -> Result<DecodedPayload, String> {
     if is_svg(&bytes, content_type) {
         let mut source = charset::decode_text(&bytes, content_type);
         if let Some(patched) = crate::svg_embed_props::apply_svg_view_fragment(&source, fragment) {
@@ -648,6 +676,7 @@ fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragment: Option<&
         return Ok(DecodedPayload::Svg { width, height, intrinsic, source });
     }
     let decoded = decode_with(Path::new(""), &bytes, &IMAGE_LIMITS).map_err(|err| err.to_string())?;
+    let exif_orientation = if decoded.frames.len() == 1 { makepad_image_decode::extract_exif_orientation(&bytes) } else { 1 };
     let (width, height) = (decoded.width, decoded.height);
     if width == 0 || height == 0 || decoded.frames.is_empty() {
         return Err("the picture has no pixels".to_string());
@@ -656,7 +685,7 @@ fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragment: Option<&
     if Some(rgba.len()) != width.checked_mul(height).and_then(|n| n.checked_mul(4)) {
         return Err("the picture is incomplete".to_string());
     }
-    Ok(DecodedPayload::ImageRgba { width: width as u32, height: height as u32, rgba })
+    Ok(DecodedPayload::ImageRgba { width: width as u32, height: height as u32, rgba, exif_orientation })
 }
 
 /// The natural size of an SVG document, or why it is not one.
@@ -670,8 +699,15 @@ pub(crate) fn measure_svg_with_intrinsic(source: &str) -> Result<(f32, f32, crat
     }
     let doc = parse_svg_with(source, &SvgParseOptions::web()).map_err(|_| "not an SVG document".to_string())?;
     let intr = crate::svg_embed_props::svg_intrinsic_from_doc(&doc);
+    // A document of `<defs>` alone is still one: its `<mask>`, `<clipPath>` or `<filter>`
+    // can be named from outside (`mask-image: url(doc.svg#m)`).
+    // A root painted only by its own `background` is a picture too.
     if doc.nodes.is_empty()
         && doc.root.is_empty()
+        && doc.root_background.is_none()
+        && doc.defs.masks.is_empty()
+        && doc.defs.clip_paths.is_empty()
+        && doc.defs.filter_defs.is_empty()
         && doc.viewbox.is_none()
         && doc.width_len.is_none()
         && doc.height_len.is_none()
@@ -698,6 +734,12 @@ pub(crate) fn measure_svg_with_intrinsic(source: &str) -> Result<(f32, f32, crat
         (None, None) => vb.map_or_else(|| doc.logical_size(), |v| (v.width, v.height)),
     };
     if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        // A resource document (`<svg width="0">` holding a `<filter>`, `<mask>` or
+        // `<clipPath>` named from outside) is still one: as a picture it draws nothing.
+        let resources = !doc.defs.masks.is_empty() || !doc.defs.clip_paths.is_empty() || !doc.defs.filter_defs.is_empty();
+        if resources && width.is_finite() && height.is_finite() {
+            return Ok((width.max(0.0), height.max(0.0), intr));
+        }
         return Err("the SVG document has no usable size".to_string());
     }
     Ok((width, height, intr))

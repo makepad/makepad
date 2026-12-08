@@ -119,7 +119,7 @@ impl PageSession {
 
     /// Follows the pointer: hover state, cursor and the address under it.
     /// Returns the element there.
-    pub(super) fn pointer(&mut self, point: Point, events: &mut Events) -> Option<NodeId> {
+    pub(crate) fn pointer(&mut self, point: Point, events: &mut Events) -> Option<NodeId> {
         self.host.input.movement = self.host.input.last_pointer.map_or(Point::ZERO,|p| Point::new(point.x-p.x,point.y-p.y));
         self.host.input.last_pointer = Some(point);
         let found = self.element_at(point);
@@ -139,7 +139,7 @@ impl PageSession {
                 self.host.page.dom.set_pseudo_state(n, PseudoState::HOVER, true);
             }
             let previous = std::mem::replace(&mut self.host.input.hover,hover.clone());
-            if synced { self.host.page.generation = Some(self.host.page.dom.generation()); }
+            if synced { self.host.sync_dom_generation(); }
             if let Some(&old) = previous.first() {
                 self.mouse(old,"mouseout",true,false,0,events);
                 if self.document != document { return None; }
@@ -181,7 +181,7 @@ impl PageSession {
     }
 
     pub(super) fn patch_form(&mut self, node: NodeId) -> bool {
-        let ok = !self.host.dirty.style && !self.host.dirty.layout && crate::form_build::patch_paint_form(
+        let ok = !self.host.dirty.style && !self.host.dirty.layout_pending() && crate::form_build::patch_paint_form(
             &mut self.host.paint_tree, &self.host.page.dom, node, self.host.input.focus, self.host.input.caret,
         );
         if ok { self.host.paint_cache.invalidate_paint(); }
@@ -193,7 +193,7 @@ impl PageSession {
         let synced = self.host.page.generation == Some(self.host.page.dom.generation());
         for &n in &self.host.input.active { self.host.page.dom.set_pseudo_state(n, PseudoState::ACTIVE, false); }
         for &n in &active { self.host.page.dom.set_pseudo_state(n, PseudoState::ACTIVE, true); }
-        if synced { self.host.page.generation = Some(self.host.page.dom.generation()); }
+        if synced { self.host.sync_dom_generation(); }
         let prev = std::mem::replace(&mut self.host.input.active, active);
         if self.host.page.traits.active { self.host.dirty.style = true; return; }
         for n in prev.into_iter().chain(self.host.input.active.clone()) {
@@ -210,8 +210,9 @@ impl PageSession {
     }
 
     /// Scrolls the innermost box under the point that can move that way, else
-    /// the viewport. Positive deltas scroll down and right. Returns whether anything moved.
-    pub(crate) fn wheel(&mut self, hit_node: Option<makepad_web_layout::LayoutNodeId>, dx: f32, dy: f32) -> bool {
+    /// the viewport. Positive deltas scroll down and right. Returns the port that moved;
+    /// its `scroll` and `scrollend` events are the caller's to send.
+    pub(crate) fn wheel(&mut self, hit_node: Option<makepad_web_layout::LayoutNodeId>, dx: f32, dy: f32) -> Option<ScrollPort> {
         let mut at = hit_node.and_then(|id| self.host.paint_tree.index_of(id));
         while let Some(index) = at.filter(|&i| i != 0) {
             let node = &self.host.paint_tree.nodes[index];
@@ -226,11 +227,12 @@ impl PageSession {
                     offset.y + if down { dy } else { 0.0 },
                 );
                 self.restore = None;
-                return self.host.scroll_to(Some(id), to, false);
+                return self.host.scroll_to_with_events(Some(id), to, false, false, false).then_some(Some(id));
             }
             at = node.parent;
         }
+        self.restore = None;
         let from = self.host.paint_tree.viewport_scroll;
-        self.scroll_viewport(Point::new(from.x + dx, from.y + dy))
+        self.host.scroll_to_with_events(None, Point::new(from.x + dx, from.y + dy), false, false, false).then_some(None)
     }
 }

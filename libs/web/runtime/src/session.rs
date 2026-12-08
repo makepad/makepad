@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! [`PageSession`]: one page's life. It owns the document, the style engine,
 //! the laid-out tree, the history and the fetch worker.
 //!
@@ -8,7 +9,6 @@
 //! Work after a change is as small as the change: `style` restyles, lays out
 //! and paints; `layout` keeps the computed styles; `paint` (a scroll) only
 //! builds the display list again.
-#![forbid(unsafe_code)]
 
 pub(crate) mod navigation;
 #[path = "session_cmd.rs"]
@@ -87,6 +87,17 @@ pub(crate) struct Dirty {
     pub style: bool,
     pub layout: bool,
     pub paint: bool,
+    /// Elements whose attributes changed, restyled incrementally before the next layout.
+    pub attr_nodes: Vec<NodeId>,
+    /// Elements an incremental restyle left for a layout of their subtree alone.
+    pub local_layout_roots: Vec<NodeId>,
+}
+
+impl Dirty {
+    /// True while the laid-out tree lags the DOM: a full layout or an incremental one is due.
+    pub(crate) fn layout_pending(&self) -> bool {
+        self.layout || !self.attr_nodes.is_empty() || !self.local_layout_roots.is_empty()
+    }
 }
 
 pub struct PageSession {
@@ -328,8 +339,8 @@ impl PageSession {
         let timed = self.host.sub.devtools.start_js();
         self.microtasks(&mut events);
         self.host.sub.devtools.end_js(timed, |p| &mut p.js_microtasks_us);
-        self.settle(measurer, &mut events);
-        if self.run_idle_callback(&mut events) { self.settle(measurer, &mut events); }
+        self.settle_with_raf(measurer, &mut events, run_raf);
+        if self.run_idle_callback(&mut events) { self.settle_with_raf(measurer, &mut events, run_raf); }
         self.devtools_end_turn();
         events
     }
@@ -342,14 +353,25 @@ impl PageSession {
         timeout: Duration,
     ) -> Vec<RuntimeEvent> {
         let deadline = Instant::now() + timeout;
+        const MAX_VIRTUAL_FRAMES: usize = 120;
+        let mut virtual_frames = 0;
         let mut events = self.poll(measurer);
         while self.loading {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            if let Some(done) = self.worker.recv_timeout(left) {
+            let wake = self.has_pending_raf() || self.next_wakeup().is_some();
+            if self.outstanding == 0 && self.pending.is_none() && virtual_frames < MAX_VIRTUAL_FRAMES && wake {
+                events.extend(self.advance_time(Duration::from_millis(16), true, measurer));
+                virtual_frames += 1;
+                continue;
+            }
+            let wait = if wake { left.min(Duration::from_millis(25)) } else { left };
+            if let Some(done) = self.worker.recv_timeout(wait) {
                 events.extend(self.turn(Some(done), false, measurer));
+            } else if wake {
+                events.extend(self.poll(measurer));
             }
         }
         events
@@ -380,12 +402,24 @@ impl PageSession {
         let mut events = Vec::new();
         // The user's own scrolling wins over a position being restored.
         self.restore = None;
-        if self.host.scroll_to(None, Point::new(x, y), false)
-            && self.host.events.has_any_listener(&self.host.page.dom, self.host.page.doc, "scroll")
-        {
-            self.fire(Some(self.host.page.doc), "scroll", "Event", true, false, Default::default(), &mut events);
+        if self.host.scroll_to_with_events(None, Point::new(x, y), false, false, false) {
+            self.user_scrolled(None, &mut events);
         }
         self.settle(measurer, &mut events);
+        events
+    }
+
+    /// Notifies the session whether a continuous scroll gesture (trackpad pan / inertia)
+    /// is active. Ending a gesture flushes any deferred `:hover` update and any deferred
+    /// `scrollend` events once at the resting scroll position.
+    pub fn set_scroll_gesture_active(&mut self, active: bool, measurer: &mut dyn TextMeasurer) -> Vec<RuntimeEvent> {
+        self.host.clock.refresh_anim();
+        let mut events = Vec::new();
+        if std::mem::replace(&mut self.host.input.scroll_gesture_active, active) && !active {
+            self.end_scroll_gesture(&mut events);
+        }
+        self.settle(measurer, &mut events);
+        self.devtools_end_turn();
         events
     }
 
@@ -429,6 +463,12 @@ impl PageSession {
 
     pub fn paint_tree(&self) -> &PaintableTree {
         &self.host.paint_tree
+    }
+
+    /// Changes whenever the frame's display list is built anew (not when it only
+    /// scrolls); unique across documents and sessions, never 0.
+    pub fn frame_structure_gen(&self) -> u64 {
+        self.host.paint_cache.structure_gen
     }
 
     pub fn display_list(&self) -> Option<&DisplayList> {
@@ -544,11 +584,10 @@ impl PageSession {
         }
     }
 
-    pub(crate) fn fetch_subresource(&mut self, kind: ResourceKind, url: Url, mode: RequestMode, events: &mut Events) -> bool {
-        self.fetch_subresource_cors(kind, url, mode, crate::session_ext::CorsSetting::NoCors, events)
-    }
-
-    pub(crate) fn fetch_subresource_cors(&mut self, kind: ResourceKind, url: Url, mode: RequestMode, cors: crate::session_ext::CorsSetting, events: &mut Events) -> bool {
+    /// Fetches a subresource for `doc`: its origin, referrer and referrer policy make the request
+    /// (a frame's loads carry the frame's own, never the top-level document's).
+    pub(crate) fn fetch_subresource_for(&mut self, doc: NodeId, kind: ResourceKind, url: Url, mode: RequestMode,
+        cors: crate::session_ext::CorsSetting, events: &mut Events) -> bool {
         if self.pending.is_some() { return false; }
         if self.requested >= self.config.max_subresources {
             if let ResourceKind::Font { face_id } = kind { self.font_arrived(face_id, Err("subresource limit".into()), events); }
@@ -564,12 +603,20 @@ impl PageSession {
             nav_id: self.nav_id,
             kind,
             url,
-            origin: Some(self.host.page.origin.clone()),
+            origin: Some(self.host.document_origin(doc)),
             mode, credentials, redirect: makepad_web_net::RedirectMode::Follow, headers: vec![], body: vec![],
             allow_file: self.host.page.is_file,
             method: "GET".to_string(),
         };
-        let sent = match self.worker.submit(job) {
+        // The top-level document's loads keep the worker's document context (its URL and policy).
+        let submitted = if doc == self.host.page.doc { self.worker.submit(job) } else {
+            let meta = makepad_web_net::FetchMetadata {
+                destination: crate::fetch_worker::destination(kind), referrer: self.host.document_referrer_url(doc),
+                referrer_policy: self.host.document_referrer_policy(doc), user_activated: false,
+            };
+            self.worker.submit_with_meta(job, meta, None, None)
+        };
+        let sent = match submitted {
             Ok(()) => { self.a11y.on_net_start(fetch_id, "GET"); true }
             Err(error) => {
                 self.devtools.net.failed(fetch_id.0, &error);
@@ -622,6 +669,10 @@ impl PageSession {
     /// Brings the frame up to date and ends a load that has nothing left to
     /// wait for.
     pub(crate) fn settle(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events) {
+        self.settle_with_raf(measurer, events, false);
+    }
+
+    fn settle_with_raf(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events, ran_raf: bool) {
         for _ in 0..8 {
             let doc = self.document;
             self.after_turn(events);
@@ -630,7 +681,7 @@ impl PageSession {
         }
         self.step_media(events);
         self.run_page_requests(events);
-        self.flush(measurer, events);
+        if ran_raf { self.flush_with_raf(measurer, events, true); } else { self.flush(measurer, events); }
         self.deliver_font_updates(events);
         self.drain_media_events(events);
         if !self.host.actions.is_empty() || !self.host.events_out.is_empty() {
@@ -656,6 +707,10 @@ impl PageSession {
     }
 
     pub(crate) fn flush(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events) {
+        self.flush_with_raf(measurer, events, false);
+    }
+
+    fn flush_with_raf(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events, ran_raf: bool) {
         if self.document == 0 {
             return;
         }
@@ -664,7 +719,7 @@ impl PageSession {
         // holding the tab.
         self.holding = self.awaiting_first_paint && (self.pending_stylesheets > 0 || self.pending.is_some())
             && self.first_paint_deadline.is_some_and(|deadline| Instant::now() < deadline);
-        let mut laid_out = self.resize_observer_layout(measurer,events);
+        let mut laid_out = self.resize_observer_layout(measurer, events, ran_raf);
         self.apply_restore();
         let pending = std::mem::take(&mut self.host.intersection_pending);
         if !self.host.intersection_observers.is_empty() && (laid_out || self.host.dirty.paint || pending) {

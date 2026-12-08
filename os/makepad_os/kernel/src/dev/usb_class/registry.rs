@@ -2,7 +2,7 @@
 //! controller thread, and the safe functions behind the version 8 table entries (`raw` turns
 //! the table's pointers into the slices these take).
 //!
-//! Locks are spin locks held for a few field copies (never across a transfer or a wait).
+//! Contended registry locks sleep on the platform futex. Transfers run outside the locks.
 //! A caller that must wait sleeps on its class's futex word, which the controller thread bumps
 //! when it moved something for that class; a job's caller sleeps on `JOB_SEQ`. Queues that a
 //! slow reader could grow without end keep their newest entries and count what they dropped
@@ -18,9 +18,51 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 use makepad_os_core::abi::*;
-use makepad_os_core::sync::TicketSpinLock as Lock;
+use core::{cell::UnsafeCell, marker::PhantomData, ops::{Deref, DerefMut}};
 use usb_audio::pcm::AudioRing;
 use usb_cdc_acm::TtyPort;
+
+pub(super) struct UsbMutex<T> {
+    state: AtomicU32,
+    data: UnsafeCell<T>,
+}
+
+// Only the thread that claims the futex word may access the data.
+unsafe impl<T: Send> Sync for UsbMutex<T> {}
+
+impl<T> UsbMutex<T> {
+    const fn new(data: T) -> Self {
+        Self { state: AtomicU32::new(0), data: UnsafeCell::new(data) }
+    }
+    pub(super) fn lock<P: Platform>(&self) -> UsbMutexGuard<'_, T, P> {
+        P::assert_lock_context();
+        if self.state.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+            while self.state.swap(2, Acquire) != 0 {
+                P::wait(&self.state, 2, None);
+                core::hint::spin_loop();
+            }
+        }
+        UsbMutexGuard { lock: self, _platform: PhantomData }
+    }
+}
+
+pub(super) struct UsbMutexGuard<'a, T, P: Platform> {
+    lock: &'a UsbMutex<T>,
+    _platform: PhantomData<*const P>,
+}
+
+impl<T, P: Platform> Deref for UsbMutexGuard<'_, T, P> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } }
+}
+impl<T, P: Platform> DerefMut for UsbMutexGuard<'_, T, P> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } }
+}
+impl<T, P: Platform> Drop for UsbMutexGuard<'_, T, P> {
+    fn drop(&mut self) {
+        if self.lock.state.swap(0, Release) == 2 { P::wake(&self.lock.state); }
+    }
+}
 
 pub const EPERM: i32 = 1;
 pub const EIO: i32 = 5;
@@ -98,7 +140,7 @@ pub enum Req {
 }
 
 pub struct Job {
-    pub req: Lock<Option<Req>>,
+    pub(super) req: UsbMutex<Option<Req>>,
     result: AtomicI64,
     done: AtomicBool,
 }
@@ -112,27 +154,27 @@ impl Job {
 }
 
 /// A device's job queue; closed (every later post refused) when it is unplugged.
-pub struct Jobs(Lock<(bool, VecDeque<Arc<Job>>)>);
+pub struct Jobs(UsbMutex<(bool, VecDeque<Arc<Job>>)>);
 
 impl Jobs {
     pub fn new() -> Self {
-        Self(Lock::new((false, VecDeque::new())))
+        Self(UsbMutex::new((false, VecDeque::new())))
     }
-    fn post(&self, job: Arc<Job>) -> bool {
-        let mut q = self.0.lock();
+    fn post<P: Platform>(&self, job: Arc<Job>) -> bool {
+        let mut q = self.0.lock::<P>();
         if q.0 {
             return false;
         }
         q.1.push_back(job);
         true
     }
-    pub fn take(&self) -> Option<Arc<Job>> {
-        self.0.lock().1.pop_front()
+    pub fn take<P: Platform>(&self) -> Option<Arc<Job>> {
+        self.0.lock::<P>().1.pop_front()
     }
-    pub fn close(&self) -> Vec<Arc<Job>> {
-        let mut q = self.0.lock();
+    pub fn close<P: Platform>(&self) -> VecDeque<Arc<Job>> {
+        let mut q = self.0.lock::<P>();
         q.0 = true;
-        q.1.drain(..).collect()
+        core::mem::take(&mut q.1)
     }
 }
 
@@ -145,51 +187,51 @@ impl Default for Jobs {
 /// Queues `req` on `dev_id`'s controller thread and waits for it: the result and the request
 /// with its buffers.
 fn run_job<P: Platform>(dev_id: u32, req: Req) -> (i64, Option<Req>) {
-    let Some((jobs, wake)) = with_dev(dev_id, |d| (d.jobs.clone(), d.wake)) else { return (-i64::from(ENODEV), None) };
-    let job = Arc::new(Job { req: Lock::new(Some(req)), result: AtomicI64::new(0), done: AtomicBool::new(false) });
-    if !jobs.post(job.clone()) {
+    let Some((jobs, wake)) = with_dev::<P, _>(dev_id, |d| (d.jobs.clone(), d.wake)) else { return (-i64::from(ENODEV), None) };
+    let job = Arc::new(Job { req: UsbMutex::new(Some(req)), result: AtomicI64::new(0), done: AtomicBool::new(false) });
+    if !jobs.post::<P>(job.clone()) {
         return (-i64::from(ENODEV), None);
     }
     bump::<P>(wake);
     let _ = wait_for::<P, ()>(&JOB_SEQ, -1, || job.done.load(Acquire).then_some(()));
-    let req = job.req.lock().take();
+    let req = job.req.lock::<P>().take();
     (job.result.load(Relaxed), req)
 }
 
 // --- what each class shares --------------------------------------------------------------------
 
 /// A device's open audio streams: `[playback, capture]`, each ring with its channel count.
-pub struct AudioStreams(Lock<[Option<(Arc<AudioRing>, u8)>; 2]>);
+pub struct AudioStreams(UsbMutex<[Option<(Arc<AudioRing>, u8)>; 2]>);
 
 impl AudioStreams {
     fn new() -> Self {
-        Self(Lock::new([None, None]))
+        Self(UsbMutex::new([None, None]))
     }
-    pub fn set(&self, capture: bool, stream: Option<(Arc<AudioRing>, u8)>) {
-        self.0.lock()[usize::from(capture)] = stream;
+    pub fn set<P: Platform>(&self, capture: bool, stream: Option<(Arc<AudioRing>, u8)>) {
+        self.0.lock::<P>()[usize::from(capture)] = stream;
     }
-    fn get(&self, capture: bool) -> Option<(Arc<AudioRing>, u8)> {
-        self.0.lock()[usize::from(capture)].clone()
+    fn get<P: Platform>(&self, capture: bool) -> Option<(Arc<AudioRing>, u8)> {
+        self.0.lock::<P>()[usize::from(capture)].clone()
     }
-    pub fn any_open(&self) -> bool {
-        self.0.lock().iter().any(Option::is_some)
+    pub fn any_open<P: Platform>(&self) -> bool {
+        self.0.lock::<P>().iter().any(Option::is_some)
     }
 }
 
-pub struct MidiTx(Lock<VecDeque<[u8; 4]>>);
+pub struct MidiTx(UsbMutex<VecDeque<[u8; 4]>>);
 
 impl MidiTx {
     fn new() -> Self {
-        Self(Lock::new(VecDeque::new()))
+        Self(UsbMutex::new(VecDeque::new()))
     }
-    pub fn pop(&self) -> Option<[u8; 4]> {
-        self.0.lock().pop_front()
+    pub fn pop<P: Platform>(&self) -> Option<[u8; 4]> {
+        self.0.lock::<P>().pop_front()
     }
 }
 
 /// The newest complete frame of a camera's stream.
 pub struct VideoShared {
-    frame: Lock<(UsbVideoFrameMeta, Vec<u8>)>,
+    frame: UsbMutex<(UsbVideoFrameMeta, Vec<u8>)>,
     /// The last sequence a reader took.
     read: AtomicU64,
     streaming: AtomicBool,
@@ -197,10 +239,10 @@ pub struct VideoShared {
 
 impl VideoShared {
     pub fn new() -> Self {
-        Self { frame: Lock::new((UsbVideoFrameMeta::default(), Vec::new())), read: AtomicU64::new(0), streaming: AtomicBool::new(false) }
+        Self { frame: UsbMutex::new((UsbVideoFrameMeta::default(), Vec::new())), read: AtomicU64::new(0), streaming: AtomicBool::new(false) }
     }
-    pub fn start(&self, format: u32, width: u16, height: u16) {
-        let mut f = self.frame.lock();
+    pub fn start<P: Platform>(&self, format: u32, width: u16, height: u16) {
+        let mut f = self.frame.lock::<P>();
         let stride = match format {
             USB_VIDEO_FMT_YUY2 => u32::from(width) * 2,
             USB_VIDEO_FMT_NV12 => u32::from(width),
@@ -217,7 +259,7 @@ impl VideoShared {
     /// steady streaming allocates nothing.
     pub fn publish<P: Platform>(&self, data: &[u8], seq: u64) {
         {
-            let mut f = self.frame.lock();
+            let mut f = self.frame.lock::<P>();
             f.1.clear();
             f.1.extend_from_slice(data);
             f.0.bytes = data.len() as u32;
@@ -235,9 +277,9 @@ impl Default for VideoShared {
 }
 
 /// One CDC-ACM port: the driver's rings, a byte a readiness poll took, the line state.
+struct SerialPortState { port: TtyPort, stash: Vec<u8> }
 pub struct SerialShared {
-    port: Lock<TtyPort>,
-    stash: Lock<Vec<u8>>,
+    port: UsbMutex<SerialPortState>,
     state: AtomicU32,
     gone: AtomicBool,
     pub index: u8,
@@ -245,7 +287,7 @@ pub struct SerialShared {
 
 impl SerialShared {
     pub fn new(port: TtyPort, index: u8) -> Self {
-        Self { port: Lock::new(port), stash: Lock::new(Vec::new()), state: AtomicU32::new(0), gone: AtomicBool::new(false), index }
+        Self { port: UsbMutex::new(SerialPortState { port, stash: Vec::with_capacity(256) }), state: AtomicU32::new(0), gone: AtomicBool::new(false), index }
     }
     pub fn set_state(&self, state: u16) {
         self.state.store(u32::from(state), Relaxed);
@@ -253,50 +295,51 @@ impl SerialShared {
     pub fn gone(&self) {
         self.gone.store(true, Release);
     }
-    fn read(&self, dst: &mut [u8]) -> Result<usize, i32> {
-        {
-            let mut stash = self.stash.lock();
-            if !stash.is_empty() {
-                let n = stash.len().min(dst.len());
-                dst[..n].copy_from_slice(&stash[..n]);
-                stash.drain(..n);
-                return Ok(n);
-            }
+    fn read<P: Platform>(&self, dst: &mut [u8]) -> Result<usize, i32> {
+        let mut state = self.port.lock::<P>();
+        if !state.stash.is_empty() {
+            let n = state.stash.len().min(dst.len());
+            dst[..n].copy_from_slice(&state.stash[..n]);
+            state.stash.drain(..n);
+            return Ok(n);
         }
-        self.port.lock().read(dst).map_err(|_| -ENODEV)
+        state.port.read(dst).map_err(|_| -ENODEV)
     }
 }
 
 /// The USB Ethernet adapter `dev::net` sends and receives on when no other NIC is up.
 pub struct NetShared {
     mac: [u8; 6],
-    rx: Lock<VecDeque<Vec<u8>>>,
-    tx: Lock<VecDeque<Vec<u8>>>,
+    rx: UsbMutex<VecDeque<Vec<u8>>>,
+    tx: UsbMutex<VecDeque<Vec<u8>>>,
     wake: &'static AtomicU32,
 }
 
 impl NetShared {
     pub fn new(mac: [u8; 6], wake: &'static AtomicU32) -> Self {
-        Self { mac, rx: Lock::new(VecDeque::new()), tx: Lock::new(VecDeque::new()), wake }
+        Self { mac, rx: UsbMutex::new(VecDeque::with_capacity(NET_KEEP)), tx: UsbMutex::new(VecDeque::with_capacity(NET_KEEP)), wake }
     }
-    pub fn take_tx(&self) -> Option<Vec<u8>> {
-        self.tx.lock().pop_front()
+    pub fn take_tx<P: Platform>(&self) -> Option<Vec<u8>> {
+        self.tx.lock::<P>().pop_front()
     }
-    pub fn push_rx(&self, frame: &[u8]) {
-        let mut q = self.rx.lock();
-        if q.len() == NET_KEEP {
-            q.pop_front();
+    pub fn push_rx<P: Platform>(&self, frame: &[u8]) {
+        let frame = frame.to_vec();
+        let mut q = self.rx.lock::<P>();
+        let evicted = if q.len() == NET_KEEP {
             NET_DROPPED.fetch_add(1, Relaxed);
-        }
-        q.push_back(frame.to_vec());
+            q.pop_front()
+        } else { None };
+        q.push_back(frame);
+        drop(q);
+        drop(evicted);
     }
 }
 
-static NET: Lock<Option<Arc<NetShared>>> = Lock::new(None);
+static NET: UsbMutex<Option<Arc<NetShared>>> = UsbMutex::new(None);
 
 /// Makes `shared` the USB Ethernet device unless one is already; false then.
 pub fn net_attach<P: Platform>(shared: &Arc<NetShared>) -> bool {
-    let mut net = NET.lock();
+    let mut net = NET.lock::<P>();
     if net.is_some() {
         return false;
     }
@@ -307,7 +350,7 @@ pub fn net_attach<P: Platform>(shared: &Arc<NetShared>) -> bool {
 }
 
 pub fn net_detach<P: Platform>(shared: &Arc<NetShared>) {
-    let mut net = NET.lock();
+    let mut net = NET.lock::<P>();
     if net.as_ref().is_some_and(|n| Arc::ptr_eq(n, shared)) {
         *net = None;
     }
@@ -315,36 +358,37 @@ pub fn net_detach<P: Platform>(shared: &Arc<NetShared>) {
     bump::<P>(&NET_SEQ);
 }
 
-fn net() -> Option<Arc<NetShared>> {
-    NET.lock().clone()
+fn net<P: Platform>() -> Option<Arc<NetShared>> {
+    NET.lock::<P>().clone()
 }
 
-pub fn net_is_up() -> bool {
-    NET.lock().is_some()
+pub fn net_is_up<P: Platform>() -> bool {
+    NET.lock::<P>().is_some()
 }
 
-pub fn net_mac() -> [u8; 6] {
-    net().map_or([0; 6], |n| n.mac)
+pub fn net_mac<P: Platform>() -> [u8; 6] {
+    net::<P>().map_or([0; 6], |n| n.mac)
 }
 
 /// Queues a frame for the adapter; false when there is none or its queue is full (a datagram
 /// sender repeats, as with any NIC whose buffers are out).
 pub fn net_send<P: Platform>(frame: &[u8]) -> bool {
-    let Some(n) = net() else { return false };
+    let Some(n) = net::<P>() else { return false };
+    let frame = frame.to_vec();
     {
-        let mut q = n.tx.lock();
+        let mut q = n.tx.lock::<P>();
         if q.len() >= NET_KEEP {
             return false;
         }
-        q.push_back(frame.to_vec());
+        q.push_back(frame);
     }
     bump::<P>(n.wake);
     true
 }
 
 /// The oldest received frame, copied into `out` (cut to fit). Never waits.
-pub fn net_recv(out: &mut [u8]) -> Option<usize> {
-    let frame = net()?.rx.lock().pop_front()?;
+pub fn net_recv<P: Platform>(out: &mut [u8]) -> Option<usize> {
+    let frame = net::<P>()?.rx.lock::<P>().pop_front()?;
     let n = frame.len().min(out.len());
     out[..n].copy_from_slice(&frame[..n]);
     Some(n)
@@ -392,9 +436,9 @@ impl DevEntry {
     }
 }
 
-static DEVICES: Lock<Vec<DevEntry>> = Lock::new(Vec::new());
+static DEVICES: UsbMutex<Vec<DevEntry>> = UsbMutex::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-static MIDI_RX: Lock<VecDeque<UsbMidiEvent>> = Lock::new(VecDeque::new());
+static MIDI_RX: UsbMutex<VecDeque<UsbMidiEvent>> = UsbMutex::new(VecDeque::new());
 
 /// A new device id: never reused, and small enough that `id << 4 | cable` and `id << 1 | dir`
 /// stay positive in an `i32`.
@@ -403,13 +447,13 @@ pub fn alloc_id() -> u32 {
 }
 
 pub fn insert<P: Platform>(entry: DevEntry) {
-    DEVICES.lock().push(entry);
+    DEVICES.lock::<P>().push(entry);
     wake_all::<P>();
 }
 
 pub fn remove<P: Platform>(id: u32) {
     let gone = {
-        let mut devs = DEVICES.lock();
+        let mut devs = DEVICES.lock::<P>();
         devs.iter().position(|d| d.id == id).map(|at| devs.remove(at))
     };
     // Dropped outside the lock: the last references to the shared state may go here.
@@ -423,14 +467,14 @@ fn wake_all<P: Platform>() {
     }
 }
 
-fn with_dev<T>(id: u32, f: impl FnOnce(&DevEntry) -> T) -> Option<T> {
-    DEVICES.lock().iter().find(|d| d.id == id).map(f)
+fn with_dev<P: Platform, T>(id: u32, f: impl FnOnce(&DevEntry) -> T) -> Option<T> {
+    DEVICES.lock::<P>().iter().find(|d| d.id == id).map(f)
 }
 
 /// Fills `out` with the records `each` gives per device; returns how many there are in all.
-fn list<T: Copy>(out: &mut [T], mut each: impl FnMut(&DevEntry, &mut dyn FnMut(T))) -> usize {
+fn list<P: Platform, T: Copy>(out: &mut [T], mut each: impl FnMut(&DevEntry, &mut dyn FnMut(T))) -> usize {
     let mut n = 0;
-    for d in DEVICES.lock().iter() {
+    for d in DEVICES.lock::<P>().iter() {
         each(d, &mut |rec| {
             if let Some(slot) = out.get_mut(n) {
                 *slot = rec;
@@ -441,8 +485,8 @@ fn list<T: Copy>(out: &mut [T], mut each: impl FnMut(&DevEntry, &mut dyn FnMut(T
     n
 }
 
-pub fn midi_push(port_id: u32, packets: &[[u8; 4]]) {
-    let mut q = MIDI_RX.lock();
+pub fn midi_push<P: Platform>(port_id: u32, packets: &[[u8; 4]]) {
+    let mut q = MIDI_RX.lock::<P>();
     for &packet in packets {
         if q.len() == MIDI_KEEP {
             q.pop_front();
@@ -454,8 +498,8 @@ pub fn midi_push(port_id: u32, packets: &[[u8; 4]]) {
 
 // --- the table's entries, as safe functions -----------------------------------------------------
 
-pub fn audio_list(out: &mut [UsbAudioDeviceInfo]) -> usize {
-    list(out, |d, put| {
+pub fn audio_list<P: Platform>(out: &mut [UsbAudioDeviceInfo]) -> usize {
+    list::<P, _>(out, |d, put| {
         if let Some(info) = d.audio {
             put(info)
         }
@@ -471,7 +515,7 @@ pub fn audio_open<P: Platform>(dev_id: u32, cfg: &UsbAudioStreamCfg) -> i32 {
     };
     let mut cfg = *cfg;
     if cfg.channels == 0 {
-        cfg.channels = with_dev(dev_id, |d| d.audio.map_or(0, |a| if capture { a.capture_channels } else { a.playback_channels })).unwrap_or(0).into();
+        cfg.channels = with_dev::<P, _>(dev_id, |d| d.audio.map_or(0, |a| if capture { a.capture_channels } else { a.playback_channels })).unwrap_or(0).into();
     }
     match run_job::<P>(dev_id, Req::AudioOpen { cfg }).0 {
         0 => (dev_id << 1 | u32::from(capture)) as i32,
@@ -480,12 +524,9 @@ pub fn audio_open<P: Platform>(dev_id: u32, cfg: &UsbAudioStreamCfg) -> i32 {
 }
 
 /// The channels of an open stream: what one frame of `usb_audio_io` holds.
-pub fn audio_channels(handle: u32) -> Result<u8, i32> {
-    match with_dev(handle >> 1, |d| d.audio_streams.get(handle & 1 != 0)) {
-        None => Err(-ENODEV),
-        Some(None) => Err(-EBADF),
-        Some(Some((_, channels))) => Ok(channels.max(1)),
-    }
+pub fn audio_channels<P: Platform>(handle: u32) -> Result<u8, i32> {
+    let streams = with_dev::<P, _>(handle >> 1, |d| d.audio_streams.clone()).ok_or(-ENODEV)?;
+    streams.get::<P>(handle & 1 != 0).map(|(_, channels)| channels.max(1)).ok_or(-EBADF)
 }
 
 pub fn audio_close<P: Platform>(handle: u32) -> i32 {
@@ -496,8 +537,8 @@ pub fn audio_close<P: Platform>(handle: u32) -> i32 {
 /// patterns, `buf.len() / channels` frames at most. Converted with integer arithmetic only.
 pub fn audio_io<P: Platform>(handle: u32, buf: &mut [u32], timeout_ns: i64) -> i64 {
     let capture = handle & 1 != 0;
-    let Some(stream) = with_dev(handle >> 1, |d| d.audio_streams.get(capture)) else { return -i64::from(ENODEV) };
-    let Some((ring, channels)) = stream else { return -i64::from(EBADF) };
+    let Some(streams) = with_dev::<P, _>(handle >> 1, |d| d.audio_streams.clone()) else { return -i64::from(ENODEV) };
+    let Some((ring, channels)) = streams.get::<P>(capture) else { return -i64::from(EBADF) };
     let ch = usize::from(channels.max(1));
     let frames = buf.len() / ch;
     if frames == 0 {
@@ -535,8 +576,8 @@ pub fn audio_io<P: Platform>(handle: u32, buf: &mut [u32], timeout_ns: i64) -> i
     moved.unwrap_or_else(i64::from)
 }
 
-pub fn midi_list(out: &mut [UsbMidiPortInfo]) -> usize {
-    list(out, |d, put| d.midi.iter().for_each(|&p| put(p)))
+pub fn midi_list<P: Platform>(out: &mut [UsbMidiPortInfo]) -> usize {
+    list::<P, _>(out, |d, put| d.midi.iter().for_each(|&p| put(p)))
 }
 
 pub fn midi_recv<P: Platform>(out: &mut [UsbMidiEvent], timeout_ns: i64) -> i64 {
@@ -544,7 +585,7 @@ pub fn midi_recv<P: Platform>(out: &mut [UsbMidiEvent], timeout_ns: i64) -> i64 
         return 0;
     }
     wait_for::<P, i64>(&MIDI_SEQ, timeout_ns, || {
-        let mut q = MIDI_RX.lock();
+        let mut q = MIDI_RX.lock::<P>();
         let n = q.len().min(out.len());
         for (o, e) in out.iter_mut().zip(q.drain(..n)) {
             *o = e;
@@ -556,12 +597,12 @@ pub fn midi_recv<P: Platform>(out: &mut [UsbMidiEvent], timeout_ns: i64) -> i64 
 
 pub fn midi_send<P: Platform>(port_id: u32, packets: &[[u8; 4]]) -> i64 {
     let cable = (port_id & 15) as u8;
-    let Some(found) = with_dev(port_id >> 4, |d| d.midi.iter().any(|p| p.port_id == port_id && p.dirs & USB_MIDI_DIR_OUT != 0).then(|| (d.midi_tx.clone(), d.wake))) else {
+    let Some(found) = with_dev::<P, _>(port_id >> 4, |d| d.midi.iter().any(|p| p.port_id == port_id && p.dirs & USB_MIDI_DIR_OUT != 0).then(|| (d.midi_tx.clone(), d.wake))) else {
         return -i64::from(ENODEV);
     };
     let Some((tx, wake)) = found else { return -i64::from(EINVAL) };
     let n = {
-        let mut q = tx.0.lock();
+        let mut q = tx.0.lock::<P>();
         let n = packets.len().min(MIDI_TX_KEEP.saturating_sub(q.len()));
         q.extend(packets[..n].iter().map(|p| [cable << 4 | p[0] & 15, p[1], p[2], p[3]]));
         n
@@ -570,8 +611,8 @@ pub fn midi_send<P: Platform>(port_id: u32, packets: &[[u8; 4]]) -> i64 {
     n as i64
 }
 
-pub fn video_list(out: &mut [UsbVideoDeviceInfo]) -> usize {
-    list(out, |d, put| {
+pub fn video_list<P: Platform>(out: &mut [UsbVideoDeviceInfo]) -> usize {
+    list::<P, _>(out, |d, put| {
         if let Some((info, _)) = d.video {
             put(info)
         }
@@ -592,12 +633,12 @@ pub fn video_close<P: Platform>(handle: u32) -> i32 {
 
 pub fn video_read_frame<P: Platform>(handle: u32, meta: &mut UsbVideoFrameMeta, dst: &mut [u8], timeout_ns: i64) -> i64 {
     wait_for::<P, i64>(&VIDEO_SEQ, timeout_ns, || {
-        let Some(video) = with_dev(handle, |d| d.video.as_ref().map(|v| v.1.clone())) else { return Some(-i64::from(ENODEV)) };
+        let Some(video) = with_dev::<P, _>(handle, |d| d.video.as_ref().map(|v| v.1.clone())) else { return Some(-i64::from(ENODEV)) };
         let Some(v) = video else { return Some(-i64::from(EINVAL)) };
         if !v.streaming.load(Acquire) {
             return Some(-i64::from(EBADF));
         }
-        let f = v.frame.lock();
+        let f = v.frame.lock::<P>();
         if f.0.sequence <= v.read.load(Relaxed) {
             return None;
         }
@@ -612,16 +653,16 @@ pub fn video_read_frame<P: Platform>(handle: u32, meta: &mut UsbVideoFrameMeta, 
     .unwrap_or_else(i64::from)
 }
 
-pub fn blk_list(out: &mut [UsbBlkDeviceInfo]) -> usize {
-    list(out, |d, put| {
+pub fn blk_list<P: Platform>(out: &mut [UsbBlkDeviceInfo]) -> usize {
+    list::<P, _>(out, |d, put| {
         if let Some(info) = d.blk {
             put(info)
         }
     })
 }
 
-fn blk_check(dev_id: u32, block: u64, bytes: usize) -> Result<UsbBlkDeviceInfo, i32> {
-    let info = with_dev(dev_id, |d| d.blk).ok_or(-ENODEV)?.ok_or(-ENODEV)?;
+fn blk_check<P: Platform>(dev_id: u32, block: u64, bytes: usize) -> Result<UsbBlkDeviceInfo, i32> {
+    let info = with_dev::<P, _>(dev_id, |d| d.blk).ok_or(-ENODEV)?.ok_or(-ENODEV)?;
     let count = (bytes / BLK_BLOCK) as u64;
     if bytes == 0 || bytes % BLK_BLOCK != 0 || block.checked_add(count).is_none_or(|end| end > info.blocks) {
         return Err(-EINVAL);
@@ -630,7 +671,7 @@ fn blk_check(dev_id: u32, block: u64, bytes: usize) -> Result<UsbBlkDeviceInfo, 
 }
 
 pub fn blk_read<P: Platform>(dev_id: u32, block: u64, dst: &mut [u8]) -> i32 {
-    if let Err(e) = blk_check(dev_id, block, dst.len()) {
+    if let Err(e) = blk_check::<P>(dev_id, block, dst.len()) {
         return e;
     }
     let mut at = block;
@@ -646,11 +687,11 @@ pub fn blk_read<P: Platform>(dev_id: u32, block: u64, dst: &mut [u8]) -> i32 {
 }
 
 pub fn blk_write<P: Platform>(dev_id: u32, block: u64, src: &[u8], flags: u32) -> i32 {
-    let info = match blk_check(dev_id, block, src.len()) {
+    let info = match blk_check::<P>(dev_id, block, src.len()) {
         Ok(info) => info,
         // A flush alone (no bytes) is a valid write.
         Err(e) if !(src.is_empty() && e == -EINVAL) => return e,
-        Err(_) => match with_dev(dev_id, |d| d.blk) {
+        Err(_) => match with_dev::<P, _>(dev_id, |d| d.blk) {
             Some(Some(info)) => info,
             _ => return -ENODEV,
         },
@@ -673,22 +714,22 @@ pub fn blk_write<P: Platform>(dev_id: u32, block: u64, src: &[u8], flags: u32) -
     0
 }
 
-pub fn serial_list(out: &mut [UsbSerialPortInfo]) -> usize {
-    list(out, |d, put| {
+pub fn serial_list<P: Platform>(out: &mut [UsbSerialPortInfo]) -> usize {
+    list::<P, _>(out, |d, put| {
         for (info, shared) in &d.serial {
             put(UsbSerialPortInfo { state: shared.state.load(Relaxed) as u16, ..*info })
         }
     })
 }
 
-fn serial_port(port_id: u32) -> Result<(Arc<SerialShared>, &'static AtomicU32), i32> {
-    with_dev(port_id >> 4, |d| d.serial.iter().find(|(i, _)| i.port_id == port_id).map(|(_, s)| (s.clone(), d.wake)))
+fn serial_port<P: Platform>(port_id: u32) -> Result<(Arc<SerialShared>, &'static AtomicU32), i32> {
+    with_dev::<P, _>(port_id >> 4, |d| d.serial.iter().find(|(i, _)| i.port_id == port_id).map(|(_, s)| (s.clone(), d.wake)))
         .flatten()
         .ok_or(-ENODEV)
 }
 
 pub fn serial_config<P: Platform>(port_id: u32, cfg: &UsbSerialConfig) -> i32 {
-    let index = match serial_port(port_id) {
+    let index = match serial_port::<P>(port_id) {
         Ok((s, _)) => s.index,
         Err(e) => return e,
     };
@@ -696,14 +737,14 @@ pub fn serial_config<P: Platform>(port_id: u32, cfg: &UsbSerialConfig) -> i32 {
 }
 
 pub fn serial_read<P: Platform>(port_id: u32, dst: &mut [u8], timeout_ns: i64) -> i64 {
-    let (port, _) = match serial_port(port_id) {
+    let (port, _) = match serial_port::<P>(port_id) {
         Ok(p) => p,
         Err(e) => return i64::from(e),
     };
     if dst.is_empty() {
         return 0;
     }
-    wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.read(dst) {
+    wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.read::<P>(dst) {
         Ok(0) if port.gone.load(Acquire) => Some(-i64::from(ENODEV)),
         Ok(0) => None,
         Ok(n) => Some(n as i64),
@@ -713,14 +754,14 @@ pub fn serial_read<P: Platform>(port_id: u32, dst: &mut [u8], timeout_ns: i64) -
 }
 
 pub fn serial_write<P: Platform>(port_id: u32, src: &[u8], timeout_ns: i64) -> i64 {
-    let (port, wake) = match serial_port(port_id) {
+    let (port, wake) = match serial_port::<P>(port_id) {
         Ok(p) => p,
         Err(e) => return i64::from(e),
     };
     if src.is_empty() {
         return 0;
     }
-    let r = wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.port.lock().write(src) {
+    let r = wait_for::<P, i64>(&SERIAL_SEQ, timeout_ns, || match port.port.lock::<P>().port.write(src) {
         Ok(0) => None,
         Ok(n) => Some(n as i64),
         Err(_) => Some(-i64::from(ENODEV)),
@@ -734,7 +775,7 @@ pub fn serial_write<P: Platform>(port_id: u32, src: &[u8], timeout_ns: i64) -> i
 
 /// `USB_SERIAL_READY_*` bits, waiting up to `timeout_ns` for one of them to be set.
 pub fn serial_poll<P: Platform>(port_id: u32, timeout_ns: i64) -> i64 {
-    let (port, _) = match serial_port(port_id) {
+    let (port, _) = match serial_port::<P>(port_id) {
         Ok(p) => p,
         Err(_) => return USB_SERIAL_READY_HANGUP,
     };
@@ -742,15 +783,15 @@ pub fn serial_poll<P: Platform>(port_id: u32, timeout_ns: i64) -> i64 {
         if port.gone.load(Acquire) {
             return Some(USB_SERIAL_READY_HANGUP);
         }
-        let mut stash = port.stash.lock();
-        if stash.is_empty() {
+        let mut state = port.port.lock::<P>();
+        if state.stash.is_empty() {
             let mut b = [0u8; 256];
-            if let Ok(n) = port.port.lock().read(&mut b) {
-                stash.extend_from_slice(&b[..n]);
+            if let Ok(n) = state.port.read(&mut b) {
+                state.stash.extend_from_slice(&b[..n]);
             }
         }
         let mut ready = USB_SERIAL_READY_WRITE;
-        if !stash.is_empty() {
+        if !state.stash.is_empty() {
             ready |= USB_SERIAL_READY_READ;
         }
         Some(ready)
@@ -758,8 +799,8 @@ pub fn serial_poll<P: Platform>(port_id: u32, timeout_ns: i64) -> i64 {
     .unwrap_or(0)
 }
 
-pub fn device_list(out: &mut [UsbDeviceSummary]) -> usize {
-    list(out, |d, put| put(d.summary))
+pub fn device_list<P: Platform>(out: &mut [UsbDeviceSummary]) -> usize {
+    list::<P, _>(out, |d, put| put(d.summary))
 }
 
 /// One raw transfer; `data` is the caller's buffer. Fills `req.actual` and `req.status`.
@@ -771,7 +812,7 @@ pub fn device_xfer<P: Platform>(dev_id: u32, req: &mut UsbXferReq, data: &mut [u
 }
 
 fn device_xfer_inner<P: Platform>(dev_id: u32, req: &mut UsbXferReq, data: &mut [u8]) -> i32 {
-    let Some(bound) = with_dev(dev_id, |d| d.summary.bound) else { return -ENODEV };
+    let Some(bound) = with_dev::<P, _>(dev_id, |d| d.summary.bound) else { return -ENODEV };
     if bound != 0 {
         return -EBUSY;
     }

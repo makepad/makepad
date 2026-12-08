@@ -70,7 +70,7 @@ impl Rule {
         scope: u32,
     ) -> Self {
         let ancestor_bloom = AncestorBloom::for_selector(&selector);
-        let bucket_is_match = selector.slotted.is_none() && selector.compounds.len() == 1
+        let bucket_is_match = selector.slotted.is_none() && selector.compounds.len() == 1 && !selector.has_post_pseudo()
             && matches!(selector.compounds[0].simples.as_slice(),
                 [SimpleSelector::Type(crate::selector::NsPrefix::Any, _)] | [SimpleSelector::Id(_)]);
         Self { selector, origin, order, block, media, container, layer, scope, ancestor_bloom, bucket_is_match, sheet_source_idx: 0 }
@@ -171,7 +171,7 @@ pub struct RuleSet {
     pseudo: [Option<Box<ElementBuckets>>; PseudoElement::Other as usize + 1],
     pub(crate) host_rules: Vec<u32>,
     pub(crate) slotted_rules: Vec<u32>,
-    pub(crate) pseudo_mask: u8,
+    pub(crate) pseudo_mask: u32,
     pub(crate) has_other_pseudo: bool,
     pub(crate) ahem_font_faces: Vec<AhemFaceSpec>,
     pub(crate) other_font_faces: Vec<AhemFaceSpec>,
@@ -231,6 +231,15 @@ impl RuleSet {
             Some(pe) => {
                 if let Some(buckets) = &self.pseudo[pe as usize] {
                     buckets.candidates(el, out);
+                }
+                // `::scroll-button(*)` and the forms naming the same button cascade together.
+                let aliases = crate::carousel_props::alias_mask(pe, out.pseudo_alias_mask) & self.pseudo_mask;
+                if aliases != 0 {
+                    for (i, buckets) in self.pseudo.iter().enumerate() {
+                        if aliases & (1 << i) != 0 {
+                            if let Some(buckets) = buckets { buckets.candidates(el, out); }
+                        }
+                    }
                 }
             }
         }
@@ -415,7 +424,7 @@ impl StyleEngine {
                     self.add_rules(m.rules, origin, inner, container, layer, scope);
                 }
                 CssRule::Container(c) => {
-                    self.containers.push(ContainerQuery::new(container, c.name, c.condition));
+                    self.containers.push(ContainerQuery::new(container, c.name, c.condition, c.style));
                     self.add_rules(c.rules, origin, media, self.containers.len() as u32, layer, scope);
                 }
                 CssRule::Supports(s) => {
@@ -566,10 +575,24 @@ impl StyleEngine {
         None
     }
 
+    /// Answers this engine's `style()` container queries for `el` while its rules match.
+    pub(crate) fn style_queries<E: SelectorElement>(&self, el: E, parent: Option<&ComputedStyle>, vp: ViewportCtx) -> Option<crate::container::StyleQueryGuard> {
+        if !self.containers.iter().any(|q| q.style.is_some()) {
+            return None;
+        }
+        let (container, style) = (el.parent_element(), parent);
+        let results = self.containers.iter().map(|q| match (&q.style, container, style) {
+            (Some(query), Some(c), Some(s)) => crate::container::eval_style_query(query, c, s, &self.registry, vp),
+            _ => false,
+        }).collect();
+        Some(crate::container::StyleQueryGuard::push(results))
+    }
+
     pub(crate) fn container_matches(&self, mut index: u32, scope: ContainerScope<'_>) -> bool {
         while index != 0 {
             let query = &self.containers[index as usize - 1];
-            if !query.matches(scope) { return false }
+            let matched = if query.style.is_some() { crate::container::style_result(index) } else { query.matches(scope) };
+            if !matched { return false }
             index = query.parent;
         }
         true

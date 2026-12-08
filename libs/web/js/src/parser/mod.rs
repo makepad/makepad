@@ -18,7 +18,7 @@ type PResult<T> = Result<T, ParseError>;
 
 /// Nesting depth of statements and expressions the parser accepts; deeper
 /// source is a SyntaxError instead of a native stack overflow.
-const MAX_NESTING: u32 = 120;
+const MAX_NESTING: u32 = 300;
 
 #[derive(Default)]
 struct FnCtx {

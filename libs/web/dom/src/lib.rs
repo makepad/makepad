@@ -17,7 +17,7 @@ pub mod tree;
 pub mod tree_builder;
 mod tree_replace;
 
-pub use dirty::DomDirtyFlags;
+pub use dirty::{DomDirtyDelta, DomDirtyFlags, MAX_DIRTY_ATTR_NODES};
 pub use events::{
     composed_path_for, compute_composed_event_path, compute_composed_event_path_with_related,
     compute_event_path, dispatch_event, Event, EventDispatch, EventPathStep, EventPhase, Invocation,

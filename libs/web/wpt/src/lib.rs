@@ -6,8 +6,8 @@
 //! reftests (`<link rel=match|mismatch>`, rendered by the software
 //! rasterizer and compared pixel by pixel within `<meta name=fuzzy>`),
 //! `check-layout-th.js` layout assertions and `testharness.js` tests. Pages
-//! load through [`WptFsTransport`] from a built-in corpus, a WPT checkout on
-//! disk (`MAKEPAD_WPT_ROOT`) or both, never from the network. A pool of
+//! load through [`WptLoopbackServer`] from a built-in corpus, a WPT checkout on
+//! disk (`MAKEPAD_WPT_ROOT`) or both. A pool of
 //! worker threads each reuses one script-free and one scripted
 //! `PageSession`, so a run costs no thread or realm per test.
 //!
@@ -22,11 +22,18 @@ mod corpus_wave3;
 mod corpus_wave4;
 mod corpus_wave5;
 mod discovery;
+mod http_pipes;
+mod http_server;
+mod http_sub;
+#[cfg(test)]
+mod http_tests;
 mod runner;
 mod shims;
+mod testdriver;
 mod xhtml;
 
 pub use discovery::{case_for, discover_wpt_dir, module_key, parse_metadata, wpt_root_from_env, PageMetadata};
+pub use http_server::{LoopbackPorts, WptLoopbackServer, WptLoopbackTransport};
 pub use runner::{run_wpt_cases, WptFsTransport};
 
 use makepad_web_paint::{FuzzySpec, PixelDiff};
@@ -75,6 +82,8 @@ pub struct WptCase {
     pub module: String,
     /// Served at `http://wpt.test/<rel_path>`.
     pub rel_path: String,
+    /// Query/fragment variants share this case's ID and score.
+    pub variants: Vec<String>,
     pub kind: WptTestKind,
     /// The references of a reftest.
     pub refs: Vec<ReftestLink>,

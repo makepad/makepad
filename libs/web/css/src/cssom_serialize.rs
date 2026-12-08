@@ -1,13 +1,15 @@
+#![forbid(unsafe_code)]
 //! `getComputedStyle` serialization (CSSOM §9): resolved values of every
 //! property the cascade computes.
 
-use crate::cssom_serialize_fx::{bg_repeat, bg_size, clip_path, filters, images, list_layers, mask, position};
+use crate::cssom_serialize_fx::{clip_path, filters};
 pub(crate) use crate::cssom_serialize_fx::{format_filter, image};
 use crate::style::*;
 use crate::tokenizer::{serialize, Token};
 use crate::values::{LengthOrAuto, LengthPercentage};
 use crate::layout_props::{GridAutoFlow, GridLine, TrackBreadth, TrackEntry, TrackRepeat, TrackSize};
 use makepad_web_types::{Color, Rect, Size};
+use std::ops::Range;
 
 /// `top right bottom left`, collapsed to the shortest form that keeps them.
 pub(crate) fn sides([top, right, bottom, left]: [String; 4]) -> String {
@@ -174,7 +176,7 @@ pub(crate) fn lp_computed(v: &LengthPercentage) -> String {
     }
 }
 
-fn size_computed(v: &LengthOrAuto, auto: &str) -> String {
+pub(crate) fn size_computed(v: &LengthOrAuto, auto: &str) -> String {
     match v {
         LengthOrAuto::Length(l) => lp_computed(l),
         LengthOrAuto::Auto => auto.to_owned(),
@@ -216,7 +218,7 @@ pub(crate) fn px(v: f32) -> String {
     format!("{v}px")
 }
 
-fn num(v: f32) -> String {
+pub(crate) fn num(v: f32) -> String {
     if v == 0.0 {
         return "0".into();
     }
@@ -231,11 +233,11 @@ fn num(v: f32) -> String {
     v.to_string()
 }
 
-fn lp(v: &LengthPercentage, base: f32) -> String {
+pub(crate) fn lp(v: &LengthPercentage, base: f32) -> String {
     px(v.resolve(base))
 }
 
-fn size(v: &LengthOrAuto, base: f32, auto: &str) -> String {
+pub(crate) fn size(v: &LengthOrAuto, base: f32, auto: &str) -> String {
     match v {
         LengthOrAuto::Length(l) => lp(l, base),
         LengthOrAuto::Auto => auto.to_owned(),
@@ -429,6 +431,22 @@ pub fn serialize_computed_property_with_grid(
     used_grid: Option<(&[f32], &[f32])>,
     prop: &str,
 ) -> String {
+    let ranged = used_grid.map(|(c, r)| (c, r, 0..c.len(), 0..r.len()));
+    serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, ranged, prop)
+}
+
+/// [`serialize_computed_property_with_grid`] with every used track of the grid:
+/// `used_grid` is `(columns, rows, explicit columns, explicit rows)`. CSS Grid 2
+/// §7.2.6: the resolved value lists each track, implicit ones included, so the
+/// leading implicit tracks come before the explicit ones and the trailing ones after.
+pub fn serialize_computed_property_with_grid_range(
+    style: &ComputedStyle,
+    border_box: Option<Rect>,
+    content_box: Option<Rect>,
+    cb_size: Size,
+    used_grid: Option<(&[f32], &[f32], Range<usize>, Range<usize>)>,
+    prop: &str,
+) -> String {
     let b = &style.box_style;
     let i = &style.inherited;
     if prop.starts_with("--") {
@@ -437,18 +455,9 @@ pub fn serialize_computed_property_with_grid(
     let key = prop.to_ascii_lowercase();
     let key = crate::logical::computed_physical_name(&key, i.used_writing_space());
     let (w, h) = (cb_size.width, cb_size.height);
-    let side = |name: &str| ["top", "right", "bottom", "left"].iter().position(|s| *s == name);
-    let four = |f: &dyn Fn(usize) -> String| sides(std::array::from_fn(|s| f(s)));
     let color_of = |id: PropId, fallback: Color| -> String {
         b.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned).unwrap_or_else(|| color(fallback))
     };
-    let border_color_id = |s: usize| match s {
-        0 => PropId::BorderTopColor,
-        1 => PropId::BorderRightColor,
-        2 => PropId::BorderBottomColor,
-        _ => PropId::BorderLeftColor,
-    };
-    let border_side = |s: usize| format!("{} {} {}", px(edge(b, s)), keyword(b.border_style[s]), color_of(border_color_id(s), b.border_color[s]));
     // Width and height expose the used size when a layout box is available.
     if let Some(ext) = b.ext.as_ref() {
         let exposes_used_size = border_box.is_some() && content_box.is_some()
@@ -467,13 +476,17 @@ pub fn serialize_computed_property_with_grid(
     if let Some(s) = crate::extra_props::serialize_computed_extra(b, i, border_box, key) {
         return s;
     }
+    if let Some(s) = crate::cssom_serialize_bg::serialize_edges_and_layers(style, border_box, cb_size, key) {
+        return s;
+    }
     match key {
         "display" => b.ext.as_ref().and_then(|e| e.display_css).map(str::to_owned).unwrap_or_else(|| keyword(b.display)),
         "-webkit-line-clamp" => {
             let cont = crate::props_ext::computed_str(b, i, PropId::Continue);
             let ellipsis = crate::props_ext::computed_str(b, i, PropId::BlockEllipsis);
+            let lines = crate::props_ext::computed_str(b, i, PropId::MaxLines);
             match (b.line_clamp, cont, ellipsis) {
-                (Some(n), "-webkit-legacy", "ellipsis") => n.to_string(),
+                (Some(n), "-webkit-legacy", "ellipsis") if lines == n.to_string() => n.to_string(),
                 (None, "normal", "no-ellipsis") => "none".into(),
                 _ => String::new(),
             }
@@ -503,7 +516,12 @@ pub fn serialize_computed_property_with_grid(
         "word-break" => i.ext.as_ref().and_then(|e| e.word_break_css).map(str::to_owned).unwrap_or_else(|| keyword(i.word_break)),
         "cursor" => i.ext.as_ref().and_then(|e| e.extra(PropId::Cursor)).map(str::to_owned).unwrap_or_else(|| keyword(i.cursor)),
         "pointer-events" => keyword(i.pointer_events),
-        "list-style-type" | "list-style" => keyword(i.list_style_type),
+        "list-style-type" => keyword(i.list_style_type),
+        "list-style" => crate::counters::format_list_style(
+            &keyword(i.list_style_type),
+            crate::props_ext::computed_str(b, i, PropId::ListStylePosition),
+            crate::props_ext::computed_str(b, i, PropId::ListStyleImage),
+        ),
         "border-collapse" => keyword(i.border_collapse),
         "table-layout" => keyword(b.table_layout),
         "border-spacing" => {
@@ -552,65 +570,8 @@ pub fn serialize_computed_property_with_grid(
         "min-height" => size_computed(&b.min_height, "auto"),
         "max-width" => size_computed(&b.max_width, "none"),
         "max-height" => size_computed(&b.max_height, "none"),
-        "margin" => four(&|s| size(b.margin.side(s), w, "auto")),
-        "padding" => four(&|s| lp(b.padding.side(s), w)),
-        "inset" => four(&|s| if b.position == Position::Static || border_box.is_none() || b.display == Display::Contents {
-            size_computed(b.inset.side(s), "auto")
-        } else {
-            size(b.inset.side(s), if s % 2 == 0 { h } else { w }, "auto")
-        }),
-        "border-width" => four(&|s| px(edge(b, s))),
-        "border-style" => four(&|s| keyword(b.border_style[s])),
-        "border-color" => four(&|s| color_of(border_color_id(s), b.border_color[s])),
-        "border-radius" => {
-            let h_str = four(&|s| lp_computed(&b.border_radius[s]));
-            if let Some(vr) = b.ext.as_ref().and_then(|e| e.border_radius_v.as_ref()) {
-                let v_str = four(&|s| lp_computed(&vr[s]));
-                if v_str != h_str { format!("{h_str} / {v_str}") } else { h_str }
-            } else {
-                h_str
-            }
-        }
-        "border" => {
-            let all: [String; 4] = std::array::from_fn(border_side);
-            if all.iter().all(|s| *s == all[0]) { all[0].clone() } else { String::new() }
-        }
-        "top" | "bottom" => {
-            let s = b.inset.side(side(key).unwrap());
-            if b.position == Position::Static || border_box.is_none() || b.display == Display::Contents {
-                size_computed(s, "auto")
-            } else {
-                size(s, h, "auto")
-            }
-        }
-        "left" | "right" => {
-            let s = b.inset.side(side(key).unwrap());
-            if b.position == Position::Static || border_box.is_none() || b.display == Display::Contents {
-                size_computed(s, "auto")
-            } else {
-                size(s, w, "auto")
-            }
-        }
         "z-index" => b.z_index.map_or_else(|| "auto".into(), |z| z.to_string()),
         "opacity" => num(b.opacity),
-        "overflow" => {
-            let (x, y) = (keyword(b.overflow_x), keyword(b.overflow_y));
-            if x == y { x } else { format!("{x} {y}") }
-        }
-        "overflow-x" => keyword(b.overflow_x),
-        "overflow-y" => keyword(b.overflow_y),
-        "background-color" | "background" => color_of(PropId::BackgroundColor, b.background_color),
-        "background-image" => b.ext.as_ref().and_then(|e| e.extra(PropId::BackgroundImage))
-            .map(str::to_owned).unwrap_or_else(|| images(&b.background_images)),
-        "background-size" => list_layers(&b.background_sizes, bg_size),
-        "background-position" => list_layers(&b.background_positions, position),
-        "background-repeat" => list_layers(&b.background_repeats, bg_repeat),
-        "background-origin" => list_layers(&b.background_origins, |o| keyword(*o)),
-        "background-clip" => b.ext.as_ref().and_then(|e| e.bg_clips_css.as_ref())
-            .map(|v| v.join(", "))
-            .unwrap_or_else(|| list_layers(&b.background_clips, |o| keyword(*o))),
-        "mask" | "mask-image" | "mask-size" | "mask-position" | "mask-repeat" | "mask-origin" | "mask-clip" | "mask-mode"
-        | "mask-composite" => mask(b, b.mask.as_deref().unwrap_or(&MaskStyle::default()), key),
         "mix-blend-mode" => keyword(b.mix_blend_mode),
         "object-fit" => b.ext.as_ref().and_then(|e| e.object_fit_css).map(str::to_owned).unwrap_or_else(|| keyword(b.object_fit)),
         "object-position" => format!("{} {}", lp_computed(&b.object_position.x), lp_computed(&b.object_position.y)),
@@ -732,6 +693,10 @@ pub fn serialize_computed_property_with_grid(
             let (bw, bh) = border_box.map_or((0.0, 0.0), |r| (r.width, r.height));
             let rect = Rect::new(0.0, 0.0, bw, bh);
             match crate::resolve_transform_matrix3d(&b.transform, &origin, rect) {
+                // CSS Transforms 2 §12: a matrix that is 2D serializes as `matrix()`.
+                Some(m) if [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&k| m[k] == 0.0) && m[10] == 1.0 && m[15] == 1.0 => {
+                    format!("matrix({})", [m[0], m[1], m[4], m[5], m[12], m[13]].map(num).join(", "))
+                }
                 Some(m) => format!("matrix3d({})", m.map(num).join(", ")),
                 None => crate::resolve_transform_matrix(&b.transform, &origin, rect)
                     .map_or_else(|| "none".into(), |m| format!("matrix({})", m.map(num).join(", "))),
@@ -774,10 +739,15 @@ pub fn serialize_computed_property_with_grid(
             }
         }
         "grid-template" => {
-            let rows = serialize_computed_property_with_grid(style, border_box, content_box, cb_size, used_grid, "grid-template-rows");
-            let cols = serialize_computed_property_with_grid(style, border_box, content_box, cb_size, used_grid, "grid-template-columns");
+            let rows = serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, used_grid.clone(), "grid-template-rows");
+            let cols = serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, used_grid, "grid-template-columns");
             let area_s = areas(&b.grid_template_areas, b.ext.as_ref().and_then(|e| e.grid_areas_dims));
             crate::grid_shorthand::rebuild_grid_template(&rows, &cols, &area_s)
+        }
+        "grid-lanes" => {
+            let read = |k| serialize_computed_property_with_grid_range(style, border_box, content_box, cb_size, used_grid.clone(), k);
+            let (cols, rows) = (read("grid-template-columns"), read("grid-template-rows"));
+            crate::grid_shorthand::format_grid_lanes_shorthand(&cols, &rows, &read("grid-template-areas"), &read("grid-lanes-direction"))
         }
         "grid-template-columns" | "grid-template-rows" => {
             let cols = key == "grid-template-columns";
@@ -789,10 +759,22 @@ pub fn serialize_computed_property_with_grid(
             let rnames = b.ext.as_ref().and_then(|e| {
                 if cols { e.grid_col_repeat_names.as_deref() } else { e.grid_row_repeat_names.as_deref() }
             });
+            let axis = used_grid.map(|(c, r, ec, er)| if cols { (c, ec) } else { (r, er) });
+            let laid_out = !entries.is_empty() || axis.as_ref().is_some_and(|(sizes, _)| !sizes.is_empty());
             match content_box {
-                Some(cb) if matches!(b.display, Display::Grid | Display::InlineGrid) && !entries.is_empty() => match used_grid {
-                    // The sizes layout gave the explicit tracks.
-                    Some((c, r)) => used_tracks(entries, if cols { c } else { r }, rnames),
+                Some(cb) if matches!(b.display, Display::Grid | Display::InlineGrid) && laid_out => match axis {
+                    // The sizes layout gave the tracks: implicit ones around the explicit grid.
+                    Some((sizes, explicit)) => {
+                        let end = explicit.end.min(sizes.len());
+                        let start = explicit.start.min(end);
+                        let mut out: Vec<String> = sizes[..start].iter().map(|v| px(*v)).collect();
+                        let middle = used_tracks(entries, &sizes[start..end], rnames);
+                        if !middle.is_empty() {
+                            out.push(middle);
+                        }
+                        out.extend(sizes[end..].iter().map(|v| px(*v)));
+                        out.join(" ")
+                    }
                     None => {
                         let (avail, gap) = if cols { (cb.width, &b.column_gap) } else { (cb.height, &b.row_gap) };
                         let stretch = if cols { b.justify_content_stretch } else { b.align_content == AlignContent::Stretch };
@@ -826,35 +808,43 @@ pub fn serialize_computed_property_with_grid(
                 PropId::from_name(k).and_then(|id| a.css_value(id)).unwrap_or_default()
             }
         }
-        k => {
-            let (group, name) = k.split_once('-').unwrap_or((k, ""));
-            let s = name.split('-').next().and_then(side);
-            match (group, s, name.rsplit('-').next()) {
-                ("margin", Some(s), _) => size(b.margin.side(s), w, "auto"),
-                ("padding", Some(s), _) => lp(b.padding.side(s), w),
-                ("border", Some(s), Some("width")) => px(edge(b, s)),
-                ("border", Some(s), Some("style")) => keyword(b.border_style[s]),
-                ("border", Some(s), Some("color")) => color_of(border_color_id(s), b.border_color[s]),
-                ("border", Some(s), _) if !name.contains('-') => border_side(s),
-                ("border", _, Some("radius")) => {
-                    let corner = ["top-left", "top-right", "bottom-right", "bottom-left"]
-                        .iter().position(|c| name.strip_suffix("-radius") == Some(*c));
-                    corner.map(|c| {
-                        let hs = lp_computed(&b.border_radius[c]);
-                        if let Some(vr) = b.ext.as_ref().and_then(|e| e.border_radius_v.as_ref()) {
-                            let vs = lp_computed(&vr[c]);
-                            if vs != hs { return format!("{hs} {vs}"); }
-                        }
-                        hs
-                    }).unwrap_or_default()
-                }
-                _ => String::new(),
-            }
-        }
+        _ => String::new(),
     }
 }
 
-fn edge(b: &BoxStyle, s: usize) -> f32 {
+pub(crate) fn edge(b: &BoxStyle, s: usize) -> f32 {
     let e = b.border_width;
     [e.top, e.right, e.bottom, e.left][s]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ua::tests::El;
+    use crate::{parse_inline_style, StyleEngine};
+
+    #[test]
+    fn used_tracks_serializes_leading_and_trailing_implicit_tracks() {
+        let css = "display: grid; grid-template-columns: [a] 100px [b] 200px [c]";
+        let s = StyleEngine::new().compute_style(El("div"), None, &parse_inline_style(css), Default::default());
+        let cb = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let read = |grid: Option<(&[f32], &[f32], Range<usize>, Range<usize>)>, prop: &str| {
+            serialize_computed_property_with_grid_range(&s, Some(cb), Some(cb), Size::new(400.0, 300.0), grid, prop)
+        };
+        let (cols, rows): (&[f32], &[f32]) = (&[10.0, 100.0, 200.0, 30.0, 40.0], &[50.0, 60.0]);
+        // CSS Grid 2 §7.2.6: implicit tracks before and after the explicit grid are listed too;
+        // the explicit ones keep their line names.
+        assert_eq!(read(Some((cols, rows, 1..3, 0..0)), "grid-template-columns"), "10px [a] 100px [b] 200px [c] 30px 40px");
+        assert_eq!(read(Some((cols, rows, 1..3, 0..0)), "grid-template-rows"), "50px 60px", "implicit-only rows list their sizes");
+        assert_eq!(
+            read(Some((cols, rows, 1..3, 0..0)), "grid-template"),
+            "50px 60px / 10px [a] 100px [b] 200px [c] 30px 40px",
+        );
+        // The explicit-only wrapper keeps its old output.
+        let wrapped = |prop| serialize_computed_property_with_grid(&s, Some(cb), Some(cb), Size::new(400.0, 300.0), Some((&cols[1..3], &[])), prop);
+        assert_eq!(wrapped("grid-template-columns"), "[a] 100px [b] 200px [c]");
+        assert_eq!(wrapped("grid-template-rows"), "none", "no rows at all is none");
+        assert_eq!(read(Some((cols, rows, 9..12, 0..0)), "grid-template-columns"), "10px 100px 200px 30px 40px [a] [b] [c]",
+            "an explicit range past the end clamps");
+    }
 }

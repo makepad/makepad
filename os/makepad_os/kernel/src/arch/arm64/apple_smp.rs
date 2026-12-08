@@ -59,21 +59,43 @@ mkp_apple_secondary_start:
     mrs x0, CurrentEL
     cmp x0, #(2 << 2)
     b.ne 2f
-    mov x0, #(1 << 31)
+    mrs x0, hcr_el2
+    and x0, x0, #(3 << 40)
+    orr x0, x0, #(1 << 31)
     msr hcr_el2, x0
-    mov x0, #3
-    msr cnthctl_el2, x0
+    isb
+    mrs x1, hcr_el2
     msr cntvoff_el2, xzr
+    tbz x1, #34, 96f
+    mov x0, #0xc03
+    msr cnthctl_el2, x0
+    mov x0, #(3 << 20)
+    mrs x2, id_aa64pfr1_el1
+    ubfx x2, x2, #24, #4
+    cbz x2, 95f
+    orr x0, x0, #(3 << 24)
+95: msr cptr_el2, x0
+    b 97f
+96: mov x0, #3
+    msr cnthctl_el2, x0
     mov x0, #0x33ff
     msr cptr_el2, x0
+97: mrs x0, id_aa64pfr0_el1
+    ubfx x2, x0, #4, #4
+    cmp x2, #2
+    b.ne 94f
     msr hstr_el2, xzr
-    msr vttbr_el2, xzr
+94: msr vttbr_el2, xzr
     ldr x0, ={sctlr_off}
-    msr sctlr_el1, x0
-    mov x0, #0x3c5
+    tbz x1, #34, 93f
+    msr S3_5_C1_C0_0, x0
+    b 92f
+93: msr sctlr_el1, x0
+92: mov x0, #0x3c5
     msr spsr_el2, x0
     adr x0, 2f
     msr elr_el2, x0
+    isb
     eret
 2:  ldr x0, ={sctlr_off}
     msr sctlr_el1, x0

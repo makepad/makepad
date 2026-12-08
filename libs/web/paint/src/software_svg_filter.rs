@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure-Rust SVG `<filter>` primitive graph evaluation consuming `makepad_svg::filter`.
 //! - Single-parse `DataUrl` filters + `SvgBudget` cycle/recursion guard across `<feImage>` & `data:`.
 //! - Delegates morphology (O(W*H) separable deque), Sobel lighting, and turbulence to `software_svg_filter_ops`.
@@ -17,7 +18,7 @@ use makepad_svg::filter::{
 };
 use makepad_svg::parse::{parse_svg_with, SvgParseOptions};
 use makepad_svg::resolve::{apply_svg_view_fragment, BboxCache, SvgBudget};
-use makepad_svg::values::{PreserveAspectRatio, SvgLen, SvgUnits};
+use makepad_svg::values::{LenContext, PreserveAspectRatio, SvgLen, SvgUnits};
 use makepad_web_css::{mul_affine, Filter};
 use makepad_web_types::{FilterOp, Rect, Size, TextMeasurer};
 use std::collections::HashMap;
@@ -58,16 +59,18 @@ fn clamp_bounds(b: [i32; 4], center: [i32; 4]) -> [i32; 4] {
 #[allow(clippy::too_many_arguments)]
 fn rect_in_units(
     units: SvgUnits, x: Option<SvgLen>, y: Option<SvgLen>, w: Option<SvgLen>, h: Option<SvgLen>,
-    default: Rect, bbox: Rect, basis: (f32, f32),
+    default: Rect, bbox: Rect, basis: (f32, f32), font_size: f32,
 ) -> Rect {
+    // `em`/`ex` resolve against the `<filter>`'s font size, also as bounding-box fractions.
+    let len = |v: SvgLen, b: f32| v.resolve_ctx(LenContext { basis: b, font_size, root_font_size: 16.0 });
     let rx = |l: Option<SvgLen>, def: f32, off: f32, dim: f32, b: f32| match (l, units) {
-        (Some(v), SvgUnits::ObjectBoundingBox) => off + v.resolve(1.0) * dim,
-        (Some(v), SvgUnits::UserSpaceOnUse) => v.resolve(b),
+        (Some(v), SvgUnits::ObjectBoundingBox) => off + len(v, 1.0) * dim,
+        (Some(v), SvgUnits::UserSpaceOnUse) => len(v, b),
         (None, _) => def,
     };
     let rs = |l: Option<SvgLen>, def: f32, dim: f32, b: f32| match (l, units) {
-        (Some(v), SvgUnits::ObjectBoundingBox) => v.resolve(1.0) * dim,
-        (Some(v), SvgUnits::UserSpaceOnUse) => v.resolve(b),
+        (Some(v), SvgUnits::ObjectBoundingBox) => len(v, 1.0) * dim,
+        (Some(v), SvgUnits::UserSpaceOnUse) => len(v, b),
         (None, _) => def,
     };
     Rect::new(
@@ -94,7 +97,7 @@ impl Raster<'_> {
         for step in steps {
             if let SvgFilterStep::Url(id) = step {
                 if let Some(def) = doc.defs.filter_defs.get(id) {
-                    let fr = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis);
+                    let fr = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis, def.font_size);
                     domain = union_bounds(domain, pixel_bounds(sp.device_rect(fr), 2.0));
                 }
             }
@@ -111,6 +114,7 @@ impl Raster<'_> {
         basis: (f32, f32),
         current_color: (f32, f32, f32, f32),
         mut layer: Layer,
+        source_tainted: bool,
         target: [i32; 4],
         budget: &mut SvgBudget,
         measurer: &mut dyn TextMeasurer,
@@ -133,7 +137,9 @@ impl Raster<'_> {
                 }
             }
         }
-        let mut tainted = false;
+        // A backdrop read as `SourceGraphic` may hold pixels the page cannot see (Filter
+        // Effects 2 §3.2), so it starts tainted.
+        let mut tainted = source_tainted;
         for step in resolved {
             match step {
                 ResolvedStep::Css { op, tainted: step_tainted } => {
@@ -178,7 +184,7 @@ impl Raster<'_> {
         current_color: (f32, f32, f32, f32), src_layer: &Layer, src_tainted: bool,
         sp: Space, target: [i32; 4], budget: &mut SvgBudget, measurer: &mut dyn TextMeasurer,
     ) -> (Layer, bool) {
-        let filter_rect = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis);
+        let filter_rect = rect_in_units(def.units, Some(def.x), Some(def.y), Some(def.width), Some(def.height), bbox, bbox, basis, def.font_size);
         if filter_rect.width <= 0.0 || filter_rect.height <= 0.0 || def.prims.is_empty() {
             return (Layer::new([0; 4], [0.0; 4], 1.0), src_tainted);
         }
@@ -250,7 +256,7 @@ impl Raster<'_> {
                     join(input_region(prim.in1.as_deref()), input_region(prim.in2.as_deref())),
                 _ => input_region(prim.in1.as_deref()),
             };
-            let sub_rect = rect_in_units(def.prim_units, prim.x, prim.y, prim.width, prim.height, default, bbox, basis);
+            let sub_rect = rect_in_units(def.prim_units, prim.x, prim.y, prim.width, prim.height, default, bbox, basis, def.font_size);
             let sub_bounds = intersect(f_bounds, pixel_bounds(sp.snapped(sub_rect).unwrap_or_else(|| sp.device_rect(sub_rect)), 0.0));
             let mut out = FilterBuf::new(f_bounds, sub_bounds, interp);
             let [fx0, fy0, fx1, _] = f_bounds;
@@ -459,7 +465,10 @@ impl Raster<'_> {
                     out.tainted = *tainted || inp.tainted;
                     let base = if *use_cc { Some(local_color.unwrap_or(current_color)) } else { *color }.unwrap_or((1.0, 1.0, 1.0, 1.0));
                     let lc = convert_px(premul_f32(base, 1.0), ColorInterp::Srgb, interp);
-                    eval_lighting(&inp, sub_bounds, *specular, lc, *surface_scale, *k, *exp, *light, prim_scale, sp, &mut out);
+                    // Without a light source the result stays transparent black.
+                    if let Some(light) = light {
+                        eval_lighting(&inp, sub_bounds, *specular, lc, *surface_scale, *k, *exp, *light, prim_scale, sp, &mut out);
+                    }
                 }
                 PrimKind::Turbulence { base_freq_x, base_freq_y, num_octaves, seed, kind, .. } => {
                     eval_turbulence(sub_bounds, *base_freq_x, *base_freq_y, *num_octaves, *seed, *kind, sp, &mut out);
@@ -489,12 +498,27 @@ impl Raster<'_> {
             clip: Clip { bounds: sub_bounds, shapes: Vec::new() },
             frames: Vec::new(),
             hidden: 0,
-            res: self.res,
+            res: self.res, pixelated: self.pixelated,
         };
-        if let Some(id) = href.strip_prefix('#') {
+        if let Some(fb) = href.strip_prefix("makepad-image-handle:").and_then(|n| n.parse().ok())
+            .and_then(|n| self.res.images.get(&makepad_web_types::ImageHandle(n))) {
+            // A picture the page fetched for this `<feImage>`, fitted into its subregion.
+            let (iw, ih) = (fb.width as f32, fb.height as f32);
+            let dst = match par {
+                PreserveAspectRatio::None => sub_rect,
+                PreserveAspectRatio::Align { x, y, slice } => {
+                    let s = if slice { (sub_rect.width / iw).max(sub_rect.height / ih) } else { (sub_rect.width / iw).min(sub_rect.height / ih) };
+                    let (dw, dh) = (iw * s, ih * s);
+                    Rect::new(sub_rect.x + x.factor() * (sub_rect.width - dw), sub_rect.y + y.factor() * (sub_rect.height - dh), dw, dh)
+                }
+            };
+            sub.picture(dst, Some(fb));
+        } else if let Some(id) = href.strip_prefix('#') {
             if let Some(def) = doc.defs.nodes_by_id.get(id) {
                 let key = format!("feimage:{id}");
                 if budget.push_ref(&key) {
+                    // Drawn like `<use>` placed at the subregion's origin, as browsers do.
+                    sub.transform = mul_affine(sp.m, [1.0, 0.0, 0.0, 1.0, sub_rect.x, sub_rect.y]);
                     let mut sub_cache = BboxCache::default();
                     sub.render_svg_node(doc, &def.scene, basis, budget, &mut sub_cache, measurer);
                     budget.pop_ref();
@@ -547,5 +571,63 @@ impl Raster<'_> {
                 out.px[(y - fy0) as usize * fw + (x - fx0) as usize] = convert_px(layer.pixel(x, y), ColorInterp::Srgb, interp);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{rasterize_display_list, RgbaFramebuffer, SoftwareResources};
+    use makepad_web_types::{BorderRadii, Color, DisplayItem, DisplayList, ImageHandle, Rect, Size, SvgHandle};
+
+    /// An `<feImage>` whose `href` the page rewrote to a fetched picture's handle draws that
+    /// picture into its subregion, fitted by `preserveAspectRatio`; a handle with no picture
+    /// draws nothing.
+    #[test]
+    fn feimage_external_raster_and_backdrop_svg_url_filter() {
+        let (blue, red) = (Color::rgb(0, 0, 255), Color::rgb(255, 0, 0));
+        let mut res = SoftwareResources::default();
+        res.images.insert(ImageHandle(7), RgbaFramebuffer::new(2, 2, blue));
+        let filter = |id: &str, href: &str, par: &str| format!(
+            r#"<filter id="{id}" x="0" y="0" width="1" height="1"><feImage href="{href}" preserveAspectRatio="{par}"/></filter>"#);
+        res.put_svg(SvgHandle(1), &format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{}{}{}</svg>"#,
+            filter("fill", "makepad-image-handle:7", "none"),
+            filter("meet", "makepad-image-handle:7", "xMinYMin meet"),
+            filter("missing", "makepad-image-handle:99", "none")));
+        let bbox = Rect::new(10.0, 10.0, 20.0, 10.0);
+        let draw = |id: &str| {
+            let items = vec![
+                DisplayItem::PushSvgFilter { bounds: bbox, bbox, svg: SvgHandle(1), filter: format!("url(\"#{id}\")"), current_color: Color::BLACK },
+                DisplayItem::FillRect { rect: bbox, color: red, radii: BorderRadii::ZERO },
+                DisplayItem::PopFilter,
+            ];
+            rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items }, &res)
+        };
+        let fb = draw("fill");
+        assert_eq!([fb.pixel(12, 12), fb.pixel(28, 18), fb.pixel(5, 5)], [blue, blue, Color::WHITE],
+            "preserveAspectRatio none stretches the picture over the subregion, replacing the content");
+        let fb = draw("meet");
+        assert_eq!([fb.pixel(14, 15), fb.pixel(25, 15)], [blue, Color::WHITE],
+            "xMinYMin meet fits the square picture at the left of the wide subregion");
+        let fb = draw("missing");
+        assert_eq!(fb.pixel(20, 15), Color::WHITE, "a handle with no picture draws a transparent image");
+
+        // `backdrop-filter: url(#move)` as the box painter emits it: the backdrop becomes the
+        // filter's SourceGraphic, which is tainted, so a displacement map it drives does nothing.
+        res.put_svg(SvgHandle(2), r#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="move" x="0" y="0" width="1" height="1">
+            <feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="40" xChannelSelector="R" yChannelSelector="A"/></filter></svg>"#);
+        let whole = Rect::new(0.0, 0.0, 40.0, 30.0);
+        let items = vec![
+            DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, 20.0, 30.0), color: red, radii: BorderRadii::ZERO },
+            DisplayItem::FillRect { rect: Rect::new(20.0, 0.0, 20.0, 30.0), color: blue, radii: BorderRadii::ZERO },
+            DisplayItem::PushGroup { blend: makepad_web_types::BlendMode::Normal, isolate: false },
+            DisplayItem::PushClip { rect: whole, radii: BorderRadii::ZERO },
+            DisplayItem::PushSvgFilter { bounds: whole, bbox: whole, svg: SvgHandle(2), filter: "url(\"#move\")".into(), current_color: Color::BLACK },
+            DisplayItem::BackdropFilter { rect: whole, radii: BorderRadii::ZERO, ops: vec![makepad_web_types::FilterOp::Blur(0.0)] },
+            DisplayItem::PopFilter,
+            DisplayItem::PopClip,
+            DisplayItem::PopGroup,
+        ];
+        let fb = rasterize_display_list(&DisplayList { viewport: Size::new(40.0, 30.0), content_size: Size::ZERO, background: Color::WHITE, items }, &res);
+        assert_eq!([fb.pixel(10, 15), fb.pixel(30, 15)], [red, blue], "a tainted backdrop is not displaced");
     }
 }

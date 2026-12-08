@@ -3,14 +3,71 @@ use makepad_os_core::jit_hud::{
     cause_name, classify_spike, HudBarSample, HudLiveMetrics, JitHudInput, SpikeInputs, HUD_BARS,
     SPIKE_THRESHOLD_NS,
 };
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const RING_CAP: usize = 128;
 const SUMMARY_INTERVAL_NS: u64 = 1_000_000_000;
 const MAX_SPIKES_PER_SEC: u64 = 4;
+const MAX_LOG_QUEUE: usize = 16;
 const BIG: u32 = 1 << 16;
+
+struct AsyncPerfLog {
+    q: Mutex<VecDeque<String>>,
+    cv: Condvar,
+}
+
+impl AsyncPerfLog {
+    fn new() -> Self {
+        Self { q: Mutex::new(VecDeque::with_capacity(MAX_LOG_QUEUE)), cv: Condvar::new() }
+    }
+
+    // Drop the newest line when full. The consumer releases this lock before writing to UART.
+    fn push(&self, line: String) -> bool {
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= MAX_LOG_QUEUE {
+            return false;
+        }
+        q.push_back(line);
+        self.cv.notify_one();
+        true
+    }
+
+    fn pop_blocking(&self) -> String {
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(line) = q.pop_front() {
+                return line;
+            }
+            q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static PERF_LOG: OnceLock<Arc<AsyncPerfLog>> = OnceLock::new();
+
+fn global_perf_log() -> &'static Arc<AsyncPerfLog> {
+    PERF_LOG.get_or_init(|| {
+        let log = Arc::new(AsyncPerfLog::new());
+        let worker = Arc::clone(&log);
+        let _ = std::thread::Builder::new().name("perf-log".to_string()).spawn(move || {
+            // MakepadOS maps nice 10 to the background class on the A53 cores.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+            unsafe {
+                extern "C" { fn setpriority(which: i32, who: u32, prio: i32) -> i32; }
+                let _ = setpriority(0, 0, 10);
+            }
+            loop {
+                let line = worker.pop_blocking();
+                println!("{line}");
+            }
+        });
+        log
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct FrameRecord {
     pub frame_us: u32,
@@ -275,15 +332,50 @@ pub fn hud_metrics(now_ns:u64) -> HudLiveMetrics {
 }
 pub fn record_gpu_frame(frame_seq:u64,present_ns:u64,gpu_ns:u64,vop_wait_ns:u64,jit:&JitHudInput,free_mib_probe:Option<fn()->u32>) {
     let (spike,summary) = global_telemetry().record_gpu_frame_collect(frame_seq,present_ns,gpu_ns,vop_wait_ns,&jit.into(),free_mib_probe);
-    if let Some(line) = spike { println!("{line}"); }
-    if let Some(line) = summary { println!("{line}"); }
+    if spike.is_some() || summary.is_some() {
+        let log = global_perf_log();
+        if let Some(line) = spike { let _ = log.push(line); }
+        if let Some(line) = summary { let _ = log.push(line); }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static GLOBAL_TELEMETRY_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn async_perf_log_caps_queue_and_drops_overflow_without_blocking() {
+        let log = AsyncPerfLog::new();
+        for i in 0..MAX_LOG_QUEUE + 4 {
+            assert_eq!(log.push(i.to_string()), i < MAX_LOG_QUEUE);
+        }
+        for i in 0..MAX_LOG_QUEUE {
+            assert_eq!(log.pop_blocking(), i.to_string());
+        }
+        assert!(log.q.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn perf_telemetry_record_gpu_frame_returns_without_blocking_on_summary() {
+        let _guard = GLOBAL_TELEMETRY_TEST.lock().unwrap();
+        let jit = JitHudInput::default();
+        let start = global_telemetry().ring.lock().unwrap().last_present.unwrap_or(0);
+        record_gpu_frame(0, start, 0, 0, &jit, None);
+        let end = start + SUMMARY_INTERVAL_NS + 1_000_000;
+        record_gpu_frame(1, end, 30_000_000, 0, &jit, None);
+        assert!(PERF_LOG.get().is_some(), "reporting went through the async logger");
+        let metrics = hud_metrics(end);
+        assert!(metrics.fps > 0, "summary published");
+        let spike = metrics.bars.last().unwrap();
+        assert_eq!(spike.frame_us, 1_001_000);
+        assert_eq!(cause_name(spike.cause), "GPU");
+    }
+
     #[test]
     fn ui_busy_tracks_touch_and_three_consecutive_slow_frames() {
+        let _guard = GLOBAL_TELEMETRY_TEST.lock().unwrap();
         let t = global_telemetry();
         let jit = RelaxLiveSnapshot::default();
         note_touch_active(true);

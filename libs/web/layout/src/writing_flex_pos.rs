@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 //! Axis projection for flex and positioned layout. Fragments and constraints
 //! use physical coordinates; flex distribution runs from main/cross start.
 
-use crate::bfc::{clamp, content_size, layout_box, layout_box_intrinsic_height, min_max, BoxEdges, Constraint, Ctx, WidthMode};
+use crate::bfc::{clamp, content_size, layout_box, layout_box_in_bfc, layout_box_intrinsic_height, min_max, BoxEdges, Constraint, Ctx, WidthMode};
 use crate::box_tree::{BoxKind, BoxNode, InlineItem};
 use crate::floats::FloatContext;
 use crate::paintable::Frag;
@@ -79,11 +80,15 @@ pub(crate) struct VerticalItem {
     last_baseline: Option<f32>,
 }
 
+fn alphabetic_baseline(style: &ComputedStyle) -> bool {
+    matches!(style.inherited.writing_mode(), WritingMode::SidewaysRl | WritingMode::SidewaysLr)
+        || style.inherited.ext.as_ref().and_then(|e| e.extra(PropId::TextOrientation)) == Some("sideways")
+}
+
 /// Position of a vertical line's alignment baseline measured from block-start.
 fn line_baseline(line: &crate::paintable::FragLine, style: &ComputedStyle) -> f32 {
     let ws = style.inherited.writing_space();
-    if matches!(ws.mode, WritingMode::SidewaysRl | WritingMode::SidewaysLr)
-        || style.inherited.ext.as_ref().and_then(|e| e.extra(PropId::TextOrientation)) == Some("sideways") {
+    if alphabetic_baseline(style) {
         if ws.mode == WritingMode::VerticalLr {
             // The alphabetic line-under edge is physically left in vertical-lr.
             line.rect.y + line.rect.bottom() - line.baseline
@@ -98,44 +103,69 @@ fn line_baseline(line: &crate::paintable::FragLine, style: &ComputedStyle) -> f3
 /// Give the line breaker a logical view of definite atomic margin boxes.
 /// Its line advance is the physical height and its thickness is the width.
 /// Percentage sizes that need an indefinite base remain with the shared IFC.
-fn inline_measurement_box<'a>(b: &BoxNode<'a>, inline: Option<f32>) -> Option<BoxNode<'a>> {
+fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32>, block: Option<f32>) -> Option<BoxNode<'a>> {
     let mut view = BoxNode::new(BoxKind::Block, b.style.clone(), b.id, b.order, false);
     view.inline_content = true;
     view.first_formatted_line = b.first_formatted_line;
     view.inline.reserve(b.inline.len());
     let ws = b.style.inherited.writing_space();
+    let mut owners = Vec::new();
     for item in &b.inline {
         let piece = match item {
-            InlineItem::Atomic(child) => {
+            InlineItem::Atomic(child) | InlineItem::Float(child) => {
                 let cs = &child.style.box_style;
                 let e = crate::bfc::box_edges(&child.style, inline.unwrap_or(0.0));
+                let empty = matches!(child.kind, BoxKind::Block) && child.inline.is_empty()
+                    && child.children.is_empty() && cs.aspect_ratio.effective(None).is_none();
                 let definite = |size, min, max, base, pb| {
-                    let v = content_size(size, base, pb, cs.box_sizing)?;
+                    let v = content_size(size, base, pb, cs.box_sizing)
+                        .or_else(|| (empty && matches!(size, LengthOrAuto::Auto)).then_some(0.0))?;
                     let (lo, hi) = min_max(min, max, base, pb, cs.box_sizing);
                     Some(clamp(v, lo, hi) + pb)
                 };
-                let w = definite(&cs.width, &cs.min_width, &cs.max_width, None, e.pb_width())?;
-                let h = definite(&cs.height, &cs.min_height, &cs.max_height, inline, e.pb_height())?;
+                let (w, h) = if matches!(child.kind, BoxKind::Replaced(_)) {
+                    let size = crate::sizing::replaced_used_size(ctx, child, block, inline);
+                    (size.width + e.pb_width(), size.height + e.pb_height())
+                } else {
+                    (definite(&cs.width, &cs.min_width, &cs.max_width, block, e.pb_width())?,
+                     definite(&cs.height, &cs.min_height, &cs.max_height, inline, e.pb_height())?)
+                };
                 let mut style = child.style.anonymous_block();
                 let p = &mut style.box_style;
                 p.width = LengthOrAuto::px(h);
                 p.height = LengthOrAuto::px(w);
-                p.vertical_align = cs.vertical_align;
+                let owner: &ComputedStyle = owners.last().copied().unwrap_or(&b.style);
+                p.vertical_align = if (empty || matches!(child.kind, BoxKind::Replaced(_)))
+                    && cs.vertical_align == makepad_web_css::VerticalAlign::Baseline && !alphabetic_baseline(owner) {
+                    // Project a synthesized central baseline onto the line breaker's
+                    // alphabetic baseline. Both the line strut and the atomic margin
+                    // box then extend half their block size on either side of center.
+                    let metrics = crate::inline_segs::font_info(ctx, owner);
+                    makepad_web_css::VerticalAlign::Length((metrics.above - metrics.below - w - e.margin.horizontal()) * 0.5)
+                } else { cs.vertical_align };
                 let m = e.margin;
                 let physical = [m.top, m.right, m.bottom, m.left];
                 let [bs, ie, be, is] = ws.logical_to_physical_edges().map(|side| LengthOrAuto::px(physical[side]));
                 (p.margin.top, p.margin.bottom) = (bs, be);
                 (p.margin.left, p.margin.right) = if ws.dir == Direction::Ltr { (is, ie) } else { (ie, is) };
-                InlineItem::Atomic(BoxNode::new(BoxKind::Block, style.into(), child.id, child.order, true))
+                p.float = cs.float;
+                p.clear = cs.clear;
+                let projected = BoxNode::new(BoxKind::Block, style.into(), child.id, child.order, true);
+                if matches!(item, InlineItem::Float(_)) { InlineItem::Float(projected) } else { InlineItem::Atomic(projected) }
             }
             InlineItem::Text { text, style, node, decoration } => InlineItem::Text {
                 text, style: style.clone(), node: *node, decoration: *decoration,
             },
-            InlineItem::Open { style, node, order } => InlineItem::Open { style: style.clone(), node: *node, order: *order },
-            InlineItem::Close => InlineItem::Close,
+            InlineItem::Open { style, node, order } => {
+                owners.push(style.as_ref());
+                InlineItem::Open { style: style.clone(), node: *node, order: *order }
+            }
+            InlineItem::Close => {
+                owners.pop();
+                InlineItem::Close
+            }
             InlineItem::Break(clear) => InlineItem::Break(*clear),
             InlineItem::OutOfFlow(_) => continue,
-            InlineItem::Float(_) => return None,
         };
         view.inline.push(piece);
     }
@@ -144,17 +174,21 @@ fn inline_measurement_box<'a>(b: &BoxNode<'a>, inline: Option<f32>) -> Option<Bo
 
 impl VerticalItem {
     pub fn measure(ctx: &mut Ctx, b: &BoxNode<'_>, e: &BoxEdges, cb_h: Option<f32>, available_h: f32, stretch: Option<f32>) -> Option<Self> {
+        Self::measure_in_width(ctx, b, e, cb_h, available_h, stretch, None)
+    }
+
+    pub(crate) fn measure_in_width(ctx: &mut Ctx, b: &BoxNode<'_>, e: &BoxEdges, cb_h: Option<f32>,
+        available_h: f32, stretch: Option<f32>, block: Option<f32>) -> Option<Self> {
         if !b.inline_content || !matches!(b.kind, BoxKind::Block) || !b.style.inherited.writing_mode().is_vertical()
             || b.style.box_style.is_query_container()
-            || b.inline.iter().any(|i| matches!(i, InlineItem::Float(_)))
         {
             return None;
         }
         let bs = &b.style.box_style;
         let pb = e.pb_height();
         let definite = content_size(&bs.height, cb_h, pb, bs.box_sizing).or(stretch);
-        let projected = if b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_))) {
-            Some(inline_measurement_box(b, definite)?)
+        let projected = if b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_) | InlineItem::Float(_))) {
+            Some(inline_measurement_box(ctx, b, definite, block)?)
         } else { None };
         let source = projected.as_ref().unwrap_or(b);
         let contained = crate::sizing::contained_size_with_ratio(b, [None, cb_h], [e.pb_width(), pb], false);
@@ -182,7 +216,14 @@ impl VerticalItem {
 
     fn reflow(&mut self, ctx: &mut Ctx, b: &BoxNode<'_>, inline: f32) {
         if self.inline == inline { return; }
-        let lines = crate::ifc::layout_inline(ctx, b, inline, None, &mut FloatContext::default(), Point::ZERO);
+        let mut floats = FloatContext::default();
+        let mut lines = crate::ifc::layout_inline(ctx, b, inline, None, &mut floats, Point::ZERO);
+        lines.height = lines.height.max(floats.clear_y(makepad_web_css::Clear::Both));
+        if let Some(clamp) = crate::bfc::effective_clamp(&b.style.box_style) {
+            if let Some(h) = crate::line_clamp::apply_line_clamp(ctx, &mut lines, &b.style, inline, &clamp, f32::INFINITY) {
+                lines.height = h;
+            }
+        }
         let baseline = |line: &crate::paintable::FragLine| line_baseline(line, &b.style);
         self.inline = inline;
         self.block = self.block_override.unwrap_or(lines.height);
@@ -192,7 +233,7 @@ impl VerticalItem {
 }
 
 pub(crate) fn layout_item<'a>(
-    ctx: &mut Ctx, it: &mut crate::flex_align::FlexItem<'a>, mut c: Constraint, intrinsic_height: bool,
+    ctx: &mut Ctx, it: &mut crate::flex_align::FlexItem<'a>, mut c: Constraint, cb_inline: f32, intrinsic_height: bool,
 ) -> Frag<'a> {
     if let Some(v) = &mut it.vertical {
         let bs = &it.b.style.box_style;
@@ -200,8 +241,11 @@ pub(crate) fn layout_item<'a>(
         if let Some(h) = c.forced_height {
             let inline = (h - pb_h).max(0.0);
             if inline != v.inline {
-                let projected = it.b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_)))
-                    .then(|| inline_measurement_box(it.b, Some(inline))).flatten();
+                let projected = it.b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_) | InlineItem::Float(_)))
+                    .then(|| {
+                        let block = match c.width { WidthMode::Forced(w) => Some((w - it.e.pb_width()).max(0.0)), _ => None };
+                        inline_measurement_box(ctx, it.b, Some(inline), block)
+                    }).flatten();
                 v.reflow(ctx, projected.as_ref().unwrap_or(it.b), inline);
             }
         } else if bs.height.is_auto() && bs.aspect_ratio.effective(None).is_none() {
@@ -224,7 +268,17 @@ pub(crate) fn layout_item<'a>(
             c.width = WidthMode::Forced(clamp(hi.min(available.max(lo)), min, max) + pb);
         }
     }
-    if intrinsic_height { layout_box_intrinsic_height(ctx, it.b, &c) } else { layout_box(ctx, it.b, &c) }
+    if let BoxKind::Replaced(r) = &it.b.kind {
+        if c.cb_width != cb_inline && it.e != crate::bfc::box_edges(&it.b.style, c.cb_width) {
+            c = crate::sizing::replaced_flex_constraint(ctx, it.b, r, c, it.e, cb_inline);
+        }
+    }
+    if intrinsic_height {
+        layout_box_intrinsic_height(ctx, it.b, &c)
+    } else {
+        layout_box_in_bfc(ctx, it.b, &c, &mut FloatContext::default(), Point::ZERO, it.e,
+            false, false, (0.0, Default::default(), 0))
+    }
 }
 
 /// Intrinsic physical width of a vertical flex container. CSS Flexbox
@@ -240,11 +294,27 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
         !c.is_out_of_flow() && c.style.inherited.visibility != makepad_web_css::Visibility::Collapse
     }).collect();
     if wrap && !main_x { children.sort_by_key(|c| c.style.box_style.order); }
+    let axes = FlexAxes::new(&b.style);
+    let baseline_preference = |cs: &makepad_web_css::BoxStyle| {
+        use crate::align_util::SelfKw;
+        if cs.margin.left.is_auto() || cs.margin.right.is_auto() { return None; }
+        match crate::align_util::resolve_align_self(cs, bs).kw {
+            SelfKw::FirstBaseline => Some(true),
+            SelfKw::LastBaseline => Some(false),
+            _ => None,
+        }
+    };
+    let shares_baselines = !main_x && children.iter()
+        .filter(|c| baseline_preference(&c.style.box_style).is_some()).nth(1).is_some();
+    // Each intrinsic width has two groups aligned to opposite fallback edges.
+    // A group contributes the largest ascent plus the largest descent on its line.
+    let empty_groups = [[(f32::NEG_INFINITY, f32::NEG_INFINITY); 2]; 2];
+    let mut groups = empty_groups;
     let (mut low, mut high, mut line_low, mut line_high) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut used = 0.0;
     for (index, c) in children.into_iter().enumerate() {
         let cs = &c.style.box_style;
-        let e = crate::bfc::box_edges(&c.style, 0.0);
+        let e = crate::bfc::box_edges(&c.style, height.unwrap_or(0.0));
         let pb = e.pb_width();
         let outer = pb + e.margin.horizontal();
         let vertical = VerticalItem::measure(ctx, c, &e, height, height.unwrap_or(ctx.viewport.height), None);
@@ -255,7 +325,7 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
             let width = clamp(resolve(&cs.width).unwrap_or(v.block), min, max) + outer;
             (width, width)
         } else {
-            crate::sizing::outer_intrinsic_widths_with_height(ctx, c, height, None)
+            crate::sizing::outer_intrinsic_widths_in(ctx, c, height, None, height.unwrap_or(0.0))
         };
         if main_x {
             let basis = if cs.flex_basis.is_auto() { &cs.width } else { &cs.flex_basis };
@@ -284,6 +354,7 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
                     low += line_low + width_gap;
                     high += line_high + width_gap;
                     (line_low, line_high) = (0.0, 0.0);
+                    groups = empty_groups;
                     used = size;
                 } else {
                     used += size + if index == 0 { 0.0 } else { inline_gap };
@@ -291,6 +362,34 @@ pub(crate) fn intrinsic_widths(ctx: &mut Ctx, b: &BoxNode<'_>, height: Option<f3
             }
             line_low = line_low.max(lo);
             line_high = line_high.max(hi);
+            if let Some(first) = baseline_preference(cs).filter(|_| shares_baselines) {
+                let mut measure = |outer: f32| {
+                    let width = (outer - e.margin.horizontal()).max(pb);
+                    let known = vertical.and_then(|v| if first { v.first_baseline } else { v.last_baseline });
+                    let frag = if known.is_some() {
+                        let mut frag = Frag::new(c);
+                        frag.size.width = width;
+                        frag.border = e.border;
+                        frag.padding = e.padding;
+                        frag
+                    } else {
+                        let constraint = Constraint { cb_width: width, cb_height: height, width: WidthMode::Forced(width),
+                            forced_height: vertical.map(|v| v.inline() + e.pb_height()), independent: true };
+                        layout_box(ctx, c, &constraint)
+                    };
+                    let (x, group) = item_cross_baseline(&frag, Some(c), vertical, axes, first);
+                    (x + e.margin.left, usize::from(group))
+                };
+                let min = measure(lo);
+                let max = if lo == hi { min } else { measure(hi) };
+                let include = |group: &mut (f32, f32), above, below| {
+                    group.0 = group.0.max(above);
+                    group.1 = group.1.max(below);
+                    group.0 + group.1
+                };
+                line_low = line_low.max(include(&mut groups[0][min.1], min.0, lo - min.0));
+                line_high = line_high.max(include(&mut groups[1][max.1], max.0, hi - max.0));
+            }
         }
     }
     (low + line_low, high + line_high)
@@ -304,6 +403,27 @@ pub(crate) fn widths_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, height: f32) ->
     } else {
         crate::sizing::intrinsic_content_widths_with_own_h(ctx, b, height)
     }
+}
+
+/// Select the outer flex line in logical order. Along a line the margin-boxes
+/// advance on the main axis. The first item after a break starts a new run.
+fn baseline_flex_line<'a, 'b>(f: &'a Frag<'b>, first: bool) -> &'a [Frag<'b>] {
+    let children = &f.children;
+    let axes = FlexAxes::new(&f.style);
+    if f.style.box_style.flex_wrap == FlexWrap::NoWrap { return children; }
+    let edges = |c: &Frag<'_>| {
+        let (lo, hi) = if axes.main_x {
+            (c.pos.x - c.margin.left, c.pos.x + c.size.width + c.margin.right)
+        } else {
+            (c.pos.y - c.margin.top, c.pos.y + c.size.height + c.margin.bottom)
+        };
+        if axes.main_flip() { (-hi, -lo) } else { (lo, hi) }
+    };
+    let mut breaks = children.windows(2).enumerate()
+        .filter(|(_, pair)| edges(&pair[1]).0 + crate::bfc::EPS < edges(&pair[0]).1)
+        .map(|(i, _)| i + 1);
+    if first != axes.wrap_reverse { &children[..breaks.next().unwrap_or(children.len())] }
+    else { &children[breaks.next_back().unwrap_or(0)..] }
 }
 
 /// A vertical container with no lines of its own can export a child's
@@ -320,6 +440,9 @@ fn vertical_line_baseline(
         });
     let bs = &f.style.box_style;
     let clip = |x: f32| if bs.is_scroll_container() { x.clamp(0.0, f.size.width) } else { x };
+    if let Some(pos) = f.grid_abspos.as_ref().and_then(|grid| grid.block_baselines[usize::from(!first)]) {
+        return Some(clip(f.border.left + f.padding.left + pos));
+    }
     if let Some(from_start) = line_pos {
         return Some(clip(if ws.mode.is_block_rtl() {
             f.size.width - f.border.right - f.padding.right - from_start
@@ -332,10 +455,11 @@ fn vertical_line_baseline(
     let in_flow = |c: &&Frag<'_>| !c.style.is_out_of_flow() && c.style.box_style.float == makepad_web_css::Float::None;
     let mut children = f.children.iter().filter(in_flow);
     let export = |c: &Frag<'_>| vertical_line_baseline(c, None, None, first).map(|pos| c.pos.x + pos);
-    let pos = if source.is_some_and(|b| matches!(b.kind, BoxKind::Fieldset)) {
+    let pos = if f.is_fieldset || source.is_some_and(|b| matches!(b.kind, BoxKind::Fieldset)) {
         // Fieldset layout puts the anonymous content box after the legend.
         children.next_back().and_then(export)
-    } else if flex && bs.flex_wrap == FlexWrap::NoWrap {
+    } else if flex {
+        let mut children = baseline_flex_line(f, first).iter().filter(in_flow);
         // Export a baseline-sharing item's baseline in preference to the
         // first/last item. Column flex has no shared baseline on this axis.
         let participant = |c: &&Frag<'_>| {
@@ -365,10 +489,6 @@ fn vertical_line_baseline(
 
 /// Baselines in a flex line are grouped by their *physical* fallback edge.
 /// First and last baselines in opposite block flows can share a group.
-pub(crate) fn cross_baseline(f: &Frag<'_>, measured: Option<VerticalItem>, axes: FlexAxes, first: bool) -> (f32, bool) {
-    item_cross_baseline(f, None, measured, axes, first)
-}
-
 pub(crate) fn item_cross_baseline(
     f: &Frag<'_>, source: Option<&BoxNode<'_>>, measured: Option<VerticalItem>, axes: FlexAxes, first: bool,
 ) -> (f32, bool) {
@@ -431,7 +551,20 @@ pub(crate) fn block_static_positions(parent: &Frag<'_>, pending: &mut [crate::pa
     let mut block = 0.0;
     let mut margin = crate::paintable::Collapse::default();
     for abs in pending {
-        if abs.static_align.is_some() || abs.b.static_inline || abs.inline_owner.is_some() { continue; }
+        if abs.static_align.is_some() || abs.inline_owner.is_some() { continue; }
+        if abs.b.static_inline {
+            // A vertical BFC already recorded the physical cursor for an
+            // out-of-flow inline between block siblings.
+            if project_blocks && !parent.children.is_empty() {
+                abs.static_align = Some(crate::paintable::StaticAlign {
+                    rect: makepad_web_types::Rect::new(abs.static_pos.x, abs.static_pos.y, 0.0, 0.0),
+                    x: u8::from(start_at_max(ws, true)) as f32,
+                    y: u8::from(start_at_max(ws, false)) as f32,
+                    safe_x: None, safe_y: None, align_in_cb: false,
+                });
+            }
+            continue;
+        }
         let item = abs.b.style.inherited.writing_space();
         let style = &abs.b.style.box_style;
         let factor = |vertical: bool| crate::align_util::abspos_self_in_cb(style, item, ws, vertical);
@@ -459,7 +592,8 @@ pub(crate) fn block_static_positions(parent: &Frag<'_>, pending: &mut [crate::pa
         } else {
             // Inline-generated static anchors already include line breaking,
             // bidi, and inline offsets in the IFC's used physical space.
-            if ax.is_none() && ay.is_none() { continue; }
+            if ax.is_none() && ay.is_none()
+                && (ws.inline_is_y() || !parent.lines.is_empty() || abs.b.inline_cb.is_some()) { continue; }
             (makepad_web_types::Rect::new(x, abs.static_pos.y, w, 0.0), used)
         };
         let (fx, safe_x) = ax.unwrap_or((u8::from(start_at_max(flow, true)) as f32, None));
@@ -467,5 +601,110 @@ pub(crate) fn block_static_positions(parent: &Frag<'_>, pending: &mut [crate::pa
         abs.static_align = Some(crate::paintable::StaticAlign {
             rect, x: fx, y: fy, safe_x, safe_y, align_in_cb: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_web_css::{Display, FlexDirection};
+    use makepad_web_types::Size;
+    use std::sync::Arc;
+
+    #[test]
+    fn vertical_container_resolves_item_width_and_padding_on_distinct_axes() {
+        use crate::{compute_layout, LayoutInputNode, LayoutNodeId};
+        use makepad_web_css::{AlignItems, LengthPercentage, Position};
+        use makepad_web_types::FixedTextMeasurer;
+
+        let mut root = ComputedStyle::default();
+        Arc::make_mut(Arc::make_mut(&mut root.inherited).ext.get_or_insert_with(Default::default))
+            .set_extra(PropId::WritingMode, Some("vertical-rl".into()));
+        root.box_style.display = Display::Flex;
+        root.box_style.position = Position::Relative;
+        root.box_style.align_items = AlignItems::FlexStart;
+        root.box_style.width = LengthOrAuto::px(160.0);
+        root.box_style.height = LengthOrAuto::px(90.0);
+        let mut style = ComputedStyle::default();
+        style.box_style.width = LengthOrAuto::Length(LengthPercentage::Percent(50.0));
+        style.box_style.padding.left = LengthPercentage::Percent(10.0);
+        let mut image = LayoutInputNode::element(2, "img", style.clone(), vec![]);
+        if let LayoutInputNode::Element { intrinsic_size, .. } = &mut image {
+            *intrinsic_size = Some(Size::new(40.0, 20.0));
+        }
+        style.box_style.position = Position::Absolute;
+        style.box_style.height = LengthOrAuto::px(40.0);
+        let positioned = LayoutInputNode::element(3, "div", style.clone(), vec![]);
+        let mut positioned_image = LayoutInputNode::element(4, "img", style, vec![]);
+        if let LayoutInputNode::Element { intrinsic_size, .. } = &mut positioned_image {
+            *intrinsic_size = Some(Size::new(40.0, 20.0));
+        }
+        let tree = compute_layout(&LayoutInputNode::element(1, "div", root, vec![image, positioned, positioned_image]),
+            Size::new(300.0, 200.0), &mut FixedTextMeasurer);
+        for id in 2..=4 {
+            let node = &tree.nodes[tree.index_of(LayoutNodeId(id)).unwrap()];
+            assert_eq!((node.content_box.width, node.content_box.height), (80.0, 40.0));
+            assert_eq!(node.border_box.width, 89.0);
+        }
+    }
+
+    #[test]
+    fn flex_vertical_writing_mode_baselines_and_scrollbar_deduction() {
+        use crate::{compute_layout, LayoutInputNode as Node, LayoutNodeId};
+        use makepad_web_css::{AlignItems, LengthPercentage, Overflow};
+        use makepad_web_types::FixedTextMeasurer;
+        for mode in ["vertical-lr", "vertical-rl"] {
+            for overflow in [Overflow::Visible, Overflow::Auto, Overflow::Scroll] {
+                let mut root = ComputedStyle::default();
+                Arc::make_mut(Arc::make_mut(&mut root.inherited).ext.get_or_insert_with(Default::default))
+                    .set_extra(PropId::WritingMode, Some(mode.into()));
+                let bs = &mut root.box_style;
+                bs.display = Display::Flex;
+                bs.width = LengthOrAuto::px(100.0);
+                bs.height = LengthOrAuto::px(80.0);
+                bs.align_items = AlignItems::Baseline;
+                bs.overflow_x = overflow;
+                bs.overflow_y = overflow;
+                let children = [(1, 25.0), (2, 45.0)].map(|(id, width)| {
+                    let mut style = ComputedStyle::default();
+                    style.inherited = root.inherited.clone();
+                    style.box_style.width = LengthOrAuto::px(width);
+                    style.box_style.height = LengthOrAuto::Length(LengthPercentage::Percent(50.0));
+                    Node::element(id, "div", style, vec![])
+                });
+                let tree = compute_layout(&Node::element(0, "div", root, children.into()),
+                    Size::new(300.0, 200.0), &mut FixedTextMeasurer);
+                let a = tree.border_box(LayoutNodeId(1)).unwrap();
+                let b = tree.border_box(LayoutNodeId(2)).unwrap();
+                assert_eq!(a.x + a.width / 2.0, b.x + b.width / 2.0, "central baseline in {mode}");
+                // Makepad paints overlay scrollbars. Their layout-space deduction is zero.
+                assert_eq!((a.height, b.height, b.y - a.y), (40.0, 40.0, 40.0), "{mode} {overflow:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flex_vertical_baseline_alignment_exports_nested_containers() {
+        let mut style = ComputedStyle::default();
+        let inherited = Arc::make_mut(&mut style.inherited);
+        Arc::make_mut(inherited.ext.get_or_insert_with(Default::default))
+            .set_extra(PropId::WritingMode, Some("vertical-rl".into()));
+        let mut nested = Frag::bare(None, 0, Arc::new(style.clone()));
+        let bs = &mut style.box_style;
+        bs.display = Display::Flex;
+        bs.flex_direction = FlexDirection::RowReverse;
+        bs.flex_wrap = FlexWrap::Wrap;
+        let mut flex = Frag::bare(None, 1, Arc::new(style));
+        flex.size = Size::new(80., 40.);
+        for (x, y, w) in [(50., 20., 30.), (50., 0., 20.), (0., 20., 40.), (0., 0., 10.)] {
+            let mut item = Frag::bare(None, 2, nested.style.clone());
+            item.pos = Point::new(x, y);
+            item.size = Size::new(w, 20.);
+            flex.children.push(item);
+        }
+        flex.pos.x = 5.;
+        nested.children.push(flex);
+        assert_eq!(vertical_line_baseline(&nested, None, None, true), Some(65.));
+        assert_eq!(vertical_line_baseline(&nested, None, None, false), Some(25.));
     }
 }

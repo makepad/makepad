@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Paint order (CSS 2.1 Appendix E) as a flat list of operations. The
 //! painter turns the list into display items and the hit tester walks the
 //! same list, so a hit is always the topmost thing painted.
@@ -54,7 +56,7 @@ impl<'t> Builder<'t> {
         // CSS 2.1 §11.1.1 / Overflow 3 §3.1: `overflow` does not apply to internal
         // table row/row-group/column boxes or non-replaced inline boxes.
         if i == 0
-            || !n.style.box_style.clips_overflow()
+            || !crate::painter_box::clips_contents(&n.style.box_style)
             || matches!(n.content, PaintContent::Form(_) | PaintContent::Inline)
             || matches!(
                 n.style.box_style.display,
@@ -178,11 +180,13 @@ impl<'t> Builder<'t> {
     fn push_inline_effects(&mut self, u: usize, include_mask: bool, frags: &[(usize, Rect)]) -> usize {
         let bs = &self.tree.nodes[u].style.box_style;
         let mut pushed = 0;
-        if bs.mix_blend_mode != makepad_web_types::BlendMode::Normal {
+        let has_blend = bs.mix_blend_mode != makepad_web_types::BlendMode::Normal;
+        let has_opacity = bs.opacity < 1.0;
+        if has_blend {
             self.ops.push(Op::PushBlend(u));
             pushed += 1;
         }
-        if bs.opacity < 1.0 {
+        if has_opacity {
             self.ops.push(Op::PushOpacity(u));
             pushed += 1;
         }
@@ -203,7 +207,34 @@ impl<'t> Builder<'t> {
             self.ops.push(Op::PushInlineFilter { node: u, bounds });
             pushed += 1;
         }
+        // Like `paint`: a Backdrop Root with a `backdrop-filter` inside and no layer of its own
+        // isolates, and so does a context whose reparented boxes blend.
+        let own_layer = has_blend || has_opacity || (include_mask && bs.mask().is_some())
+            || crate::software::svg_defs_bridge::has_filter(bs);
+        let blends = self.reparented.get(&u).is_some_and(|cs| {
+            cs.iter().any(|&c| self.tree.nodes[c].style.box_style.mix_blend_mode != makepad_web_types::BlendMode::Normal)
+        });
+        if (!own_layer && creates_backdrop_root(bs) && self.backdrop_descendant[u]) || (!has_blend && blends) {
+            self.ops.push(Op::PushIsolate);
+            pushed += 1;
+        }
         pushed
+    }
+
+    /// The boxes reparented into inline stacking context `u` and their hoisted descendants, in
+    /// z order: (z < 0, z >= 0).
+    fn inline_hoisted(&self, u: usize) -> (Vec<usize>, Vec<usize>) {
+        let mut hoisted = Vec::new();
+        for &c in self.reparented.get(&u).map(Vec::as_slice).unwrap_or(&[]) {
+            hoisted.push(c);
+            if !self.is_context(c) {
+                self.collect(c, &mut hoisted);
+            }
+        }
+        hoisted.sort_by_key(|&c| (self.z(c), self.paint_order[c]));
+        let split = hoisted.iter().position(|&c| self.z(c) >= 0).unwrap_or(hoisted.len());
+        let positive = hoisted.split_off(split);
+        (hoisted, positive)
     }
 
     fn emit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool) {
@@ -224,13 +255,27 @@ impl<'t> Builder<'t> {
         }
         let slice_mask = tree.nodes[u].style.box_style.mask().is_some() && frags.len() > 1;
         pushed += self.push_inline_effects(u, !slice_mask, &frags);
+        // Boxes reparented into the inline paint in its group (CSS 2.1 Appendix E): z < 0 after
+        // its own backgrounds, z >= 0 after its line content.
+        let (negative, positive) = self.inline_hoisted(u);
+        let own_decor = |&(gl, gi): &(usize, usize)| matches!(n.lines[gl].items[gi], LineItem::InlineBox { node, .. } if node == u);
+        let mut list = list.to_vec();
+        if !negative.is_empty() {
+            for &(gl, gi) in list.iter().filter(|it| own_decor(it)) {
+                self.emit_line_item(block, gl, gi);
+            }
+            list.retain(|it| !own_decor(it));
+            for &c in &negative {
+                self.paint_hoisted(u, c, true, &[]);
+            }
+        }
         if slice_mask {
             let total_w: f32 = frags.iter().map(|(_, r)| r.width).sum();
             let mut acc_x = 0.0f32;
             for (fl, fr) in frags {
                 let origin_box = Rect::new(fr.x - acc_x, fr.y, total_w, fr.height);
                 self.ops.push(Op::PushInlineMask { node: u, origin_box, clip_box: fr });
-                for &(gl, gi) in list {
+                for &(gl, gi) in &list {
                     if gl == fl {
                         self.emit_line_item(block, gl, gi);
                     }
@@ -239,9 +284,12 @@ impl<'t> Builder<'t> {
                 acc_x += fr.width;
             }
         } else {
-            for &(gl, gi) in list {
+            for &(gl, gi) in &list {
                 self.emit_line_item(block, gl, gi);
             }
+        }
+        for &c in &positive {
+            self.paint_hoisted(u, c, true, &[]);
         }
         self.flush_outlines(frame);
         self.pop(pushed);
@@ -279,7 +327,7 @@ impl<'t> Builder<'t> {
                 }
             }
         }
-        if !list.is_empty() {
+        if !list.is_empty() || self.reparented.contains_key(&u) {
             self.emit_inline_group(block, u, &list, true);
         }
     }
@@ -306,7 +354,7 @@ impl<'t> Builder<'t> {
     fn inline_content(&mut self, i: usize) {
         let tree = self.tree;
         let n = &tree.nodes[i];
-        if n.marker.is_some() {
+        if n.marker.is_some() || n.marker_image.is_some() {
             self.ops.push(Op::Marker(i));
         }
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
@@ -511,7 +559,7 @@ impl<'t> Builder<'t> {
         let has_filter = crate::software::svg_defs_bridge::has_filter(bs);
         let own_layer = has_blend || has_opacity || has_mask || has_filter;
         let backdrop_root_isolate = i != 0 && creates_backdrop_root(bs) && self.backdrop_descendant[i] && !own_layer;
-        if i != 0 && !bs.backdrop_filter.is_empty() && (own_layer || has_clip || backdrop_root_isolate) {
+        if i != 0 && crate::software::svg_defs_bridge::has_backdrop_filter(bs) && (own_layer || has_clip || backdrop_root_isolate) {
             self.ops.push(Op::PushBackdropHost);
             pushed += 1;
         }
@@ -614,7 +662,7 @@ pub(crate) fn build_ops(tree: &PaintableTree) -> Vec<Op> {
     // Nodes are stored in pre-order (children follow parents), so walking in reverse marks
     // every ancestor of a `backdrop-filter` box in a single linear pass.
     for i in (0..tree.nodes.len()).rev() {
-        let has = backdrop_descendant[i] || !tree.nodes[i].style.box_style.backdrop_filter.is_empty();
+        let has = backdrop_descendant[i] || crate::software::svg_defs_bridge::has_backdrop_filter(&tree.nodes[i].style.box_style);
         if !has {
             continue;
         }

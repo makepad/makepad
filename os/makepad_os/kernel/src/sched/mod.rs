@@ -290,6 +290,10 @@ pub fn schedule() {
     if tls != prev.tls_base.load(Ordering::Relaxed) {
         unsafe { wrmsr(MSR_FS_BASE, tls) };
     }
+    if let Some(st) = CurrentArch::lock_state() {
+        let prev_mask = st.swap_mutex_mask(next.held_mutex_mask.load(Ordering::Relaxed));
+        prev.held_mutex_mask.store(prev_mask, Ordering::Relaxed);
+    }
     unsafe { switch_context(prev.sp.get(), *next.sp.get(), &prev.on_cpu, prev.fpu.get(), next.fpu.get()) };
     // Running again, perhaps on another core, with interrupts still off.
 }
@@ -356,6 +360,10 @@ pub fn on_reschedule_ipi() {
 pub fn idle_loop() -> ! {
     let core = percpu::core_id();
     loop {
+        if cpu(core).runtime_state() == CpuRuntimeState::OsJit {
+            sti();
+            crate::dev::console::try_drain_serial(256);
+        }
         cli();
         if cpu(core).runtime_state() != CpuRuntimeState::OsJit {
             // Claimed by a Hard-RT thread: runs it, or parks, until it is given back.
@@ -603,7 +611,7 @@ fn deliver_kick(thread: &Thread) {
     let addr = jit.wait_addr.load(Ordering::Acquire);
     if addr != 0 {
         // Everyone asleep on that word wakes and looks again; futex users expect that.
-        futex::futex_wake(unsafe { &*(addr as *const AtomicU32) }, u32::MAX);
+        futex::futex_wake_addr(addr as usize, u32::MAX);
     } else if thread.on_cpu.load(Ordering::Acquire) {
         let core = thread.last_core.load(Ordering::Relaxed);
         if core != percpu::core_id() && is_osjit_online(core) {

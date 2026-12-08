@@ -153,7 +153,9 @@ pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
     if !super::dwc3_usb::quiesce() {
         psci::system_reset();
     }
-    pstore_console::handoff();
+    // SAFETY: interrupts are masked (`daifset #0xf`), `park_secondaries()` confirmed all other
+    // cores offline, and `dwc3_usb::quiesce()` halted USB DMA; this core is the sole writer.
+    unsafe { pstore_console::handoff_after_quiesce() };
     mmu::dcache_clean_invalidate_range(plan.image.as_ptr() as u64, plan.image.len());
     mmu::dcache_clean_invalidate_range(mmu::phys_to_virt(plan.dst.base), plan.dst.size as usize);
     mmu::dcache_clean_range(plan.dtb.base, plan.dtb.size as usize);

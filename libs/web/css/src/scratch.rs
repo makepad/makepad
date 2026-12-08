@@ -1,5 +1,6 @@
 //! Reusable per-worker storage. Indices keep the buffers independent of borrowed sheets,
 //! inline declarations and DOM handles, so a worker can switch documents safely.
+#![forbid(unsafe_code)]
 use crate::engine::RuleSet;
 use crate::media_cache::WorkerMedia;
 use crate::scoping::Stage;
@@ -83,6 +84,12 @@ pub struct StyleScratch {
     pub(crate) media: WorkerMedia,
     pub(crate) host_media: WorkerMedia,
     pub(crate) slot_media: WorkerMedia,
+    /// The state the pseudo-classes after a pseudo-element test while a
+    /// pseudo-element's style is computed; the default outside that.
+    pub(crate) pseudo_state: crate::PseudoElemState,
+    /// `PseudoElement::mask` bits of the pseudo-elements whose rules cascade
+    /// with the one being computed (`::scroll-button()` aliases); 0 outside that.
+    pub(crate) pseudo_alias_mask: u32,
 }
 
 impl StyleScratch {

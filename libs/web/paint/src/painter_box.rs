@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! What one box paints inside itself and where it clips: replaced and form-control
 //! content fitted with `object-fit` / `object-view-box`, the content-box radii, the
 //! `overflow` clip rectangle and the scroll offset a scroll container applies.
@@ -73,7 +74,8 @@ pub(crate) fn content(n: &PaintNode, out: &mut Vec<DisplayItem>) {
     // the whole picture is drawn scaled and placed with it; the content edge clips it.
     // An SVG without natural dimensions comes with the 300×150 default object size, which is
     // not a natural size to take a view box of.
-    let natural = n.intrinsic_size.filter(|s| !(matches!(n.content, PaintContent::Svg(_)) && *s == Size::new(300.0, 150.0)));
+    let natural = n.intrinsic_size.filter(|s| !(matches!(n.content, PaintContent::Svg(_)) && *s == Size::new(300.0, 150.0)))
+        .map(|s| natural_of_view(bs, s));
     let view = natural.filter(|s| s.width > 0. && s.height > 0.).and_then(|natural| view_box(bs, natural).map(|v| (natural, v)));
     let intrinsic = view.map_or(n.intrinsic_size, |(_, v)| Some(Size::new(v.width, v.height)));
     // With cover scale-down use the smaller of the cover and none concrete sizes.
@@ -112,10 +114,15 @@ pub(crate) fn content(n: &PaintNode, out: &mut Vec<DisplayItem>) {
     let clip = if inline_svg && single_axis_clip {
         false
     } else {
-        radii != BorderRadii::ZERO || (overflows && !already_clipped)
+        (radii != BorderRadii::ZERO || (overflows && !already_clipped)) && !own_overflow_clip_is(n, area, radii)
     };
     if clip {
         out.push(DisplayItem::PushClip { rect: area, radii });
+    }
+    // Raster pictures only: a vector image redraws at every scale.
+    let pixelated = !matches!(n.content, PaintContent::Svg(_)) && pixelated(&n.style);
+    if pixelated {
+        out.push(DisplayItem::SetImageRendering { pixelated: true });
     }
     if let (PaintContent::Svg(svg), Some((natural, _))) = (&n.content, view) {
         // Resolve percentages and the SVG viewBox in the original viewport. The
@@ -126,9 +133,18 @@ pub(crate) fn content(n: &PaintNode, out: &mut Vec<DisplayItem>) {
     } else {
         out.push(item);
     }
+    if pixelated {
+        out.push(DisplayItem::SetImageRendering { pixelated: false });
+    }
     if clip {
         out.push(DisplayItem::PopClip);
     }
+}
+
+/// Whether `style` asks for pictures resampled nearest neighbour (CSS Images 3
+/// `image-rendering: pixelated | crisp-edges`).
+pub(crate) fn pixelated(style: &makepad_web_css::ComputedStyle) -> bool {
+    matches!(style.inherited.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::ImageRendering)), Some("pixelated" | "crisp-edges"))
 }
 
 /// The `object-view-box` of a replaced box in its natural `size`'s pixels, `None` for `none`
@@ -139,6 +155,18 @@ fn view_box(bs: &makepad_web_css::BoxStyle, size: Size) -> Option<Rect> {
     let w = size.width - x - r.resolve(size.width);
     let h = size.height - y - b.resolve(size.height);
     (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
+}
+
+/// The picture's own size from the size of its `object-view-box` view, which layout takes as
+/// the box's natural size: each inset resolves linearly against the natural size
+/// (`a + b·N`), so on each axis `view = N - left(N) - right(N)` solves for `N`.
+fn natural_of_view(bs: &makepad_web_css::BoxStyle, view: Size) -> Size {
+    let makepad_web_css::ObjectViewBox::Inset { edges: [t, r, b, l] } = bs.object_view_box() else { return view };
+    let axis = |v: f32, lo: &makepad_web_css::LengthPercentage, hi: &makepad_web_css::LengthPercentage| {
+        let (a, k) = (lo.resolve(0.0) + hi.resolve(0.0), lo.resolve(1.0) + hi.resolve(1.0) - lo.resolve(0.0) - hi.resolve(0.0));
+        if 1.0 - k > 1e-6 { (v + a) / (1.0 - k) } else { v }
+    };
+    Size::new(axis(view.width, &l, &r), axis(view.height, &t, &b))
 }
 
 /// The radii of the content edge of a box.
@@ -168,17 +196,55 @@ pub(crate) fn effective_scroll_offset(n: &PaintNode) -> Point {
 /// The overflow clip edge of a box: its padding box, or on an axis with `overflow: clip` its
 /// `overflow-clip-margin` (CSS Overflow 3 §3.2): the visual box pushed out by the margin, its
 /// corners following the visual box's, each nonzero radius grown as `outset_radius` says.
+/// Whether the box's own overflow clip, which stacking opens around its content, is already
+/// exactly `rect` with `radii`: a second identical rounded clip would multiply the corners'
+/// antialiased coverage by itself (`c` becomes `c²`).
+pub(crate) fn own_overflow_clip_is(n: &PaintNode, rect: Rect, radii: BorderRadii) -> bool {
+    let (cx, cy) = n.style.box_style.clip_axes();
+    let contained = n.style.box_style.has_paint_containment();
+    let (cx, cy) = (cx || contained, cy || contained);
+    cx && cy && n.parent.is_some() && effective_scroll_offset(n) == Point::ZERO && overflow_clip(n) == (rect, radii)
+}
+
+/// Whether the box clips its contents: an `overflow` other than `visible` on an axis, or paint
+/// containment, which clips both like `overflow: clip` (CSS Contain 2 §3.3).
+pub(crate) fn clips_contents(bs: &makepad_web_css::BoxStyle) -> bool {
+    bs.clips_overflow() || bs.has_paint_containment()
+}
+
 pub(crate) fn overflow_clip(n: &PaintNode) -> (Rect, BorderRadii) {
     use makepad_web_css::{Overflow, VisualBox};
     let bs = &n.style.box_style;
+    let contained = bs.has_paint_containment();
     let (clip_x, clip_y) = bs.clip_axes();
-    let (margin_x, margin_y) = (bs.overflow_x == Overflow::Clip, bs.overflow_y == Overflow::Clip);
-    let (visual, margin) = if margin_x || margin_y { bs.overflow_clip_margin() } else { (VisualBox::PaddingBox, 0.0) };
+    let (clip_x, clip_y) = (clip_x || contained, clip_y || contained);
+    let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
     let outer = radii(&n.style, n.border_box);
-    let (edge, edge_radii) = match visual {
-        VisualBox::BorderBox => (n.border_box, outer),
-        VisualBox::PaddingBox => (n.padding_box, inner_radii(&n.style, outer)),
-        VisualBox::ContentBox => (n.content_box, content_radii_of(outer, n.border_box, n.content_box)),
+    if scrolls(bs.overflow_x) || scrolls(bs.overflow_y) {
+        // CSS Overflow 4 §3.2: a scroll container's overflow clip edge may move in from its
+        // padding box (to its content box, or by a negative margin) but never past it; a
+        // `border-box` value is ignored, offset and all.
+        let (visual, margin) = bs.overflow_clip_margin();
+        let inner = inner_radii(&n.style, outer);
+        let (edge, edge_radii) = match visual {
+            VisualBox::ContentBox => (n.content_box, content_radii_of(outer, n.border_box, n.content_box)),
+            VisualBox::PaddingBox if margin < 0.0 => (n.padding_box, inner),
+            _ => return (n.padding_box, inner),
+        };
+        let pad = n.padding_box;
+        let (x0, y0) = ((edge.x - margin).max(pad.x), (edge.y - margin).max(pad.y));
+        let (x1, y1) = ((edge.right() + margin).min(pad.right()), (edge.bottom() + margin).min(pad.bottom()));
+        let rect = Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
+        let grow = |r: f32| crate::effects::outset_radius(r, margin, edge.width.min(edge.height));
+        let r = edge_radii;
+        return (rect, BorderRadii { tl: grow(r.tl), tr: grow(r.tr), br: grow(r.br), bl: grow(r.bl) });
+    }
+    let (margin_x, margin_y) = (bs.overflow_x == Overflow::Clip || contained, bs.overflow_y == Overflow::Clip || contained);
+    let (visual, margin) = if margin_x || margin_y { bs.overflow_clip_margin() } else { (VisualBox::PaddingBox, 0.0) };
+    let edge = match visual {
+        VisualBox::BorderBox => n.border_box,
+        VisualBox::PaddingBox => n.padding_box,
+        VisualBox::ContentBox => n.content_box,
     };
     let mut rect = n.padding_box;
     if margin_x { (rect.x, rect.width) = (edge.x - margin, edge.width + 2.0 * margin); }
@@ -187,11 +253,62 @@ pub(crate) fn overflow_clip(n: &PaintNode) -> (Rect, BorderRadii) {
         if !(margin_x && margin_y) {
             return (rect, inner_radii(&n.style, outer));
         }
-        let grow = |r: f32| crate::effects::outset_radius(r, margin, edge.width.min(edge.height));
-        let r = edge_radii;
-        return (rect, BorderRadii { tl: grow(r.tl), tr: grow(r.tr), br: grow(r.br), bl: grow(r.bl) });
+        // The edge's corners are the padding box's, moved out by the margin and by how far the
+        // visual box lies outside the padding box (in for the content box): outward like a
+        // box-shadow spread, inward by plain subtraction (CSS Overflow 4 §3.2).
+        let pad = n.padding_box;
+        let inner = inner_radii(&n.style, outer);
+        let offset = |side_edge: f32, side_pad: f32| side_pad - side_edge;
+        let shift = |a: f32, b: f32| margin + a.max(b);
+        let (l, t) = (offset(edge.x, pad.x), offset(edge.y, pad.y));
+        let (r_, b_) = (offset(pad.right(), edge.right()), offset(pad.bottom(), edge.bottom()));
+        let min_side = pad.width.min(pad.height);
+        let corner = |r: f32, d: f32| if d >= 0.0 { crate::effects::outset_radius(r, d, min_side) } else { (r + d).max(0.0) };
+        return (rect, BorderRadii {
+            tl: corner(inner.tl, shift(l, t)),
+            tr: corner(inner.tr, shift(r_, t)),
+            br: corner(inner.br, shift(r_, b_)),
+            bl: corner(inner.bl, shift(l, b_)),
+        });
     }
     if !clip_x { (rect.x, rect.width) = (-1.0e6, 2.0e6); }
     if !clip_y { (rect.y, rect.height) = (-1.0e6, 2.0e6); }
     (rect, BorderRadii::ZERO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_web_css::{BoxStyle, ComputedStyle, Display, Edges, LengthOrAuto, LengthPercentage, Overflow, PropId};
+    use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId};
+    use makepad_web_types::FixedTextMeasurer;
+
+    #[test]
+    fn overflow_clip_margin_corners_grow_like_a_spread_and_shrink_by_subtraction() {
+        let clip = |margin: &str| {
+            let px = LengthPercentage::Px;
+            let mut bs = BoxStyle {
+                display: Display::Block,
+                width: LengthOrAuto::px(100.0),
+                height: LengthOrAuto::px(80.0),
+                padding: Edges { top: px(10.0), right: px(10.0), bottom: px(10.0), left: px(10.0) },
+                border_radius: [px(30.0), px(30.0), px(30.0), px(2.0)],
+                overflow_x: Overflow::Clip,
+                overflow_y: Overflow::Clip,
+                ..Default::default()
+            };
+            bs.ext.get_or_insert_with(Default::default).set_extra(PropId::OverflowClipMargin, Some(margin.into()));
+            let style = ComputedStyle { box_style: bs, ..Default::default() };
+            let root = LayoutInputNode::element(1, "div", style, vec![]);
+            let tree = compute_layout(&root, Size::new(200.0, 200.0), &mut FixedTextMeasurer);
+            let n = tree.nodes.iter().find(|n| n.id == Some(LayoutNodeId(1))).expect("box");
+            (overflow_clip(n), n.padding_box)
+        };
+        let ((rect, r), pad) = clip("4px");
+        assert_eq!(rect, Rect::new(pad.x - 4.0, pad.y - 4.0, pad.width + 8.0, pad.height + 8.0));
+        assert_eq!((r.tl, r.br), (34.0, 34.0), "a radius larger than the margin grows by it");
+        assert!(r.bl > 2.0 && r.bl < 6.0, "a small radius grows less than the margin, as a spread does: {}", r.bl);
+        let ((_, r), _) = clip("content-box");
+        assert_eq!((r.tl, r.bl), (20.0, 0.0), "the content box's corners are the padding box's less the padding, down to 0");
+    }
 }

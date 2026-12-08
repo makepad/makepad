@@ -8,6 +8,8 @@ pub mod context;
 pub mod sched_arm64;
 pub mod apple_aic;
 pub mod apple_boot;
+pub mod apple_mmu;
+pub mod apple_kexec;
 pub mod apple_uart;
 mod dho900_display;
 mod dho900_hw;
@@ -31,8 +33,13 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use makepad_os_core::hal::{Arch, VirtAddr};
 
-/// The most cores the kernel keeps per-core state for (the RK3399 has six).
-pub const MAX_CPUS: usize = 8;
+/// The most cores the kernel keeps per-core state for (the RK3399 has six, Apple M-series
+/// parts ten or more). Matches the core crate's per-CPU slab caches.
+pub const MAX_CPUS: usize = 64;
+const _: () = assert!(MAX_CPUS == makepad_os_core::slab::MAX_CPUS);
+
+/// `DAIF.F` (bit 6) and `DAIF.I` (bit 7): the FIQ and IRQ masks.
+const DAIF_IRQ_FIQ_MASK: usize = 0b11 << 6;
 
 /// A static the boot code shares with assembly and with code that runs before other cores do;
 /// each user says why its access is exclusive.
@@ -80,18 +87,48 @@ impl Arch for Arm64 {
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) }
     }
 
+    /// Masks IRQ and FIQ (Apple Silicon delivers its timer and fast IPIs as FIQs) and returns
+    /// their previous mask bits.
+    #[inline]
     fn disable_irqs() -> usize {
         let daif: usize;
-        unsafe { asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nomem, nostack)) }
-        daif
+        // SAFETY: reads DAIF and masks both IRQ (#2) and FIQ (#1); omitting `nomem` acts as a
+        // compiler barrier, so per-CPU loads and stores stay inside the masked section.
+        unsafe {
+            asm!(
+                "mrs {0}, daif",
+                "msr daifset, #3",
+                out(reg) daif,
+                options(nostack, preserves_flags)
+            );
+        }
+        daif & DAIF_IRQ_FIQ_MASK
     }
 
+    /// Restores IRQ/FIQ masking from a paired `disable_irqs()` call: both `I` and `F` are masked
+    /// at entry, so only the bits that were clear in `saved` are cleared. `D` and `A` are never
+    /// touched (no `msr daif, saved`).
+    #[inline]
     fn restore_irqs(saved: usize) {
-        unsafe { asm!("msr daif, {}", in(reg) saved, options(nomem, nostack)) }
+        let clear_i = (saved & (1 << 7)) == 0;
+        let clear_f = (saved & (1 << 6)) == 0;
+        // SAFETY: unmasks only the IRQ/FIQ bits that were clear in `saved`, leaving D/A
+        // untouched; omitting `nomem` acts as a compiler barrier.
+        unsafe {
+            match (clear_i, clear_f) {
+                (true, true) => asm!("msr daifclr, #3", options(nostack, preserves_flags)),
+                (true, false) => asm!("msr daifclr, #2", options(nostack, preserves_flags)),
+                (false, true) => asm!("msr daifclr, #1", options(nostack, preserves_flags)),
+                // Nested restore: still a compiler release barrier.
+                (false, false) => core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release),
+            }
+        }
     }
 
+    #[inline]
     fn enable_irqs() {
-        unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) }
+        // SAFETY: unmasks both IRQ and FIQ; omitting `nomem` acts as a compiler barrier.
+        unsafe { asm!("msr daifclr, #3", options(nostack, preserves_flags)) }
     }
 
     /// The core's slot, not its MPIDR: the RK3399's cores sit in two clusters (Aff1 0 and 1)

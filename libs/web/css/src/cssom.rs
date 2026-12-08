@@ -4,6 +4,7 @@
 //!
 //! Each expanded longhand is validated by the cascade's own parser,
 //! which reports success even when the value equals the current style.
+#![forbid(unsafe_code)]
 
 use crate::parser::parse_inline_style;
 use crate::selector::parse_selector_list;
@@ -13,7 +14,7 @@ use crate::tokenizer::{serialize, tokenize, Token};
 use crate::values::comp_ident;
 use crate::cssom_serialize::sides;
 
-pub use crate::cssom_serialize::{serialize_computed_property, serialize_computed_property_with_grid};
+pub use crate::cssom_serialize::{serialize_computed_property, serialize_computed_property_with_grid, serialize_computed_property_with_grid_range};
 
 /// camelCase IDL attribute to CSS property name, for every longhand the
 /// cascade computes, every shorthand it expands and every alias it maps.
@@ -90,6 +91,7 @@ pub const CSS_PROP_TABLE: &[(&str, &str)] = &[
     ("backgroundClip", "background-clip"), ("all", "all"), ("gridTemplateAreas", "grid-template-areas"),
     ("objectFit", "object-fit"), ("objectPosition", "object-position"), ("backgroundSize", "background-size"),
     ("backgroundPosition", "background-position"), ("backgroundRepeat", "background-repeat"),
+    ("backgroundPositionX", "background-position-x"), ("backgroundPositionY", "background-position-y"),
     ("backgroundOrigin", "background-origin"), ("textOverflow", "text-overflow"), ("isolation", "isolation"),
     ("outlineWidth", "outline-width"), ("outlineStyle", "outline-style"), ("outlineColor", "outline-color"),
     ("outlineOffset", "outline-offset"), ("outline", "outline"), ("borderInline", "border-inline"),
@@ -119,22 +121,30 @@ pub const CSS_PROP_TABLE: &[(&str, &str)] = &[
     ("colorInterpolationFilters", "color-interpolation-filters"), ("imageRendering", "image-rendering"),
 ];
 
-/// The CSS property name for a camelCase (or already dashed) IDL name.
+/// The CSS property name for a camelCase (or already dashed) IDL name: a table row, any
+/// longhand or shorthand the engine supports, or a `webkit`-prefixed one (`webkitTextFillColor`).
 pub fn css_property_for_idl(idl: &str) -> Option<&'static str> {
-    CSS_PROP_TABLE.iter().find(|(camel, _)| *camel == idl).map(|(_, css)| *css).or_else(|| {
-        // Extended longhands are exposed by the CSSStyleDeclaration proxies.
-        let mut name = String::new();
-        for ch in idl.chars() {
-            if ch.is_ascii_uppercase() {
-                name.push('-');
-                name.push(ch.to_ascii_lowercase());
-            } else {
-                name.push(ch);
-            }
+    if let Some((_, css)) = CSS_PROP_TABLE.iter().find(|(camel, _)| *camel == idl) {
+        return Some(css);
+    }
+    let mut name = String::new();
+    for ch in idl.chars() {
+        if ch.is_ascii_uppercase() {
+            name.push('-');
+            name.push(ch.to_ascii_lowercase());
+        } else {
+            name.push(ch);
         }
-        let id = PropId::from_name(&name)?;
-        crate::props_ext::def(id).map(|_| id.name())
-    })
+    }
+    if name.starts_with("webkit-") {
+        name.insert(0, '-');
+    }
+    if !crate::prop_id::is_supported_property(&name) {
+        return None;
+    }
+    PropId::from_name(&name)
+        .map(PropId::name)
+        .or_else(|| crate::prop_id::SHORTHAND_NAMES.iter().find(|s| **s == name).copied())
 }
 
 fn is_css_wide(v: &[Token]) -> bool {
@@ -149,7 +159,7 @@ fn is_css_wide(v: &[Token]) -> bool {
 #[cfg(test)]
 const SAMPLES: &[(&str, &str)] = &[
     ("empty-cells", "hide"), ("block-ellipsis", "ellipsis"), ("scrollbar-width", "none"),
-    ("continue", "discard"), ("flex-line-count", "3"), ("frame-sizing", "content-height"),
+    ("continue", "discard"), ("flex-line-count", "3"), ("frame-sizing", "content-height"), ("max-lines", "3"),
     ("color", "rgb(1, 2, 3)"), ("font-family", "sample-family"), ("font-size", "7.25px"),
     ("font-weight", "300"), ("font-style", "italic"), ("line-height", "3.5"), ("text-align", "justify"),
     ("text-transform", "uppercase"), ("text-indent", "7.25px"),
@@ -184,7 +194,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("will-change", "transform, opacity"),
     ("content", "\"sample\""), ("aspect-ratio", "7 / 9"), ("background-clip", "content-box"),
     ("grid-template-areas", "\"s\""), ("object-fit", "cover"), ("object-position", "7px 9px"),
-    ("background-size", "7px 9px"), ("background-position", "7px 9px"), ("background-repeat", "space"),
+    ("background-size", "7px 9px"), ("background-position-x", "7px"), ("background-position-y", "9px"), ("font-feature-settings", "\"liga\" 0"), ("background-repeat", "space"),
     ("background-origin", "content-box"), ("text-overflow", "ellipsis"), ("isolation", "isolate"),
     ("outline-width", "7.25px"), ("outline-style", "dotted"), ("outline-color", "rgb(1, 2, 3)"),
     ("outline-offset", "7.25px"), ("transition-property", "margin, opacity"), ("transition-duration", "2s"),
@@ -201,6 +211,8 @@ const SAMPLES: &[(&str, &str)] = &[
     ("letter-spacing", "7.25px"), ("word-spacing", "-7.25px"), ("tab-size", "3"),
     ("text-shadow", "rgb(1, 2, 3) 7px 9px 2px"), ("-webkit-line-clamp", "3"), ("line-clamp", "3 \"more\""), ("-webkit-box-orient", "vertical"),
     ("color-scheme", "only dark"), ("mask-image", "url(sample.png)"), ("mask-mode", "luminance"),
+    ("mask-border-source", "url(b.png)"), ("mask-border-slice", "1 2 fill"), ("mask-border-width", "2px auto"),
+    ("mask-border-outset", "1 2px"), ("mask-border-repeat", "round space"), ("mask-border-mode", "luminance"),
     ("mask-size", "7px 9px"), ("mask-position", "7px 9px"), ("mask-repeat", "space"), ("mask-origin", "content-box"),
     ("mask-clip", "no-clip"), ("mask-composite", "intersect"), ("mix-blend-mode", "color-dodge"),
     ("transform-style", "preserve-3d"), ("contain", "size layout"),
@@ -223,6 +235,11 @@ const SAMPLES: &[(&str, &str)] = &[
     ("reading-order", "3"), ("wrap-inside", "avoid"), ("text-group-align", "center"),
     ("grid-lanes-direction", "column fill-reverse"), ("grid-lanes-pack", "dense"), ("fit-tolerance", "7px"),
     ("view-transition-name", "sample"), ("view-transition-class", "a b"),
+    ("list-style-image", "url(m.png)"), ("list-style-position", "inside"), ("-webkit-text-fill-color", "rgb(1, 2, 3)"),
+    ("orphans", "3"), ("widows", "3"), ("text-autospace-size", "-0.25"), ("math-depth", "add(2)"), ("border-image-source", "linear-gradient(red, blue)"), ("shape-outside", "circle(50%) margin-box"), ("unicode-bidi", "isolate"), ("background-blend-mode", "multiply, screen"),
+    ("column-count", "3"), ("column-width", "7px"), ("column-span", "all"), ("column-fill", "auto"),
+    ("column-rule-width", "7px"), ("column-rule-style", "dotted"), ("column-rule-color", "rgb(1, 2, 3)"),
+    ("break-before", "column"), ("break-after", "avoid-page"), ("break-inside", "avoid"),
 ];
 
 /// True when the cascade takes `v` for longhand `id`.
@@ -237,7 +254,14 @@ pub(crate) fn longhand_valid(id: PropId, v: &[Token]) -> bool {
 }
 
 fn validate_tokens(name: &str, tokens: &[Token]) -> Option<String> {
-    let v = trim(tokens);
+    let mut quirked;
+    let mut v = trim(tokens);
+    if name.starts_with("-webkit-") || !name.starts_with("--") && v.iter().any(|t| matches!(t, Token::Function(_))) {
+        quirked = v.to_vec();
+        crate::transform::webkit_unitless_px(name, &mut quirked);
+        crate::random_fn::canonicalize_random(name, &mut quirked);
+        v = &quirked[..];
+    }
     // CSS Syntax 3 §5.4.8: unclosed `(`, `[`, `{` auto-close at EOF; stray closers still fail.
     if !crate::values::valid_declaration_value(v, false) {
         return None;
@@ -584,8 +608,17 @@ pub fn get_inline_property(style_attr: &str, prop: &str) -> String {
         }
         "contain-intrinsic-size" if values.len() == 2 => return crate::props_ext::format_pair(&values[0], &values[1]),
         "text-spacing" if values.len() == 2 => return crate::props_ext::format_text_spacing(&values[0], &values[1]),
-        "background" if values.len() == 8 => return crate::extra_props::rebuild_background(&values),
-        "mask" if values.len() == 8 => return crate::mask::rebuild_mask(&values),
+        "columns" if values.len() == 2 => return crate::multicol_props::format_columns(&values[0], &values[1]),
+        "column-rule" if values.len() == 3 => {
+            return crate::multicol_props::format_column_rule(&values[0], &values[1], &values[2]);
+        }
+        "list-style" if values.len() == 3 => return crate::counters::format_list_style(&values[0], &values[1], &values[2]),
+        "background" if values.len() == 9 => return crate::extra_props::rebuild_background(&values),
+        "background-position" if values.len() == 2 => {
+            return crate::cssom_specified_fx::pair_position_axes(&values[0], &values[1]);
+        }
+        "mask" if values.len() == 14 => return crate::mask::rebuild_mask(&values),
+        "mask-border" if values.len() == 6 => return crate::mask_border::rebuild(&values),
         "flex" if values.len() == 3 => return crate::cssom_specified::rebuild_flex(&values[0], &values[1], &values[2]),
         "flex-flow" if values.len() == 2 => {
             return match (values[0].as_str(), values[1].as_str()) {
@@ -607,6 +640,9 @@ pub fn get_inline_property(style_attr: &str, prop: &str) -> String {
         }
         "grid-template" if values.len() == 3 => {
             return crate::grid_shorthand::rebuild_grid_template(&values[0], &values[1], &values[2]);
+        }
+        "grid-lanes" if values.len() == 4 => {
+            return crate::grid_shorthand::format_grid_lanes_shorthand(&values[0], &values[1], &values[2], &values[3]);
         }
         "grid" if values.len() == 6 => {
             return crate::grid_shorthand::rebuild_grid(&values[0], &values[1], &values[2], &values[3], &values[4], &values[5]);
@@ -653,10 +689,23 @@ mod tests {
     use makepad_web_types::{Color, Size};
 
     #[test]
+    fn idl_names_resolve_shorthands_and_webkit_prefixes() {
+        for (idl, css) in [
+            ("columns", Some("columns")), ("columnRule", Some("column-rule")), ("gridLanes", Some("grid-lanes")),
+            ("webkitTextFillColor", Some("-webkit-text-fill-color")), ("transformStyle", Some("transform-style")),
+            ("gridLanesDirection", Some("grid-lanes-direction")), ("bogusName", None), ("webkitBogus", None),
+        ] {
+            assert_eq!(css_property_for_idl(idl), css, "{idl}");
+        }
+        assert!(CSS_PROP_TABLE.len() <= 260, "the runtime's per-row table holds 260 rows");
+    }
+
+    #[test]
     fn table_covers_every_property_and_samples_are_valid() {
         let names: Vec<&str> = CSS_PROP_TABLE.iter().map(|p| p.1).collect();
         let mut missing: std::collections::HashSet<_> = shorthand_longhands("all").unwrap().iter().copied().collect();
         missing.insert(PropId::Direction); // Excluded from the `all` shorthand.
+        missing.insert(PropId::UnicodeBidi);
         let bogus = tokenize("! bogus");
         for (name, value) in SAMPLES {
             let id = PropId::from_name(name).expect("sample names a longhand");

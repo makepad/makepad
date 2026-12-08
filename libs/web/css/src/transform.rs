@@ -3,6 +3,7 @@
 //!
 //! A list of 2D functions is composed in `f32`. Lists containing 3D functions
 //! accumulate a homogeneous 4×4 matrix in `f64`.
+#![forbid(unsafe_code)]
 
 use crate::shorthand::{ident_in, kw, parse_lp, single, trim, Builder};
 use crate::style::{BoxStyle, PropId};
@@ -346,7 +347,7 @@ fn rotate(v: &[Token], ctx: &LengthCtx) -> Option<Option<([f32; 3], f32)>> {
 fn scale(v: &[Token], ctx: &LengthCtx) -> Option<Option<[f32; 3]>> {
     if ident_in(v, &["none"]) { return Some(None); }
     let parts = split_components(v);
-    let factor = |c: &&[Token]| crate::calc::parse_number_or_percentage(c, ctx).map(|n| if n.is_nan() { 0.0 } else { n });
+    let factor = |c: &&[Token]| crate::calc::parse_number_or_percentage(c, ctx).map(|n| if n.is_nan() { 0.0 } else { n.clamp(-f32::MAX, f32::MAX) });
     let f: Vec<f32> = parts.iter().map(factor).collect::<Option<_>>()?;
     Some(Some(match f.as_slice() {
         [x] => [*x, *x, 1.0],
@@ -420,6 +421,33 @@ impl Builder<'_> {
             P::BackfaceVisibility => self.bx.backface_hidden = sb.backface_hidden,
             P::WillChange => self.bx.will_change = sb.will_change.clone(),
             _ => unreachable!("not a transform property"),
+        }
+    }
+}
+
+/// The WebKit unitless-length quirk: a bare `<number>` in `-webkit-perspective`
+/// and in the `perspective()` function of `-webkit-transform` is a `px` length
+/// (CSS Transforms 2, WebKit compatibility). Applied when a declaration is parsed,
+/// so the cascade and the CSSOM both see the `px` form.
+pub(crate) fn webkit_unitless_px(name: &str, value: &mut [Token]) {
+    let px = |t: &mut Token| {
+        if let Token::Number { value, is_integer, has_sign } = *t {
+            *t = Token::Dimension { value, unit: "px".into(), is_integer, has_sign };
+        }
+    };
+    if name.eq_ignore_ascii_case("-webkit-perspective") {
+        let idx: Vec<usize> = (0..value.len()).filter(|&i| value[i] != Token::Whitespace).collect();
+        if let [only] = idx[..] { px(&mut value[only]); }
+    } else if name.eq_ignore_ascii_case("-webkit-transform") {
+        let mut i = 0;
+        while i < value.len() {
+            if matches!(&value[i], Token::Function(f) if f.eq_ignore_ascii_case("perspective")) {
+                let end = crate::tokenizer::block_end(value, i).min(value.len());
+                let args: Vec<usize> = (i + 1..end).filter(|&j| value[j] != Token::Whitespace).collect();
+                if let [only] = args[..] { px(&mut value[only]); }
+                i = end;
+            }
+            i += 1;
         }
     }
 }
@@ -571,5 +599,25 @@ mod tests {
         let wc = |css: &str| BoxStyle { will_change: will_change(&tokenize(css)).unwrap(), ..Default::default() };
         assert!(wc("opacity").will_change(false) && !wc("opacity").will_change(true) && wc("transform").will_change(true));
         assert!(!wc("top, contents").will_change(false) && !wc("auto").will_change(false));
+    }
+
+    #[test]
+    fn transform_perspective_none_and_webkit_unitless() {
+        let ctx = LengthCtx::default();
+        let m = |css: &str| resolve_transform_matrix3d(&transforms(&tokenize(css), &ctx).unwrap(),
+            &TransformOrigin::default(), Rect::ZERO).unwrap();
+        assert_eq!(m("perspective(none)")[11], 0.0, "perspective(none) is the identity");
+        assert_eq!(m("perspective(none) translateZ(10px)")[14], 10.0);
+        // Legacy `-webkit-` unitless lengths become px; standard properties stay strict.
+        let quirk = |name: &str, css: &str| {
+            let mut t = tokenize(css);
+            webkit_unitless_px(name, &mut t);
+            crate::tokenizer::serialize(&t)
+        };
+        assert_eq!(quirk("-webkit-perspective", "300"), "300px");
+        assert_eq!(quirk("-webkit-transform", "perspective(20) rotate(1deg)"), "perspective(20px) rotate(1deg)");
+        assert_eq!(quirk("perspective", "300"), "300");
+        assert!(crate::validate_declaration("-webkit-perspective", "300").is_some());
+        assert!(crate::validate_declaration("perspective", "300").is_none());
     }
 }

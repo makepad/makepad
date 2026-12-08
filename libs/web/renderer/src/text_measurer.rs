@@ -226,8 +226,7 @@ pub(crate) fn word_spacing_segments(text: &str) -> impl Iterator<Item = (&str, b
 script_mod! {
     use mod.prelude.widgets_internal.*
 
-    // The bundled faces with their own ascender (no `asc` fudge), as every installed and
-    // `@font-face` face has it, so mixed faces share one baseline.
+    // Bundled faces and page-provided webfonts use their own ascender.
     set_type_default() do #(WebFonts::script_api(vm)){
         sans: TextStyle{
             line_spacing: 1.0
@@ -320,6 +319,26 @@ pub(crate) fn family_name(family: &str) -> &str {
     family.trim().trim_matches(|c| c == '"' || c == '\'').trim()
 }
 
+/// Legacy Apple ascent boost for Helvetica, Times and Courier, whose hhea line height is 1 em.
+pub const APPLE_LEGACY_ASCENT_FUDGE_IN_EMS: f32 = 0.15;
+
+/// Whether the CSS family names one of Apple's three legacy system families.
+pub fn is_apple_legacy_ascent_family(family: &str) -> bool {
+    let name = family_name(family);
+    name.eq_ignore_ascii_case("helvetica")
+        || name.eq_ignore_ascii_case("times")
+        || name.eq_ignore_ascii_case("courier")
+}
+
+/// Extra ascent in ems for an installed font, matching the browser adjustment on Apple targets.
+pub fn system_font_ascent_fudge_in_ems(family: &str) -> f32 {
+    if cfg!(target_vendor = "apple") && is_apple_legacy_ascent_family(family) {
+        APPLE_LEGACY_ASCENT_FUDGE_IN_EMS
+    } else {
+        0.0
+    }
+}
+
 /// Reads a CSS family list up to its first generic keyword.
 pub fn choose_families(families: &[String]) -> FamilyChoice {
     let mut choice = FamilyChoice::default();
@@ -372,6 +391,7 @@ pub fn choose_families(families: &[String]) -> FamilyChoice {
 macro_rules! named_text_style {
     ($vm:expr, $key:expr, $resource:literal) => {{
         let [n0, n1, n2, n3, n4, n5] = $key.names.clone();
+        let [a0, a1, a2, a3, a4, a5] = [&n0, &n1, &n2, &n3, &n4, &n5].map(|n| system_font_ascent_fudge_in_ems(n));
         let weight = $key.weight as f32;
         let italic = $key.italic;
         let axes = if $key.opsz_display { "opsz 28" } else { "opsz 17" };
@@ -380,12 +400,12 @@ macro_rules! named_text_style {
             TextStyle{
                 line_spacing: 1.0
                 font_family: FontFamily{
-                    n0 := FontMember{system: #(n0) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n1 := FontMember{system: #(n1) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n2 := FontMember{system: #(n2) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n3 := FontMember{system: #(n3) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n4 := FontMember{system: #(n4) weight: #(weight) italic: #(italic) axes: #(axes)}
-                    n5 := FontMember{system: #(n5) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n0 := FontMember{system: #(n0) asc: #(a0) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n1 := FontMember{system: #(n1) asc: #(a1) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n2 := FontMember{system: #(n2) asc: #(a2) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n3 := FontMember{system: #(n3) asc: #(a3) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n4 := FontMember{system: #(n4) asc: #(a4) weight: #(weight) italic: #(italic) axes: #(axes)}
+                    n5 := FontMember{system: #(n5) asc: #(a5) weight: #(weight) italic: #(italic) axes: #(axes)}
                     latin := FontMember{res: crate_resource($resource) asc: 0.0 desc: 0.0}
                 }
             }

@@ -6,8 +6,8 @@
 
 use super::{mmu, pstore_console};
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU64, Ordering};
-use makepad_os_core::sync::TicketSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use makepad_os_core::{console_ring::{try_tx_text, LockFreeConsoleRing}, lockdep};
 
 pub const UART2_PA: u64 = 0xFF1A_0000;
 const THR: u64 = 0x00;
@@ -23,7 +23,12 @@ const GPIO_SWPORTA_DR: u64 = 0x00;
 const GPIO_SWPORTA_DDR: u64 = 0x04;
 
 static UART_VA: AtomicU64 = AtomicU64::new(0);
-static LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+static CONSOLE_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
+static UART_TX_RING: LockFreeConsoleRing = LockFreeConsoleRing::new();
+static FATAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PENDING_LF: AtomicBool = AtomicBool::new(false);
+const USR: u64 = 0x7c;
+const USR_TFNF: u32 = 1 << 1;
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 fn rd(va: u64, off: u64) -> u32 {
@@ -52,7 +57,7 @@ pub fn init(uart_pa: u64) {
     UART_VA.store(mmu::mmio_va(uart_pa), Ordering::Release);
 }
 
-fn putc(b: u8) {
+fn putc_fatal(b: u8) {
     let va = UART_VA.load(Ordering::Acquire);
     if va == 0 {
         return;
@@ -69,36 +74,70 @@ fn putc(b: u8) {
     wr(va, THR, u32::from(b));
 }
 
-struct Raw { fatal: bool }
+struct Raw;
 
 impl Write for Raw {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        pstore_console::append(s.as_bytes(), self.fatal);
+        pstore_console::append_fatal_bytes(s.as_bytes());
         for &b in s.as_bytes() {
             if b == b'\n' {
-                putc(b'\r');
+                putc_fatal(b'\r');
             }
-            putc(b);
+            putc_fatal(b);
         }
         Ok(())
     }
 }
 
-/// One whole line, never interleaved with another core's.
+fn try_tx_uart_nonblocking(bytes: &[u8]) -> usize {
+    let va = UART_VA.load(Ordering::Acquire);
+    if va == 0 { return bytes.len(); }
+    let mut room = 0;
+    try_tx_text(bytes, &PENDING_LF, |byte| {
+        if FATAL_ACTIVE.load(Ordering::Acquire) { return false; }
+        if room == 0 {
+            let usr = rd(va, USR);
+            if usr & USR_TFNF != 0 { room = 1; }
+            else if usr == 0 && rd(va, LSR) & LSR_THRE != 0 { room = 16; }
+            else { return false; }
+        }
+        wr(va, THR, u32::from(byte));
+        room -= 1;
+        true
+    })
+}
+
+pub fn try_drain(max_uart_bytes: usize) {
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
+    CONSOLE_RING.try_drain(4096, |chunk| {
+        if FATAL_ACTIVE.load(Ordering::Acquire) { return 0; }
+        pstore_console::append(chunk, false);
+        UART_TX_RING.push_chunk(chunk);
+        chunk.len()
+    });
+    if max_uart_bytes != 0 { UART_TX_RING.try_drain(max_uart_bytes, try_tx_uart_nonblocking); }
+}
+
+fn drain_after_print() {
+    if lockdep::can_drain_console_now::<super::Arm64>() && super::sched_arm64::thread_is_rt() == 0 {
+        try_drain(64);
+    }
+}
+
 pub fn print(args: fmt::Arguments) {
-    let _g = LOCK.lock();
-    let _ = Raw { fatal: false }.write_fmt(args);
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
+    CONSOLE_RING.print(args);
+    drain_after_print();
 }
 
-/// Raw bytes from the JIT image (`console_write`).
 pub fn write_bytes(bytes: &[u8]) {
-    let _g = LOCK.lock();
-    let _ = Raw { fatal: false }.write_str(core::str::from_utf8(bytes).unwrap_or("<non-UTF-8 console bytes>\n"));
+    if FATAL_ACTIVE.load(Ordering::Acquire) { return; }
+    CONSOLE_RING.push_chunk(bytes);
+    drain_after_print();
 }
 
-/// Bytes the transmitter never took.
 pub fn dropped() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    DROPPED.load(Ordering::Relaxed) + CONSOLE_RING.dropped_bytes() + UART_TX_RING.dropped_bytes()
 }
 
 /// The end of the line: interrupts off, the report written without the console lock (its
@@ -106,8 +145,11 @@ pub fn dropped() -> u64 {
 pub fn fatal(write: impl FnOnce(&mut dyn Write)) -> ! {
     // SAFETY: masking interrupts on this core.
     unsafe { core::arch::asm!("msr daifset, #0xf", options(nomem, nostack)) };
-    write(&mut Raw { fatal: true });
-    pstore_console::finish_fault();
+    FATAL_ACTIVE.store(true, Ordering::Release);
+    if pstore_console::begin_fatal(super::core_index() as u32) {
+        write(&mut Raw);
+        pstore_console::finish_fatal();
+    }
     loop {
         if super::psci::kexec_park_requested() {
             super::psci::park_if_requested();

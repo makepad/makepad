@@ -13,8 +13,10 @@
 //! 6. a 1 Hz heartbeat from `CNTPCT_EL0 / CNTFRQ_EL0` on HDMI and USB.
 //!
 //! Watchdog deadlines from entry identify the failed USB stage even with a dark framebuffer.
-#![no_std]
+// The host-test target exercises the library. Entry, exception vectors and MMIO are bare-metal only.
+#![cfg_attr(target_os = "none", no_std)]
 #![no_main]
+#![cfg(target_os = "none")]
 
 #[macro_use]
 #[path = "log.rs"]
@@ -27,6 +29,7 @@ mod log {
         if len() == BOOT_LOG_BYTES { crate::trace::append_log_line(before, args); }
     }
 }
+mod adt;
 mod arch;
 mod chainload;
 mod dart_hw;
@@ -34,11 +37,13 @@ mod dwc3_hw;
 mod ota_rx;
 mod entry;
 mod fb;
+pub mod pmu_boot;
 mod spmi_hpm;
 mod trace;
 mod usb_phy;
 mod wdt;
 
+use crate::adt::{cell, enabled};
 use crate::dwc3_hw::{FaultKind, PollError};
 use crate::trace::*;
 use crate::usb_phy::{StartError, UsbPlan};
@@ -57,6 +62,8 @@ unsafe impl<T> Sync for Racy<T> {}
 static BOOT_ARGS: Racy<[u32; BOOT_ARGS_MIN_LEN / 4]> = Racy(UnsafeCell::new([0; BOOT_ARGS_MIN_LEN / 4]));
 /// The watchdog a fail-loud reboot uses.
 static REBOOT_WDT: Racy<Option<dart_hw::Registers>> = Racy(UnsafeCell::new(None));
+#[cfg(not(feature = "pmu-ro-only"))]
+static PMU_BOOT: Racy<Option<pmu_boot::PmuBoot>> = Racy(UnsafeCell::new(None));
 /// Set on the first fatal report: a fault inside it ends in the reboot path, not recursion.
 static FATAL: Racy<bool> = Racy(UnsafeCell::new(false));
 /// Entry counter for the exception and panic paths.
@@ -149,106 +156,6 @@ pub(crate) fn reach(pa: u64, len: u64, write: bool, args: Option<&AppleBootArgs>
         Reach::Identity(pa)
     } else {
         Reach::Unreachable
-    }
-}
-
-/// Minimal reader for Apple's binary device tree: enough for Boot #1's identity and watchdog
-/// lookups. Nodes are `[n_props u32][n_children u32]`, props then children; a property is a
-/// 32-byte NUL-padded name, a `u32` size (bit 31 is a template flag) and the value padded to 4.
-pub(crate) mod adt {
-    pub const MAX_DEPTH: usize = 16;
-
-    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-        let w = b.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    }
-
-    #[derive(Clone, Copy)]
-    pub struct Node<'a> {
-        b: &'a [u8],
-        at: usize,
-    }
-
-    pub fn root(b: &[u8]) -> Node<'_> {
-        Node { b, at: 0 }
-    }
-
-    impl<'a> Node<'a> {
-        fn counts(&self) -> Option<(u32, u32)> {
-            Some((u32_at(self.b, self.at)?, u32_at(self.b, self.at + 4)?))
-        }
-
-        /// Calls `f(name, value)` per property; returns the offset after the last one.
-        fn props(&self, mut f: impl FnMut(&'a [u8], &'a [u8]) -> bool) -> Option<usize> {
-            let (n, _) = self.counts()?;
-            let mut at = self.at + 8;
-            for _ in 0..n {
-                let name = self.b.get(at..at + 32)?;
-                let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(32)];
-                let len = (u32_at(self.b, at + 32)? & 0x7FFF_FFFF) as usize;
-                let value = self.b.get(at + 36..(at + 36).checked_add(len)?)?;
-                if !f(name, value) {
-                    return None;
-                }
-                at = (at + 36 + len).checked_next_multiple_of(4)?;
-            }
-            Some(at)
-        }
-
-        pub fn prop(&self, name: &str) -> Option<&'a [u8]> {
-            let mut found = None;
-            self.props(|n, v| {
-                if n == name.as_bytes() {
-                    found = Some(v);
-                    return false;
-                }
-                true
-            });
-            found
-        }
-
-        pub fn name(&self) -> &'a [u8] {
-            let v = self.prop("name").unwrap_or(b"");
-            &v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())]
-        }
-
-        /// Offset just past this node and all of its descendants.
-        fn end(&self, depth: usize) -> Option<usize> {
-            if depth > MAX_DEPTH {
-                return None;
-            }
-            let (_, children) = self.counts()?;
-            let mut at = self.props(|_, _| true)?;
-            for _ in 0..children {
-                at = Node { b: self.b, at }.end(depth + 1)?;
-            }
-            Some(at)
-        }
-
-        /// Calls `f` per child until it returns `false`.
-        pub fn children(&self, depth: usize, mut f: impl FnMut(Node<'a>) -> bool) -> Option<()> {
-            let (_, children) = self.counts()?;
-            let mut at = self.props(|_, _| true)?;
-            for _ in 0..children {
-                let child = Node { b: self.b, at };
-                if !f(child) {
-                    return Some(());
-                }
-                at = child.end(depth + 1)?;
-            }
-            Some(())
-        }
-
-        pub fn child(&self, name: &str, depth: usize) -> Option<Node<'a>> {
-            let mut found = None;
-            self.children(depth, |c| {
-                if c.name() == name.as_bytes() {
-                    found = Some(c);
-                }
-                found.is_none()
-            })?;
-            found
-        }
     }
 }
 
@@ -420,9 +327,18 @@ fn wait_and_reboot(target_secs: u64, report: Option<core::fmt::Arguments>) -> ! 
     reboot()
 }
 
+pub(crate) fn clear_pmu_before_reboot() {
+    #[cfg(not(feature = "pmu-ro-only"))]
+    // SAFETY: single boot CPU with interrupts masked; take once so a fault cannot recurse.
+    if let Some(pmu) = unsafe { (*PMU_BOOT.0.get()).take() } {
+        let _ = pmu.clear_boot_state();
+    }
+}
+
 fn reboot() -> ! {
     // SAFETY: single-threaded.
     if let Some(r) = unsafe { *REBOOT_WDT.0.get() } {
+        clear_pmu_before_reboot();
         let _ = wdt::reboot(r);
         let start = arch::cntpct();
         while arch::cntpct().wrapping_sub(start) < timer_freq() {}
@@ -441,7 +357,7 @@ pub extern "C" fn stage1_main(boot_args: u64, base: u64, end: u64, old_vbar: u64
     // Armed before anything can fault: an early exception or panic still ends in a reboot.
     // SAFETY: single-threaded.
     unsafe { *REBOOT_WDT.0.get() = reboot_wdt(None, None) };
-    say!("MakepadOS Apple stage-1 v11  image {base:#x}..{end:#x}");
+    say!("MakepadOS Apple stage-1 v14  image {base:#x}..{end:#x}");
     say!("VBAR {old_vbar:#x} -> {:#x} (guarded MMIO, set in _start)", arch::vbar());
     dump_registers(el, mmu_on);
 
@@ -461,7 +377,7 @@ pub extern "C" fn stage1_main(boot_args: u64, base: u64, end: u64, old_vbar: u64
     log::with_console(|con| {
         con.calibration_bars();
         con.set_color(0x60, 0xFF, 0x60);
-        let _ = writeln!(con, "MakepadOS Apple stage-1 v11  USB telemetry probe");
+        let _ = writeln!(con, "MakepadOS Apple stage-1 v14  USB telemetry probe");
         heartbeat_y = con.y();
         con.newline();
         con.set_color(0xE0, 0xE0, 0xE0);
@@ -490,6 +406,16 @@ pub extern "C" fn stage1_main(boot_args: u64, base: u64, end: u64, old_vbar: u64
     }
     // SAFETY: single-threaded. The ADT's watchdog, now that discovery disarmed it.
     unsafe { *REBOOT_WDT.0.get() = reboot_wdt(wdt, args.as_ref()) };
+    if let Ok((bytes, _, _)) = &hardware {
+        if wdt_report.ap_wdt_ok() {
+            probe_pmu(bytes, args.as_ref());
+        } else {
+            say!("PMU: skipped (WDT not disarmed)");
+            record_pmu_result(None, pmu_boot::PmuStatus::default());
+        }
+    } else {
+        record_pmu_result(None, pmu_boot::PmuStatus::default());
+    }
     if let (Ok((_, _, hw)), Some(a)) = (&hardware, args.as_ref()) {
         if a.command_line.split_ascii_whitespace().any(|arg| arg.starts_with("serial=")) {
             log::set_uart(hw.s5l_uart.and_then(|u| dart_hw::Registers::map(u, 0x24, Some(a)).ok()));
@@ -575,11 +501,107 @@ pub extern "C" fn stage1_main(boot_args: u64, base: u64, end: u64, old_vbar: u64
     }
 }
 
-pub(crate) fn cell(bytes: &[u8]) -> Option<u64> {
-    match bytes.len() {
-        4 => Some(u32::from_le_bytes(bytes.try_into().ok()?).into()),
-        8 => Some(u64::from_le_bytes(bytes.try_into().ok()?)),
-        _ => None,
+fn record_pmu_result(spec: Option<pmu_boot::PmuSpec>, s: pmu_boot::PmuStatus) {
+    record_pmu(pmu_boot::encode_pmu_status(spec, cfg!(feature = "pmu-ro-only"), s),
+        s.before.map_or(u32::MAX, pmu_boot::BootRegs::to_le_word),
+        s.after.map_or(u32::MAX, pmu_boot::BootRegs::to_le_word));
+}
+
+struct PmuLabel(pmu_boot::PmuSpec);
+impl core::fmt::Display for PmuLabel {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let s = self.0;
+        let mode = if cfg!(feature = "pmu-ro-only") { " ro" } else { "" };
+        write!(f, "PMU {}{mode} spmi={:#x} sid={:#x} leg={:#x}",
+            s.hw_name(), s.spmi.base, s.sid, s.leg_scrpad)
+    }
+}
+
+struct PmuDiagnostics<'a> {
+    fault: Option<(u16, &'a [u8])>,
+    flag: Option<wdt::PanicFlag>,
+}
+impl core::fmt::Display for PmuDiagnostics<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if let Some((addr, bytes)) = self.fault {
+            write!(f, " fault_log@{addr:#x}[{}]:", bytes.len())?;
+            for byte in bytes { write!(f, " {byte:02x}")?; }
+        }
+        if let Some(flag) = &self.flag {
+            write!(f, " wdt_pflag@{:#x}={:#x}(b{}={})", flag.pa, flag.value, flag.bit, flag.is_set() as u8)?;
+        }
+        Ok(())
+    }
+}
+
+fn probe_pmu(bytes: &[u8], args: Option<&AppleBootArgs>) {
+    let root = adt::root(bytes);
+    let io = root.child("arm-io", 0);
+    let spec = io.and_then(|io| pmu_boot::parse_adt(root, io));
+    let flag = io.and_then(|io| wdt::read_panic_flag(root, io, args));
+    let mut status = pmu_boot::PmuStatus {
+        wdt_panic_flag: flag.as_ref().map(wdt::PanicFlag::is_set), ..Default::default()
+    };
+    let mut fault_buf = [0; 16];
+    let mut diag = PmuDiagnostics { fault: None, flag };
+    if let Some(spec) = spec {
+        if let Some(pmu) = pmu_boot::PmuBoot::open(spec, args) {
+            status.attempted = true;
+            sample_pmu(pmu, &mut status);
+            if let Some((addr, _)) = spec.fault_log {
+                if let Some(n) = pmu.read_fault_log(&mut fault_buf) {
+                    diag.fault = Some((addr, &fault_buf[..n]));
+                } else {
+                    status.spmi_err = true;
+                }
+            }
+        } else {
+            say!("{}: unavailable (SPMI mapping)", PmuLabel(spec));
+        }
+    } else {
+        say!("PMU: unavailable (ADT)");
+    }
+    record_pmu_result(spec, status);
+    if diag.fault.is_some() || diag.flag.is_some() { note!("PMU{diag}"); }
+}
+
+#[cfg(feature = "pmu-ro-only")]
+fn sample_pmu(pmu: pmu_boot::PmuBoot, status: &mut pmu_boot::PmuStatus) {
+    let label = PmuLabel(pmu.spec());
+    match pmu.read_boot_regs() {
+        Ok(b) => {
+            status.before = Some(b);
+            say!("{label}: dbg={:#04x} stg={:#04x} err={:#04x}(fail={} panic={}) estg={:#04x}",
+                b.boot_debug, b.boot_stage, b.error_counts, b.fail_count(), b.panic_count(), b.error_stage);
+        }
+        Err(e) => { status.spmi_err = true; say!("{label}: err ({e})"); }
+    }
+}
+
+#[cfg(not(feature = "pmu-ro-only"))]
+fn sample_pmu(pmu: pmu_boot::PmuBoot, status: &mut pmu_boot::PmuStatus) {
+    // SAFETY: only the boot CPU publishes this handle, after the WDT and ADT checks.
+    unsafe { *PMU_BOOT.0.get() = Some(pmu) };
+    let label = PmuLabel(pmu.spec());
+    match pmu.clear_boot_state() {
+        Ok((b, a)) => {
+            status.before = Some(b);
+            status.after = Some(a);
+            let ok = a.verified_clear_from(b);
+            let dbg = if a.boot_debug == b.boot_debug {
+                format_args!("{:#04x}", b.boot_debug)
+            } else {
+                format_args!("{:#04x}->{:#04x}!", b.boot_debug, a.boot_debug)
+            };
+            say!("{label}: dbg={dbg} stg={:#04x}->{:#04x} err={:#04x}->{:#04x}(fail={}->{} panic={}->{}) estg={:#04x}->{:#04x} ok={ok}",
+                b.boot_stage, a.boot_stage, b.error_counts, a.error_counts, b.fail_count(), a.fail_count(),
+                b.panic_count(), a.panic_count(), b.error_stage, a.error_stage);
+        }
+        Err(e) => {
+            status.spmi_err = true;
+            status.before = pmu.initial_sample();
+            say!("{label}: err ({e})");
+        }
     }
 }
 
@@ -628,8 +650,6 @@ fn discover(
         (None, None) => say!("/chosen/chip-id: absent  board-id: absent"),
     }
     say!("/chosen/firmware-version: {}", firmware.map_or(AdtStr(b"absent"), AdtStr));
-    let enabled =
-        |n: adt::Node| n.prop("status").is_none_or(|v| matches!(v.split(|b| *b == 0).next(), Some(b"ok" | b"okay")));
     if let Some(io) = root.child("arm-io", 0).filter(|n| enabled(*n)) {
         let complete = io.children(1, |node| {
             if node.name().starts_with(b"wdt") && enabled(node) {
@@ -637,7 +657,7 @@ fn discover(
                 if let Some(spec) = wdt::parse_node(root, io, node) {
                     report.record_adt(name, wdt::disarm_node(spec, name, Some(args), mmu_on, reboot));
                 } else {
-                    say!("WDT {name}: invalid register window");
+                    say!("WDT {name}: invalid ADT node");
                     report.all_ok = false;
                 }
             }

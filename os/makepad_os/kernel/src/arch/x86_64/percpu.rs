@@ -5,6 +5,7 @@ use super::{rdmsr, wrmsr, MSR_GS_BASE};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::hal::CoreRole;
+use makepad_os_core::lockdep::LockCheckState;
 use makepad_os_core::rt::CpuRuntimeState;
 use makepad_os_core::slab::MAX_CPUS;
 
@@ -59,6 +60,7 @@ pub struct CpuLocal {
     pub hv_next_asid: AtomicU32,
     pub hv_host_area_pa: AtomicU64,
     pub hv_host_vmcb_pa: AtomicU64,
+    pub lock_state: LockCheckState,
 }
 
 impl CpuLocal {
@@ -100,6 +102,7 @@ impl CpuLocal {
             hv_next_asid: AtomicU32::new(1),
             hv_host_area_pa: AtomicU64::new(0),
             hv_host_vmcb_pa: AtomicU64::new(0),
+            lock_state: LockCheckState::new(),
         }
     }
 
@@ -131,6 +134,7 @@ pub fn install(core_id: u32, apic_id: u32) {
     cpu.apic_id.store(apic_id, Ordering::Relaxed);
     unsafe { wrmsr(MSR_GS_BASE, addr) };
     if core_id == 0 {
+        makepad_os_core::sync::install_rt_mode_hook(x64_in_rt_mode);
         BSP_READY.store(true, Ordering::Release);
     }
 }
@@ -149,9 +153,34 @@ pub fn ready_here() -> bool {
     ready() && rdmsr(MSR_GS_BASE) != 0
 }
 
+/// Once all CPUs are online their GS bases are installed. During bring-up an AP
+/// can take an exception before install(), so check this core's GS_BASE first.
+#[inline(always)]
+pub fn try_cpu_local() -> Option<&'static CpuLocal> {
+    if super::smp::smp_done() || ready_here() {
+        Some(cpu_local())
+    } else {
+        None
+    }
+}
+
+fn x64_in_rt_mode() -> bool {
+    try_cpu_local().is_some_and(|c| c.in_rt_mode.load(Ordering::Acquire))
+}
+
 /// The calling core's id, if it has its per-CPU state yet.
 pub fn core_id_checked() -> Option<u32> {
     ready_here().then(|| cpu_local().id())
+}
+
+/// Once every CPU has installed GS_BASE, obtain the local ID without reading an MSR.
+#[inline(always)]
+pub fn try_cpu_id() -> Option<usize> {
+    if !super::smp::smp_done() {
+        return None;
+    }
+    let id = cpu_local().id() as usize;
+    (id < MAX_CPUS).then_some(id)
 }
 
 #[inline]

@@ -601,7 +601,7 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
         }
         result => result?,
     };
-    let Some((inline, attr_frame, win_onerror, cb_win, prev_ev)) = with_host(cx,|vm,h| {
+    let Some((inline, target_frame, win_onerror, cb_win, prev_ev)) = with_host(cx,|vm,h| {
         let Some(entry) = h.events.entries.get(&id) else { return Ok(None) };
         let inactive = match entry.target {
             EventTargetKey::FrameWindow(f) => !h.frames.by_iframe.get(&f).is_some_and(|st| st.active && h.is_in_active_doc(f)),
@@ -625,7 +625,9 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
         e.current=current; e.in_passive=opts.passive;
         if opts.once { h.events.remove(&mut h.page.dom,id); }
         let prev_ev = if in_shadow { h.events.current_events.remove(&cb_win) } else { h.events.current_events.insert(cb_win, event) };
-        Ok(Some((inline, is_attr.then_some(owner_frame), win_onerror, cb_win, prev_ev)))
+        // A listener runs in its own realm; an attribute handler in its element's document's.
+        let target_frame = cb_realm.map(|(_, w)| h.frames.by_window.get(&w).copied()).or(is_attr.then_some(owner_frame));
+        Ok(Some((inline, target_frame, win_onerror, cb_win, prev_ev)))
     })? else { return Ok(()) };
     let call_it = |cx: &mut JsContext| -> JsResult<JsValue> {
         if win_onerror {
@@ -640,14 +642,7 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
         }
         call_listener(cx, f, current, event)
     };
-    let result = if let Some(target_frame) = attr_frame {
-        let prev = with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, target_frame)))?;
-        let r = call_it(cx);
-        let _ = with_host(cx, |vm, h| { crate::frames::switch_frame(vm, h, prev); Ok(()) });
-        r
-    } else {
-        call_it(cx)
-    };
+    let result = crate::frames::with_frame(cx, target_frame, call_it);
     let handled = match result {
         Ok(v) if (win_onerror && v == JsValue::TRUE) || (inline && !win_onerror && v == JsValue::FALSE) => event_prop(cx, event, "prevent").map(|_| ()),
         Ok(v) if inline && !win_onerror => crate::events_extra::coerce_beforeunload(cx, v, eid),
@@ -861,14 +856,14 @@ pub(crate) fn dispatch(cx: &mut JsContext,t: JsValue,event: JsValue) -> JsResult
                         let cb_realm = crate::frames_nav::listener_realm(vm, h, cb_obj);
                         if cb_realm.is_some_and(|(doc, _)| !h.is_active_doc(doc)) { return Ok(None); }
                         let cb_win = cb_realm.map(|(_, w)| w).unwrap_or_else(|| h.frames.root_global_or(vm));
-                        let result=(JsValue::from_obj(cb_obj),is_handler,cb_win);
+                        let result=(JsValue::from_obj(cb_obj),is_handler,cb_win,cb_realm.map(|(_, w)| h.frames.by_window.get(&w).copied()));
                         h.live_events.get_mut(&eid).unwrap().in_passive = passive;
                         if once { remove_target_listener(h,id,listener); }
                         let prev_ev = h.events.current_events.insert(cb_win, event);
                         Ok(Some((result, prev_ev)))
                     })?;
-                    if let Some(((cb,handler,cb_win), prev_ev))=entry {
-                        let res = match call_listener(cx,cb,t,event) {
+                    if let Some(((cb,handler,cb_win,cb_frame), prev_ev))=entry {
+                        let res = match crate::frames::with_frame(cx, cb_frame, |cx| call_listener(cx,cb,t,event)) {
                             Ok(v) if handler && v==JsValue::FALSE => event_prop(cx,event,"prevent").map(|_| ()),
                             Err(JsException::Thrown(e)) => crate::events_extra::report_listener_exception(cx, Some(cb_win), e),
                             Err(e) => Err(e), _ => Ok(()),

@@ -1,5 +1,6 @@
 //! CSS Values 5 `inherit()` and `ident()` substitution functions, plus computed-value
 //! normalization for `@property`-registered custom properties.
+#![forbid(unsafe_code)]
 
 use crate::attr::{contains_subst, split_attr_args, untag, SubstCtx, Tagged};
 use crate::calc::{parse_angle_ctx, parse_calc, parse_integer, parse_length, parse_length_percentage, parse_number, parse_resolution, parse_time, CalcUnit, CalcVal};
@@ -72,8 +73,10 @@ pub(crate) fn eval_ident<F: Fn(&str) -> Option<String>>(
     get_var: &mut dyn FnMut(&str) -> Option<(Arc<Vec<Token>>, Option<Arc<Vec<bool>>>)>,
     depth: usize,
 ) -> Option<Vec<Tagged>> {
-    let sub = if contains_subst(args) {
-        sctx.substitute(args, get_var, depth + 1)?
+    let mut args = args.to_vec();
+    crate::random_fn::canonicalize_early(&mut args);
+    let sub = if contains_subst(&args) {
+        sctx.substitute(&args, get_var, depth + 1)?
     } else {
         args.iter().map(|t| (t.clone(), false)).collect()
     };

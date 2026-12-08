@@ -79,7 +79,7 @@ static IRQS: [IrqHandle; MAX_IRQ_HANDLES] = [const { IrqHandle { seq: AtomicU32:
 
 /// Serialises wake-ups from D3hot: the wait they need happens outside the function table's
 /// spin lock, under this sleeping one.
-static WAKE: KMutex<()> = KMutex::new(());
+static WAKE: KMutex<(), { makepad_os_core::lockdep::rank::KMUTEX_LIFECYCLE }> = KMutex::new(());
 
 fn read_mcfg(bi: &BootInfo) -> Option<McfgInfo> {
     if bi.acpi_rsdp_phys == 0 {

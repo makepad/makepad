@@ -8,12 +8,13 @@ pub(super) fn coverage_mask(view: [i32; 4], sp: Space, center: Point, radii: Siz
     if radii.width <= 0.0 || radii.height <= 0.0 {
         return CoverageMask { bounds: [0; 4], samples: Vec::new() };
     }
-    let box_rect = sp.snapped_local(Rect::new(center.x - radii.width, center.y - radii.height, 2.0 * radii.width, 2.0 * radii.height));
-    let radii = Size::new(box_rect.width * 0.5, box_rect.height * 0.5);
-    if radii.width <= 0.0 || radii.height <= 0.0 {
-        return CoverageMask { bounds: [0; 4], samples: Vec::new() };
-    }
-    let c = map_point(sp.m, Point::new(box_rect.x + radii.width, box_rect.y + radii.height));
+    // The centre moves as a box of whole-pixel radii around it snaps, so an ellipse on a
+    // box's grid lines up with that box's rounded fill; the radii themselves are not snapped,
+    // so one reaching a corner (`closest-corner`) is sampled where it is, as SVG samples it.
+    let (wx, wy) = (radii.width.round().max(1.0), radii.height.round().max(1.0));
+    let grid = Rect::new(center.x - wx, center.y - wy, 2.0 * wx, 2.0 * wy);
+    let snapped = sp.snapped_local(grid);
+    let c = map_point(sp.m, Point::new(snapped.x + 0.5 * snapped.width, snapped.y + 0.5 * snapped.height));
     let rx = (sp.m[0] * radii.width).hypot(sp.m[2] * radii.height);
     let ry = (sp.m[1] * radii.width).hypot(sp.m[3] * radii.height);
     let bounds = intersect(view, pixel_bounds(Rect::new(c.x - rx, c.y - ry, 2.0 * rx, 2.0 * ry), 0.0));

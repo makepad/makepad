@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The style, subresource and layout pipeline of child browsing contexts.
 //!
 //! Each active `<iframe>` document keeps its own style sheets, computed styles and laid-out
@@ -10,10 +11,10 @@
 //! `Arc<PaintableTree>` (O(1)); otherwise one style pass and one layout of that frame's
 //! document only (O(frame nodes)). Child DOM mutations bump the shared DOM generation, which
 //! already restyles the top-level document, so no separate dirty channel is needed.
-#![forbid(unsafe_code)]
 
 use crate::fetch_worker::ResourceKind;
 use crate::js_host::{HostAction, WebHost};
+use crate::session_ext::CorsSetting;
 use crate::style_parallel::compute_styles;
 use crate::tree_build::{build_input, layout_id, presentational_hints, BuildContext, ImageState, Sheets, Styles};
 use makepad_web_css::{parse_media_query_list, parse_stylesheet, tokenizer::tokenize, BackgroundImage, CssRule, MediaRule, StyleEngine, Stylesheet, ViewportCtx};
@@ -36,6 +37,8 @@ pub(crate) enum FrameSheetSource {
 pub(crate) struct FrameSheetSpec {
     pub source: FrameSheetSource,
     pub media: Option<String>,
+    /// The `<link>`'s CORS settings; its `@import`s are fetched the same way.
+    pub cors: CorsSetting,
 }
 
 /// What a frame's last layout was made from; an equal key reuses the tree.
@@ -52,6 +55,8 @@ struct LayoutKey {
 pub(crate) struct FrameRenderState {
     pub sheets: Sheets,
     pub sheet_specs: Vec<FrameSheetSpec>,
+    /// The CORS settings each sheet slot (and its imports) is fetched with.
+    pub sheet_cors: HashMap<usize, CorsSetting>,
     /// Fetched sheet text and final URL by requested URL.
     pub sheet_cache: HashMap<String, (String, Url)>,
     pub requested_css: HashSet<String>,
@@ -75,7 +80,7 @@ pub(crate) struct FrameRenderState {
 impl Default for FrameRenderState {
     fn default() -> Self {
         Self {
-            sheets: Sheets::default(), sheet_specs: Vec::new(), sheet_cache: HashMap::new(),
+            sheets: Sheets::default(), sheet_specs: Vec::new(), sheet_cors: HashMap::new(), sheet_cache: HashMap::new(),
             requested_css: HashSet::new(), hints: Stylesheet::default(), style_engine: StyleEngine::new(),
             styles: Styles::default(), paint_tree: Arc::default(), owners: HashMap::new(), generation: None,
             dirty_style: true, dirty_layout: true, scroll: Point::ZERO, dirty_engine: true, sheets_version: 0,
@@ -94,27 +99,28 @@ impl FrameRenderState {
 }
 
 /// The `<style>` and `<link rel=stylesheet>` of `doc` in tree order, and its `<img>` sources.
-fn scan_frame_doc(h: &WebHost, doc: NodeId, base: &Url) -> (Vec<FrameSheetSpec>, Vec<(NodeId, Url)>) {
+fn scan_frame_doc(h: &WebHost, doc: NodeId, base: &Url) -> (Vec<FrameSheetSpec>, Vec<(NodeId, Url, CorsSetting)>) {
     let dom = &h.page.dom;
     let (mut specs, mut images) = (Vec::new(), Vec::new());
     for n in dom.descendants(doc) {
         let Some(e) = dom.element_data(n) else { continue };
         if e.ns != Namespace::Html { continue; }
         let media = e.attr("media").map(str::to_owned).filter(|m| !m.trim().is_empty());
+        let cors = CorsSetting::from_attr(e.attr("crossorigin"));
         match e.tag.as_str() {
-            "style" => specs.push(FrameSheetSpec { source: FrameSheetSource::Inline(dom.text_content(n)), media }),
+            "style" => specs.push(FrameSheetSpec { source: FrameSheetSource::Inline(dom.text_content(n)), media, cors: CorsSetting::NoCors }),
             "link" => {
                 let rel = e.attr("rel").unwrap_or("");
                 let is_sheet = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"))
                     && !rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("alternate"));
                 let href = e.attr("href").map(str::trim).filter(|h| !h.is_empty());
                 if let (true, Some(url)) = (is_sheet, href.and_then(|h| Url::parse_with_base(h, base).ok())) {
-                    specs.push(FrameSheetSpec { source: FrameSheetSource::Link(url.to_string()), media });
+                    specs.push(FrameSheetSpec { source: FrameSheetSource::Link(url.to_string()), media, cors });
                 }
             }
             "img" => {
                 if let Some(url) = e.attr("src").map(str::trim).filter(|s| !s.is_empty()).and_then(|s| Url::parse_with_base(s, base).ok()) {
-                    images.push((n, url));
+                    images.push((n, url, cors));
                 }
             }
             _ => {}
@@ -185,7 +191,7 @@ impl WebHost {
     }
 
     /// The laid-out tree of the document holding `iframe` (top-level or a frame's).
-    fn holder_tree(&self, iframe: NodeId) -> Option<&PaintableTree> {
+    pub(crate) fn holder_tree(&self, iframe: NodeId) -> Option<&PaintableTree> {
         let parent_doc = self.owner_document(iframe);
         if parent_doc == self.page.doc { return Some(&self.paint_tree); }
         let parent = self.frames.frame_of_doc(parent_doc)?;
@@ -204,9 +210,19 @@ impl WebHost {
         order.sort_unstable_by_key(|&(depth, iframe)| (depth, iframe.0.get()));
         let mut laid_out = Vec::with_capacity(order.len());
         for &(depth, iframe) in &order {
-            let size = self.holder_tree(iframe).and_then(|t| t.find(layout_id(iframe)))
-                .map(|n| Size::new(n.content_box.width, n.content_box.height));
-            let Some(size) = size.filter(|s| s.width > 0.0 && s.height > 0.0) else { continue };
+            let Some(n) = self.holder_tree(iframe).and_then(|t| t.find(layout_id(iframe))) else { continue };
+            let mut size = Size::new(n.content_box.width, n.content_box.height);
+            let axis = crate::observers_js::frame_axis(&n.style);
+            let Some(f) = self.frames.by_iframe.get_mut(&iframe) else { continue };
+            let measure = axis.filter(|_| f.responsive_opted_in).map(|w| (w, if w { size.height } else { size.width }));
+            if f.last_non_responsive_size != measure {
+                f.last_non_responsive_size = measure;
+                f.needs_responsive_measure |= measure.is_some();
+            }
+            if let Some((width, _)) = measure.filter(|_| f.needs_responsive_measure) {
+                if width { size.width = 300.; } else { size.height = 150.; }
+            }
+            if size.width <= 0. || size.height <= 0. { continue; }
             self.render_frame(iframe, size, measurer);
             laid_out.push((depth, iframe));
         }
@@ -230,9 +246,9 @@ impl WebHost {
         let base = crate::frames_nav::frame_base(&self.page.dom, doc, &url);
         if render.generation != Some(generation) {
             let (specs, images) = scan_frame_doc(self, doc, &base);
-            for (img, src) in images {
+            for (img, src, cors) in images {
                 if !self.media.node_image.contains_key(&img) {
-                    let index = self.page.request_image(src, &mut self.actions);
+                    let index = self.request_image_for(doc, src, cors);
                     self.media.node_image.insert(img, index);
                 }
             }
@@ -252,7 +268,7 @@ impl WebHost {
             render.styles = compute_styles(&self.page.dom, doc, &render.style_engine, &self.shadow, vp, &HashMap::new());
             render.styled_size = styled_for;
             render.dirty_style = false;
-            self.register_frame_backgrounds(&render.styles);
+            self.register_frame_backgrounds(doc, &render.styles);
         }
         // `<img>` entries of the frame, which the top-level reconciliation does not list.
         let frame_images: Vec<(NodeId, usize)> = self.page.dom.descendants(doc)
@@ -295,6 +311,7 @@ impl WebHost {
     fn rebuild_frame_engine(&mut self, render: &mut FrameRenderState, iframe: NodeId, load_id: u64, base: &Url) {
         render.sheets = Sheets::default();
         let specs = render.sheet_specs.clone();
+        render.sheet_cors = specs.iter().enumerate().map(|(slot, spec)| (slot, spec.cors)).collect();
         let max_depth = self.config.max_import_depth;
         let mut load = SheetLoad {
             render: &mut *render, actions: &mut self.actions, iframe_id: u64::from(iframe.0.get()), load_id, max_depth,
@@ -317,18 +334,28 @@ impl WebHost {
     }
 
     /// Asks for the background and mask images a frame's styles name (already absolute).
-    fn register_frame_backgrounds(&mut self, styles: &Styles) {
-        for style in styles.elements.values().chain(styles.before.values()).chain(styles.after.values()) {
+    fn register_frame_backgrounds(&mut self, doc: NodeId, styles: &Styles) {
+        let all = styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
+            .flat_map(|s| std::iter::once(s).chain(s.box_style.first_letter.as_deref())
+                .chain(s.box_style.ext.as_deref().and_then(|e| e.first_line.as_deref())));
+        for style in all {
             let bs = &style.box_style;
-            for image in bs.background_images.iter().chain(bs.mask.iter().flat_map(|mask| &mask.images)) {
-                let BackgroundImage::Url(raw) = image else { continue };
+            let mut extra: Vec<String> = crate::tree_build::build_images::content_image(bs).map(|s| s.url).into_iter().collect();
+            extra.extend(crate::tree_build::build_images::background_fallbacks(bs).into_iter().flatten().flatten().flat_map(|f| f.urls));
+            extra.extend(crate::tree_build::build_images::remote_document_urls(bs));
+            let urls = bs.background_images.iter().chain(bs.mask.iter().flat_map(|mask| &mask.images))
+                .filter_map(|image| if let BackgroundImage::Url(raw) = image { Some(raw) } else { None });
+            for raw in urls.chain(extra.iter()) {
                 if raw.trim().is_empty() || self.page.pictures.background_urls.contains_key(raw) { continue; }
                 if let Ok(url) = Url::parse(raw) {
-                    let index = self.page.request_image(url, &mut self.actions);
+                    let index = self.request_image_for(doc, url, CorsSetting::NoCors);
                     self.page.pictures.background_urls.insert(raw.clone(), index);
                 }
             }
         }
+        self.page.pictures.wants_unoriented |= styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
+            .any(|s| s.inherited.image_orientation() == makepad_web_css::ImageOrientation::None);
+        self.upload_unoriented_pictures();
     }
 
     /// Runs `f` on the laid-out tree of `iframe` with every tree above it detached first,

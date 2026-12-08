@@ -177,15 +177,7 @@ impl Parser<'_> {
                     self.advance()?;
                     Stmt::ClassDecl(self.class(true, start)?)
                 }
-                Kw::If => {
-                    self.advance()?;
-                    self.expect_p(P::LParen)?;
-                    let test = self.expression()?;
-                    self.expect_p(P::RParen)?;
-                    let then = self.statement_at(StmtPos::IfBranch)?;
-                    let other = if self.eat_kw(Kw::Else)? { Some(self.statement_at(StmtPos::IfBranch)?) } else { None };
-                    Stmt::If(test, then, other)
-                }
+                Kw::If => return self.if_statement(),
                 Kw::For => return self.for_statement(),
                 Kw::While => {
                     self.advance()?;
@@ -325,6 +317,32 @@ impl Parser<'_> {
             _ => return self.expression_statement(),
         };
         Ok(self.ast.add_stmt(stmt, line))
+    }
+
+    fn if_statement(&mut self) -> PResult<StmtId> {
+        let mut branches = Vec::new();
+        let mut tail = None;
+        loop {
+            let line = self.tok.line;
+            self.expect_kw(Kw::If)?;
+            self.expect_p(P::LParen)?;
+            let test = self.expression()?;
+            self.expect_p(P::RParen)?;
+            let then = self.statement_at(StmtPos::IfBranch)?;
+            branches.push((line, test, then));
+            if !self.eat_kw(Kw::Else)? {
+                break;
+            }
+            if !self.is_kw(Kw::If) {
+                tail = Some(self.statement_at(StmtPos::IfBranch)?);
+                break;
+            }
+        }
+        let mut current = tail;
+        while let Some((line, test, then)) = branches.pop() {
+            current = Some(self.ast.add_stmt(Stmt::If(test, then, current), line));
+        }
+        Ok(current.expect("at least one if branch"))
     }
 
     pub(super) fn expression_statement(&mut self) -> PResult<StmtId> {

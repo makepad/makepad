@@ -1,17 +1,20 @@
+#![forbid(unsafe_code)]
 //! Positioned layout, run once the normal flow has its final sizes:
 //! relative offsets, and absolutely positioned and fixed boxes against
 //! their containing blocks (CSS 2.1 sections 10.3.7 and 10.6.4).
 
 use crate::bfc::{
-    box_edges, clamp, content_size, intrinsic_content_widths, layout_box, min_max, ratio_box,
-    ratio_w, replaced_used_size, width_limits, Constraint, Ctx, WidthMode,
+    box_edges, clamp, content_size, intrinsic_content_widths, layout_box, layout_box_in_bfc, min_max, ratio_box,
+    ratio_w, Constraint, Ctx, WidthMode,
 };
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::writing_flex_pos::{start_at_max, widths_with_height};
-use crate::input::LayoutNodeId;
-use crate::paintable::{AbsPending, Frag, FragItem, PaintContent, StaticAlign};
+#[path = "positioned_static.rs"]
+mod static_pos;
+use static_pos::{project_inline_block_anchors, rel_offset, rel_cb_height, offset_relative, find_inline_cb, in_top_layer};
+use crate::paintable::{AbsPending, Frag, PaintContent, StaticAlign};
 use makepad_web_css::{forms_stacking_context, AlignSelf, ContainerType, Direction, Display, JustifySelf, LengthOrAuto, Position, WritingSpace};
-use makepad_web_types::{EdgeSizes, Point, Rect, Size};
+use makepad_web_types::{Point, Rect, Size};
 use std::sync::Arc;
 
 /// Lays out an absolutely positioned box against a containing block of
@@ -28,7 +31,7 @@ pub(crate) fn layout_abspos<'a>(
 ) -> Frag<'a> {
     // The absolute root takes its writing mode from the root element.
     let ws = WritingSpace::new(b.style.inherited.writing_mode(), if cb_rtl { Direction::Rtl } else { Direction::Ltr });
-    layout_abspos_in(ctx, b, cb, ws, static_pos, static_align, rtl_static)
+    layout_abspos_in(ctx, b, cb, ws, static_pos, static_align, rtl_static, None)
 }
 
 fn layout_abspos_in<'a>(
@@ -39,19 +42,16 @@ fn layout_abspos_in<'a>(
     static_pos: Point,
     static_align: Option<StaticAlign>,
     rtl_static: bool,
+    static_bounds: Option<Rect>,
 ) -> Frag<'a> {
     let bs = &b.style.box_style;
-    let e = box_edges(&b.style, cb.width);
+    let cb_inline = if cb_ws.inline_is_y() { cb.height } else { cb.width };
+    let e = box_edges(&b.style, cb_inline);
     let (pb_w, pb_h) = (e.pb_width(), e.pb_height());
     let left = bs.inset.left.resolve(cb.width);
     let right = bs.inset.right.resolve(cb.width);
     let top = bs.inset.top.resolve(cb.height);
     let bottom = bs.inset.bottom.resolve(cb.height);
-    let replaced = match b.kind {
-        BoxKind::Replaced(_) => Some(replaced_used_size(ctx, b, Some(cb.width), Some(cb.height))),
-        _ => None,
-    };
-
     // A static-position edge anchors the available interval to one side of
     // the containing block. Center alignment needs equal space on both sides.
     let static_space = |extent: f32, anchor: f32, from_high: bool, alignment: Option<(f32, f32, f32)>| {
@@ -67,7 +67,17 @@ fn layout_abspos_in<'a>(
     };
     let avail_cb_w = if left.is_none() && right.is_none() {
         static_space(cb.width, static_pos.x, rtl_static, static_align.map(|s| (s.rect.x, s.rect.width, s.x)))
-    } else { cb.width };
+    } else { (cb.width - left.unwrap_or(0.0) - right.unwrap_or(0.0)).max(0.0) };
+    let avail_cb_h = if top.is_none() && bottom.is_none() {
+        static_space(cb.height, static_pos.y, start_at_max(cb_ws, false), static_align.map(|s| (s.rect.y, s.rect.height, s.y)))
+    } else { (cb.height - top.unwrap_or(0.0) - bottom.unwrap_or(0.0)).max(0.0) };
+    let replaced = match &b.kind {
+        BoxKind::Replaced(r) => Some(crate::sizing::replaced_size_with_edges(ctx, b, r,
+            [Some(cb.width), Some(cb.height)], [Some(avail_cb_w), Some(avail_cb_h)], e, [None; 2], true)),
+        _ => None,
+    };
+    let stretch_h_value = |v| crate::sizing_l4::stretch_in_space(v, cb.height, avail_cb_h, e.margin.vertical(), pb_h);
+    let stretch_w_value = |v| crate::sizing_l4::stretch_in_space(v, cb.width, avail_cb_w, e.margin.horizontal(), pb_w);
     let is_table = matches!(b.kind, BoxKind::Table);
     let semi_replaced_stretch = matches!(
         &b.kind,
@@ -81,8 +91,10 @@ fn layout_abspos_in<'a>(
             )
         )
     );
-    let available = ((avail_cb_w - left.unwrap_or(0.0) - right.unwrap_or(0.0)).max(0.0) - e.margin.horizontal() - pb_w).max(0.0);
+    let available = (avail_cb_w - e.margin.horizontal() - pb_w).max(0.0);
     let (min_h, max_h) = min_max(&bs.min_height, &bs.max_height, Some(cb.height), pb_h, bs.box_sizing);
+    let min_h = stretch_h_value(&bs.min_height).unwrap_or(min_h);
+    let max_h = stretch_h_value(&bs.max_height).unwrap_or(max_h);
     let stretched_h = match (top, bottom) {
         (Some(t), Some(bt)) => Some(clamp(((cb.height - t - bt).max(0.0) - e.margin.vertical() - pb_h).max(0.0), min_h, max_h)),
         _ => None,
@@ -91,9 +103,11 @@ fn layout_abspos_in<'a>(
     let rbox = ratio_box(bs);
     // With a ratio, a definite height (given, or set by `top` and `bottom`
     // when `left` and `right` do not set the width) sizes an auto/keyword width.
-    let definite_h = content_size(&bs.height, Some(cb.height), pb_h, bs.box_sizing).map(|h| clamp(h, min_h, max_h));
+    let calculated = crate::sizing_l4::definite_calc_sizes(bs, [Some(cb.width), Some(cb.height)],
+        [pb_w, pb_h], [None; 2], ratio);
+    let definite_h = calculated[1].or_else(|| stretch_h_value(&bs.height)).or_else(|| content_size(&bs.height, Some(cb.height), pb_h, bs.box_sizing)).map(|h| clamp(h, min_h, max_h));
     let own_h_for_intr = definite_h.or(stretched_h.filter(|_| !is_table && bs.height.is_auto()));
-    let (mut specified_w, min_w, max_w) = match replaced {
+    let (specified_w, min_w, max_w) = match replaced {
         Some(s) => {
             if semi_replaced_stretch
                 && bs.width.is_auto()
@@ -126,11 +140,21 @@ fn layout_abspos_in<'a>(
                 });
                 (w, mn, mx)
             } else {
-                width_limits(ctx, b, Some(cb.width), available, pb_w)
+                crate::sizing::width_limits_with_margin(ctx, b, Some(cb.width), available, pb_w, e.margin.horizontal())
             }
         }
     };
-    let width_is_length = replaced.is_some() || matches!(bs.width, LengthOrAuto::Length(_));
+    // The BFC evaluates an out-of-flow width calculation using the forced
+    // width as its keyword basis. Supply the ratio-transferred basis once.
+    let mut specified_w = stretch_w_value(&bs.width).or(specified_w);
+    let calc_limit = |ctx: &mut Ctx, id| crate::sizing_l4::calc_with_intrinsics(
+        bs, id, Some(cb.width), pb_w, available, 0.0, || match own_h_for_intr {
+            Some(h) => widths_with_height(ctx, b, h),
+            None => intrinsic_content_widths(ctx, b),
+        });
+    let min_w = calc_limit(ctx, makepad_web_css::PropId::MinWidth).or_else(|| stretch_w_value(&bs.min_width)).unwrap_or(min_w);
+    let max_w = calc_limit(ctx, makepad_web_css::PropId::MaxWidth).or_else(|| stretch_w_value(&bs.max_width)).unwrap_or(max_w);
+    let width_is_length = stretch_w_value(&bs.width).is_some() || replaced.is_some() || matches!(bs.width, LengthOrAuto::Length(_));
     let ratio_from = if width_is_length {
         None
     } else {
@@ -138,7 +162,7 @@ fn layout_abspos_in<'a>(
     };
     if let (Some(r), Some(h)) = (ratio, ratio_from) {
         let mut w = ratio_w(h, r, pb_w, pb_h, rbox);
-        if bs.min_width.is_auto() && !crate::sizing::axis_scrolls(bs.overflow_x) && bs.container_type == ContainerType::Normal {
+        if calculated[0].is_none() && bs.min_width.is_auto() && !crate::sizing::axis_scrolls(bs.overflow_x) && bs.container_type == ContainerType::Normal {
             let min_c = widths_with_height(ctx, b, h).0;
             w = w.max(min_c.min(max_w));
         }
@@ -162,23 +186,19 @@ fn layout_abspos_in<'a>(
         (None, Some(_), Some(_)) if !is_table && stretch_w => clamp(transfer_h_limits(available), min_w, max_w),
         (None, _, _) => {
             // Shrink to fit (also applies to `display: table` or non-stretch `justify-self` with opposing insets).
-            let (lo, hi) = match own_h_for_intr {
+            let (lo, hi) = crate::sizing::contained_width(b).map_or_else(|| match own_h_for_intr {
                 Some(h) => widths_with_height(ctx, b, h),
                 None => intrinsic_content_widths(ctx, b),
-            };
+            }, |w| (w, w));
             clamp(transfer_h_limits(hi.min(available.max(lo))), min_w, max_w)
         }
     };
     // A vertical box of inline content breaks its lines along y: its
     // shrink-to-fit inline size is a height and its block size a width.
     let lines = (replaced.is_none() && (specified_w.is_none() || bs.height.is_auto())).then(|| {
-        let avail_h = if top.is_none() && bottom.is_none() {
-            static_space(cb.height, static_pos.y, false, static_align.map(|s| (s.rect.y, s.rect.height, s.y)))
-        } else {
-            (cb.height - top.unwrap_or(0.0) - bottom.unwrap_or(0.0)).max(0.0)
-        };
         let stretch = stretched_h.filter(|_| stretch_h && bs.height.is_auto());
-        crate::writing_flex_pos::VerticalItem::measure(ctx, b, &e, Some(cb.height), avail_h, stretch)
+        let block = (specified_w.is_some() || (left.is_some() && right.is_some() && stretch_w)).then_some(content_w);
+        crate::writing_flex_pos::VerticalItem::measure_in_width(ctx, b, &e, Some(cb.height), avail_cb_h, stretch, block)
     }).flatten();
     let width = match &lines {
         Some(v) if specified_w.is_none() && !(left.is_some() && right.is_some() && stretch_w) => clamp(v.block, min_w, max_w) + pb_w,
@@ -189,6 +209,10 @@ fn layout_abspos_in<'a>(
         matches!(v, LengthOrAuto::MinContent | LengthOrAuto::MaxContent | LengthOrAuto::FitContent(_))
     };
     let intr_h_limit = is_intr(&bs.min_height) || is_intr(&bs.max_height);
+    // A definite abspos height supplies the percentage basis for its children,
+    // including when their resulting flow height determines an intrinsic limit.
+    let probe_height = definite_h.filter(|_| intr_h_limit && matches!(b.kind, BoxKind::Block)
+        && !b.style.inherited.writing_mode().is_vertical() && crate::bfc::height_sensitive(b));
     let forced_height = match (replaced, stretched_h) {
         (Some(_), Some(h)) if semi_replaced_stretch && bs.height.is_auto() && !e.auto[0] && !e.auto[2] => {
             Some(h + pb_h)
@@ -203,24 +227,36 @@ fn layout_abspos_in<'a>(
         }
         _ => lines.filter(|_| bs.height.is_auto()).map(|v| v.inline() + pb_h),
     };
+    let uses_height_stretch = [&bs.height, &bs.min_height, &bs.max_height].iter()
+        .any(|v| matches!(v, LengthOrAuto::Stretch(_)));
+    let forced_height = if (uses_height_stretch || calculated[1].is_some()) && replaced.is_none() {
+        definite_h.map(|v| v + pb_h).or(forced_height.map(|v| clamp(v - pb_h, min_h, max_h) + pb_h))
+    } else { forced_height };
     let c = Constraint {
         cb_width: cb.width,
         cb_height: Some(cb.height),
         width: WidthMode::Forced(width),
-        forced_height,
+        forced_height: probe_height.map(|h| h + pb_h).or(forced_height),
         independent: true,
     };
-    let mut f = layout_box(ctx, b, &c);
-    if replaced.is_none() && intr_h_limit && bs.height.is_auto() {
-        if let Some(sh) = stretched_h {
-            let intr_h = (f.size.height - pb_h).max(0.0);
-            let lo = if is_intr(&bs.min_height) { intr_h } else { min_h };
-            let hi = if is_intr(&bs.max_height) { intr_h } else { max_h };
-            let want = clamp(sh, lo, hi) + pb_h;
-            if (want - f.size.height).abs() > crate::bfc::EPS {
-                let c2 = Constraint { forced_height: Some(want), ..c };
-                f = layout_box(ctx, b, &c2);
-            }
+    let layout = |ctx: &mut Ctx, c: Constraint| {
+        if replaced.is_some() {
+            // Both border-box dimensions are final. Only percentage edges
+            // still need a basis when the replaced fragment is constructed.
+            layout_box(ctx, b, &Constraint { cb_width: cb_inline, ..c })
+        } else {
+            layout_box_in_bfc(ctx, b, &c, &mut Default::default(), Point::ZERO, e, false, false, Default::default())
+        }
+    };
+    let mut f = layout(ctx, c);
+    let constrained = probe_height.or_else(|| stretched_h.filter(|_| replaced.is_none() && intr_h_limit && bs.height.is_auto()));
+    if let Some(preferred) = constrained {
+        let intrinsic = if probe_height.is_some() { f.flow_height } else { (f.size.height - pb_h).max(0.0) };
+        let lo = if is_intr(&bs.min_height) { intrinsic } else { min_h };
+        let hi = if is_intr(&bs.max_height) { intrinsic } else { max_h };
+        let want = clamp(preferred, lo, hi) + pb_h;
+        if (want - f.size.height).abs() > crate::bfc::EPS {
+            f = layout(ctx, Constraint { forced_height: Some(want), ..c });
         }
     }
     let width = f.size.width;
@@ -287,19 +323,18 @@ fn layout_abspos_in<'a>(
                     // CSS Position 3 §3.5 (CSSWG #11934): when `safe` alignment uses a static-pos
                     // rectangle inside an outer containing block, safe overflow is tested against
                     // the symmetric/anchored IMCB carved out of the containing block.
-                    let (a_start, a_extent) = if safe_start.is_some()
-                        && !in_cb
-                        && r_start >= 0.0
-                        && r_start + r_extent <= extent
-                    {
+                    let (low, high) = static_bounds.map_or((0.0, extent), |bounds| {
+                        if vertical { (bounds.y, bounds.bottom()) } else { (bounds.x, bounds.right()) }
+                    });
+                    let (a_start, a_extent) = if safe_start.is_some() && (!in_cb || static_bounds.is_some()) {
                         if (factor - 0.5).abs() < 0.01 {
                             let center = r_start + r_extent * 0.5;
-                            let half = center.min(extent - center).max(0.0);
+                            let half = (center - low).min(high - center).max(0.0);
                             (center - half, 2.0 * half)
                         } else if factor < 0.25 {
-                            (r_start, (extent - r_start).max(0.0))
+                            (r_start, (high - r_start).max(0.0))
                         } else {
-                            (0.0, (r_start + r_extent).max(0.0))
+                            (low, (r_start + r_extent - low).max(0.0))
                         }
                     } else {
                         (r_start, r_extent)
@@ -352,233 +387,6 @@ fn layout_abspos_in<'a>(
     f
 }
 
-/// A hypothetical block following inline text starts in the next column. The
-/// IFC measures its cursor downwards. Project that distance onto the parent's
-/// block axis before the positioned descendant bubbles to its containing block.
-fn project_inline_block_anchors(ctx: &mut Ctx, b: &BoxNode<'_>, f: &mut Frag<'_>, auto_from_left: bool) {
-    let ws = b.style.inherited.writing_space();
-    let left = f.border.left + f.padding.left;
-    let top = f.border.top + f.padding.top;
-    let block = (f.size.width - f.border.horizontal() - f.padding.horizontal()).max(0.0);
-    let inline = (f.size.height - f.border.vertical() - f.padding.vertical()).max(0.0);
-    // Different line lengths can put the anchor after a different number of
-    // lines. Only remeasure if the physical IFC broke at a different width.
-    let reflow = ((inline - block).abs() > crate::bfc::EPS).then(|| {
-        crate::ifc::layout_inline(ctx, b, inline, None, &mut crate::floats::FloatContext::default(), Point::ZERO)
-    });
-    let cursors = reflow.as_ref().map(|logical| logical.abs.iter()
-        .map(|anchor| (anchor.b.order, anchor.static_pos.y)).collect::<std::collections::BTreeMap<_, _>>());
-    let lines_end = reflow.as_ref().map_or_else(
-        || f.lines.last().map_or(0.0, |line| line.rect.bottom() - top), |logical| logical.height);
-    let reversed = ws.mode.is_block_rtl();
-    // In a shrink-to-fit box anchored on the left, inserting an in-flow
-    // block grows the right edge. Its left edge stays at the same cursor.
-    let grows_right = auto_from_left && (block - lines_end).abs() <= crate::bfc::EPS;
-    for anchor in &mut f.abs {
-        if anchor.b.static_inline || anchor.inline_owner.is_some() || anchor.static_align.is_some() { continue; }
-        let cursor = cursors.as_ref().and_then(|all| all.get(&anchor.b.order)).copied().unwrap_or(anchor.static_pos.y - top);
-        let x = left + if reversed { block - cursor } else { cursor };
-        let item = anchor.b.style.inherited.writing_space();
-        let align = |vertical| crate::align_util::abspos_self_in_cb(&anchor.b.style.box_style, item, ws, vertical);
-        let (ax, safe_x) = align(false).unwrap_or((u8::from(reversed && !grows_right) as f32, None));
-        let (ay, safe_y) = align(true).unwrap_or((u8::from(start_at_max(ws, false)) as f32, None));
-        anchor.static_align = Some(StaticAlign {
-            rect: Rect::new(x, top, 0.0, inline), x: ax, y: ay, safe_x, safe_y, align_in_cb: false,
-        });
-    }
-}
-
-fn rel_offset(style: &makepad_web_css::ComputedStyle, cb_w: f32, cb_h: Option<f32>, ws: WritingSpace) -> Point {
-    let bs = &style.box_style;
-    if bs.position != Position::Relative {
-        return Point::ZERO;
-    }
-    let dx = match (bs.inset.left.resolve(cb_w), bs.inset.right.resolve(cb_w)) {
-        (Some(l), Some(r)) => if start_at_max(ws, true) { -r } else { l },
-        (Some(l), None) => l,
-        (None, Some(r)) => -r,
-        (None, None) => 0.0,
-    };
-    let dy = match (bs.inset.top.resolve_opt(cb_h), bs.inset.bottom.resolve_opt(cb_h)) {
-        (Some(_), Some(b)) if start_at_max(ws, false) => -b,
-        (Some(t), _) => t,
-        (None, Some(b)) => -b,
-        (None, None) => 0.0,
-    };
-    Point::new(dx, dy)
-}
-
-fn rel_cb_height(frag: &Frag<'_>, inherited_cb_h: Option<f32>) -> Option<f32> {
-    let bs = &frag.style.box_style;
-    let is_anon_block = frag.id.is_none()
-        && bs.height.is_auto()
-        && !frag.definite_height
-        && frag.content == PaintContent::Box;
-    if is_anon_block {
-        return inherited_cb_h;
-    }
-    // CSS Position 3 §3.2 / Tables: relative `top`/`bottom` percentages inside a table,
-    // row-group or row resolve against the container's specified height, not its expanded used height.
-    if matches!(
-        bs.display,
-        Display::Table
-            | Display::InlineTable
-            | Display::TableRowGroup
-            | Display::TableHeaderGroup
-            | Display::TableFooterGroup
-            | Display::TableRow
-    ) {
-        return content_size(
-            &bs.height,
-            inherited_cb_h,
-            frag.border.vertical() + frag.padding.vertical(),
-            bs.box_sizing,
-        );
-    }
-    frag.definite_height
-        .then(|| (frag.size.height - frag.border.vertical() - frag.padding.vertical()).max(0.0))
-}
-
-/// Applies the relative offsets of `frag`'s children, including inline boxes
-/// and the text/inline fragments that belong to them.
-fn offset_relative(frag: &mut Frag<'_>, inherited_cb: (f32, Option<f32>)) {
-    let is_anon_block = frag.id.is_none()
-        && frag.style.box_style.height.is_auto()
-        && !frag.definite_height
-        && frag.content == PaintContent::Box;
-    let cb_w = if is_anon_block {
-        inherited_cb.0
-    } else {
-        (frag.size.width - frag.border.horizontal() - frag.padding.horizontal()).max(0.0)
-    };
-    let cb_h = rel_cb_height(frag, inherited_cb.1);
-    let cb_ws = frag.style.inherited.writing_space();
-    let n = frag.children.len();
-    let mut cum = vec![Point::ZERO; n];
-    let mut any_inline = false;
-    for i in 0..n {
-        let own = rel_offset(&frag.children[i].style, cb_w, cb_h, cb_ws);
-        let parent_off = frag.children[i].inline_parent.and_then(|p| cum.get(p).copied()).unwrap_or(Point::ZERO);
-        let total = Point::new(own.x + parent_off.x, own.y + parent_off.y);
-        cum[i] = total;
-        if total.x != 0.0 || total.y != 0.0 {
-            frag.children[i].pos = Point::new(frag.children[i].pos.x + total.x, frag.children[i].pos.y + total.y);
-            if frag.children[i].content == PaintContent::Inline {
-                any_inline = true;
-            }
-        }
-    }
-    if any_inline {
-        for line in &mut frag.lines {
-            for item in &mut line.items {
-                match item {
-                    FragItem::Text(t) => {
-                        if let Some(off) = t.owner.and_then(|o| cum.get(o)) {
-                            t.rect.x += off.x;
-                            t.rect.y += off.y;
-                        }
-                    }
-                    FragItem::InlineBox { child, rect } => {
-                        if let Some(off) = cum.get(*child) {
-                            rect.x += off.x;
-                            rect.y += off.y;
-                        }
-                    }
-                    FragItem::Atomic { .. } => {}
-                }
-            }
-        }
-        for p in &mut frag.abs {
-            if let Some(off) = p.inline_owner.and_then(|o| cum.get(o)) {
-                p.static_pos.x += off.x;
-                p.static_pos.y += off.y;
-                if let Some(sa) = &mut p.static_align {
-                    sa.rect.x += off.x;
-                    sa.rect.y += off.y;
-                }
-            }
-        }
-    }
-}
-
-/// Collects the inline box rectangles generated for `target` within `frag`'s
-/// subtree (stopping at nested non-inline containing blocks) and computes the
-/// CSS Position 3 §2.1 / CSS 2.1 §10.1 inline containing block padding box.
-fn collect_inline_cb<'f>(
-    frag: &'f Frag<'_>,
-    target: LayoutNodeId,
-    at: Point,
-    rects: &mut Vec<(Rect, EdgeSizes, &'f makepad_web_css::InheritedStyle)>,
-    fallback: &mut Vec<(Rect, EdgeSizes, &'f makepad_web_css::InheritedStyle)>,
-) {
-    for line in &frag.lines {
-        for item in &line.items {
-            if let FragItem::InlineBox { child, rect } = item {
-                let c = &frag.children[*child];
-                if c.id == Some(target) {
-                    rects.push((
-                        Rect::new(at.x + rect.x, at.y + rect.y, rect.width, rect.height),
-                        c.border,
-                        &c.style.inherited,
-                    ));
-                }
-            }
-        }
-    }
-    for c in &frag.children {
-        if c.content == PaintContent::Inline {
-            if c.id == Some(target) {
-                fallback.push((
-                    Rect::new(at.x + c.pos.x, at.y + c.pos.y, c.size.width, c.size.height),
-                    c.border,
-                    &c.style.inherited,
-                ));
-            }
-            continue;
-        }
-        if c.style.is_out_of_flow() {
-            continue;
-        }
-        let stops_cb = (c.style.box_style.position != Position::Static && !c.is_ib_rel_wrapper)
-            || c.style.box_style.establishes_abs_cb();
-        if !stops_cb {
-            collect_inline_cb(c, target, Point::new(at.x + c.pos.x, at.y + c.pos.y), rects, fallback);
-        }
-    }
-}
-
-fn find_inline_cb(frag: &Frag<'_>, target: LayoutNodeId) -> Option<(Rect, WritingSpace)> {
-    let mut rects = Vec::new();
-    let mut fallback = Vec::new();
-    collect_inline_cb(frag, target, Point::ZERO, &mut rects, &mut fallback);
-    let list = if !rects.is_empty() { &rects } else { &fallback };
-    if list.is_empty() {
-        return None;
-    }
-    let (first, _, style) = list[0];
-    let (last, _, _) = *list.last()?;
-    // Line items may point to paint fragments with their continuation borders
-    // sliced off. The originating inline still has its computed physical borders.
-    let border = fallback.first().map_or(list[0].1, |entry| entry.1);
-    // Horizontal fragment edges follow the containing block's writing space.
-    // The IFC emits successive lines at increasing physical y.
-    let x_reversed = start_at_max(style.writing_space(), true);
-    let span = |first_low: f32, first_high: f32, last_low: f32, last_high: f32, x| {
-        if x && x_reversed {
-            (last_low.min(first_high), (first_high - last_low).max(0.0))
-        } else {
-            (first_low, (last_high - first_low).max(0.0))
-        }
-    };
-    let (x, w) = span(first.x + border.left, first.right() - border.right, last.x + border.left, last.right() - border.right, true);
-    let (y, h) = span(first.y + border.top, first.bottom() - border.bottom, last.y + border.top, last.bottom() - border.bottom, false);
-    Some((Rect::new(x, y, w, h), style.writing_space()))
-}
-
-fn in_top_layer(b: &BoxNode<'_>) -> bool {
-    b.style.box_style.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::Overlay)) == Some("auto")
-}
-
 /// Resolves the out-of-flow boxes below `frag`. Each is laid out against
 /// its containing block and becomes a child of that block's fragment.
 /// Returns the ones whose containing block is further up, their static
@@ -620,6 +428,18 @@ fn finish<'a>(
             if let Some(sa) = &mut p.static_align {
                 sa.rect.x += at.x;
                 sa.rect.y += at.y;
+                // The static rectangle and its aligned edges are physical. Its
+                // overflow-alignment keywords follow the logical axes into the
+                // absolute containing block, whose flow-start is the safe edge.
+                let from = child.style.inherited.writing_space();
+                let to = frag.style.inherited.writing_space();
+                if from != to {
+                    if from.inline_is_y() != to.inline_is_y() {
+                        std::mem::swap(&mut sa.safe_x, &mut sa.safe_y);
+                    }
+                    sa.safe_x = sa.safe_x.map(|_| u8::from(start_at_max(to, true)) as f32);
+                    sa.safe_y = sa.safe_y.map(|_| u8::from(start_at_max(to, false)) as f32);
+                }
                 sa.align_in_cb = false;
             }
             if let Some(o) = item_order {
@@ -648,7 +468,7 @@ fn finish<'a>(
                         sa
                     });
                     let static_pos = Point::new(p.static_pos.x - origin.x, p.static_pos.y - origin.y);
-                    let mut f = layout_abspos_in(ctx, p.b, size, inline_ws, static_pos, sa, p.rtl_static);
+                    let mut f = layout_abspos_in(ctx, p.b, size, inline_ws, static_pos, sa, p.rtl_static, None);
                     if p.b.style.box_style.position == Position::Fixed {
                         f.non_viewport_fixed = true;
                     }
@@ -682,7 +502,7 @@ fn finish<'a>(
     let positioned = frag.style.box_style.position != Position::Static
         && frag.content != PaintContent::Inline
         && !frag.is_ib_rel_wrapper;
-    let captures_fixed = frag.style.box_style.establishes_abs_cb() && frag.content != PaintContent::Inline;
+    let captures_fixed = static_pos::captures_fixed(frag);
     if !positioned && !captures_fixed && !is_root {
         if added_abs {
             frag.children.sort_by_key(|c| if c.style.is_out_of_flow() { (1u8, c.flex_order, c.order) } else { (0u8, 0, 0) });
@@ -716,15 +536,9 @@ fn finish<'a>(
         }
         let (origin, size, sa) = if top_layer {
             let size = ctx.viewport;
-            let rect = Rect::new(0.0, 0.0, size.width, size.height);
-            let aligned = |vertical| {
-                crate::align_util::abspos_self_in_cb(&p.b.style.box_style, p.b.style.inherited.writing_space(), cb_ws, vertical)
-                    .unwrap_or((u8::from(start_at_max(cb_ws, !vertical)) as f32, None))
-            };
-            let (x, safe_x) = aligned(false);
-            let (y, safe_y) = aligned(true);
             p.stacking_parent_order = None;
-            (initial_origin, size, Some(StaticAlign { rect, x, y, safe_x, safe_y, align_in_cb: true }))
+            p.flex_order = 0;
+            (initial_origin, size, Some(static_pos::top_layer_alignment(p.b, cb_ws, size)))
         } else if is_root && !captures_fixed && (fixed || !positioned) {
             let sa = p.static_align.map(|mut sa| {
                 sa.rect.x -= initial_origin.x;
@@ -767,7 +581,14 @@ fn finish<'a>(
             (padding_origin, padding_size, sa)
         };
         let static_pos = Point::new(p.static_pos.x - origin.x, p.static_pos.y - origin.y);
-        let mut f = layout_abspos_in(ctx, p.b, size, cb_ws, static_pos, sa, p.rtl_static);
+        // A grid area supplies the positioning edges. Safe self-alignment
+        // can use the enclosing grid's padding box on the unanchored side.
+        let static_bounds = frag.grid_abspos.as_ref().and(sa)
+            .filter(|s| !top_layer && s.align_in_cb && (s.safe_x.is_some() || s.safe_y.is_some()))
+            .map(|_| Rect::new(padding_origin.x - origin.x, padding_origin.y - origin.y,
+                padding_size.width, padding_size.height));
+        let mut f = layout_abspos_in(ctx, p.b, size, cb_ws, static_pos, sa, p.rtl_static, static_bounds);
+        f.non_viewport_fixed = fixed && captures_fixed && !top_layer;
         if p.inherited_opacity < 1.0 {
             Arc::make_mut(&mut f.style).box_style.opacity *= p.inherited_opacity;
         }

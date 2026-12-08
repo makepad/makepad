@@ -14,6 +14,10 @@ use makepad_js::{ErrorKind, JsContext, JsException, JsValue, ObjId, ObjectKind, 
 use makepad_web_dom::{Dom, Namespace, NodeId};
 use makepad_web_net::Url;
 
+#[path = "frames_image_doc.rs"]
+pub(crate) mod image_doc;
+pub(crate) use image_doc::{discover_frame_images, frame_image_arrived, sniff_mime};
+
 #[derive(Clone, Copy)]
 pub(crate) struct FrameJsRealm {
     pub window: ObjId,
@@ -53,10 +57,14 @@ pub(crate) fn ensure_frame_static(h: &mut WebHost, iframe: NodeId) -> bool {
         if let Some(win) = old.window() { h.frames.by_window.remove(&win); }
         load_id = old.load_id;
     }
+    let name = h.page.dom.get_attr(iframe, "name").unwrap_or("").to_owned();
     let state = FrameState {
+        responsive_opted_in: false, responsive_head_closed: true, needs_responsive_measure: false, last_non_responsive_size: None,
         iframe, doc, js: None, url, referrer, referrer_source, active: true,
         referrer_policy: h.document_referrer_policy(parent_doc), load_id, counting_load: false,
-        global_lex: Default::default(), parser: None, blocking_script: None, charset_name: "UTF-8",
+        global_lex: Default::default(), parser: None, name, pending_doc_url: None, blocking_script: None,
+        defer_scripts: Default::default(), async_scripts: Default::default(), script_sources: Default::default(),
+        pending_defer_drain: false, dcl_fired: true, charset_name: "UTF-8",
         ready_state: ReadyState::Complete, trampolines: Default::default(), loaded_key: None,
         render: Default::default(),
     };
@@ -69,6 +77,8 @@ pub(crate) fn reset_frame_doc_static(h: &mut WebHost, iframe: NodeId, load_id: u
     url: Url, mime: &str, charset_name: &'static str, is_xml: bool) -> Option<NodeId> {
     let old = h.frames.by_iframe.get(&iframe)?;
     if !old.active || old.load_id != load_id || h.page.dom.node_count() >= h.config.max_dom_nodes { return None; }
+    crate::frames::clear_cross_origin_size(h, iframe, &url);
+    let old = h.frames.by_iframe.get(&iframe)?;
     let parent_doc = h.owner_document(iframe);
     let policy = h.document_referrer_policy(parent_doc);
     let referrer = old.referrer_source.0.as_ref().and_then(|source| {
@@ -89,6 +99,10 @@ pub(crate) fn reset_frame_doc_static(h: &mut WebHost, iframe: NodeId, load_id: u
     if is_xml { h.documents.xml.insert(doc); h.documents.xml_documents.insert(doc); }
     h.frames.by_doc.insert(doc, iframe);
     let frame = h.frames.by_iframe.get_mut(&iframe)?;
+    frame.responsive_opted_in = false;
+    frame.responsive_head_closed = false;
+    frame.needs_responsive_measure = false;
+    frame.last_non_responsive_size = None;
     frame.doc = doc;
     frame.url = url;
     frame.referrer = referrer;
@@ -99,8 +113,9 @@ pub(crate) fn reset_frame_doc_static(h: &mut WebHost, iframe: NodeId, load_id: u
     frame.global_lex = Default::default();
     frame.trampolines.clear();
     frame.parser = None;
-    frame.blocking_script = None;
+    frame.reset_scripts();
     frame.render = Default::default();
+    h.frames.pending_images.remove(&iframe);
     Some(doc)
 }
 
@@ -110,47 +125,15 @@ pub(crate) fn navigate_iframe_job(session: &mut PageSession, iframe: NodeId, job
     let frame = session.host.frames.by_iframe.get_mut(&iframe).unwrap();
     frame.load_id = frame.load_id.wrapping_add(1);
     frame.parser = None;
-    frame.blocking_script = None;
+    frame.reset_scripts();
     frame.loaded_key = None;
     frame.referrer_source = (job.referrer.clone(), job.referrer_policy);
     let load_id = frame.load_id;
+    session.host.frames.pending_images.remove(&iframe);
     if job.method == "GET" && job.url.as_str().eq_ignore_ascii_case("about:blank") {
         session.install_frame_doc(iframe, load_id, "", job.url, "text/html", "UTF-8", false, None, events);
     } else {
         session.submit_frame_doc(iframe, load_id, job, events);
-    }
-}
-
-pub(crate) fn sniff_mime(content_type: Option<&str>, url: &Url) -> String {
-    let raw = content_type
-        .map(|t| t.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !raw.is_empty() && raw != "application/octet-stream" {
-        return raw;
-    }
-    let path = url.path().to_ascii_lowercase();
-    if path.ends_with(".xhtml") || path.ends_with(".xht") {
-        "application/xhtml+xml".into()
-    } else if path.ends_with(".xml") {
-        "application/xml".into()
-    } else if path.ends_with(".svg") {
-        "image/svg+xml".into()
-    } else if path.ends_with(".png") {
-        "image/png".into()
-    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
-        "image/jpeg".into()
-    } else if path.ends_with(".gif") {
-        "image/gif".into()
-    } else if path.ends_with(".bmp") {
-        "image/bmp".into()
-    } else if path.ends_with(".css") {
-        "text/css".into()
-    } else if path.ends_with(".txt") {
-        "text/plain".into()
-    } else if raw.is_empty() || path.ends_with(".html") || path.ends_with(".htm") {
-        "text/html".into()
-    } else {
-        raw
     }
 }
 
@@ -497,92 +480,6 @@ fn frame_new_uint8_array(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> J
     Ok(res)
 }
 
-/// Discovers `<img>` elements inside an iframe document, starts fetching them,
-/// and returns `true` when the iframe must wait for pending images before firing `load`.
-pub(crate) fn discover_frame_images(
-    session: &mut crate::session::PageSession,
-    iframe: NodeId,
-    doc: NodeId,
-    load_id: u64,
-    events: &mut Events,
-) -> bool {
-    let base = session.host.document_base(doc);
-    let imgs: Vec<(NodeId, String)> = session
-        .host
-        .page
-        .dom
-        .descendants(doc)
-        .filter_map(|n| {
-            let e = session.host.page.dom.element_data(n)?;
-            if !e.is_html("img") {
-                return None;
-            }
-            let src = e.attr("src")?.to_owned();
-            Some((n, src))
-        })
-        .collect();
-    let mut pending = std::collections::HashSet::new();
-    for (img, raw) in imgs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(url) = Url::parse_with_base(trimmed, &base) else {
-            continue;
-        };
-        if Url::contains_dangling_markup(&raw) && matches!(url.scheme(), "http" | "https") {
-            continue;
-        }
-        let key = url.to_string();
-        let idx = session.host.page.request_image(url, &mut session.host.actions);
-        session.host.media.node_image.insert(img, idx);
-        crate::media_js::register_img_waiter(&mut session.host, img, idx, &key);
-        if matches!(
-            session.host.page.pictures.states.get(idx),
-            Some(crate::tree_build::ImageState::Pending)
-        ) {
-            pending.insert(idx);
-        }
-    }
-    if pending.is_empty() {
-        return false;
-    }
-    session.host.frames.pending_images.insert(iframe, (load_id, pending));
-    session.after_turn(events);
-    true
-}
-
-/// Notifies iframes waiting on `image_idx` when that image finishes decoding or fails.
-pub(crate) fn frame_image_arrived(
-    session: &mut crate::session::PageSession,
-    image_idx: usize,
-    events: &mut Events,
-) {
-    let mut ready = Vec::new();
-    for (&iframe, (load_id, set)) in &mut session.host.frames.pending_images {
-        if set.remove(&image_idx) && set.is_empty() {
-            ready.push((iframe, *load_id));
-        }
-    }
-    let page_doc = session.document;
-    for (iframe, load_id) in ready {
-        session.host.frames.pending_images.remove(&iframe);
-        if session.document != page_doc {
-            break;
-        }
-        let win = session
-            .host
-            .frames
-            .by_iframe
-            .get(&iframe)
-            .filter(|f| f.active && f.load_id == load_id)
-            .map(|f| f.window());
-        if let Some(win) = win {
-            complete_frame_load(session, iframe, load_id, win, page_doc, events);
-        }
-    }
-}
-
 pub(crate) fn complete_frame_load(
     session: &mut crate::session::PageSession,
     iframe: NodeId,
@@ -591,14 +488,22 @@ pub(crate) fn complete_frame_load(
     page_doc: u64,
     events: &mut Events,
 ) {
-    if let Some(f) = session.host.frames.by_iframe.get_mut(&iframe).filter(|f| f.active && f.load_id == load_id) {
-        f.ready_state = crate::scripts::ReadyState::Complete;
+    // Once per document, after parsing, the deferred and async scripts and `DOMContentLoaded`.
+    if let Some(f) = session.host.frames.by_iframe.get_mut(&iframe).filter(|f| {
+        f.active && f.load_id == load_id && f.ready_state != ReadyState::Complete && f.parser.is_none()
+            && f.defer_scripts.is_empty() && f.async_scripts.is_empty() && f.dcl_fired
+    }) {
+        f.ready_state = ReadyState::Complete;
+        if f.responsive_opted_in {
+            f.needs_responsive_measure = true;
+            session.host.dirty.layout = true;
+        }
     } else { return; }
     if let Some(win) = win { fire_frame_window_load(session, iframe, win, events); }
     if session.document != page_doc { return; }
     if session.host.frames.by_iframe.get(&iframe).is_some_and(|f| f.active && f.load_id == load_id) {
         session.release_frame_load(iframe);
-        session.fire(Some(iframe), "load", "Event", false, false, crate::events_js::EventInit::default(), events);
+        session.fire_node(iframe, "load", "Event", false, false, crate::events_js::EventInit::default(), events);
     }
 }
 
@@ -878,6 +783,7 @@ pub(crate) fn complete_frame_stylesheet(
     };
     let iframe = node_id(iframe_id);
     let Some(frame) = session.host.frames.by_iframe.get_mut(&iframe).filter(|f| f.active && f.load_id == load_id) else { return };
+    frame.needs_responsive_measure |= frame.responsive_opted_in;
     frame.render.sheet_arrived(requested, sheet);
     session.host.dirty.layout = true;
 }

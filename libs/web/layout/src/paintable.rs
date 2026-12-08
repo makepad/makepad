@@ -84,6 +84,18 @@ pub struct CollapsedSeg {
 /// scrolling.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintNode {
+    /// Margin amounts trimmed from each side, independent of the box position.
+    pub trimmed_margins: EdgeSizes,
+    /// List marker image and its rectangle in document coordinates.
+    pub marker_image: Option<(makepad_web_types::PictureRef, Rect)>,
+    /// Column rule strips in document coordinates.
+    pub column_rules: Vec<CollapsedSeg>,
+    /// Column rectangles in document coordinates.
+    pub column_boxes: Vec<Rect>,
+    /// Zero-based index of this fragment within its box.
+    pub fragment_index: u16,
+    /// Number of fragments of the box. Zero or one means unfragmented.
+    pub fragment_count: u16,
     /// `None` for an anonymous box.
     pub id: Option<LayoutNodeId>,
     /// The containing box. For an absolutely positioned box this is its
@@ -113,6 +125,10 @@ pub struct PaintNode {
     pub intrinsic_size: Option<Size>,
     /// A grid container's used explicit track sizes: `(columns, rows)`.
     pub grid_tracks: Option<(Vec<f32>, Vec<f32>)>,
+    /// All used logical track sizes (columns, rows), including implicit tracks.
+    pub grid_all_tracks: Option<(Vec<f32>, Vec<f32>)>,
+    /// Explicit column and row ranges within `grid_all_tracks`.
+    pub grid_explicit_range: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
     /// On a `border-collapse: collapse` table: its resolved border edges,
     /// painted after the table's cells. Empty on every other box.
     pub collapsed_edges: Vec<CollapsedSeg>,
@@ -134,6 +150,10 @@ pub(crate) fn scroll_overflow_neg(style: &ComputedStyle) -> (bool, bool) {
         let ws = style.inherited.writing_space();
         (start_at_max(ws, true), start_at_max(ws, false))
     }
+}
+
+fn clamp_scroll(value: f32, extent: f32, negative: bool) -> f32 {
+    if negative { value.clamp(-extent, 0.0) } else { value.clamp(0.0, extent) }
 }
 
 impl PaintNode {
@@ -256,6 +276,11 @@ impl PaintableTree {
         crate::sticky::sticky_offset(self, index)
     }
 
+    /// How this box's sticky offset changes as the root viewport scrolls.
+    pub fn sticky_scroll_dep(&self, index: usize) -> crate::sticky::StickyScrollDep {
+        crate::sticky::sticky_scroll_dep(self, index)
+    }
+
     /// The pure clamp of the sticky box `index` when only the root viewport's scroll moves
     /// it (no nested scroller, viewport-fixed or sticky ancestor); `None` otherwise.
     pub fn root_sticky_clamp(&self, index: usize) -> Option<crate::sticky::StickyClamp> {
@@ -265,8 +290,8 @@ impl PaintableTree {
     /// The bounds of the four border-box corners after all ancestor maps.
     pub fn bounding_client_rect(&self, id: LayoutNodeId) -> Option<Rect> {
         let index = self.index_of(id)?;
-        let b = self.nodes[index].border_box;
-        let mut corners = corners(b);
+        let mut rect = self.nodes[index].border_box;
+        let mut transformed = None;
         let mut cur = Some(index);
         let mut fixed = false;
         while let Some(i) = cur {
@@ -274,17 +299,25 @@ impl PaintableTree {
             let scroll = if i == index || i == 0 { Point::ZERO } else { n.scroll_offset };
             let transform = self.node_transform(i);
             let sticky = self.sticky_offset(i);
-            for p in &mut corners {
-                p.x -= scroll.x;
-                p.y -= scroll.y;
-                if let Some(m) = transform { *p = map_point(m, *p) }
-                p.x += sticky.x;
-                p.y += sticky.y;
+            // Translation preserves the measured width and height. In particular,
+            // do not subtract two large document coordinates to recover a row size.
+            if transformed.is_none() && transform.is_none_or(|m| m[..4] == [1., 0., 0., 1.]) {
+                let (dx, dy) = transform.map_or((0., 0.), |m| (m[4], m[5]));
+                rect.x += dx + sticky.x - scroll.x;
+                rect.y += dy + sticky.y - scroll.y;
+            } else {
+                for p in transformed.get_or_insert_with(|| corners(rect)) {
+                    p.x -= scroll.x;
+                    p.y -= scroll.y;
+                    if let Some(m) = transform { *p = map_point(m, *p) }
+                    p.x += sticky.x;
+                    p.y += sticky.y;
+                }
             }
             fixed |= self.is_viewport_fixed(i);
             cur = n.parent;
         }
-        let mut rect = bounds(corners);
+        if let Some(points) = transformed { rect = bounds(points); }
         if !fixed {
             rect.x -= self.viewport_scroll.x;
             rect.y -= self.viewport_scroll.y;
@@ -297,8 +330,7 @@ impl PaintableTree {
         let index = self.index_of(id)?;
         let max = self.nodes[index].max_scroll();
         let (neg_x, neg_y) = scroll_overflow_neg(&self.nodes[index].style);
-        let limit = |v: f32, extent: f32, neg: bool| if neg { v.max(-extent).min(0.) } else { v.max(0.).min(extent) };
-        let clamped = Point::new(limit(offset.x, max.x, neg_x), limit(offset.y, max.y, neg_y));
+        let clamped = Point::new(clamp_scroll(offset.x, max.x, neg_x), clamp_scroll(offset.y, max.y, neg_y));
         self.nodes[index].scroll_offset = clamped;
         Some(clamped)
     }
@@ -307,7 +339,8 @@ impl PaintableTree {
     pub fn set_viewport_scroll(&mut self, offset: Point) -> Point {
         let max_x = (self.content_size.width - self.viewport.width).max(0.0);
         let max_y = (self.content_size.height - self.viewport.height).max(0.0);
-        self.viewport_scroll = Point::new(offset.x.max(0.0).min(max_x), offset.y.max(0.0).min(max_y));
+        let (neg_x, neg_y) = self.nodes.first().map_or((false, false), |n| scroll_overflow_neg(&n.style));
+        self.viewport_scroll = Point::new(clamp_scroll(offset.x, max_x, neg_x), clamp_scroll(offset.y, max_y, neg_y));
         self.viewport_scroll
     }
 }
@@ -410,11 +443,25 @@ pub(crate) struct FragLine {
 /// A laid-out box while layout runs. Positions are relative to the parent
 /// fragment's border box; [`flatten`] makes them absolute.
 pub(crate) struct Frag<'a> {
+    /// Margin amounts trimmed from each side, independent of the box position.
+    pub trimmed_margins: EdgeSizes,
+    /// List marker image and its rectangle in border-box coordinates.
+    pub marker_image: Option<(makepad_web_types::PictureRef, Rect)>,
+    /// Column rule strips in content-box coordinates.
+    pub column_rules: Vec<CollapsedSeg>,
+    /// Column rectangles in content-box coordinates.
+    pub column_boxes: Vec<Rect>,
+    /// Zero-based index of this fragment within its box.
+    pub fragment_index: u16,
+    /// Number of fragments of the box. Zero or one means unfragmented.
+    pub fragment_count: u16,
     /// Table edge strips in content-box coordinates until flattening.
     pub collapsed_edges: Vec<CollapsedSeg>,
     pub stacking_parent_order: Option<u32>,
     pub intrinsic_size: Option<Size>,
     pub grid_tracks: Option<(Vec<f32>, Vec<f32>)>,
+    /// The physical grid area supplying the percentage inset basis for a grid item.
+    pub grid_area_size: Option<Size>,
     pub grid_abspos: Option<Box<GridAbsInfo>>,
     pub id: Option<LayoutNodeId>,
     pub order: u32,
@@ -477,7 +524,14 @@ impl<'a> Frag<'a> {
             stacking_parent_order: None,
             intrinsic_size: None,
             grid_tracks: None,
+            marker_image: None,
+            column_rules: Vec::new(),
+            column_boxes: Vec::new(),
+            trimmed_margins: EdgeSizes::ZERO,
+            fragment_index: 0,
+            fragment_count: 0,
             grid_abspos: None,
+            grid_area_size: None,
             id,
             order,
             style,

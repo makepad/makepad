@@ -2,6 +2,7 @@
 //! `filter` / `backdrop-filter` function lists (Filter Effects 1 §5):
 //! their computed-value types and parsers. The reference box of a shape is
 //! always the border box.
+#![forbid(unsafe_code)]
 
 use crate::bg_parse::{parse_position, BackgroundPosition};
 use crate::shorthand::{ident_in, single, Builder};
@@ -222,7 +223,9 @@ fn radial_shape(name: &str, comps: &[&[Token]], ctx: &LengthCtx) -> Option<(Clip
     } else {
         ClipPath::Circle { r, at: pos }
     };
-    Some((shape, None))
+    // An omitted position computes to the center but is not serialized.
+    let css = at.is_none().then(|| crate::cssom_serialize_fx::basic_shape_css(&shape, true));
+    Some((shape, css))
 }
 
 fn inset_ext(comps: &[&[Token]], ctx: &LengthCtx) -> Option<(ClipPath, Option<String>)> {

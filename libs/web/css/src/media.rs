@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Media queries (Media Queries 4) and the condition grammar shared with
 //! `@supports`.
 
@@ -273,7 +274,17 @@ fn has_viewport_unit(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Dimension { unit, .. } if VP.iter().any(|u| unit.eq_ignore_ascii_case(u))))
 }
 
+/// CSS Values 5 §8.1, §10: tree-counting and random functions need an element,
+/// so a media feature value holding one is invalid (the query is unknown).
+fn needs_element(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(n)
+        if ["sibling-index", "sibling-count", "random", "random-item"].iter().any(|f| n.eq_ignore_ascii_case(f))))
+}
+
 fn eval_media_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
+    if needs_element(tokens) {
+        return None;
+    }
     let comps = crate::values::split_components(trim_ws(tokens));
     match comps.as_slice() {
         [a, [Token::Delim('/')], b] => {

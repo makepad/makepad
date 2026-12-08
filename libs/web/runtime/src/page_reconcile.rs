@@ -14,7 +14,7 @@ use crate::js_host::{HostAction, WebHost};
 use crate::tree_build::Sheets;
 use crate::RuntimeEvent;
 use makepad_web_css::{parse_media_query_list, parse_stylesheet, tokenizer::tokenize, CssRule, MediaRule, ScopeRule, SelectorList, Stylesheet};
-use makepad_web_dom::{Dom, DomDirtyFlags, Namespace, NodeId};
+use makepad_web_dom::{Dom, DomDirtyDelta, DomDirtyFlags, Namespace, NodeId};
 use makepad_web_net::{ReferrerPolicy, Url};
 use makepad_web_types::PageEvent;
 use std::collections::{HashMap, HashSet};
@@ -165,27 +165,49 @@ fn scan_document(page: &mut Page, scan_refresh: bool) -> DocScan {
 }
 
 impl WebHost {
+    /// Marks the DOM reconciled after a change the caller restyles or patches itself
+    /// (a pseudo-state or a form value), draining its dirty flags and elements so they
+    /// neither restyle the page nor fill the bounded dirty-element set.
+    pub(crate) fn sync_dom_generation(&mut self) {
+        let _ = self.page.dom.take_dirty();
+        self.page.generation = Some(self.page.dom.generation());
+    }
+
     /// Brings the page's tables up to date with its DOM: O(1) when the
     /// mutations since the last call touched no aspect a walk reads.
     pub(crate) fn reconcile_dom(&mut self) {
         let generation = self.page.dom.generation();
         if self.page.generation != Some(generation) {
             let initial = self.page.generation.replace(generation).is_none();
-            let flags = if initial { DomDirtyFlags::ALL } else { self.page.dom.take_dirty_flags() };
+            // Drained on the first reconciliation too, so the parse's own flags do not
+            // send the first change after it down the full path.
+            let drained = self.page.dom.take_dirty();
+            let delta = if initial { DomDirtyDelta { flags: DomDirtyFlags::ALL, attr_nodes: None } } else { drained };
+            let flags = delta.flags;
             if flags.contains(DomDirtyFlags::TABLE_HINT) { self.page.table_hints = None; }
             // Inline `style` text feeds only the viewport trait; once set, nothing to learn.
-            // The first walk after parsing ends settles the `<meta http-equiv=refresh>` scan.
             let page = &self.page;
             let walk = flags.intersects(DomDirtyFlags::RECONCILE_WALK)
-                || (flags.contains(DomDirtyFlags::INLINE_STYLE) && !page.traits.viewport)
-                || (!page.meta_refresh_checked && page.pending_refresh.is_none() && page.parser.is_none());
+                || (flags.contains(DomDirtyFlags::INLINE_STYLE) && !page.traits.viewport);
             if walk {
                 self.reconcile_walk(initial);
             } else if flags.contains(DomDirtyFlags::TREE) && self.scope_paths_moved() {
                 self.page.sheets_changed = true;
             }
-            self.dirty.style = true;
+            // Attribute changes on a few elements of a laid-out page restyle just those.
+            let attr_only = !walk && !self.dirty.style && !self.dirty.engine && !self.dirty.layout && self.has_rendered_once
+                && !self.paint_tree.nodes.is_empty()
+                && (flags.0 & !(DomDirtyFlags::ATTR.0 | DomDirtyFlags::INLINE_STYLE.0)) == 0;
+            let queued = match delta.attr_nodes.filter(|n| attr_only && !n.is_empty()) {
+                Some(nodes) => crate::relayout_local::queue_attr_nodes(self, nodes),
+                None => false,
+            };
+            if !queued {
+                self.dirty.attr_nodes.clear();
+                self.dirty.style = true;
+            }
         }
+        self.check_meta_refresh();
         if std::mem::take(&mut self.page.sheets_changed) {
             self.fonts.css_viewport = None;
             self.page.sheets = Sheets::default();
@@ -209,6 +231,25 @@ impl WebHost {
             }
             self.dirty.engine = true;
         }
+    }
+
+    /// Once parsing finishes, scans `<meta http-equiv=refresh>` once without forcing
+    /// a full reconcile walk or style invalidation on the first post-load DOM mutation.
+    fn check_meta_refresh(&mut self) {
+        let page = &mut self.page;
+        if page.meta_refresh_checked || page.pending_refresh.is_some() || page.parser.is_some() {
+            return;
+        }
+        let refresh = page.dom.descendants(page.doc).find_map(|node| {
+            let e = page.dom.element_data(node)?;
+            if e.ns != Namespace::Html || e.tag != "meta" {
+                return None;
+            }
+            let is_refresh = e.attr("http-equiv").is_some_and(|a| a.trim().eq_ignore_ascii_case("refresh"));
+            is_refresh.then(|| e.attr("content")).flatten().and_then(|c| refresh_target(c, page))
+        });
+        page.meta_refresh_checked = true;
+        page.pending_refresh = refresh;
     }
 
     fn scope_paths_moved(&self) -> bool {
@@ -292,18 +333,20 @@ impl WebHost {
         let dom = &page.dom;
         let Some(e) = dom.element_data(node) else { return };
         if e.ns == Namespace::Html {
-            let fire_load = !e.is_html("video");
-            let url = if e.is_html("img") {
-                crate::picture_src::resolve_img_url(dom, node, &page.base, &vp)
-            } else { crate::svg_embed::embed_image_url(e, &page.base) };
+            let (fire_load, is_img) = (!e.is_html("video"), e.is_html("img"));
+            let (url, density) = if is_img {
+                crate::picture_src::resolve_img_source(dom, node, &page.base, &vp).map_or((None, 1.0), |(u, d)| (Some(u), d))
+            } else { (crate::svg_embed::embed_image_url(e, &page.base), 1.0) };
+            page.pictures.set_density(node, density);
             if let Some(url) = url {
                 let key = url.to_string();
-                let idx = page.request_image(url, &mut self.actions);
+                let cors = crate::session_ext::CorsSetting::from_attr(self.page.dom.get_attr(node, "crossorigin"));
+                let idx = self.request_image_for(self.page.doc, url, cors);
                 images.insert(node, idx);
                 if fire_load {
                     crate::media_js::register_img_waiter(self, node, idx, &key);
                 }
-            } else if e.is_html("img") {
+            } else if is_img {
                 self.media.node_image.remove(&node);
                 self.media.notified.remove(&node);
             }

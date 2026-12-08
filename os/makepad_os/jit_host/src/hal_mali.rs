@@ -565,7 +565,35 @@ impl PalClock {
     }
 }
 
+/// A word nobody wakes: a bounded sleep is a `futex_wait` on it with a timeout.
 static NEVER_WOKEN: AtomicU32 = AtomicU32::new(0);
+
+/// Below this much time left a wait spins: a sleep would cost about what it saves.
+const SPIN_WAIT_NS: u64 = 15_000;
+
+/// Waits `ns`: sleeps in `futex_wait` while at least `SPIN_WAIT_NS` is left, spins for the
+/// rest. Never yields: a yield is no sleep, and burns the CPU a lower class could use.
+fn wait_with_futex(ns: u64, now_ns: impl Fn() -> u64, futex_wait: impl Fn(*const u32, u32, i64) -> i32) {
+    if ns == 0 {
+        return;
+    }
+    let start = now_ns();
+    loop {
+        let elapsed = now_ns().wrapping_sub(start);
+        if elapsed >= ns {
+            break;
+        }
+        let rem = ns - elapsed;
+        if rem >= SPIN_WAIT_NS {
+            // -EINVAL: the kernel refused the sleep; spin and look at the clock again.
+            if futex_wait(NEVER_WOKEN.as_ptr(), 0, rem.min(i64::MAX as u64) as i64) == -22 {
+                core::hint::spin_loop();
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
 
 impl Clock for PalClock {
     fn now_ns(&self) -> u64 {
@@ -573,21 +601,7 @@ impl Clock for PalClock {
     }
 
     fn wait(&self, ns: u64) {
-        if ns == 0 { return; }
-        let start = self.now_ns();
-        loop {
-            let elapsed = self.now_ns().wrapping_sub(start);
-            if elapsed >= ns { break; }
-            let rem = ns - elapsed;
-            if rem >= 80_000 {
-                let rc = (self.pal.futex_wait)(NEVER_WOKEN.as_ptr(), 0, rem.min(i64::MAX as u64) as i64);
-                if rc == -22 { (self.pal.thread_yield)(); }
-            } else if rem >= 20_000 {
-                (self.pal.thread_yield)();
-            } else {
-                core::hint::spin_loop();
-            }
-        }
+        wait_with_futex(ns, || (self.pal.monotonic_ns)(), |word, expected, timeout_ns| (self.pal.futex_wait)(word, expected, timeout_ns));
     }
 }
 
@@ -3026,6 +3040,77 @@ impl<A: GpuAlloc + Send, I: InputPoller> Drop for MaliBackend<A, I> {
 #[allow(dead_code)]
 #[path = "perf_telemetry.rs"]
 mod perf_telemetry_tests;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "dho900_cfg_mailbox.rs"]
+mod dho900_cfg_mailbox_tests;
+
+#[cfg(test)]
+mod pal_clock_tests {
+    use super::wait_with_futex;
+    use std::cell::{Cell, RefCell};
+
+    /// How the fake kernel answers a `futex_wait`.
+    #[derive(Clone, Copy)]
+    enum Sleep {
+        /// Sleeps the whole timeout.
+        Full,
+        /// Wakes this many ns before the timeout.
+        Early(u64),
+        /// Refuses the sleep (-EINVAL) without sleeping.
+        Refused,
+    }
+
+    /// `wait_with_futex` on a fake clock that moves `step` ns at every read. Returns the time
+    /// waited and the sleeps' timeouts. The helper is given no way to yield: a `thread_yield`
+    /// is not among what it can call.
+    fn run(ns: u64, step: u64, sleep: Sleep) -> (u64, Vec<i64>) {
+        let clock = Cell::new(1_000_000u64);
+        let sleeps = RefCell::new(Vec::new());
+        let start = clock.get();
+        wait_with_futex(
+            ns,
+            || {
+                clock.set(clock.get() + step);
+                clock.get()
+            },
+            |_, expected, timeout_ns| {
+                assert_eq!(expected, 0, "the sleep is on a word that stays 0");
+                sleeps.borrow_mut().push(timeout_ns);
+                match sleep {
+                    Sleep::Full => clock.set(clock.get() + timeout_ns as u64),
+                    Sleep::Early(by) => clock.set(clock.get() + (timeout_ns as u64).saturating_sub(by)),
+                    Sleep::Refused => return -22,
+                }
+                -110
+            },
+        );
+        (clock.get() - start, sleeps.into_inner())
+    }
+
+    #[test]
+    fn test_pal_clock_wait_uses_futex_without_yield() {
+        let (waited, sleeps) = run(10_000, 500, Sleep::Full);
+        assert!(waited >= 10_000, "a short wait ended early: {waited} ns");
+        assert!(sleeps.is_empty(), "a wait under 15 us must spin, not sleep: {sleeps:?}");
+
+        let (waited, sleeps) = run(1_000_000, 500, Sleep::Full);
+        assert!(waited >= 1_000_000, "a long wait ended early: {waited} ns");
+        assert_eq!(sleeps.len(), 1, "a long wait sleeps once for what is left: {sleeps:?}");
+        assert!(sleeps[0] > 990_000 && sleeps[0] <= 1_000_000, "the sleep covers the wait: {sleeps:?}");
+
+        // Woken 14 us early: what is left is spun, not slept again.
+        let (waited, sleeps) = run(100_000, 500, Sleep::Early(14_000));
+        assert!(waited >= 100_000, "an early wake-up ended the wait early: {waited} ns");
+        assert_eq!(sleeps.len(), 1, "under 15 us left must spin: {sleeps:?}");
+
+        // A kernel that refuses the sleep: the wait spins on the clock and still ends on time.
+        let (waited, sleeps) = run(100_000, 1_000, Sleep::Refused);
+        assert!(waited >= 100_000, "a refused sleep ended the wait early: {waited} ns");
+        assert!(!sleeps.is_empty() && sleeps.iter().all(|&t| t >= 15_000), "only 15 us and more is slept: {sleeps:?}");
+    }
+}
 
 #[cfg(test)]
 mod hud_tests {

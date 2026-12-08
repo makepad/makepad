@@ -1,10 +1,10 @@
 //! Physical frames and the kernel heap on arm64.
 //!
 //! Frames: the core buddy allocator over the direct map, seeded with the device tree's usable
-//! RAM. Its per-frame state (one byte per 4 KiB frame up to the end of RAM) is carved from the
+//! RAM. Its per-frame state (one byte per frame between the aligned base and end of RAM) is carved from the
 //! largest usable range.
 //!
-//! Heap: eight power-of-two size classes (16 B .. 2 KiB) carved from whole frames, each class
+//! Heap: power-of-two size classes carved from whole frames, each class
 //! a free list threaded through its free chunks; anything larger is a buddy block of its own.
 //! Every operation is O(1) apart from the buddy's split and merge.
 
@@ -15,10 +15,16 @@ use makepad_os_core::abi::{PhysMemKind, PhysMemRegion};
 use makepad_os_core::buddy::{BuddyAllocator, BuddyNode, PhysNodeAccess};
 use makepad_os_core::dtb::DtbMemRegion;
 use makepad_os_core::hal::PhysAddr;
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::sync::IrqSpinLock;
 
+#[cfg(feature = "page-16k")]
+pub const PAGE: usize = 16384;
+#[cfg(feature = "page-16k")]
+pub const MAX_ORDER: usize = 15;
+#[cfg(not(feature = "page-16k"))]
 pub const PAGE: usize = 4096;
 // Match STORE_PUT_MAX_BYTES (128 MiB): buddy orders 0..=15 cover up to 128 MiB contiguous allocations.
+#[cfg(not(feature = "page-16k"))]
 pub const MAX_ORDER: usize = 16;
 type Buddy = BuddyAllocator<'static, PAGE, MAX_ORDER>;
 
@@ -26,36 +32,49 @@ struct Hhdm;
 
 impl PhysNodeAccess for Hhdm {
     unsafe fn read_node(&self, pfn: usize, page_size: usize) -> BuddyNode {
-        (phys_to_virt((pfn * page_size) as u64) as *const BuddyNode).read()
+        (phys_to_virt((pfn as u64) * (page_size as u64)) as *const BuddyNode).read()
     }
     unsafe fn write_node(&self, pfn: usize, page_size: usize, node: BuddyNode) {
-        (phys_to_virt((pfn * page_size) as u64) as *mut BuddyNode).write(node)
+        (phys_to_virt((pfn as u64) * (page_size as u64)) as *mut BuddyNode).write(node)
     }
     unsafe fn zero_frames(&self, pfn: usize, count: usize, page_size: usize) {
-        core::ptr::write_bytes(phys_to_virt((pfn * page_size) as u64) as *mut u8, 0, count * page_size)
+        core::ptr::write_bytes(phys_to_virt((pfn as u64) * (page_size as u64)) as *mut u8, 0, count * page_size)
     }
 }
 
-static BUDDY: TicketSpinLock<Option<Buddy>> = TicketSpinLock::new(None);
+/// IRQs and FIQs stay masked while held: an interrupt on this core never spins on its own
+/// holder. Lock order: `SCHED -> HEAP -> BUDDY`, `REGIONS -> {HEAP, mmu::LOCK} -> BUDDY`.
+static BUDDY: IrqSpinLock<Option<Buddy>, super::Arm64> = IrqSpinLock::new(None);
+static METADATA_BYTES: AtomicU64 = AtomicU64::new(0);
+pub fn metadata_bytes() -> u64 { METADATA_BYTES.load(Ordering::Relaxed) }
+
 static TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Seeds the frame allocator. `usable` is RAM nothing else holds; the direct map must already
 /// cover it. Returns the frames handed to the allocator.
 pub fn init_frames(usable: &[DtbMemRegion]) -> usize {
-    let end = usable.iter().map(|r| r.base + r.size).max().unwrap_or(0);
-    let state_len = (end / PAGE as u64) as usize;
+    let page = PAGE as u64;
+    let aligned = || usable.iter().filter_map(|r| {
+        let lo = r.base.checked_next_multiple_of(page)?;
+        let hi = r.base.checked_add(r.size)? & !(page - 1);
+        (lo < hi).then_some((lo, hi))
+    });
+    let Some(lo) = aligned().map(|(lo, _)| lo).min() else { return 0 };
+    let max_end = aligned().map(|(_, hi)| hi).max().unwrap_or(lo);
+    let min_base = lo & !((page << (MAX_ORDER - 1)) - 1);
+    let state_len = ((max_end - min_base) / page) as usize;
     let state_bytes = state_len.next_multiple_of(PAGE) as u64;
-    // The frame state lives at the start of the largest range that can hold it.
-    let Some(home) = usable.iter().filter(|r| r.size >= state_bytes + PAGE as u64).max_by_key(|r| r.size) else { return 0 };
-    let state_pa = home.base.next_multiple_of(PAGE as u64);
-    // SAFETY: usable RAM nobody else owns, mapped by the direct map.
+    let Some((state_pa, _)) = aligned().filter(|(lo, hi)| hi - lo >= state_bytes + page)
+        .max_by_key(|(lo, hi)| hi - lo) else { return 0 };
+    // SAFETY: the caller mapped all usable pages. The state pages stay excluded from every seed.
     let state = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(state_pa) as *mut u8, state_len) };
-    let mut buddy = Buddy::new(state, PAGE as u64);
-    let mut regions = [PhysMemRegion::new(0, 0, PhysMemKind::Reserved); makepad_os_core::dtb::DTB_MAX_REGIONS];
-    for (r, u) in regions.iter_mut().zip(usable) {
-        *r = PhysMemRegion::new(u.base, u.size, PhysMemKind::Usable);
+    let mut buddy = Buddy::with_base_pfn(state, min_base / page, min_base.max(page));
+    let mut added = 0;
+    for (lo, hi) in aligned() {
+        let region = PhysMemRegion::new(lo, hi - lo, PhysMemKind::Usable);
+        added += buddy.seed_usable_regions(&Hhdm, &[region], &[(state_pa, state_pa + state_bytes)]);
     }
-    let added = buddy.seed_usable_regions(&Hhdm, &regions[..usable.len().min(regions.len())], &[(state_pa, state_pa + state_bytes)]);
+    METADATA_BYTES.store(state_bytes, Ordering::Relaxed);
     TOTAL_FRAMES.store(added as u64, Ordering::Relaxed);
     *BUDDY.lock() = Some(buddy);
     added
@@ -85,23 +104,28 @@ pub fn total_frame_count() -> u64 {
 }
 
 /// The buddy order that holds `bytes` at `align`.
-pub fn order_for(bytes: usize, align: usize) -> usize {
-    let pages = bytes.max(align).div_ceil(PAGE).max(1);
+pub const fn order_for(bytes: usize, align: usize) -> usize {
+    let need = if bytes > align { bytes } else { align };
+    let pages = need.div_ceil(PAGE);
+    let pages = if pages == 0 { 1 } else { pages };
     pages.next_power_of_two().trailing_zeros() as usize
 }
 
 // --- heap -----------------------------------------------------------------------------------------
 
+#[cfg(feature = "page-16k")]
+const CLASSES: usize = 10;
+#[cfg(not(feature = "page-16k"))]
 const CLASSES: usize = 8;
 const MIN_CLASS_SHIFT: u32 = 4; // 16 B
-const MAX_SMALL: usize = 2048;
+const MAX_SMALL: usize = 1 << (CLASSES - 1 + MIN_CLASS_SHIFT as usize);
 
 struct Heap {
     /// Direct-map address of the first free chunk of each class, 0 when empty.
     free: [u64; CLASSES],
 }
 
-static HEAP: TicketSpinLock<Heap> = TicketSpinLock::new(Heap { free: [0; CLASSES] });
+static HEAP: IrqSpinLock<Heap, super::Arm64> = IrqSpinLock::new(Heap { free: [0; CLASSES] });
 static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn class_of(size: usize) -> usize {
