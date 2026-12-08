@@ -222,6 +222,65 @@ pub(super) fn get(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue
             "withCredentials" => JsValue::from_bool(r.credentials),
             "timeout" => JsValue::number(f64::from(r.timeout)),
             "responseType" => vm.new_string(&r.response_type),
+            "responseXML" => {
+                if !matches!(r.response_type.as_str(), "" | "document") {
+                    return Err(h.dom_exception(vm, "InvalidStateError", "responseXML requires empty or document responseType"));
+                }
+                let Some(res) = res.filter(|_| r.ready == Ready::Done) else {
+                    return Ok(JsValue::NULL);
+                };
+                if let Some(value) = res.cached {
+                    return Ok(value);
+                }
+                let raw_mime = r.override_mime.as_deref().or(res.mime.as_deref()).unwrap_or("text/xml");
+                let essence = raw_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                let is_html = essence == "text/html";
+                let is_xml = essence.is_empty() || essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml");
+                if !is_xml && !(is_html && r.response_type == "document") {
+                    return Ok(JsValue::NULL);
+                }
+                let text = crate::charset::decode_text(&res.bytes, Some(raw_mime));
+                let url = Url::parse(&res.url).ok();
+                let max = h.config.max_dom_nodes;
+                if h.page.dom.node_count() >= max { return Ok(JsValue::NULL); }
+                let doc = h.page.dom.create_document();
+                h.detached_roots.insert(doc);
+                if let Some(u) = url { h.documents.urls.insert(doc, u); }
+                if is_html {
+                    let mut parser = makepad_web_dom::HtmlParser::new(doc);
+                    parser.set_scripting(false);
+                    parser.set_max_nodes(Some(max));
+                    parser.feed(&text);
+                    parser.set_eof();
+                    loop {
+                        match parser.step(&mut h.page.dom) {
+                            makepad_web_dom::ParseStep::ExecuteScript(_) => parser.script_done(),
+                            makepad_web_dom::ParseStep::Done | makepad_web_dom::ParseStep::NeedInput => break,
+                        }
+                    }
+                } else {
+                    h.documents.xml.insert(doc);
+                    h.documents.xml_documents.insert(doc);
+                    h.documents.types.insert(doc, if essence.is_empty() { "application/xml".into() } else { essence });
+                    if crate::dom_extra_js::parse_xml(&mut h.page.dom, &mut h.documents, doc, &text, max).is_err() {
+                        let freed = h.page.dom.descendants(doc).collect();
+                        h.documents.prune(&freed);
+                        h.detached_roots.remove(&doc);
+                        h.page.dom.free_subtree(doc);
+                        return Ok(JsValue::NULL);
+                    }
+                    // XHR document response: XML scripting support is disabled (scripts are already started).
+                    let scripts: Vec<_> = h.page.dom.descendants(doc)
+                        .filter(|&n| h.page.dom.element_data(n).is_some_and(|e| e.tag == "script"))
+                        .collect();
+                    for sn in scripts {
+                        h.page.dom.set_script_flags(sn, false, true);
+                    }
+                }
+                let val = h.wrap_node(vm, doc);
+                h.xhrs.states.get_mut(&id).unwrap().response.as_mut().unwrap().cached = Some(val);
+                val
+            }
             _ => {
                 if !matches!(r.response_type.as_str(), "" | "text") {
                     return Err(h.dom_exception(vm, "InvalidStateError", "responseText requires a text response"));
@@ -249,6 +308,9 @@ pub(super) fn value(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<J
     let ty = with_host(cx, |_, h| Ok(h.xhrs.states[&id].response_type.clone()))?;
     if matches!(ty.as_str(), "" | "text") {
         return get(cx, t, "responseText");
+    }
+    if ty == "document" {
+        return get(cx, t, "responseXML");
     }
     let material = with_host(cx, |vm, h| {
         let r = h.xhrs.states.get_mut(&id).unwrap();

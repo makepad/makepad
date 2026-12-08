@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Interactive document tests run through the same command, input and frame entry points as a tab.
 use makepad_web_runtime::{PageSession,RuntimeConfig,RuntimeEvent};
 use makepad_web_types::{Color,DisplayItem,FixedTextMeasurer,PageCommand,PageEvent,Rect,Size,WebInputEvent};
@@ -236,7 +237,7 @@ link.addEventListener('click',stop);document.getElementById('f').onsubmit=stop;<
 
 #[test]
 fn timers_intervals_and_promise_microtask_ordering() {
-    let mut p=tab();load(&mut p,"<body>");
+    let mut p=PageSession::new(Size::new(800.,600.),RuntimeConfig::chromium_macos());load(&mut p,"<body>");
     p.advance_time(Duration::ZERO,false,&mut FixedTextMeasurer);
     eval(&mut p,"var seq=['sync'],start=performance.now(),epoch=Date.now();setTimeout(()=>seq.push('A'),50);setTimeout(()=>{seq.push('B');queueMicrotask(()=>seq.push('BM'))},10);var id=setInterval(()=>seq.push('C'),30);queueMicrotask(()=>seq.push('M1'));Promise.resolve().then(()=>seq.push('M2'));0");
     for (delta,want) in [(0,"sync,M1,M2"),(15,"sync,M1,M2,B,BM"),(20,"sync,M1,M2,B,BM,C"),(30,"sync,M1,M2,B,BM,C,A,C")] {

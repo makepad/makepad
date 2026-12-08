@@ -1,0 +1,16 @@
+[package]
+name = "makepad-os-driver-intel-hda"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS Intel High Definition Audio controller and codec driver"
+publish = false
+
+[lib]
+name = "intel_hda"
+
+[dependencies]
+makepad-os-core = { path = "../../core" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../core", features = ["alloc"] }

@@ -1,0 +1,21 @@
+[package]
+name = "makepad-os-apple-installer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Pure-Rust Apple Silicon MakepadOS installer core, APFS inspector, stub engine, and USB-C companion"
+
+[package.metadata.makepad]
+platforms = ["desktop"]
+
+[features]
+default = ["ipsw-fetch"]
+# Enables pure-Rust HTTPS Range ZIP64 IPSW artifact extraction via makepad-network.
+ipsw-fetch = ["dep:makepad-network"]
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+makepad-fast-inflate = { path = "../../../libs/fast_inflate" }
+makepad-strict-json = { path = "../../../libs/strict_json" }
+makepad-network = { path = "../../../platform/network", optional = true }

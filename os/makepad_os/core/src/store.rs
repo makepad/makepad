@@ -52,6 +52,18 @@ pub const EXTENT_KIND_KERNEL_SLOT: u8 = 4;
 pub const EXTENT_KIND_STD_BUNDLE: u8 = 5;
 /// The extent that holds the standard-library bundle ("MKPSTD01").
 pub const STORE_EXTENT_ID_STD_BUNDLE: u64 = 0x4D4B_5053_5444_3031;
+/// A read-only or overlay Git packfile v2 + `.idx` v2 extent ("MKPGIT01").
+pub const EXTENT_KIND_GIT_PACK: u8 = 6;
+/// A VM disk image extent (`/vm/*.img`) backed by `virtio-blk`.
+pub const EXTENT_KIND_VM_DISK: u8 = 7;
+/// Fixed extent id (`"MKPGIT01"`) for the read-only base sparse git pack shipped in `store.img`.
+pub const STORE_EXTENT_ID_GIT_PACK: u64 = 0x4D4B_5047_4954_3031;
+/// Fixed extent id (`"MKPGIT02"`) for the optional second read-only sparse git pack, the
+/// commercial repository's (`apps/commercial`), in the same `GitPackExtentHeader` format and
+/// mounted at `/src/apps/commercial` beside the base pack.
+pub const STORE_EXTENT_ID_GIT_PACK_COMMERCIAL: u64 = u64::from_be_bytes(*b"MKPGIT02");
+/// Base id range (`"MKPG"` + u32 seq >= 1) for fetched overlay packs persisted on NVMe/SD.
+pub const STORE_EXTENT_ID_GIT_DELTA_BASE: u64 = 0x4D4B_5047_0000_0000;
 
 const B: usize = STORE_BLOCK_SIZE;
 const BITS_PER_BLOCK: u64 = (B * 8) as u64;
@@ -1120,6 +1132,351 @@ impl<'a> Bundle<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sparse Git pack extents ("MKPGIT01") and overlay pack manifest ("MKPGM001")
+// ---------------------------------------------------------------------------------------------
+
+pub const GIT_EXTENT_MAGIC: [u8; 8] = *b"MKPGIT01";
+pub const GIT_EXTENT_VERSION: u32 = 1;
+pub const GIT_PACK_HEADER_LEN: usize = 192;
+pub const GIT_PACK_ALIGN: u64 = 64;
+pub const GIT_IDX_ALIGN: u64 = 8;
+/// Minimum length of a valid Git PACK v2 stream (12-byte header + 20-byte SHA-1 trailer).
+pub const GIT_PACK_MIN_LEN: u64 = 32;
+/// Minimum length of a valid Git `.idx` v2 file (8-byte header + 1024-byte fanout + 40-byte trailers).
+pub const GIT_IDX_MIN_LEN: u64 = 1072;
+
+pub const GIT_EXTENT_FLAG_SPARSE_TREE: u32 = 1 << 0;
+pub const GIT_EXTENT_FLAG_CONTAINS_STD: u32 = 1 << 1;
+pub const GIT_EXTENT_FLAG_THIN_OVERLAY: u32 = 1 << 2;
+
+/// Computes `(pack_offset, idx_offset, total_len)` for a `MKPGIT01` extent carrying a raw Git
+/// PACK v2 stream of `pack_len` bytes and `.idx` v2 table of `idx_len` bytes.
+pub fn git_pack_extent_layout(pack_len: u64, idx_len: u64) -> Result<(u64, u64, u64), HalError> {
+    if pack_len < GIT_PACK_MIN_LEN || idx_len < GIT_IDX_MIN_LEN {
+        return Err(HalError::InvalidArg);
+    }
+    let pack_offset = (GIT_PACK_HEADER_LEN as u64).next_multiple_of(GIT_PACK_ALIGN);
+    let pack_end = pack_offset.checked_add(pack_len).ok_or(HalError::InvalidArg)?;
+    let idx_offset = pack_end.checked_next_multiple_of(GIT_IDX_ALIGN).ok_or(HalError::InvalidArg)?;
+    let total_len = idx_offset.checked_add(idx_len).ok_or(HalError::InvalidArg)?;
+    Ok((pack_offset, idx_offset, total_len))
+}
+
+/// Builds the extent ID for fetched overlay pack sequence number `seq` (`seq >= 1`).
+pub fn git_delta_extent_id(seq: u32) -> Result<u64, HalError> {
+    if seq == 0 {
+        return Err(HalError::InvalidArg);
+    }
+    Ok(STORE_EXTENT_ID_GIT_DELTA_BASE | u64::from(seq))
+}
+
+/// Header at byte offset 0 of an `EXTENT_KIND_GIT_PACK` extent (192 bytes, 64-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitPackExtentHeader {
+    pub magic: [u8; 8],            // b"MKPGIT01"
+    pub version: u32,              // 1
+    pub flags: u32,                // bit 0: SPARSE_TREE, bit 1: CONTAINS_STD, bit 2: THIN_OVERLAY
+    pub head_commit_oid: [u8; 20], // SHA-1 OID of the initial commit contained in this pack
+    pub root_tree_oid: [u8; 20],   // SHA-1 OID of head_commit's root tree (fast boot mount)
+    pub pack_offset: u64,          // byte offset from extent start (64-byte aligned, >= 192)
+    pub pack_len: u64,             // exact length of standard Git PACK v2 stream (ends with 20B SHA-1)
+    pub idx_offset: u64,           // byte offset from extent start (8-byte aligned)
+    pub idx_len: u64,              // exact length of standard Git .idx v2 file (ends with 40B SHA-1s)
+    pub branch_len: u16,           // length of initial branch name in `branch` (e.g. "refs/heads/main")
+    pub _pad: [u8; 6],
+    pub branch: [u8; 40],          // UTF-8 ref name, zero-padded
+    pub _pad2: [u8; 48],           // reserved zero padding to 192 bytes
+    pub header_crc32: u32,         // IEEE CRC-32 of bytes [0..184]
+    pub _reserved: u32,
+}
+const GIT_PACK_HEADER_CRC_AT: usize = core::mem::offset_of!(GitPackExtentHeader, header_crc32);
+const _: () = assert!(GIT_PACK_HEADER_CRC_AT == 184 && core::mem::size_of::<GitPackExtentHeader>() == GIT_PACK_HEADER_LEN);
+
+impl GitPackExtentHeader {
+    pub fn new(
+        head_commit_oid: [u8; 20],
+        root_tree_oid: [u8; 20],
+        flags: u32,
+        pack_len: u64,
+        idx_len: u64,
+        branch_ref: &str,
+    ) -> Result<Self, HalError> {
+        let branch_bytes = branch_ref.as_bytes();
+        if branch_bytes.len() > 40 {
+            return Err(HalError::InvalidArg);
+        }
+        let (pack_offset, idx_offset, _) = git_pack_extent_layout(pack_len, idx_len)?;
+        let mut branch = [0u8; 40];
+        branch[..branch_bytes.len()].copy_from_slice(branch_bytes);
+        Ok(Self {
+            magic: GIT_EXTENT_MAGIC,
+            version: GIT_EXTENT_VERSION,
+            flags,
+            head_commit_oid,
+            root_tree_oid,
+            pack_offset,
+            pack_len,
+            idx_offset,
+            idx_len,
+            branch_len: branch_bytes.len() as u16,
+            _pad: [0; 6],
+            branch,
+            _pad2: [0; 48],
+            header_crc32: 0,
+            _reserved: 0,
+        })
+    }
+
+    pub fn branch_str(&self) -> Option<&str> {
+        let len = usize::from(self.branch_len);
+        if len > self.branch.len() {
+            return None;
+        }
+        core::str::from_utf8(&self.branch[..len]).ok()
+    }
+
+    pub fn total_len(&self) -> Result<u64, HalError> {
+        let pack_end = self.pack_offset.checked_add(self.pack_len).ok_or(HalError::Corrupt)?;
+        let idx_end = self.idx_offset.checked_add(self.idx_len).ok_or(HalError::Corrupt)?;
+        Ok(pack_end.max(idx_end))
+    }
+
+    pub fn validate(&self, extent_byte_len: u64) -> Result<(), HalError> {
+        if self.magic != GIT_EXTENT_MAGIC || self.version != GIT_EXTENT_VERSION || self._reserved != 0 {
+            return Err(HalError::Corrupt);
+        }
+        if self._pad != [0; 6] || self._pad2 != [0; 48] {
+            return Err(HalError::Corrupt);
+        }
+        let branch_len = usize::from(self.branch_len);
+        if branch_len > self.branch.len() || core::str::from_utf8(&self.branch[..branch_len]).is_err() {
+            return Err(HalError::Corrupt);
+        }
+        if self.branch[branch_len..].iter().any(|&b| b != 0) {
+            return Err(HalError::Corrupt);
+        }
+        if self.pack_offset < GIT_PACK_HEADER_LEN as u64
+            || self.pack_offset % GIT_PACK_ALIGN != 0
+            || self.pack_len < GIT_PACK_MIN_LEN
+            || self.idx_offset < GIT_PACK_HEADER_LEN as u64
+            || self.idx_offset % GIT_IDX_ALIGN != 0
+            || self.idx_len < GIT_IDX_MIN_LEN
+        {
+            return Err(HalError::Corrupt);
+        }
+        let pack_end = self.pack_offset.checked_add(self.pack_len).ok_or(HalError::Corrupt)?;
+        let idx_end = self.idx_offset.checked_add(self.idx_len).ok_or(HalError::Corrupt)?;
+        if pack_end > extent_byte_len || idx_end > extent_byte_len {
+            return Err(HalError::Corrupt);
+        }
+        // Pack and index ranges must not overlap.
+        if self.pack_offset < idx_end && self.idx_offset < pack_end {
+            return Err(HalError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Serializes the header into the first 192 bytes of `out` with its IEEE CRC-32 computed.
+    pub fn encode(&self, out: &mut [u8]) -> Result<u32, HalError> {
+        if out.len() < GIT_PACK_HEADER_LEN {
+            return Err(HalError::InvalidArg);
+        }
+        let total = self.total_len().map_err(|_| HalError::InvalidArg)?;
+        self.validate(total).map_err(|_| HalError::InvalidArg)?;
+        let dst = &mut out[..GIT_PACK_HEADER_LEN];
+        dst.fill(0);
+        dst[0..8].copy_from_slice(&self.magic);
+        wr32(dst, 8, self.version);
+        wr32(dst, 12, self.flags);
+        dst[16..36].copy_from_slice(&self.head_commit_oid);
+        dst[36..56].copy_from_slice(&self.root_tree_oid);
+        wr64(dst, 56, self.pack_offset);
+        wr64(dst, 64, self.pack_len);
+        wr64(dst, 72, self.idx_offset);
+        wr64(dst, 80, self.idx_len);
+        wr16(dst, 88, self.branch_len);
+        dst[90..96].copy_from_slice(&self._pad);
+        dst[96..136].copy_from_slice(&self.branch);
+        dst[136..184].copy_from_slice(&self._pad2);
+        let crc = crc32_ieee(&dst[..GIT_PACK_HEADER_CRC_AT]);
+        wr32(dst, GIT_PACK_HEADER_CRC_AT, crc);
+        wr32(dst, 188, self._reserved);
+        Ok(crc)
+    }
+
+    /// Decodes and validates a header from `bytes` (at least 192 bytes) against `extent_byte_len`.
+    pub fn decode(bytes: &[u8], extent_byte_len: u64) -> Result<Self, HalError> {
+        if bytes.len() < GIT_PACK_HEADER_LEN || extent_byte_len < GIT_PACK_HEADER_LEN as u64 {
+            return Err(HalError::Corrupt);
+        }
+        let hdr = &bytes[..GIT_PACK_HEADER_LEN];
+        if hdr[0..8] != GIT_EXTENT_MAGIC {
+            return Err(HalError::Corrupt);
+        }
+        let stored_crc = rd32(hdr, GIT_PACK_HEADER_CRC_AT);
+        if stored_crc != crc32_ieee(&hdr[..GIT_PACK_HEADER_CRC_AT]) {
+            return Err(HalError::Corrupt);
+        }
+        let mut head_commit_oid = [0u8; 20];
+        head_commit_oid.copy_from_slice(&hdr[16..36]);
+        let mut root_tree_oid = [0u8; 20];
+        root_tree_oid.copy_from_slice(&hdr[36..56]);
+        let mut _pad = [0u8; 6];
+        _pad.copy_from_slice(&hdr[90..96]);
+        let mut branch = [0u8; 40];
+        branch.copy_from_slice(&hdr[96..136]);
+        let mut _pad2 = [0u8; 48];
+        _pad2.copy_from_slice(&hdr[136..184]);
+        let parsed = Self {
+            magic: GIT_EXTENT_MAGIC,
+            version: rd32(hdr, 8),
+            flags: rd32(hdr, 12),
+            head_commit_oid,
+            root_tree_oid,
+            pack_offset: rd64(hdr, 56),
+            pack_len: rd64(hdr, 64),
+            idx_offset: rd64(hdr, 72),
+            idx_len: rd64(hdr, 80),
+            branch_len: rd16(hdr, 88),
+            _pad,
+            branch,
+            _pad2,
+            header_crc32: stored_crc,
+            _reserved: rd32(hdr, 188),
+        };
+        parsed.validate(extent_byte_len)?;
+        Ok(parsed)
+    }
+}
+
+pub const OVERLAY_PACK_ENTRY_LEN: usize = 64;
+pub const OVERLAY_MANIFEST_MAGIC: [u8; 8] = *b"MKPGM001";
+pub const OVERLAY_MANIFEST_VERSION: u32 = 1;
+pub const OVERLAY_MANIFEST_HEADER_LEN: usize = 24;
+
+/// Compact binary record in `/git/packs/manifest.bin` describing one persisted overlay pack extent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayPackEntry {
+    pub extent_id: u64,      // STORE_EXTENT_ID_GIT_DELTA_BASE + seq
+    pub pack_sha1: [u8; 20], // trailer SHA-1 of the pack
+    pub _pad0: [u8; 4],
+    pub pack_len: u64,
+    pub idx_offset: u64,
+    pub idx_len: u64,
+    pub obj_count: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<OverlayPackEntry>() == OVERLAY_PACK_ENTRY_LEN);
+
+impl OverlayPackEntry {
+    pub fn encode(&self) -> [u8; OVERLAY_PACK_ENTRY_LEN] {
+        let mut b = [0u8; OVERLAY_PACK_ENTRY_LEN];
+        wr64(&mut b, 0, self.extent_id);
+        b[8..28].copy_from_slice(&self.pack_sha1);
+        b[28..32].copy_from_slice(&self._pad0);
+        wr64(&mut b, 32, self.pack_len);
+        wr64(&mut b, 40, self.idx_offset);
+        wr64(&mut b, 48, self.idx_len);
+        wr32(&mut b, 56, self.obj_count);
+        wr32(&mut b, 60, self.flags);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, HalError> {
+        if b.len() < OVERLAY_PACK_ENTRY_LEN {
+            return Err(HalError::Corrupt);
+        }
+        let mut pack_sha1 = [0u8; 20];
+        pack_sha1.copy_from_slice(&b[8..28]);
+        let mut _pad0 = [0u8; 4];
+        _pad0.copy_from_slice(&b[28..32]);
+        let entry = Self {
+            extent_id: rd64(b, 0),
+            pack_sha1,
+            _pad0,
+            pack_len: rd64(b, 32),
+            idx_offset: rd64(b, 40),
+            idx_len: rd64(b, 48),
+            obj_count: rd32(b, 56),
+            flags: rd32(b, 60),
+        };
+        if entry.extent_id <= STORE_EXTENT_ID_GIT_DELTA_BASE
+            || (entry.extent_id >> 32) != (STORE_EXTENT_ID_GIT_DELTA_BASE >> 32)
+            || entry.pack_len < GIT_PACK_MIN_LEN
+            || entry.idx_len < GIT_IDX_MIN_LEN
+            || entry.idx_offset < GIT_PACK_HEADER_LEN as u64
+            || entry.idx_offset % GIT_IDX_ALIGN != 0
+            || entry._pad0 != [0; 4]
+        {
+            return Err(HalError::Corrupt);
+        }
+        Ok(entry)
+    }
+}
+
+pub const fn overlay_manifest_len(count: usize) -> usize {
+    OVERLAY_MANIFEST_HEADER_LEN + count * OVERLAY_PACK_ENTRY_LEN
+}
+
+/// Encodes `/git/packs/manifest.bin` (`MKPGM001` header with IEEE CRC-32 + `entries`).
+pub fn encode_overlay_manifest(entries: &[OverlayPackEntry], out: &mut [u8]) -> Result<usize, HalError> {
+    let total = overlay_manifest_len(entries.len());
+    if out.len() < total || entries.len() > u32::MAX as usize {
+        return Err(HalError::InvalidArg);
+    }
+    for (i, entry) in entries.iter().enumerate() {
+        let encoded = entry.encode();
+        // Validate invariants before writing.
+        OverlayPackEntry::decode(&encoded).map_err(|_| HalError::InvalidArg)?;
+        let at = OVERLAY_MANIFEST_HEADER_LEN + i * OVERLAY_PACK_ENTRY_LEN;
+        out[at..at + OVERLAY_PACK_ENTRY_LEN].copy_from_slice(&encoded);
+    }
+    let crc = crc32_ieee(&out[OVERLAY_MANIFEST_HEADER_LEN..total]);
+    out[0..8].copy_from_slice(&OVERLAY_MANIFEST_MAGIC);
+    wr32(out, 8, OVERLAY_MANIFEST_VERSION);
+    wr32(out, 12, entries.len() as u32);
+    wr32(out, 16, crc);
+    wr32(out, 20, 0);
+    Ok(total)
+}
+
+/// Verifies `/git/packs/manifest.bin` magic, version, length, and CRC-32; returns entry count.
+pub fn decode_overlay_manifest_count(bytes: &[u8]) -> Result<usize, HalError> {
+    if bytes.len() < OVERLAY_MANIFEST_HEADER_LEN
+        || bytes[0..8] != OVERLAY_MANIFEST_MAGIC
+        || rd32(bytes, 8) != OVERLAY_MANIFEST_VERSION
+        || rd32(bytes, 20) != 0
+    {
+        return Err(HalError::Corrupt);
+    }
+    let count = rd32(bytes, 12) as usize;
+    let expected_len = count
+        .checked_mul(OVERLAY_PACK_ENTRY_LEN)
+        .and_then(|n| n.checked_add(OVERLAY_MANIFEST_HEADER_LEN))
+        .ok_or(HalError::Corrupt)?;
+    if bytes.len() != expected_len {
+        return Err(HalError::Corrupt);
+    }
+    let stored_crc = rd32(bytes, 16);
+    if stored_crc != crc32_ieee(&bytes[OVERLAY_MANIFEST_HEADER_LEN..expected_len]) {
+        return Err(HalError::Corrupt);
+    }
+    Ok(count)
+}
+
+/// Decodes entry `index` from a verified `/git/packs/manifest.bin` buffer.
+pub fn decode_overlay_manifest_entry(bytes: &[u8], index: usize) -> Result<OverlayPackEntry, HalError> {
+    let count = decode_overlay_manifest_count(bytes)?;
+    if index >= count {
+        return Err(HalError::InvalidArg);
+    }
+    let at = OVERLAY_MANIFEST_HEADER_LEN + index * OVERLAY_PACK_ENTRY_LEN;
+    OverlayPackEntry::decode(&bytes[at..at + OVERLAY_PACK_ENTRY_LEN])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,5 +1906,114 @@ mod tests {
         let none: [(&[u8], &[u8]); 0] = [];
         assert_eq!(bundle_encode(&none, &mut image), Ok(BUNDLE_HEADER_LEN));
         assert_eq!(Bundle::parse(&image[..BUNDLE_HEADER_LEN]).map(|b| b.is_empty()), Ok(true), "an empty bundle is valid");
+    }
+
+    #[test]
+    fn git_pack_extent_header_roundtrip_and_crc() {
+        assert_eq!(&STORE_EXTENT_ID_GIT_PACK.to_be_bytes(), b"MKPGIT01");
+        assert_eq!(&STORE_EXTENT_ID_GIT_PACK_COMMERCIAL.to_be_bytes(), b"MKPGIT02");
+        assert_eq!(&(STORE_EXTENT_ID_GIT_DELTA_BASE >> 32).to_be_bytes()[4..], b"MKPG");
+        assert_eq!(git_delta_extent_id(0), Err(HalError::InvalidArg));
+        assert_eq!(git_delta_extent_id(1), Ok(STORE_EXTENT_ID_GIT_DELTA_BASE + 1));
+
+        let head_oid = [0x11u8; 20];
+        let tree_oid = [0x22u8; 20];
+        let pack_len = 13_337u64;
+        let idx_len = 2_048u64;
+        let (pack_off, idx_off, total_len) = git_pack_extent_layout(pack_len, idx_len).unwrap();
+        assert_eq!(pack_off, GIT_PACK_HEADER_LEN as u64);
+        assert_eq!(pack_off % GIT_PACK_ALIGN, 0);
+        assert_eq!(idx_off % GIT_IDX_ALIGN, 0);
+        assert_eq!(total_len, idx_off + idx_len);
+
+        let hdr = GitPackExtentHeader::new(
+            head_oid,
+            tree_oid,
+            GIT_EXTENT_FLAG_SPARSE_TREE | GIT_EXTENT_FLAG_CONTAINS_STD,
+            pack_len,
+            idx_len,
+            "refs/heads/main",
+        )
+        .unwrap();
+        let mut buf = vec![0u8; (total_len as usize).next_multiple_of(B)];
+        let crc = hdr.encode(&mut buf).unwrap();
+        assert_ne!(crc, 0);
+
+        // Round-trip through a real in-memory Store extent.
+        let mut disk = Disk::new(64);
+        let mut ws = vec![0u8; workspace_len(64)];
+        let mut store = Store::format(&mut disk, &mut ws).unwrap();
+        let ext = store.alloc_extent(STORE_EXTENT_ID_GIT_PACK, total_len, false, EXTENT_KIND_GIT_PACK).unwrap();
+        store.write_extent(&ext, 0, &buf).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let mut store = Store::mount(&mut disk, &mut ws).unwrap();
+        let found = store.find_extent(STORE_EXTENT_ID_GIT_PACK).unwrap().expect("git pack extent exists");
+        assert_eq!((found.kind, found.byte_len), (EXTENT_KIND_GIT_PACK, total_len));
+        let mut first_block = vec![0u8; B];
+        store.read_extent(&found, 0, &mut first_block).unwrap();
+        let decoded = GitPackExtentHeader::decode(&first_block, found.byte_len).unwrap();
+        assert_eq!(decoded.magic, GIT_EXTENT_MAGIC);
+        assert_eq!(decoded.version, GIT_EXTENT_VERSION);
+        assert_eq!(decoded.flags, GIT_EXTENT_FLAG_SPARSE_TREE | GIT_EXTENT_FLAG_CONTAINS_STD);
+        assert_eq!(decoded.head_commit_oid, head_oid);
+        assert_eq!(decoded.root_tree_oid, tree_oid);
+        assert_eq!((decoded.pack_offset, decoded.pack_len, decoded.idx_offset, decoded.idx_len), (pack_off, pack_len, idx_off, idx_len));
+        assert_eq!(decoded.branch_str(), Some("refs/heads/main"));
+        assert_eq!(decoded.header_crc32, crc);
+
+        // Corruption rejection across every critical field and CRC.
+        for flip_at in [0usize, 8, 16, 36, 56, 64, 72, 80, 88, 96, 150, 184, 188] {
+            let mut bad = first_block[..GIT_PACK_HEADER_LEN].to_vec();
+            bad[flip_at] ^= 0x01;
+            assert_eq!(GitPackExtentHeader::decode(&bad, total_len), Err(HalError::Corrupt), "bit flip at {flip_at} must fail");
+        }
+        // Truncated extent length must fail bounds check.
+        assert_eq!(GitPackExtentHeader::decode(&first_block, total_len - 1), Err(HalError::Corrupt));
+        assert_eq!(GitPackExtentHeader::decode(&first_block[..GIT_PACK_HEADER_LEN - 1], total_len), Err(HalError::Corrupt));
+        // Overlapping pack and idx ranges must fail validation even with valid CRC.
+        let mut overlap = decoded;
+        overlap.idx_offset = overlap.pack_offset;
+        assert_eq!(overlap.validate(total_len), Err(HalError::Corrupt));
+        // Overlong branch name rejected by constructor.
+        assert_eq!(
+            GitPackExtentHeader::new(head_oid, tree_oid, 0, pack_len, idx_len, "refs/heads/this-branch-name-exceeds-forty-bytes-easily"),
+            Err(HalError::InvalidArg)
+        );
+
+        // OverlayPackEntry & overlay manifest round-trip and tamper rejection.
+        let entries = [
+            OverlayPackEntry {
+                extent_id: git_delta_extent_id(1).unwrap(),
+                pack_sha1: [0xAA; 20],
+                _pad0: [0; 4],
+                pack_len: 512,
+                idx_offset: 704,
+                idx_len: 1200,
+                obj_count: 3,
+                flags: GIT_EXTENT_FLAG_THIN_OVERLAY,
+            },
+            OverlayPackEntry {
+                extent_id: git_delta_extent_id(2).unwrap(),
+                pack_sha1: [0xBB; 20],
+                _pad0: [0; 4],
+                pack_len: 1024,
+                idx_offset: 1216,
+                idx_len: 1400,
+                obj_count: 7,
+                flags: GIT_EXTENT_FLAG_THIN_OVERLAY,
+            },
+        ];
+        let mut manifest = vec![0u8; overlay_manifest_len(entries.len())];
+        assert_eq!(encode_overlay_manifest(&entries, &mut manifest), Ok(manifest.len()));
+        assert_eq!(decode_overlay_manifest_count(&manifest), Ok(2));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 0), Ok(entries[0]));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 1), Ok(entries[1]));
+        assert_eq!(decode_overlay_manifest_entry(&manifest, 2), Err(HalError::InvalidArg));
+
+        let mut bad_manifest = manifest.clone();
+        bad_manifest[OVERLAY_MANIFEST_HEADER_LEN + 10] ^= 0x80;
+        assert_eq!(decode_overlay_manifest_count(&bad_manifest), Err(HalError::Corrupt));
     }
 }

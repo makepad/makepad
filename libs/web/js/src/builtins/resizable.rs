@@ -70,6 +70,7 @@ impl GcHeap {
     /// Makes `buffer` resizable up to `max_len` bytes. It has no views yet.
     pub(crate) fn make_resizable(&mut self, buffer: ObjId, max_len: usize) {
         self.note_alloc(std::mem::size_of::<ResizableBuffer>());
+        self.buffer_flags |= crate::gc::HAS_RESIZABLE;
         self.resizable.insert(buffer.0, ResizableBuffer { max_len, views: Vec::new() });
     }
 
@@ -86,11 +87,15 @@ impl GcHeap {
     }
 
     /// R0, after the length of `buffer` changed. O(views of the buffer).
-    fn refit(&mut self, buffer: ObjId) {
+    pub(crate) fn refit(&mut self, buffer: ObjId) {
         let Some(mut state) = self.resizable.remove(&buffer.0) else { return };
-        let size = match &self.obj(buffer).kind {
-            ObjectKind::ArrayBuffer { data, detached: false } => data.len(),
-            _ => 0,
+        let size = if let Some(block) = self.shared_block(buffer) {
+            block.byte_len()
+        } else {
+            match &self.obj(buffer).kind {
+                ObjectKind::ArrayBuffer { data, detached: false } => data.len(),
+                _ => 0,
+            }
         };
         for record in &mut state.views {
             let (offset, width, len) = match &mut self.obj_mut(ObjId(record.view)).kind {
@@ -152,7 +157,7 @@ pub(super) fn view_on(
 
 fn array_buffer(cx: &mut JsContext, this: JsValue) -> JsResult<ObjId> {
     match this.as_obj() {
-        Some(b) if matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => Ok(b),
+        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => Ok(b),
         _ => Err(cx.vm.type_error("Expected an ArrayBuffer")),
     }
 }

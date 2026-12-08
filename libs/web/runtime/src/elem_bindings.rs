@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Element attributes, form values, geometry and the two live attribute wrappers.
 use crate::dom_adapter::is_checked;
 use crate::js_host::{accessor,arg,field,method,with_host,HostClass,WebHost};
@@ -24,19 +25,19 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             Some(|cx,t,a| assign(cx,t,$key,arg(a,0))));)+ };
     }
     props!("id","className","value","checked","disabled","name","type","href","rel","src","placeholder","hidden",
-        "readOnly","selected","htmlFor","scrollTop","scrollLeft","min","max","step","valueAsNumber");
+        "readOnly","selected","scrollTop","scrollLeft","min","max","step","valueAsNumber","style");
     macro_rules! getters {
         ($($key:literal),+) => { $(accessor(vm,el,$key,Some(|cx,t,_| property(cx,t,$key)),None);)+ };
     }
     accessor(vm,el,"classList",Some(|cx,t,_| property(cx,t,"classList")),
         Some(|cx,t,a| assign(cx,t,"className",arg(a,0))));
-    getters!("style","clientWidth","clientHeight","scrollWidth","scrollHeight","offsetWidth","offsetHeight");
+    getters!("clientWidth","clientHeight","scrollWidth","scrollHeight","offsetWidth","offsetHeight");
     method(vm,el,"getBoundingClientRect",0,|cx,t,_| property(cx,t,"rect"));
     method(vm,el,"getClientRects",0,|cx,t,_| property(cx,t,"rects"));
     let script = h.protos["HTMLScriptElement"];
     macro_rules! script_props { ($($key:literal),+) => { $(accessor(vm,script,$key,Some(|cx,t,_| property(cx,t,$key)),
         Some(|cx,t,a| assign(cx,t,$key,arg(a,0))));)+ }; }
-    script_props!("async","noModule","defer","language");
+    script_props!("async","noModule","defer","language","fetchPriority");
     let list = h.protos["DOMRectList"];
     accessor(vm, list, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
         Ok(JsValue::number(h.receiver_id(vm, t, HostClass::DomRectList)? as f64))
@@ -48,30 +49,20 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         if u64::from(i) < length { cx.get_index(t, i as usize) } else { Ok(JsValue::NULL) }
     });
     vm.define_value(list, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
-    method(vm,el,"focus",0,|cx,t,_| focus_element(cx,t,true));
-    method(vm,el,"blur",0,|cx,t,_| focus_element(cx,t,false));
+    method(vm,el,"focus",0,|cx,t,a| focus_element(cx,t,a,true));
+    method(vm,el,"blur",0,|cx,t,a| focus_element(cx,t,a,false));
     method(vm,el,"setPointerCapture",1,|cx,t,a| capture(cx,t,a,"set"));
     method(vm,el,"releasePointerCapture",1,|cx,t,a| capture(cx,t,a,"release"));
     method(vm,el,"hasPointerCapture",1,|cx,t,a| capture(cx,t,a,"has"));
-    accessor(vm,h.protos["Document"],"activeElement",Some(|cx,_,_| with_host(cx,|vm,h| {
-        let active = h.input.focus.map(|f| h.page.dom.retarget(f,h.page.doc)).or_else(|| h.page.dom.descendants(h.page.doc)
+    accessor(vm,h.protos["Document"],"activeElement",Some(|cx,t,_| with_host(cx,|vm,h| {
+        let (doc, mut f) = (h.node(vm,t,HostClass::Node)?, h.input.focus);
+        // Focus inside a child frame shows as that frame's <iframe> in this document.
+        while let Some(n) = f.filter(|&n| h.owner_document(n) != doc) { f = h.frames.frame_of_doc(h.owner_document(n)); }
+        let active = f.map(|f| h.page.dom.retarget(f,doc)).or_else(|| h.page.dom.descendants(doc)
             .find(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("body"))));
         Ok(active.map_or(JsValue::NULL,|n| h.wrap_node(vm,n)))
     })),None);
     accessor(vm,el,"dataset",Some(dataset),None);
-    let tokens = h.protos["DOMTokenList"];
-    macro_rules! token_methods { ($($key:literal),+) => { $(method(vm,tokens,$key,1,|cx,t,a| token_list(cx,t,a,$key));)+ }; }
-    token_methods!("toggle","contains","item","supports");
-    for (name,len) in [("add",0),("remove",0),("replace",2)] {
-        let cb: makepad_js::NativeCallback = match name {
-            "add" => |cx,t,a| token_list(cx,t,a,"add"), "remove" => |cx,t,a| token_list(cx,t,a,"remove"),
-            _ => |cx,t,a| token_list(cx,t,a,"replace"),
-        };
-        method(vm,tokens,name,len,cb);
-    }
-    method(vm,tokens,"toString",0,|cx,t,_| token_list(cx,t,&[],"value"));
-    accessor(vm,tokens,"length",Some(|cx,t,a| token_list(cx,t,a,"length")),None);
-    accessor(vm,tokens,"value",Some(|cx,t,a| token_list(cx,t,a,"value")),Some(|cx,t,a| token_list(cx,t,a,"setValue")));
     let style = h.protos["CSSStyleDeclaration"];
     method(vm,style,"setProperty",2,|cx,t,a| style_method(cx,t,a,"set"));
     method(vm,style,"getPropertyValue",1,|cx,t,a| style_method(cx,t,a,"get"));
@@ -83,46 +74,45 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
 
 pub(crate) fn changed(h: &mut WebHost, n: NodeId, key: &str) {
     canvas_attr_changed(h,n,key);
+    crate::frames::attr_changed(h, n, key);
+    crate::html_media::attr_changed(h, n, key);
+    crate::media_js::picture_attr_changed(h, n, key);
     h.dirty.hints |= matches!(key,"width"|"height"|"type");
     if let Some(kind) = key.strip_prefix("on") {
-        let active_doc = h.owner_document(n) == h.page.doc;
-        h.events.sync_attribute(&mut h.page.dom,n,kind,active_doc);
+        let active_doc = h.is_active_doc(h.owner_document(n));
+        let owner = h.owner_document(n);
+        let frame = h.frames.frame_of_doc(owner);
+        h.events.sync_attribute_for(&mut h.page.dom, n, kind, active_doc, frame);
     }
-}
-/// An attribute name as given: lowercased on HTML elements only, so SVG's
-/// `viewBox` keeps its case.
-pub(crate) fn attr_name(dom: &makepad_web_dom::Dom, n: NodeId, raw: &str) -> String {
-    if dom.element_data(n).is_some_and(|e| e.ns == makepad_web_dom::Namespace::Html) { raw.to_ascii_lowercase() } else { raw.to_string() }
 }
 fn get_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     let key = cx.to_string(arg(a,0))?;
     with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
-        let key = attr_name(&h.page.dom,n,&key);
-        Ok(h.page.dom.get_attr(n,&key).map_or(JsValue::NULL,|s| vm.new_string(s)))
+        Ok(h.get_attr_qualified(n,&key).map_or(JsValue::NULL,|s| vm.new_string(&s)))
     })
 }
 fn has_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
     Ok(JsValue::from_bool(!get_attr(cx,t,a)?.is_null()))
 }
 fn set_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
-    let key = cx.to_string(arg(a,0))?;
-    let value = cx.to_string(arg(a,1))?;
+    if a.len() < 2 { return Err(cx.vm.type_error("setAttribute requires 2 arguments")); }
+    let key = cx.to_string(a[0])?.to_string();
+    let value = crate::trusted_types_js::verify_script_src(cx, t, &key, a[1])?;
+    let value = cx.to_string(value)?.to_string();
     let value = with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
-        let key = attr_name(&h.page.dom,n,&key);
-        ce_attr(h,n,&key,Some(&value));
-        changed(h,n,&key); Ok(JsValue::UNDEFINED)
+        h.set_attr_qualified(vm, n, &key, &value)?;
+        Ok(JsValue::UNDEFINED)
     })?;
     mutated(cx,value)
 }
 fn remove_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
-    let key = cx.to_string(arg(a,0))?;
+    let key = cx.to_string(arg(a,0))?.to_string();
     let value = with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
-        let key = attr_name(&h.page.dom,n,&key);
-        ce_attr(h,n,&key,None);
-        changed(h,n,&key); Ok(JsValue::UNDEFINED)
+        h.remove_attr_qualified(n, &key);
+        Ok(JsValue::UNDEFINED)
     })?;
     mutated(cx,value)
 }
@@ -289,22 +279,29 @@ fn capture(cx: &mut JsContext,t: JsValue,args: &[JsValue],op: &str) -> JsResult<
     })
 }
 
-fn focus_element(cx: &mut JsContext,t: JsValue,on: bool) -> JsResult<JsValue> {
+fn focus_element(cx: &mut JsContext,t: JsValue,args: &[JsValue],on: bool) -> JsResult<JsValue> {
     use makepad_web_dom::PseudoState;
+    let prevent_scroll = if on && arg(args, 0).is_object() {
+        let v = crate::js_host::prop(cx, arg(args, 0), "preventScroll")?;
+        !v.is_undefined() && cx.vm.truthy(v)
+    } else { false };
     let change = with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
+        // An element of an active child frame's document takes focus as the top document's do.
+        let live = h.is_in_active_doc(n) && !crate::dom_adapter::is_disabled(&h.page.dom, n);
+        let (old, new) = (h.input.focus, on.then_some(n));
+        if on && live && !prevent_scroll {
+            crate::cssom_runtime::scroll_node_into_view(h, n, crate::cssom_runtime::ScrollAlign::Nearest, crate::cssom_runtime::ScrollAlign::Nearest, false, false, true);
+        }
         let dom = &mut h.page.dom;
-        let old = h.input.focus;
-        let new = on.then_some(n);
-        if old == new || (!on && old != Some(n)) || (on && (!dom.is_connected(h.page.doc,n) ||
-            crate::dom_adapter::is_disabled(dom,n))) { return Ok(None); }
+        if old == new || (!on && old != Some(n)) || (on && !live) { return Ok(None); }
         if let Some(node) = old { dom.set_pseudo_state(node,PseudoState::FOCUS,false); }
         h.input.focus = new;
         h.input.caret = 0;
         if let Some(node) = new {
             dom.set_pseudo_state(node,PseudoState::FOCUS,true);
             if dom.element_data(node).is_some_and(crate::tree_build::is_text_control) {
-                h.input.caret = control_value(dom,node).chars().count();
+                crate::form_build::focus_text(h, node);
             }
         }
         h.dirty.style |= h.page.traits.focus;
@@ -312,10 +309,14 @@ fn focus_element(cx: &mut JsContext,t: JsValue,on: bool) -> JsResult<JsValue> {
         Ok(Some((old,new)))
     })?;
     if let Some((old,new)) = change {
-        for (node,kind,bubbles) in [(old,"blur",false),(old,"focusout",true),(new,"focus",false),(new,"focusin",true)] {
+        for (node,kind,bubbles,rel) in [(old,"blur",false,new),(old,"focusout",true,new),(new,"focus",false,old),(new,"focusin",true,old)] {
             if let Some(n) = node {
-                let (target,event) = with_host(cx,|vm,h| Ok((h.wrap_node(vm,n),
-                    h.new_event(vm,"Event",crate::events_js::LiveEvent::new(kind,bubbles,false,JsValue::NULL)).1)))?;
+                let (target,event) = with_host(cx,|vm,h| {
+                    let ev = h.new_event(vm,"Event",crate::events_js::LiveEvent::new(kind,bubbles,false,JsValue::NULL)).1;
+                    let rt = rel.map_or(JsValue::NULL, |r| h.wrap_node(vm, r));
+                    field(vm, ev.as_obj().unwrap(), "relatedTarget", rt);
+                    Ok((h.wrap_node(vm,n), ev))
+                })?;
                 crate::events_js::dispatch(cx,target,event)?;
             }
         }
@@ -323,9 +324,9 @@ fn focus_element(cx: &mut JsContext,t: JsValue,on: bool) -> JsResult<JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 
-fn attr_key(k: &str) -> &str { match k { "noModule"=>"nomodule","className"=>"class","htmlFor"=>"for","readOnly"=>"readonly", _=>k } }
+fn attr_key(k: &str) -> &str { match k { "noModule"=>"nomodule","className"=>"class","htmlFor"=>"for","readOnly"=>"readonly","fetchPriority"=>"fetchpriority", _=>k } }
 
-fn each_client_rect(tree: &PaintableTree, n: NodeId, mut visit: impl FnMut(Rect)) {
+pub(crate) fn each_client_rect(tree: &PaintableTree, dom: &makepad_web_dom::Dom, n: NodeId, mut visit: impl FnMut(Rect)) {
     let id = layout_id(n);
     let Some(i) = tree.index_of(id) else { return };
     let node = &tree.nodes[i];
@@ -335,7 +336,7 @@ fn each_client_rect(tree: &PaintableTree, n: NodeId, mut visit: impl FnMut(Rect)
     }
     let Some(block) = node.parent else { return };
     // A block child splits an inline into runs in sibling anonymous blocks.
-    let mut collect = |b: usize| {
+    let collect = |b: usize, visit: &mut dyn FnMut(Rect)| {
         for line in &tree.nodes[b].lines {
             for item in &line.items {
                 if let LineItem::InlineBox { node, rect } = item {
@@ -348,16 +349,24 @@ fn each_client_rect(tree: &PaintableTree, n: NodeId, mut visit: impl FnMut(Rect)
     };
     if let Some(parent) = tree.nodes[block].parent.filter(|_| tree.nodes[block].id.is_none()) {
         for &sibling in &tree.nodes[parent].children {
-            if tree.nodes[sibling].id.is_none() { collect(sibling); }
+            if tree.nodes[sibling].id.is_none() {
+                collect(sibling, &mut visit);
+            } else if let Some(sid) = tree.nodes[sibling].id {
+                if let Some(sn) = u32::try_from(sid.0).ok().and_then(std::num::NonZeroU32::new).map(NodeId) {
+                    if dom.ancestors(sn).any(|a| a == n) {
+                        if let Some(r) = tree.bounding_client_rect(sid) { visit(r); }
+                    }
+                }
+            }
         }
     } else {
-        collect(block);
+        collect(block, &mut visit);
     }
 }
 
 fn rect_list(vm: &mut Vm, h: &WebHost, n: NodeId) -> JsResult<JsValue> {
     let mut rects = Vec::new();
-    each_client_rect(&h.paint_tree, n, |r| rects.push(r));
+    each_client_rect(&h.paint_tree, &h.page.dom, n, |r| rects.push(r));
     let list = h.alloc(vm, HostClass::DomRectList, rects.len() as u64, Vec::new());
     for (i, r) in rects.into_iter().enumerate() {
         vm.tick()?;
@@ -368,10 +377,10 @@ fn rect_list(vm: &mut Vm, h: &WebHost, n: NodeId) -> JsResult<JsValue> {
     Ok(list)
 }
 
-fn client_bounds(tree: &PaintableTree, n: NodeId) -> Rect {
+pub(crate) fn client_bounds(tree: &PaintableTree, dom: &makepad_web_dom::Dom, n: NodeId) -> Rect {
     let mut first = None;
     let mut bounds: Option<Rect> = None;
-    each_client_rect(tree, n, |r| {
+    each_client_rect(tree, dom, n, |r| {
         first.get_or_insert(r);
         if r.width == 0. || r.height == 0. { return; }
         bounds = Some(if let Some(prev) = bounds {
@@ -387,22 +396,37 @@ fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
         let n = h.node(vm,t,HostClass::Node)?;
         let dom = &h.page.dom;
         Ok(match k {
-            "classList" => h.wrap_owner(vm,n,HostClass::DomTokenList,"DOMTokenList"),
+            "classList" => crate::html_interfaces::wrap_token_list(vm, h, n, "class"),
             "style" => h.wrap_style(vm,n),
             "valueAsNumber" => JsValue::number(dom.element_data(n).filter(|e| is_range(e))
                 .map_or(f64::NAN,|el| range_params(el).value(el))),
             "value" => vm.new_string(&control_value(dom,n)),
             "checked" => JsValue::from_bool(dom.element_data(n).is_some_and(is_checked)),
+            "selected" if dom.element_data(n).is_some_and(|e| e.is_html("option")) => {
+                JsValue::from_bool(crate::html_controls::option_is_selected(h, n))
+            }
             "async" => JsValue::from_bool(dom.has_attr(n,"async") || (dom.element_data(n).is_some_and(|e| !e.parser_inserted) && !h.page.non_force_async.contains(&n))),
             "noModule"|"defer"|"selected"|"readOnly"|"hidden"|"disabled" => JsValue::from_bool(dom.has_attr(n,attr_key(k))),
-            "href"|"src" => vm.new_string(&dom.get_attr(n,k).map(|s| Url::parse_with_base(s,&h.page.base).map_or_else(|_| s.into(),|u| u.to_string())).unwrap_or_default()),
+            "type" if dom.element_data(n).is_some_and(|e| e.is_html("input")) => {
+                vm.new_string(&crate::form_build::input_type(dom.element_data(n).unwrap()))
+            }
+            "type" if dom.element_data(n).is_some_and(|e| e.is_html("button")) => vm.new_string(crate::form_build::button_type(dom.element_data(n).unwrap())),
+            "fetchPriority" => {
+                let v = dom.get_attr(n, "fetchpriority").map(|s| s.to_ascii_lowercase());
+                let out = match v.as_deref() { Some("high") => "high", Some("low") => "low", _ => "auto" };
+                vm.new_string(out)
+            }
+            "href"|"src" => vm.new_string(&dom.get_attr(n,k).map(|s| Url::parse_with_base(s,&h.document_base(h.owner_document(n))).map_or_else(|_| s.into(),|u| u.to_string())).unwrap_or_default()),
             "rect"|"rects"|"clientWidth"|"clientHeight"|"scrollWidth"|"scrollHeight"|"scrollTop"|"scrollLeft"|"offsetWidth"|"offsetHeight" => {
                 h.ensure_layout_for_js();
                 let id = layout_id(n);
                 if k == "rect" {
-                    crate::observers_js::rect_object(vm, client_bounds(&h.paint_tree, n))
+                    crate::observers_js::rect_object(vm, client_bounds(&h.paint_tree, &h.page.dom, n))
                 } else if k == "rects" {
                     rect_list(vm, h, n)?
+                } else if matches!(k, "scrollTop" | "scrollLeft") && crate::cssom_view_js::is_viewport_scroller(h, n) {
+                    let vp = h.paint_tree.viewport_scroll;
+                    JsValue::number(if k == "scrollTop" { vp.y as f64 } else { vp.x as f64 })
                 } else {
                     let v = h.paint_tree.index_of(id).map(|i| {
                         let b = &h.paint_tree.nodes[i];
@@ -420,6 +444,7 @@ fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
     })
 }
 fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue> {
+    let v = crate::trusted_types_js::verify_script_src(cx, t, k, v)?;
     let truth = cx.vm.truthy(v);
     let mut number = 0.0;
     let value = match k {
@@ -439,19 +464,35 @@ fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue>
     let value = with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
         match k {
-            "value"|"valueAsNumber" => if let Some(form) = h.page.dom.form_state_mut(n) { form.value = Some(value); h.dirty.layout = true; },
-            "checked" => if let Some(form) = h.page.dom.form_state_mut(n) { form.checked = Some(truth); h.dirty.style = true; },
+            "value"|"valueAsNumber" => crate::form_build::assign_value(h, n, value),
+            "checked" => {
+                if truth && h.page.dom.element_data(n).is_some_and(|e| e.is_html("input") && crate::form_build::input_type(e) == "radio") {
+                    crate::interaction::pick_radio(h, n);
+                } else if let Some(form) = h.page.dom.form_state_mut(n) {
+                    form.checked = Some(truth);
+                    h.dirty.style = true;
+                }
+            }
+            "selected" if h.page.dom.element_data(n).is_some_and(|e| e.is_html("option")) => {
+                crate::html_controls::set_option_selected(h, n, truth);
+            }
             "noModule"|"async"|"defer"|"selected"|"readOnly"|"hidden"|"disabled" => {
                 if k == "async" { h.page.non_force_async.insert(n); }
                 ce_attr(h,n,attr_key(k),truth.then_some(""));
             }
             "scrollTop"|"scrollLeft" => {
                 h.ensure_layout_for_js();
-                let id = layout_id(n);
-                if let Some(i) = h.paint_tree.index_of(id) {
-                    let mut offset = h.paint_tree.nodes[i].scroll_offset;
+                if crate::cssom_view_js::is_viewport_scroller(h, n) {
+                    let mut offset = h.paint_tree.viewport_scroll;
                     if k == "scrollTop" { offset.y = number; } else { offset.x = number; }
-                    h.scroll_to(Some(id), offset, false);
+                    h.scroll_to(None, offset, false);
+                } else {
+                    let id = layout_id(n);
+                    if let Some(i) = h.paint_tree.index_of(id) {
+                        let mut offset = h.paint_tree.nodes[i].scroll_offset;
+                        if k == "scrollTop" { offset.y = number; } else { offset.x = number; }
+                        h.scroll_to(Some(id), offset, false);
+                    }
                 }
             }
             _ => { ce_attr(h,n,attr_key(k),Some(&value)); changed(h,n,attr_key(k)); }
@@ -461,70 +502,6 @@ fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue>
     mutated(cx,value)
 }
 
-fn token_list(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<JsValue> {
-    let n = with_host(cx,|vm,h| h.node(vm,t,HostClass::DomTokenList))?;
-    let count = match op {
-        "length" | "value" => 0, "replace" => 2, "add" | "remove" => a.len(), _ => 1,
-    };
-    if a.len() < count { return Err(cx.vm.type_error("Missing token list argument")); }
-    let index = if op == "item" { cx.to_uint32(a[0])? as usize } else { 0 };
-    let force = a.get(1).filter(|v| !v.is_undefined()).map(|&v| cx.vm.truthy(v));
-    let tokens = if op == "item" { Vec::new() } else {
-        a[..count].iter().map(|&v| cx.to_string(v)).collect::<JsResult<Vec<_>>>()?
-    };
-    let value = with_host(cx,|vm,h| {
-        let element = h.page.dom.element_data(n).unwrap();
-        let classes = &element.classes;
-        match op {
-            "length" => return Ok(JsValue::number(classes.len() as f64)),
-            "value" => return Ok(vm.new_string(element.attr("class").unwrap_or(""))),
-            "setValue" => { ce_attr(h,n,"class",Some(&tokens[0])); return Ok(JsValue::UNDEFINED); }
-            "item" => return Ok(classes.get(index).map_or(JsValue::NULL,|s| vm.new_string(s))),
-            "contains" => return Ok(JsValue::from_bool(element.has_class(&tokens[0]))),
-            "supports" => return Err(vm.type_error("The class attribute has no supported token vocabulary")),
-            _ => {}
-        }
-        if op == "replace" && tokens.iter().any(|token| token.is_empty()) {
-            return Err(h.dom_exception(vm,"SyntaxError","A token cannot be empty"));
-        }
-        for token in &tokens {
-            if token.is_empty() { return Err(h.dom_exception(vm,"SyntaxError","A token cannot be empty")); }
-            if token.bytes().any(|b| b.is_ascii_whitespace()) {
-                return Err(h.dom_exception(vm,"InvalidCharacterError","A token cannot contain ASCII whitespace"));
-            }
-        }
-        let mut classes = classes.clone();
-        let mut result = JsValue::UNDEFINED;
-        for token in &tokens {
-            let at = classes.iter().position(|s| s == &**token);
-            match op {
-                "toggle" => {
-                    let want = force.unwrap_or(at.is_none()); result = JsValue::from_bool(want);
-                    if want == at.is_some() { return Ok(result); }
-                    if let Some(i) = at { classes.remove(i); } else { classes.push(token.to_string()); }
-                }
-                "add" if at.is_none() => classes.push(token.to_string()),
-                "remove" => if let Some(i) = at { classes.remove(i); },
-                "replace" => {
-                    let Some(old) = at else {return Ok(JsValue::FALSE)};
-                    let new = classes.iter().position(|s| s == &*tokens[1]);
-                    if let Some(other) = new.filter(|i| *i != old) {
-                        classes.remove(old.max(other));
-                        classes[old.min(other)] = tokens[1].to_string();
-                    } else { classes[old] = tokens[1].to_string(); }
-                    result = JsValue::TRUE; break;
-                }
-                _ => {}
-            }
-        }
-        if !classes.is_empty() || element.attr("class").is_some() {
-            ce_attr(h,n,"class",Some(&classes.join(" ")));
-        }
-        Ok(result)
-    })?;
-    if matches!(op,"length"|"value"|"contains"|"item") { Ok(value) } else { mutated(cx,value) }
-}
-
 fn style_method(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<JsValue> {
     let key = cx.to_string(arg(a,0))?;
     let value = if op == "set" { Some(cx.to_string(arg(a,1))?) } else { None };
@@ -532,27 +509,67 @@ fn style_method(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResul
     css(cx,t,&key,value.as_deref(),op,&priority)
 }
 
+fn format_decl(d: &makepad_web_css::Declaration) -> String {
+    let raw = serialize(&d.value);
+    let val = if d.name.starts_with("--") && raw.trim().is_empty() { " " } else { raw.trim() };
+    format!("{}: {}{}", d.name, val, if d.important { " !important" } else { "" })
+}
+
+fn serialize_css_text(text: &str) -> String {
+    let mut kept: Vec<(String, bool, String)> = Vec::new();
+    for d in parse_inline_style(text) {
+        let lower = d.name.to_ascii_lowercase();
+        let raw = serialize(&d.value);
+        let ok = if d.name.starts_with("--") {
+            d.name.len() > 2 && makepad_web_css::validate_declaration(&d.name, if raw.is_empty() { " " } else { &raw }).is_some()
+        } else if makepad_web_css::style::is_supported_property(&lower) {
+            makepad_web_css::validate_declaration(&d.name, &raw).is_some()
+        } else {
+            crate::svg_embed::validate_svg_presentation_prop(&lower, &raw)
+                || crate::anim_extra::validate_extra_prop(&lower, &raw)
+        };
+        if !ok { continue; }
+        let key = if d.name.starts_with("--") { d.name.clone() } else { lower };
+        let entry = format!("{};", format_decl(&d));
+        if let Some(pos) = kept.iter().position(|(k, _, _)| *k == key) {
+            if kept[pos].1 && !d.important { continue; }
+            kept.remove(pos);
+        }
+        kept.push((key, d.important, entry));
+    }
+    kept.into_iter().map(|(_, _, s)| s).collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn css(cx: &mut JsContext,t: JsValue,key: &str,value: Option<&str>,op: &str,priority: &str) -> JsResult<JsValue> {
     let value = with_host(cx,|vm,h| {
         let (owner,text) = crate::cssom_js::decl_text(vm,h,t)?;
         let declarations = parse_inline_style(&text);
-        let matches = |s: &str| if key.starts_with("--") { key == s } else { key.eq_ignore_ascii_case(s) };
+        let is_custom = key.starts_with("--");
+        let matches = |s: &str| if is_custom { key == s } else { key.eq_ignore_ascii_case(s) };
         let existing = declarations.iter().rev().find(|d| matches(&d.name));
-        let old = makepad_web_css::get_inline_property(&text,key);
+        let mut old = makepad_web_css::get_inline_property(&text,key);
+        if key.eq_ignore_ascii_case("transform") { old = crate::cssom_runtime::canonicalize_transform_decl(&old); }
         if op == "get" { return Ok(vm.new_string(&old)); }
         if op == "priority" { return Ok(vm.new_string(if existing.is_some_and(|d| d.important) {"important"} else {""})); }
         if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") { return Ok(JsValue::UNDEFINED); }
-        let mut decls: Vec<String> = declarations.into_iter().filter(|d| !matches(&d.name)).map(|d|
-            format!("{}: {}{}",d.name,serialize(&d.value).trim(),if d.important {" !important"} else {""})).collect();
-        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+        let mut decls: Vec<String> = declarations.into_iter().filter(|d| !matches(&d.name)).map(|d| format_decl(&d)).collect();
+        if let Some(value) = value.filter(|v| if is_custom { !v.is_empty() } else { !v.trim().is_empty() }) {
             // CSSOM §6.7.2: a value the property does not take changes nothing.
-            if makepad_web_css::validate_declaration(key,value).is_none() { return Ok(JsValue::UNDEFINED); }
+            let lower = key.to_ascii_lowercase();
+            let ok = if makepad_web_css::style::is_supported_property(&lower) || is_custom {
+                makepad_web_css::validate_declaration(key,value).is_some()
+            } else {
+                crate::svg_embed::validate_svg_presentation_prop(&lower,value)
+                    || crate::anim_extra::validate_extra_prop(&lower,value)
+            };
+            if !ok { return Ok(JsValue::UNDEFINED); }
             let candidate = format!("{key}: {value}{}",if priority.is_empty() {""} else {" !important"});
             let parsed = parse_inline_style(&candidate);
             if parsed.len()!=1 || !matches(&parsed[0].name) { return Ok(JsValue::UNDEFINED); }
             decls.push(candidate);
         }
-        crate::cssom_js::write_decl_text(h,owner,&decls.join("; "));
+        let out = if decls.is_empty() { String::new() } else { format!("{};", decls.join("; ")) };
+        crate::cssom_js::write_decl_text(h,owner,&out);
         Ok(if op == "remove" { vm.new_string(&old) } else { JsValue::UNDEFINED })
     })?;
     mutated(cx,value)
@@ -562,7 +579,7 @@ fn css_text(cx: &mut JsContext,t: JsValue,value: Option<JsValue>) -> JsResult<Js
     let value = with_host(cx,|vm,h| {
         let (owner,text) = crate::cssom_js::decl_text(vm,h,t)?;
         if let Some(s) = value { crate::cssom_js::write_decl_text(h,owner,&s); Ok(JsValue::UNDEFINED) }
-        else { Ok(vm.new_string(&text)) }
+        else { Ok(vm.new_string(&serialize_css_text(&text))) }
     })?;
     mutated(cx,value)
 }
@@ -577,7 +594,7 @@ fn canvas_attr_changed(h:&mut WebHost,n:NodeId,key:&str) {
     if !matches!(key,"width"|"height") {return}
     if let Some(data)=h.page.dom.element_data(n).filter(|e|e.is_html("canvas")) {
         let (w,hgt)=bitmap::canvas_dimensions(data);
-        if let Some(s)=h.canvases.get_mut(&n) {s.resize(w,hgt);}
+        if let Some(s)=h.canvases.get_mut(&n) {s.resize(w,hgt);} else {crate::gpu_bridge::resize(h,n,w,hgt);}
         h.dirty.layout=true;
     }
 }
@@ -606,10 +623,11 @@ fn canvas_side(cx:&mut JsContext,t:JsValue,key:&str,value:Option<JsValue>)->JsRe
 }
 fn get_context(cx:&mut JsContext,t:JsValue,a:&[JsValue])->JsResult<JsValue> {
     let kind=cx.to_string(arg(a,0))?;
+    if &*kind!="2d" {return crate::gpu_bridge::get_context(cx,t,&kind,arg(a,1))}
     with_host(cx,|vm,h| {
         let n=h.node(vm,t,HostClass::Node)?;
         let data=h.page.dom.element_data(n).filter(|e|e.is_html("canvas")).ok_or_else(||vm.type_error("Expected canvas"))?;
-        if &*kind!="2d" {return Ok(JsValue::NULL)}
+        if h.gpu3d.has_context(n) {return Ok(JsValue::NULL)}
         if !h.canvases.contains_key(&n) {
             if h.canvases.len()>=bitmap::MAX_CANVASES_PER_PAGE {return Ok(JsValue::NULL)}
             let (w,height)=bitmap::canvas_dimensions(data);

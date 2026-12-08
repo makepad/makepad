@@ -90,9 +90,8 @@ impl Vm {
     pub(crate) fn helper(&mut self, kind: ObjectKind, length: i32) -> ObjId {
         let o = self.alloc_object(Some(self.realm.function_proto), kind);
         let empty = self.new_string("");
-        let obj = self.heap.obj_mut(o);
-        obj.shape = self.realm.fn_shape;
-        obj.slots = vec![SlotValue::Data(JsValue::from_i32(length)), SlotValue::Data(empty)];
+        let fn_shape = self.realm.fn_shape;
+        self.heap.obj_mut(o).init_inline_2(fn_shape, JsValue::from_i32(length), empty);
         o
     }
     pub(crate) fn resolving_functions(&mut self, promise: ObjId) -> (ObjId, ObjId) {
@@ -424,20 +423,26 @@ fn reject(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[arg(a, 0)])?;
     Ok(JsValue::from_obj(cap.promise))
 }
-/// `Promise.try(f, ...args)`: a throw rejects, a value resolves.
+/// `Promise.try(f, ...args)` (ECMA-262 §27.2.4.8): calls `f` first; a throw
+/// rejects through a fresh capability of `this`, while a normal completion
+/// goes through `PromiseResolve(this, v)` (avoiding wrapping a same-constructor
+/// promise).
 fn promise_try(cx: &mut JsContext, c: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if !c.is_object() {
         return Err(cx.vm.type_error("Expected an object"));
     }
-    let cap = capability(cx, c)?;
-    let (settle, v) = match cx.call(arg(a, 0), JsValue::UNDEFINED, a.get(1..).unwrap_or_default()) {
-        Ok(v) => (cap.resolve, v),
-        Err(JsException::Thrown(e)) => (cap.reject, e),
+    let v = match cx.call(arg(a, 0), JsValue::UNDEFINED, a.get(1..).unwrap_or_default()) {
+        Ok(v) => v,
+        Err(JsException::Thrown(e)) => {
+            cx.root(e);
+            let cap = capability(cx, c)?;
+            cx.call(JsValue::from_obj(cap.reject), JsValue::UNDEFINED, &[e])?;
+            return Ok(JsValue::from_obj(cap.promise));
+        }
         Err(e) => return Err(e),
     };
     cx.root(v);
-    cx.call(JsValue::from_obj(settle), JsValue::UNDEFINED, &[v])?;
-    Ok(JsValue::from_obj(cap.promise))
+    resolve(cx, c, &[v])
 }
 fn with_resolvers(cx: &mut JsContext, c: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     let cap = capability(cx, c)?;

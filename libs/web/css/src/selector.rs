@@ -42,6 +42,19 @@ pub trait SelectorElement: Copy {
     fn matches_shadow_host(&self) -> bool {
         false
     }
+    /// The element's namespace URI (`None` for no namespace). Defaults to HTML.
+    fn namespace_uri(&self) -> Option<&str> {
+        Some("http://www.w3.org/1999/xhtml")
+    }
+    /// Looks up an attribute by local name in any namespace (`[*|attr]`).
+    /// Defaults to `attr(name)`.
+    fn attr_any_ns(&self, name: &str) -> Option<&str> {
+        self.attr(name)
+    }
+    /// True when the element matches `:target` (the document URL fragment).
+    fn is_target(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,10 +121,27 @@ pub enum PseudoElement {
     FirstLine,
     FirstLetter,
     Placeholder,
+    Backdrop,
     Selection,
     Marker,
     /// A valid pseudo-element this engine never generates.
     Other,
+}
+
+impl PseudoElement {
+    pub(crate) fn mask(self) -> u8 {
+        match self {
+            Self::Before => 1,
+            Self::After => 1 << 1,
+            Self::Marker => 1 << 2,
+            Self::FirstLetter => 1 << 3,
+            Self::FirstLine => 1 << 4,
+            Self::Backdrop => 1 << 5,
+            Self::Selection => 1 << 6,
+            Self::Placeholder => 1 << 7,
+            Self::Other => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,14 +164,23 @@ pub enum AttrCase {
     Sensitive,
 }
 
+/// Namespace qualification for type, universal and attribute selectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NsPrefix {
+    /// Any namespace (`*|`, or unqualified type/universal with no default `@namespace`).
+    Any,
+    /// No namespace (`|`, or unqualified attribute selector).
+    None,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimpleSelector {
-    Universal,
-    /// Lowercase type name.
-    Type(String),
+    Universal(NsPrefix),
+    /// Lowercase type name with namespace qualification.
+    Type(NsPrefix, String),
     Id(String),
     Class(String),
-    Attr { name: String, op: AttrOp, value: String, case: AttrCase },
+    Attr { ns: NsPrefix, name: String, op: AttrOp, value: String, case: AttrCase },
     Pseudo(PseudoClass),
 }
 
@@ -177,17 +216,23 @@ pub enum PseudoClass {
     Enabled,
     Required,
     Optional,
+    Valid,
+    Invalid,
     ReadOnly,
     ReadWrite,
     Link,
     Visited,
     AnyLink,
     Root,
+    Scope,
+    Target,
     Empty,
     /// `:host` and `:host(<compound>)`.
     Host(Option<Compound>),
     /// `:has(<relative-selector-list>)`.
     Has(Vec<RelativeSelector>),
+    /// `:lang(<language-range>#)`.
+    Lang(Vec<String>),
     Defined,
     /// A valid pseudo-class whose state this engine does not track.
     Never,
@@ -206,6 +251,13 @@ pub fn parse_selector_list(tokens: &[Token]) -> Result<SelectorList, CssError> {
         return Err(p.error());
     }
     Ok(list)
+}
+
+/// Parses a forgiving selector list (`@scope` start/end preludes): invalid
+/// selectors are dropped rather than failing the whole list.
+pub(crate) fn parse_selector_list_forgiving(tokens: &[Token]) -> SelectorList {
+    let mut p = SelParser { t: tokens, pos: 0, in_has: false };
+    p.parse_list(true).unwrap_or_default()
 }
 
 struct SelParser<'a> {
@@ -336,12 +388,42 @@ impl<'a> SelParser<'a> {
     ) -> Result<Vec<SimpleSelector>, CssError> {
         let mut simples = Vec::new();
         match self.peek() {
+            Some(Token::Delim('|')) => {
+                match self.t.get(self.pos + 1) {
+                    Some(Token::Ident(name)) => {
+                        simples.push(SimpleSelector::Type(NsPrefix::None, name.to_ascii_lowercase()));
+                        self.pos += 2;
+                    }
+                    Some(Token::Delim('*')) => {
+                        simples.push(SimpleSelector::Universal(NsPrefix::None));
+                        self.pos += 2;
+                    }
+                    _ => return Err(self.error()),
+                }
+            }
+            Some(Token::Delim('*')) if matches!(self.t.get(self.pos + 1), Some(Token::Delim('|'))) => {
+                match self.t.get(self.pos + 2) {
+                    Some(Token::Ident(name)) => {
+                        simples.push(SimpleSelector::Type(NsPrefix::Any, name.to_ascii_lowercase()));
+                        self.pos += 3;
+                    }
+                    Some(Token::Delim('*')) => {
+                        simples.push(SimpleSelector::Universal(NsPrefix::Any));
+                        self.pos += 3;
+                    }
+                    _ => return Err(self.error()),
+                }
+            }
+            Some(Token::Ident(_)) if matches!(self.t.get(self.pos + 1), Some(Token::Delim('|'))) => {
+                // Named namespace prefixes require `@namespace`; undeclared prefixes are invalid.
+                return Err(self.error());
+            }
             Some(Token::Ident(name)) => {
-                simples.push(SimpleSelector::Type(name.to_ascii_lowercase()));
+                simples.push(SimpleSelector::Type(NsPrefix::Any, name.to_ascii_lowercase()));
                 self.pos += 1;
             }
             Some(Token::Delim('*')) => {
-                simples.push(SimpleSelector::Universal);
+                simples.push(SimpleSelector::Universal(NsPrefix::Any));
                 self.pos += 1;
             }
             _ => {}
@@ -444,12 +526,15 @@ impl<'a> SelParser<'a> {
                     "link" => P::Link,
                     "visited" => P::Visited,
                     "any-link" => P::AnyLink,
-                    "root" | "scope" => P::Root,
+                    "root" => P::Root,
+                    "scope" => P::Scope,
+                    "target" => P::Target,
+                    "valid" => P::Valid,
+                    "invalid" => P::Invalid,
                     "empty" => P::Empty,
                     "host" => P::Host(None),
                     "defined" => P::Defined,
-                    "target" | "indeterminate" | "placeholder-shown" | "default" | "valid"
-                    | "invalid"
+                    "indeterminate" | "placeholder-shown" | "default"
                     | "in-range" | "out-of-range" | "fullscreen" | "modal" | "popover-open"
                     | "autofill" | "user-invalid" | "user-valid"
                     | "target-within" | "picture-in-picture" | "playing" | "paused" => P::Never,
@@ -512,7 +597,20 @@ impl<'a> SelParser<'a> {
                         }
                     }
                     "host" => P::Host(Some(self.parse_lone_compound(args)?)),
-                    "lang" | "dir" | "host-context" | "state" => P::Never,
+                    "lang" => {
+                        let mut langs = Vec::new();
+                        for part in crate::values::split_commas(args) {
+                            match crate::shorthand::trim(part) {
+                                [Token::Ident(s) | Token::String(s)] if !s.is_empty() => langs.push(s.to_ascii_lowercase()),
+                                _ => return Err(self.error()),
+                            }
+                        }
+                        if langs.is_empty() {
+                            return Err(self.error());
+                        }
+                        P::Lang(langs)
+                    }
+                    "dir" | "host-context" | "state" => P::Never,
                     _ => return Err(self.error()),
                 };
                 simples.push(SimpleSelector::Pseudo(pc));
@@ -554,7 +652,8 @@ fn pseudo_element_named(name: &str, allow_unknown_vendor: bool) -> Option<Pseudo
         "placeholder" => PseudoElement::Placeholder,
         "selection" => PseudoElement::Selection,
         "marker" => PseudoElement::Marker,
-        "backdrop" | "file-selector-button" | "cue" | "target-text" | "spelling-error"
+        "backdrop" => PseudoElement::Backdrop,
+        "file-selector-button" | "cue" | "target-text" | "spelling-error"
         | "grammar-error" => PseudoElement::Other,
         n if allow_unknown_vendor && (n.starts_with("-webkit-") || n.starts_with("-moz-") || n.starts_with("-ms-")) => {
             PseudoElement::Other
@@ -564,33 +663,45 @@ fn pseudo_element_named(name: &str, allow_unknown_vendor: bool) -> Option<Pseudo
 }
 
 fn parse_attr(inner: &[Token]) -> Option<SimpleSelector> {
-    let t: Vec<&Token> = inner.iter().filter(|t| **t != Token::Whitespace).collect();
-    let Some(Token::Ident(name)) = t.first().copied() else {
-        return None;
-    };
-    let name = name.to_ascii_lowercase();
-    if t.len() == 1 {
-        return Some(SimpleSelector::Attr { name, op: AttrOp::Exists, value: String::new(), case: AttrCase::Default });
-    }
-    let (op, used) = match (t.get(1).copied(), t.get(2).copied()) {
-        (Some(Token::Delim('=')), _) => (AttrOp::Equals, 2),
-        (Some(Token::Delim('~')), Some(Token::Delim('='))) => (AttrOp::Includes, 3),
-        (Some(Token::Delim('|')), Some(Token::Delim('='))) => (AttrOp::DashMatch, 3),
-        (Some(Token::Delim('^')), Some(Token::Delim('='))) => (AttrOp::Prefix, 3),
-        (Some(Token::Delim('$')), Some(Token::Delim('='))) => (AttrOp::Suffix, 3),
-        (Some(Token::Delim('*')), Some(Token::Delim('='))) => (AttrOp::Substring, 3),
-        _ => return None,
-    };
-    let value = match t.get(used).copied()? {
-        Token::Ident(v) | Token::String(v) => v.clone(),
-        other @ (Token::Number { .. } | Token::Dimension { .. }) => {
-            serialize(std::slice::from_ref(other))
+    let s = crate::shorthand::trim(inner);
+    let (ns, name, rest) = match s {
+        [Token::Delim('|'), Token::Ident(name), rest @ ..] => (NsPrefix::None, name.to_ascii_lowercase(), rest),
+        [Token::Delim('*'), Token::Delim('|'), Token::Ident(name), rest @ ..] => {
+            (NsPrefix::Any, name.to_ascii_lowercase(), rest)
+        }
+        [Token::Ident(name), rest @ ..] => {
+            if matches!(rest.first(), Some(Token::Delim('|'))) && !matches!(rest.get(1), Some(Token::Delim('='))) {
+                // Undeclared namespace prefix `[ns|attr]` or malformed `[ns|...]`.
+                return None;
+            }
+            (NsPrefix::None, name.to_ascii_lowercase(), rest)
         }
         _ => return None,
     };
-    let case = match t.get(used + 1).copied() {
-        None => AttrCase::Default,
-        Some(Token::Ident(flag)) if t.len() == used + 2 => {
+    let rest = crate::shorthand::trim(rest);
+    if rest.is_empty() {
+        return Some(SimpleSelector::Attr { ns, name, op: AttrOp::Exists, value: String::new(), case: AttrCase::Default });
+    }
+    let (op, after) = match rest {
+        [Token::Delim('='), after @ ..] => (AttrOp::Equals, after),
+        [Token::Delim('~'), Token::Delim('='), after @ ..] => (AttrOp::Includes, after),
+        [Token::Delim('|'), Token::Delim('='), after @ ..] => (AttrOp::DashMatch, after),
+        [Token::Delim('^'), Token::Delim('='), after @ ..] => (AttrOp::Prefix, after),
+        [Token::Delim('$'), Token::Delim('='), after @ ..] => (AttrOp::Suffix, after),
+        [Token::Delim('*'), Token::Delim('='), after @ ..] => (AttrOp::Substring, after),
+        _ => return None,
+    };
+    let after = crate::shorthand::trim(after);
+    let (val_tok, tail) = after.split_first()?;
+    let value = match val_tok {
+        Token::Ident(v) | Token::String(v) => v.clone(),
+        other @ (Token::Number { .. } | Token::Dimension { .. }) => serialize(std::slice::from_ref(other)),
+        _ => return None,
+    };
+    let tail = crate::shorthand::trim(tail);
+    let case = match tail {
+        [] => AttrCase::Default,
+        [Token::Ident(flag)] => {
             if flag.eq_ignore_ascii_case("i") {
                 AttrCase::Insensitive
             } else if flag.eq_ignore_ascii_case("s") {
@@ -601,7 +712,7 @@ fn parse_attr(inner: &[Token]) -> Option<SimpleSelector> {
         }
         _ => return None,
     };
-    Some(SimpleSelector::Attr { name, op, value, case })
+    Some(SimpleSelector::Attr { ns, name, op, value, case })
 }
 
 /// Parses the `An+B` microsyntax over tokens (CSS Syntax 3 §6): `odd`,
@@ -661,8 +772,8 @@ fn list_specificity(list: &SelectorList) -> Specificity {
 
 fn simple_specificity(s: &SimpleSelector) -> Specificity {
     match s {
-        SimpleSelector::Universal => Specificity(0, 0, 0),
-        SimpleSelector::Type(_) => Specificity(0, 0, 1),
+        SimpleSelector::Universal(_) => Specificity(0, 0, 0),
+        SimpleSelector::Type(_, _) => Specificity(0, 0, 1),
         SimpleSelector::Id(_) => Specificity(1, 0, 0),
         SimpleSelector::Class(_) | SimpleSelector::Attr { .. } => Specificity(0, 1, 0),
         SimpleSelector::Pseudo(p) => match p {
@@ -676,6 +787,33 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
             PseudoClass::Has(rel) => rel.iter().map(|r| r.selector.specificity).max().unwrap_or_default(),
             _ => Specificity(0, 1, 0),
         },
+    }
+}
+
+impl SelectorList {
+    /// True if any selector in this list contains `:scope`.
+    pub(crate) fn has_scope(&self) -> bool {
+        self.selectors.iter().any(ComplexSelector::has_scope)
+    }
+}
+
+impl ComplexSelector {
+    /// True if this selector contains `:scope` anywhere (including inside `:is`/`:not`/`:has`).
+    pub(crate) fn has_scope(&self) -> bool {
+        self.compounds.iter().any(|c| c.simples.iter().any(simple_has_scope))
+            || self.slotted.as_ref().is_some_and(|c| c.simples.iter().any(simple_has_scope))
+    }
+}
+
+fn simple_has_scope(s: &SimpleSelector) -> bool {
+    let SimpleSelector::Pseudo(p) = s else { return false };
+    match p {
+        PseudoClass::Scope => true,
+        PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l) => l.has_scope(),
+        PseudoClass::NthChild { of: Some(l), .. } | PseudoClass::NthLastChild { of: Some(l), .. } => l.has_scope(),
+        PseudoClass::Has(rel) => rel.iter().any(|r| r.selector.has_scope()),
+        PseudoClass::Host(Some(c)) => c.simples.iter().any(simple_has_scope),
+        _ => false,
     }
 }
 

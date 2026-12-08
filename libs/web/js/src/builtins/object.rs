@@ -186,21 +186,21 @@ fn get_prototype_of(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) ->
 
 /// Sets `obj`'s prototype unless that would make the chain circular.
 pub(crate) fn ordinary_set_proto(vm: &mut Vm, obj: ObjId, proto: Option<ObjId>) -> bool {
-    if vm.heap.obj(obj).proto == proto { return true; }
-    if obj == vm.realm.object_proto || !vm.heap.obj(obj).extensible { return false; }
+    if vm.heap.obj(obj).proto() == proto { return true; }
+    if obj == vm.realm.object_proto || !vm.heap.obj(obj).extensible() { return false; }
     let mut cur = proto;
     while let Some(p) = cur {
         if p == obj { return false; }
         if vm.is_proxy(p) { break; }
-        cur = vm.heap.obj(p).proto;
+        cur = vm.heap.obj(p).proto();
     }
-    vm.heap.obj_mut(obj).proto = proto;
+    vm.set_object_proto(obj, proto);
     true
 }
 
 fn set_proto(cx: &mut JsContext<'_>, obj: ObjId, proto: JsValue) -> JsResult<()> {
     if cx.mop_set_proto(obj, proto.as_obj())? { return Ok(()); }
-    let msg = if !cx.vm.is_proxy(obj) && cx.vm.heap.obj(obj).extensible {
+    let msg = if !cx.vm.is_proxy(obj) && cx.vm.heap.obj(obj).extensible() {
         "Cyclic __proto__ value"
     } else { "Cannot set prototype" };
     Err(cx.vm.type_error(msg))
@@ -353,7 +353,7 @@ pub(crate) fn ordinary_define_own_prop(cx: &mut JsContext<'_>, obj: ObjId, key: 
     }
     if let Some(v) = d.value { d.value = Some(cx.array_length_value(obj, key, v)?); }
     let old = cx.vm.get_own(obj, key).map(|(slot, flags)| PropDesc::from_slot(slot, flags));
-    if !PropDesc::is_compatible(cx.vm, cx.vm.heap.obj(obj).extensible, d, old) { return Ok(false); }
+    if !PropDesc::is_compatible(cx.vm, cx.vm.heap.obj(obj).extensible(), d, old) { return Ok(false); }
     let d = d.overlay(old.unwrap_or_default());
     let mut flags = 0;
     if d.configurable == Some(true) { flags |= PropFlags::CONFIGURABLE; }
@@ -402,6 +402,15 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
     if freeze {
         unmap_arguments(vm, obj);
     }
+    if matches!(vm.heap.obj(obj).kind, ObjectKind::Closure { .. }) {
+        let shape_id = vm.heap.obj(obj).shape();
+        if let Some(i) = vm.heap.shapes.get(shape_id).find(Atom::PROTOTYPE) {
+            if vm.heap.obj(obj).get_slot_raw(i).is_hole() {
+                vm.materialize_fn_prototype(obj, i);
+            }
+        }
+    }
+    let is_proto = vm.heap.obj(obj).is_proto();
     let dict = vm.to_dictionary(obj);
     let count = vm.heap.shapes.get(dict).props.len();
     for i in 0..count {
@@ -414,11 +423,14 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
         }
         vm.heap.shapes.dict_set_flags(dict, i, PropFlags(flags));
     }
-    vm.heap.obj_mut(obj).extensible = false;
+    vm.heap.obj_mut(obj).set_extensible(false);
     if freeze {
         if let ObjectKind::Array { length_writable, .. } = &mut vm.heap.obj_mut(obj).kind {
             *length_writable = false;
         }
+    }
+    if is_proto {
+        vm.bump_proto_epoch();
     }
 }
 
@@ -445,7 +457,7 @@ fn has_typed_elements(vm: &Vm, obj: ObjId) -> bool {
 
 fn is_locked(vm: &Vm, obj: ObjId, frozen: bool) -> bool {
     let o = vm.heap.obj(obj);
-    if o.extensible || has_typed_elements(vm, obj) {
+    if o.extensible() || has_typed_elements(vm, obj) {
         return false;
     }
     if let ObjectKind::Array { elements, length_writable, .. } = &o.kind {
@@ -453,7 +465,7 @@ fn is_locked(vm: &Vm, obj: ObjId, frozen: bool) -> bool {
             return false;
         }
     }
-    vm.heap.shapes.get(o.shape).props.iter().all(|p| vm.atoms.is_private(p.atom) || (!p.flags.configurable() && !(frozen && p.flags.writable())))
+    vm.heap.shapes.get(o.shape()).props.iter().all(|p| vm.atoms.is_private(p.atom) || (!p.flags.configurable() && !(frozen && p.flags.writable())))
 }
 
 fn set_integrity(cx: &mut JsContext<'_>, o: ObjId, frozen: bool) -> JsResult<()> {

@@ -27,17 +27,21 @@
 //! the kernel's driver logic (`makepad_os_core::xhci`). `MockUsb` puts it behind a lock in the
 //! monitor and raises its messages with `KVM_SIGNAL_MSI`.
 //!
-//! What it leaves out: isochronous and bulk endpoints, streams, more than one interrupter,
-//! port suspend and the power management of links.
+//! Supports Control IN/OUT, Bulk IN/OUT (64 KiB TD splitting, ZLP, two-event short packets),
+//! Interrupt IN/OUT, Isochronous IN/OUT + `MFINDEX`, and `Configure Endpoint` Drop/Add flags.
+//! What it leaves out: streams, more than one interrupter, port suspend and link power management.
 
 // On a host that cannot run the monitor only the tests use the model.
 #![cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 
 use crate::mock_nvme::{access_dwords, PciFunction};
 use crate::mock_r8125::{GuestMem, MsiSink};
-use makepad_os_core::usb::{SetupPacket, UsbSpeed, DESC_CONFIG, DESC_DEVICE, PORT_CHANGE_CONNECTION, PORT_CHANGE_RESET, PORT_FEAT_BH_RESET, PORT_FEAT_POWER, PORT_FEAT_RESET};
+use makepad_os_core::usb::{SetupPacket, UsbSpeed, DESC_CONFIG, DESC_DEVICE, DESC_STRING, PORT_CHANGE_CONNECTION, PORT_CHANGE_RESET, PORT_FEAT_BH_RESET, PORT_FEAT_POWER, PORT_FEAT_RESET};
 use makepad_os_core::xhci::mock_gate::{MAGIC, PCI_DEVICE, PCI_VENDOR, PHASE_HOST_ERROR, PHASE_INPUT_THEN_UNPLUG, PHASE_REPLUG, REG_SCRIPT, REG_SCRIPT_LEFT, REG_SLOTS_IN_USE};
-use makepad_os_core::xhci::{trb, Trb, CMD_HCRST, CMD_INTE, CMD_RUN, PORT_CCS, PORT_CHANGES, PORT_CSC, PORT_PED, PORT_PP, PORT_PR, PORT_PRC, PORT_WPR, PORT_WRC, STS_EINT, STS_HCH, STS_HSE, STS_PCD};
+use makepad_os_core::xhci::{
+    trb, Trb, CC_PARAMETER_ERROR, CC_RING_OVERRUN, CC_RING_UNDERRUN, CMD_HCRST, CMD_INTE, CMD_RUN, EP_BULK_IN, EP_BULK_OUT, EP_CONTROL, EP_INTERRUPT_IN, EP_INTERRUPT_OUT, EP_ISOCH_IN,
+    EP_ISOCH_OUT, PORT_CCS, PORT_CHANGES, PORT_CSC, PORT_PED, PORT_PP, PORT_PR, PORT_PRC, PORT_WPR, PORT_WRC, RT_MFINDEX, STS_EINT, STS_HCH, STS_HSE, STS_PCD, TRB_CHAIN, TRB_SIA,
+};
 use std::collections::VecDeque;
 
 /// Where the controller sits: bus 0, device 4, function 0.
@@ -87,8 +91,6 @@ const CC_SLOT_NOT_ENABLED: u8 = 11;
 const CC_SHORT_PACKET: u8 = 13;
 const CC_CONTEXT_STATE: u8 = 19;
 
-const EP_CONTROL: u32 = 4;
-const EP_INTERRUPT_IN: u32 = 7;
 const EP_OFF: u8 = 0;
 const EP_RUN: u8 = 1;
 const EP_HALT: u8 = 2;
@@ -107,6 +109,7 @@ enum Kind {
     Keyboard,
     Mouse,
     Hub,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +137,49 @@ struct UsbDev {
     configured: u8,
     reports: VecDeque<Vec<u8>>,
     ports: Vec<HubPort>,
+    custom_config: Vec<u8>,
+    alt_settings: [u8; 8],
+    strings: Vec<(u8, String)>,
+    control_out_rx: Vec<(SetupPacket, Vec<u8>)>,
+    bulk_in_queue: VecDeque<Vec<u8>>,
+    bulk_out_rx: Vec<Vec<u8>>,
+    bulk_loopback: bool,
+    bulk_stall_once: u32,
+    zlp_out_count: u32,
+    int_out_rx: Vec<Vec<u8>>,
+    isoch_in_queue: VecDeque<Vec<u8>>,
+    isoch_out_rx: Vec<Vec<u8>>,
+    isoch_out_budget: usize,
+    isoch_in_errors: VecDeque<u8>,
+    isoch_out_errors: VecDeque<u8>,
 }
 
 impl UsbDev {
     fn new(kind: Kind, speed: UsbSpeed, at: Place, ports: usize) -> Self {
-        Self { kind, speed, at, slot: 0, configured: 0, reports: VecDeque::new(), ports: vec![HubPort::default(); ports] }
+        Self {
+            kind,
+            speed,
+            at,
+            slot: 0,
+            configured: 0,
+            reports: VecDeque::new(),
+            ports: vec![HubPort::default(); ports],
+            custom_config: Vec::new(),
+            alt_settings: [0; 8],
+            strings: Vec::new(),
+            control_out_rx: Vec::new(),
+            bulk_in_queue: VecDeque::new(),
+            bulk_out_rx: Vec::new(),
+            bulk_loopback: false,
+            bulk_stall_once: 0,
+            zlp_out_count: 0,
+            int_out_rx: Vec::new(),
+            isoch_in_queue: VecDeque::new(),
+            isoch_out_rx: Vec::new(),
+            isoch_out_budget: 0,
+            isoch_in_errors: VecDeque::new(),
+            isoch_out_errors: VecDeque::new(),
+        }
     }
 
     fn packet0(&self) -> u8 {
@@ -156,19 +197,36 @@ impl UsbDev {
     }
 
     fn config_descriptor(&self) -> Vec<u8> {
+        if self.kind == Kind::Custom && !self.custom_config.is_empty() {
+            return self.custom_config.clone();
+        }
         let interval = if matches!(self.speed, UsbSpeed::Low | UsbSpeed::Full) { 10 } else { 4 };
         let mut body = match self.kind {
             Kind::Keyboard => vec![9, 4, 0, 0, 1, 3, 1, 1, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0, 7, 5, 0x81, 3, 8, 0, interval],
             Kind::Mouse => vec![9, 4, 0, 0, 1, 3, 1, 2, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 52, 0, 7, 5, 0x81, 3, 4, 0, interval],
             Kind::Hub => vec![9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 2, 0, 12],
+            Kind::Custom => vec![9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0],
         };
-        if self.speed.is_super() {
+        if self.speed.is_super() && self.kind != Kind::Custom {
             body.extend([6, 0x30, 0, 0, 8, 0]); // the endpoint companion
         }
         let total = 9 + body.len();
         let mut d = vec![9, 2, total as u8, (total >> 8) as u8, 1, 1, 0, 0xA0, 50];
         d.extend(body);
         d
+    }
+
+    fn string_descriptor(&self, index: u8) -> Option<Vec<u8>> {
+        let (_, text) = self.strings.iter().find(|(i, _)| *i == index)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let total = (2 + utf16.len() * 2).min(254);
+        let mut out = Vec::with_capacity(total);
+        out.push(total as u8);
+        out.push(DESC_STRING);
+        for cu in utf16.into_iter().take((total - 2) / 2) {
+            out.extend_from_slice(&cu.to_le_bytes());
+        }
+        Some(out)
     }
 
     fn hub_descriptor(&self) -> Vec<u8> {
@@ -193,6 +251,7 @@ impl UsbDev {
 #[derive(Clone, Copy, Default)]
 struct Ep {
     state: u8,
+    ep_type: u8,
     at: u64,
     cycle: bool,
 }
@@ -452,6 +511,7 @@ impl MockXhci {
             0x54 => (self.dcbaap >> 32) as u32,
             0x58 => self.config,
             o if (PORTS..PORTS + 16 * self.ports.len() as u32).contains(&o) && o % 16 == 0 => self.ports[((o - PORTS) / 16) as usize].sc,
+            o if o == RT + RT_MFINDEX => ((self.now_ns / 125_000) & 0x3FFF) as u32,
             o if o == IR => self.iman,
             o if o == IR + 0x04 => self.imod,
             o if o == IR + 0x08 => self.erstsz,
@@ -767,7 +827,7 @@ impl MockXhci {
                 let ring = u64::from(ep[2]) | u64::from(ep[3]) << 32;
                 if let Some(s) = self.slot(slot) {
                     s.dev = Some(d);
-                    s.eps[1] = Ep { state: EP_RUN, at: ring & !0xF, cycle: ring & 1 != 0 };
+                    s.eps[1] = Ep { state: EP_RUN, ep_type: EP_CONTROL as u8, at: ring & !0xF, cycle: ring & 1 != 0 };
                 }
                 self.devs[d].slot = slot;
                 self.stats.addressed += 1;
@@ -787,24 +847,57 @@ impl MockXhci {
                 (CC_SUCCESS, slot)
             }
             trb::CONFIGURE_ENDPOINT => {
+                let drop_flags = self.r32(mem, t.param);
                 let add = self.r32(mem, t.param + 4);
                 let sc: [u32; 4] = self.words(mem, t.param + size);
+                let entries = sc[0] >> 27;
                 let Some(d) = self.slot(slot).and_then(|s| s.dev) else { return (CC_CONTEXT_STATE, slot) };
-                if add & 1 == 0 || self.devs[d].configured == 0 {
-                    self.fault(format!("Configure Endpoint: add flags {add:#x}, device configuration {}", self.devs[d].configured));
+                if drop_flags & 3 != 0 || add & 1 == 0 || self.devs[d].configured == 0 {
+                    self.fault(format!("Configure Endpoint: drop {drop_flags:#x}, add flags {add:#x}, device configuration {}", self.devs[d].configured));
                 }
-                for dci in 2..32u64 {
-                    if add >> dci & 1 == 0 {
+                let is_super = self.devs[d].speed.is_super();
+                for ep_dci in 2..32u64 {
+                    if (drop_flags >> ep_dci) & 1 != 0 {
+                        if let Some(s) = self.slot(slot) {
+                            s.eps[ep_dci as usize] = Ep::default();
+                        }
+                    }
+                }
+                for ep_dci in 2..32u64 {
+                    if add >> ep_dci & 1 == 0 {
                         continue;
                     }
-                    let ep: [u32; 5] = self.words(mem, t.param + (dci + 1) * size);
-                    if ep[1] >> 3 & 7 != EP_INTERRUPT_IN || ep[1] >> 1 & 3 != 3 || dci > u64::from(sc[0] >> 27) {
-                        self.fault(format!("Configure Endpoint: endpoint {dci} context {ep:x?} with {} context entries", sc[0] >> 27));
+                    let ep: [u32; 5] = self.words(mem, t.param + (ep_dci + 1) * size);
+                    let ep_type = ep[1] >> 3 & 7;
+                    let cerr = ep[1] >> 1 & 3;
+                    let mult = ep[0] >> 8 & 3;
+                    let is_isoch = ep_type == EP_ISOCH_IN || ep_type == EP_ISOCH_OUT;
+                    let is_in_type = matches!(ep_type, EP_ISOCH_IN | EP_BULK_IN | EP_INTERRUPT_IN);
+                    let is_out_type = matches!(ep_type, EP_ISOCH_OUT | EP_BULK_OUT | EP_INTERRUPT_OUT);
+                    let dir_ok = (ep_dci & 1 == 1 && is_in_type) || (ep_dci & 1 == 0 && is_out_type);
+                    if !dir_ok || ep_dci > u64::from(entries) {
+                        self.fault(format!("Configure Endpoint: endpoint {ep_dci} context {ep:x?} with {entries} context entries"));
+                        return (CC_PARAMETER_ERROR, slot);
+                    }
+                    if is_isoch {
+                        if cerr != 0 || (!is_super && mult != 0) {
+                            self.fault(format!("Configure Endpoint: Isoch silicon violation on ep {ep_dci} (cerr={cerr}, mult={mult}, super={is_super})"));
+                            return (CC_PARAMETER_ERROR, slot);
+                        }
+                    } else if cerr != 3 {
+                        self.fault(format!("Configure Endpoint: non-Isoch ep {ep_dci} has cerr={cerr} != 3"));
+                        return (CC_PARAMETER_ERROR, slot);
                     }
                     let ring = u64::from(ep[2]) | u64::from(ep[3]) << 32;
                     if let Some(s) = self.slot(slot) {
-                        s.eps[dci as usize] = Ep { state: EP_RUN, at: ring & !0xF, cycle: ring & 1 != 0 };
+                        s.eps[ep_dci as usize] = Ep { state: EP_RUN, ep_type: ep_type as u8, at: ring & !0xF, cycle: ring & 1 != 0 };
                     }
+                }
+                let highest_active = self.slot(slot).map_or(1, |s| {
+                    (2..32).rev().find(|&i| s.eps[i].state != EP_OFF).unwrap_or(1) as u32
+                });
+                if entries < highest_active {
+                    self.fault(format!("Configure Endpoint: context entries {entries} < highest active DCI {highest_active}"));
                 }
                 let (hub, ports, think) = (sc[0] >> 26 & 1, sc[1] >> 24, sc[2] >> 16 & 3);
                 if self.devs[d].kind == Kind::Hub {
@@ -899,7 +992,7 @@ impl MockXhci {
             _ => {}
         }
         // A keyboard's or a mouse's transfer queued again: the driver is done with its last report.
-        if index >= 2 && dev.is_some_and(|d| self.devs[d].kind != Kind::Hub) {
+        if index >= 2 && dev.is_some_and(|d| matches!(self.devs[d].kind, Kind::Keyboard | Kind::Mouse)) {
             self.owed = self.owed.saturating_sub(1);
         }
         self.deliver_all(mem);
@@ -914,8 +1007,17 @@ impl MockXhci {
         for slot in 1..=SLOTS as u8 {
             if self.slot(slot).is_some() {
                 self.run_control(mem, slot);
-                for dci in 2..32 {
-                    self.run_interrupt(mem, slot, dci);
+                for dci in 2..32u8 {
+                    let ep_type = self.slot(slot).map_or(0, |s| s.eps[usize::from(dci)].ep_type);
+                    match u32::from(ep_type) {
+                        EP_INTERRUPT_IN => self.run_interrupt(mem, slot, dci),
+                        EP_INTERRUPT_OUT => self.run_bulk_or_int_out(mem, slot, dci, true),
+                        EP_BULK_OUT => self.run_bulk_or_int_out(mem, slot, dci, false),
+                        EP_BULK_IN => self.run_bulk_in(mem, slot, dci),
+                        EP_ISOCH_IN => self.run_isoch(mem, slot, dci, true),
+                        EP_ISOCH_OUT => self.run_isoch(mem, slot, dci, false),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -939,10 +1041,22 @@ impl MockXhci {
                 self.halt_endpoint(slot, 1);
                 return self.fault(format!("slot {slot}: a setup stage {setup_trb:x?}"));
             }
-            let data = if setup.length == 0 { None } else { self.fetch(mem, &mut at, &mut cycle).filter(|(t, _)| t.kind() == trb::DATA) };
-            if setup.length != 0 && data.is_none() {
-                self.halt_endpoint(slot, 1);
-                return self.fault(format!("slot {slot}: no data stage"));
+            let mut data_trbs: Vec<(Trb, u64)> = Vec::new();
+            if setup.length != 0 {
+                let Some((first_data, first_at)) = self.fetch(mem, &mut at, &mut cycle).filter(|(t, _)| t.kind() == trb::DATA) else {
+                    self.halt_endpoint(slot, 1);
+                    return self.fault(format!("slot {slot}: no data stage"));
+                };
+                let mut chain = first_data.control & TRB_CHAIN != 0;
+                data_trbs.push((first_data, first_at));
+                while chain {
+                    let Some((next_t, next_at)) = self.fetch(mem, &mut at, &mut cycle).filter(|(t, _)| t.kind() == trb::NORMAL) else {
+                        self.halt_endpoint(slot, 1);
+                        return self.fault(format!("slot {slot}: truncated chained data stage"));
+                    };
+                    chain = next_t.control & TRB_CHAIN != 0;
+                    data_trbs.push((next_t, next_at));
+                }
             }
             let Some((status, status_at)) = self.fetch(mem, &mut at, &mut cycle).filter(|(t, _)| t.kind() == trb::STATUS) else {
                 self.halt_endpoint(slot, 1);
@@ -951,20 +1065,44 @@ impl MockXhci {
             if (status.control & TRB_DIR_IN != 0) != (setup.length == 0 || !setup.device_to_host()) {
                 self.fault(format!("slot {slot}: the status stage runs the wrong way"));
             }
-            let answer = if self.reachable(d) { self.request(d, setup) } else { Err(CC_TRANSACTION) };
+            let mut out_payload = Vec::new();
+            if !setup.device_to_host() && !data_trbs.is_empty() {
+                for &(t, _) in &data_trbs {
+                    if t.control & TRB_ISP != 0 {
+                        self.fault(format!("slot {slot}: TRB_ISP set on Control OUT Data TRB"));
+                    }
+                    if t.control & TRB_DIR_IN != 0 {
+                        self.fault(format!("slot {slot}: TRB_DIR_IN set on Control OUT Data TRB"));
+                    }
+                    let len = (t.status & 0x1_FFFF) as usize;
+                    let start = out_payload.len();
+                    out_payload.resize(start + len, 0);
+                    self.rd(mem, t.param, &mut out_payload[start..]);
+                }
+            }
+            let answer = if self.reachable(d) { self.request(d, setup, &out_payload) } else { Err(CC_TRANSACTION) };
             match answer {
                 Err(code) => {
                     // The endpoint halts with its dequeue pointer still at this transfer.
-                    self.transfer_event(mem, slot, 1, data.map_or(status_at, |(_, at)| at).max(setup_at), code, u32::from(setup.length));
+                    let fail_at = data_trbs.last().map_or(status_at, |&(_, a)| a).max(setup_at);
+                    self.transfer_event(mem, slot, 1, fail_at, code, u32::from(setup.length));
                     return self.halt_endpoint(slot, 1);
                 }
                 Ok(bytes) => {
-                    if let Some((t, data_at)) = data.filter(|_| setup.device_to_host()) {
-                        let room = (t.status & 0x1_FFFF) as usize;
-                        let n = bytes.len().min(room);
-                        self.wr(mem, t.param, &bytes[..n]);
-                        if n < room && t.control & TRB_ISP != 0 {
-                            self.transfer_event(mem, slot, 1, data_at, CC_SHORT_PACKET, (room - n) as u32);
+                    if setup.device_to_host() && !data_trbs.is_empty() {
+                        let mut off = 0usize;
+                        for &(t, data_at) in &data_trbs {
+                            let room = (t.status & 0x1_FFFF) as usize;
+                            let avail = bytes.len().saturating_sub(off);
+                            let n = avail.min(room);
+                            if n > 0 {
+                                self.wr(mem, t.param, &bytes[off..off + n]);
+                            }
+                            off += n;
+                            if n < room && t.control & TRB_ISP != 0 {
+                                self.transfer_event(mem, slot, 1, data_at, CC_SHORT_PACKET, (room - n) as u32);
+                                break;
+                            }
                         }
                     }
                     if status.control & TRB_IOC != 0 {
@@ -985,10 +1123,10 @@ impl MockXhci {
     }
 
     /// A device's answer to a control request: the data it returns, or the code it fails with.
-    fn request(&mut self, d: usize, setup: SetupPacket) -> Result<Vec<u8>, u8> {
+    fn request(&mut self, d: usize, setup: SetupPacket, out_payload: &[u8]) -> Result<Vec<u8>, u8> {
         let key = (setup.request_type, setup.request);
         let kind = self.devs[d].kind;
-        let hid = kind != Kind::Hub;
+        let hid = matches!(kind, Kind::Keyboard | Kind::Mouse);
         let hub = kind == Kind::Hub;
         let usb3 = self.devs[d].speed.is_super();
         let port = usize::from(setup.index).wrapping_sub(1);
@@ -996,13 +1134,27 @@ impl MockXhci {
         match key {
             (0x80, 6) if setup.value >> 8 == u16::from(DESC_DEVICE) => Ok(self.devs[d].device_descriptor()),
             (0x80, 6) if setup.value >> 8 == u16::from(DESC_CONFIG) => Ok(self.devs[d].config_descriptor()),
+            (0x80, 6) if setup.value >> 8 == u16::from(DESC_STRING) => self.devs[d].string_descriptor(setup.value as u8).ok_or(CC_STALL),
             (0x00, 9) => {
                 self.devs[d].configured = setup.value as u8;
+                Ok(Vec::new())
+            }
+            (0x01, 11) => {
+                if usize::from(setup.index) < self.devs[d].alt_settings.len() {
+                    self.devs[d].alt_settings[usize::from(setup.index)] = setup.value as u8;
+                }
                 Ok(Vec::new())
             }
             // Clear an endpoint's halt; a HID's protocol and idle rate; a USB 3 hub's depth.
             (0x02, 1) => Ok(Vec::new()),
             (0x21, 0x0B) | (0x21, 0x0A) if hid => Ok(Vec::new()),
+            (rt, _) if !setup.device_to_host() && (rt & 0x60 == 0x20) && kind == Kind::Custom => {
+                self.devs[d].control_out_rx.push((setup, out_payload.to_vec()));
+                Ok(Vec::new())
+            }
+            (rt, _) if setup.device_to_host() && (rt & 0x60 == 0x20) && kind == Kind::Custom => {
+                Ok(self.devs[d].control_out_rx.last().map(|(_, v)| v.clone()).unwrap_or_default())
+            }
             (0x20, 12) if hub && usb3 => Ok(Vec::new()),
             (0xA0, 6) if hub && setup.value >> 8 == if usb3 { 0x2A } else { 0x29 } => Ok(self.devs[d].hub_descriptor()),
             (0xA3, 0) if on_port => {
@@ -1094,6 +1246,240 @@ impl MockXhci {
             self.stats.reports += 1;
             self.owed += 1;
         }
+    }
+
+    fn fetch_td(&mut self, mem: &impl GuestMem, at: &mut u64, cycle: &mut bool, first_kind: u32) -> Option<Vec<(Trb, u64)>> {
+        let mut td = Vec::new();
+        loop {
+            let (t, addr) = self.fetch(mem, at, cycle)?;
+            let expected = if td.is_empty() { first_kind } else { trb::NORMAL };
+            if t.kind() != expected {
+                self.fault(format!("unexpected TRB kind {} (expected {expected})", t.kind()));
+                return None;
+            }
+            let len = t.status & 0x1_FFFF;
+            if len > 0 && ((t.param & 0xFFFF) + u64::from(len) > 0x1_0000) {
+                self.fault(format!("TRB crosses 64 KiB boundary: param={:#x} len={len}", t.param));
+            }
+            let chain = t.control & TRB_CHAIN != 0;
+            td.push((t, addr));
+            if !chain {
+                return Some(td);
+            }
+        }
+    }
+
+    fn run_bulk_or_int_out(&mut self, mem: &impl GuestMem, slot: u8, dci: u8, is_int: bool) {
+        loop {
+            let Some((d, ep)) = self.slot(slot).and_then(|s| s.dev.map(|d| (d, s.eps[usize::from(dci)]))) else { return };
+            if ep.state != EP_RUN {
+                return;
+            }
+            let (mut at, mut cycle) = (ep.at, ep.cycle);
+            let Some(td) = self.fetch_td(mem, &mut at, &mut cycle, trb::NORMAL) else { return };
+            for &(t, _) in &td {
+                if t.control & TRB_ISP != 0 {
+                    self.fault(format!("slot {slot} ep {dci}: TRB_ISP set on OUT Normal TRB"));
+                }
+            }
+            let last_addr = td.last().unwrap().1;
+            if !self.reachable(d) {
+                self.transfer_event(mem, slot, dci, last_addr, CC_TRANSACTION, 0);
+                return self.halt_endpoint(slot, usize::from(dci));
+            }
+            let mut payload = Vec::new();
+            for &(t, _) in &td {
+                let len = (t.status & 0x1_FFFF) as usize;
+                let off = payload.len();
+                payload.resize(off + len, 0);
+                if len > 0 {
+                    self.rd(mem, t.param, &mut payload[off..]);
+                }
+            }
+            if is_int {
+                self.devs[d].int_out_rx.push(payload);
+            } else if payload.is_empty() {
+                self.devs[d].zlp_out_count += 1;
+            } else {
+                if self.devs[d].bulk_loopback {
+                    self.devs[d].bulk_in_queue.push_back(payload.clone());
+                }
+                self.devs[d].bulk_out_rx.push(payload);
+            }
+            if td.last().unwrap().0.control & TRB_IOC != 0 {
+                self.transfer_event(mem, slot, dci, last_addr, CC_SUCCESS, 0);
+            }
+            if let Some(s) = self.slot(slot) {
+                (s.eps[usize::from(dci)].at, s.eps[usize::from(dci)].cycle) = (at, cycle);
+            }
+        }
+    }
+
+    fn run_bulk_in(&mut self, mem: &impl GuestMem, slot: u8, dci: u8) {
+        loop {
+            let Some((d, ep)) = self.slot(slot).and_then(|s| s.dev.map(|d| (d, s.eps[usize::from(dci)]))) else { return };
+            if ep.state != EP_RUN {
+                return;
+            }
+            let reachable = self.reachable(d);
+            if reachable && self.devs[d].bulk_stall_once == 0 && self.devs[d].bulk_in_queue.is_empty() {
+                return;
+            }
+            let (mut at, mut cycle) = (ep.at, ep.cycle);
+            let Some(td) = self.fetch_td(mem, &mut at, &mut cycle, trb::NORMAL) else { return };
+            let last_idx = td.len() - 1;
+            let last_addr = td[last_idx].1;
+            if !reachable {
+                self.transfer_event(mem, slot, dci, last_addr, CC_TRANSACTION, 0);
+                return self.halt_endpoint(slot, usize::from(dci));
+            }
+            if self.devs[d].bulk_stall_once > 0 {
+                self.devs[d].bulk_stall_once -= 1;
+                self.transfer_event(mem, slot, dci, td[0].1, CC_STALL, td[0].0.status & 0x1_FFFF);
+                return self.halt_endpoint(slot, usize::from(dci));
+            }
+            let bytes = self.devs[d].bulk_in_queue.pop_front().unwrap_or_default();
+            let mut off = 0usize;
+            let mut short_emitted = false;
+            for (i, &(t, addr)) in td.iter().enumerate() {
+                let room = (t.status & 0x1_FFFF) as usize;
+                let avail = bytes.len().saturating_sub(off);
+                let n = avail.min(room);
+                if n > 0 {
+                    self.wr(mem, t.param, &bytes[off..off + n]);
+                }
+                off += n;
+                if n < room {
+                    if i < last_idx {
+                        if t.control & TRB_ISP != 0 {
+                            self.transfer_event(mem, slot, dci, addr, CC_SHORT_PACKET, (room - n) as u32);
+                        }
+                        if td[last_idx].0.control & TRB_IOC != 0 {
+                            self.transfer_event(mem, slot, dci, last_addr, CC_SHORT_PACKET, td[last_idx].0.status & 0x1_FFFF);
+                        }
+                    } else {
+                        self.transfer_event(mem, slot, dci, last_addr, CC_SHORT_PACKET, (room - n) as u32);
+                    }
+                    short_emitted = true;
+                    break;
+                }
+            }
+            if !short_emitted && td[last_idx].0.control & TRB_IOC != 0 {
+                self.transfer_event(mem, slot, dci, last_addr, CC_SUCCESS, 0);
+            }
+            if let Some(s) = self.slot(slot) {
+                (s.eps[usize::from(dci)].at, s.eps[usize::from(dci)].cycle) = (at, cycle);
+            }
+        }
+    }
+
+    fn run_isoch(&mut self, mem: &impl GuestMem, slot: u8, dci: u8, dir_in: bool) {
+        loop {
+            let Some((d, ep)) = self.slot(slot).and_then(|s| s.dev.map(|d| (d, s.eps[usize::from(dci)]))) else { return };
+            if ep.state != EP_RUN || !self.reachable(d) {
+                return;
+            }
+            let injected = if dir_in {
+                self.devs[d].isoch_in_errors.front().copied()
+            } else {
+                self.devs[d].isoch_out_errors.front().copied()
+            };
+            if let Some(code @ (CC_RING_UNDERRUN | CC_RING_OVERRUN)) = injected {
+                if dir_in {
+                    self.devs[d].isoch_in_errors.pop_front();
+                } else {
+                    self.devs[d].isoch_out_errors.pop_front();
+                }
+                let (mut at, mut cycle) = (ep.at, ep.cycle);
+                while self.fetch(mem, &mut at, &mut cycle).is_some() {}
+                if let Some(s) = self.slot(slot) {
+                    (s.eps[usize::from(dci)].at, s.eps[usize::from(dci)].cycle) = (at, cycle);
+                }
+                self.transfer_event(mem, slot, dci, 0, code, 0);
+                return;
+            }
+            if dir_in && self.devs[d].isoch_in_queue.is_empty() && injected.is_none() {
+                return;
+            }
+            if !dir_in && self.devs[d].isoch_out_budget == 0 && injected.is_none() {
+                return;
+            }
+            let (mut at, mut cycle) = (ep.at, ep.cycle);
+            let Some(td) = self.fetch_td(mem, &mut at, &mut cycle, trb::ISOCH) else { return };
+            if td[0].0.control & TRB_SIA == 0 && ((td[0].0.control >> 20) & 0x7FF) == 0 {
+                self.fault(format!("slot {slot} ep {dci}: Isoch TRB has neither TRB_SIA nor Frame ID"));
+            }
+            let last_idx = td.len() - 1;
+            let last_addr = td[last_idx].1;
+            let total_room: usize = td.iter().map(|&(t, _)| (t.status & 0x1_FFFF) as usize).sum();
+
+            if let Some(code) = injected {
+                if dir_in {
+                    self.devs[d].isoch_in_errors.pop_front();
+                } else {
+                    self.devs[d].isoch_out_errors.pop_front();
+                }
+                if let Some(s) = self.slot(slot) {
+                    (s.eps[usize::from(dci)].at, s.eps[usize::from(dci)].cycle) = (at, cycle);
+                }
+                self.transfer_event(mem, slot, dci, last_addr, code, total_room as u32);
+                continue;
+            }
+
+            if dir_in {
+                let bytes = self.devs[d].isoch_in_queue.pop_front().unwrap_or_default();
+                let mut off = 0usize;
+                let mut short_sent = false;
+                for &(t, addr) in &td {
+                    let room = (t.status & 0x1_FFFF) as usize;
+                    let avail = bytes.len().saturating_sub(off);
+                    let n = avail.min(room);
+                    if n > 0 {
+                        self.wr(mem, t.param, &bytes[off..off + n]);
+                    }
+                    off += n;
+                    if n < room {
+                        if t.control & (TRB_ISP | TRB_IOC) != 0 {
+                            self.transfer_event(mem, slot, dci, addr, CC_SHORT_PACKET, (room - n) as u32);
+                        }
+                        short_sent = true;
+                        break;
+                    }
+                }
+                if !short_sent && td[last_idx].0.control & TRB_IOC != 0 {
+                    self.transfer_event(mem, slot, dci, last_addr, CC_SUCCESS, 0);
+                }
+            } else {
+                self.devs[d].isoch_out_budget -= 1;
+                let mut payload = Vec::new();
+                for &(t, _) in &td {
+                    let len = (t.status & 0x1_FFFF) as usize;
+                    let off = payload.len();
+                    payload.resize(off + len, 0);
+                    if len > 0 {
+                        self.rd(mem, t.param, &mut payload[off..]);
+                    }
+                }
+                self.devs[d].isoch_out_rx.push(payload);
+                if td[last_idx].0.control & TRB_IOC != 0 {
+                    self.transfer_event(mem, slot, dci, last_addr, CC_SUCCESS, 0);
+                }
+            }
+            if let Some(s) = self.slot(slot) {
+                (s.eps[usize::from(dci)].at, s.eps[usize::from(dci)].cycle) = (at, cycle);
+            }
+        }
+    }
+
+    /// Attaches a custom class-compliant USB device onto an idle root port `port_idx` (0-based)
+    /// for host-side class-driver & transfer testing without disturbing the default `--mock-xhci` desk.
+    pub fn attach_custom_root(&mut self, mem: &impl GuestMem, port_idx: usize, speed: UsbSpeed, config: Vec<u8>) -> usize {
+        let mut dev = UsbDev::new(Kind::Custom, speed, Place::Root(port_idx as u8 + 1), 0);
+        dev.custom_config = config;
+        let idx = self.devs.len();
+        self.devs.push(dev);
+        self.plug_root(mem, port_idx, idx);
+        idx
     }
 
     // ---- the script -------------------------------------------------------------------------------
@@ -1566,6 +1952,126 @@ mod tests {
         assert_eq!(split(&events).0.len(), 2 + 12 + 4, "the script played through the new driver");
         let stats = bench.usb.borrow().stats;
         assert_eq!((stats.handoffs, stats.resets, stats.addressed), (1, 3, 8), "one hand-over by the firmware, three resets (start, kexec, start), two enumerations");
+        bench.clean();
+    }
+
+    #[test]
+    fn mock_xhci_control_out_bulk_isoch_mfindex_and_drop_add_ok() {
+        use makepad_os_core::safe_hw::{IsochStatus, IsochStreamConfig, UsbDeviceCap, UsbError};
+        use makepad_os_core::usb::EndpointDesc;
+
+        // Custom composite device on USB 2 root port 2 (index 1):
+        // IF 0 Alt 0: Bulk IN (0x81, 512B), Bulk OUT (0x02, 512B), Interrupt OUT (0x03, 64B)
+        // IF 1 Alt 0: zero-bandwidth (0 EPs)
+        // IF 1 Alt 1: Isoch IN (0x84, 256B, bInterval=1), Isoch OUT (0x05, 256B, bInterval=1)
+        #[rustfmt::skip]
+        let cfg: Vec<u8> = vec![
+            9, 2, 71, 0, 2, 1, 0, 0xA0, 50,
+            9, 4, 0, 0, 3, 0xFF, 0x00, 0x00, 0,
+            7, 5, 0x81, 0x02, 0x00, 0x02, 0,
+            7, 5, 0x02, 0x02, 0x00, 0x02, 0,
+            7, 5, 0x03, 0x03, 0x40, 0x00, 4,
+            9, 4, 1, 0, 0, 0x01, 0x02, 0x00, 0,
+            9, 4, 1, 1, 2, 0x01, 0x02, 0x00, 0,
+            7, 5, 0x84, 0x05, 0x00, 0x01, 1,
+            7, 5, 0x05, 0x05, 0x00, 0x01, 1,
+        ];
+
+        let bench = Bench::powered();
+        let mut ctl = bench.start();
+        bench.run(&mut ctl, |ctl, _| Bench::shape(ctl) == SHAPE);
+
+        let dev_idx = {
+            let mut usb = bench.usb();
+            let d = usb.attach_custom_root(&bench, 1, UsbSpeed::High, cfg.clone());
+            usb.devs[d].bulk_loopback = true;
+            usb.devs[d].strings.push((1, "MakepadUSB".to_string()));
+            d
+        };
+        bench.run(&mut ctl, |ctl, _| ctl.summary().devices == SHAPE[0] + 1);
+        let slot = bench.usb.borrow().devs[dev_idx].slot;
+        assert_ne!(slot, 0);
+
+        let pre_dma = bench.dma_live.get();
+        let mut dma = Dma(&bench);
+        let clock = &bench;
+        let mut sink = |_e: VirtioInputEvent| {};
+        {
+            let mut cap = ctl.slot_cap(slot, &cfg, &mut dma, &clock, &mut sink).expect("slot cap");
+            // 1. Control OUT + Control IN + UTF-16LE String descriptor + MFINDEX
+            let mut set_cur = [0xAAu8; 26];
+            assert_eq!(cap.control_transfer(SetupPacket::class_interface_out(0x01, 0x0100, 0, 26), &mut set_cur, 500), Ok(26));
+            let mut get_cur = [0u8; 26];
+            assert_eq!(cap.control_transfer(SetupPacket::class_interface_in(0x81, 0x0100, 0, 26), &mut get_cur, 500), Ok(26));
+            assert_eq!(get_cur, set_cur);
+            let mut sbuf = [0u8; 32];
+            let slen = cap.get_string_ascii(1, &mut sbuf).expect("string descriptor");
+            assert_eq!(&sbuf[..slen], b"MakepadUSB");
+            let mf0 = cap.mfindex();
+            bench.now.set(bench.now.get() + 2_000_000); // +16 microframes
+            let mf1 = cap.mfindex();
+            assert_eq!(mf1.wrapping_sub(mf0) & 0x3FFF, 16, "MFINDEX ticks every 125 us");
+
+            // 2. Configure Alt 0 Bulk IN/OUT + Interrupt OUT
+            let ep_bin = EndpointDesc { address: 0x81, attributes: 2, max_packet: 512, interval: 0 };
+            let ep_bout = EndpointDesc { address: 0x02, attributes: 2, max_packet: 512, interval: 0 };
+            let ep_iout = EndpointDesc { address: 0x03, attributes: 3, max_packet: 64, interval: 4 };
+            cap.configure_endpoints(&[(ep_bin, None), (ep_bout, None), (ep_iout, None)]).expect("configure bulk+int");
+            assert_eq!(cap.bulk_out(0x02, b"hello-mock-bulk", 500), Ok(15));
+            let mut echo = [0u8; 32];
+            assert_eq!(cap.bulk_in(0x81, &mut echo, 500), Ok(15));
+            assert_eq!(&echo[..15], b"hello-mock-bulk");
+            assert_eq!(cap.bulk_out(0x02, &[], 500), Ok(0));
+            assert_eq!(cap.interrupt_out(0x03, &[0x07], 500), Ok(1));
+
+            // Bulk STALL + recovery
+            bench.usb.borrow_mut().devs[dev_idx].bulk_stall_once = 1;
+            bench.usb.borrow_mut().devs[dev_idx].bulk_in_queue.push_back(b"after-stall".to_vec());
+            assert_eq!(cap.bulk_in(0x81, &mut echo, 500), Err(UsbError::Stall));
+            cap.reset_endpoint(0x81).expect("reset bulk IN");
+            assert_eq!(cap.bulk_in(0x81, &mut echo, 500), Ok(11));
+            assert_eq!(&echo[..11], b"after-stall");
+
+            // 3. Alt-setting switch 0 -> 1 (adds Isoch IN 0x84 + OUT 0x05), poll/submit Isoch, then 1 -> 0 (drops Isoch EPs)
+            let before_isoch_dma = bench.dma_live.get();
+            cap.set_interface(1, 1).expect("IF 1 Alt 0 -> Alt 1");
+            let in_stream = cap
+                .open_isoch_stream(
+                    0x84,
+                    IsochStreamConfig { max_packet: 256, max_burst: 0, mult: 0, bytes_per_interval: 256, interval: 1, ring_packets: 16, dir_in: true },
+                )
+                .expect("open Isoch IN");
+            let out_stream = cap
+                .open_isoch_stream(
+                    0x05,
+                    IsochStreamConfig { max_packet: 256, max_burst: 0, mult: 0, bytes_per_interval: 256, interval: 1, ring_packets: 16, dir_in: false },
+                )
+                .expect("open Isoch OUT");
+
+            {
+                let mut usb = bench.usb();
+                usb.devs[dev_idx].isoch_in_queue.push_back(vec![0x5A; 96]);
+                usb.devs[dev_idx].isoch_out_budget += 16;
+                usb.deliver_all(&bench);
+            }
+            let mut pkt = [0u8; 256];
+            let meta = cap.isoch_poll_in(in_stream, &mut pkt).expect("poll Isoch IN packet");
+            assert_eq!((meta.len, meta.status), (96, IsochStatus::ShortPacket));
+            assert!(pkt[..96].iter().all(|&b| b == 0x5A));
+            cap.isoch_submit_out(out_stream, &[0x3C; 48], None).expect("submit Isoch OUT packet");
+            cap.close_isoch_stream(in_stream).expect("close Isoch IN");
+            cap.close_isoch_stream(out_stream).expect("close Isoch OUT");
+            cap.set_interface(1, 0).expect("IF 1 Alt 1 -> Alt 0 drops Isoch EPs");
+            assert_eq!(bench.dma_live.get(), before_isoch_dma, "zero DMA leak after Isoch teardown");
+        }
+        assert_eq!(bench.usb.borrow().devs[dev_idx].zlp_out_count, 1);
+        assert_eq!(bench.usb.borrow().devs[dev_idx].int_out_rx, vec![vec![0x07]]);
+        assert!(bench.dma_live.get() > pre_dma);
+
+        // Clean halt + free releases 100% of DMA buffers.
+        let quiet = ctl.halt(&&bench);
+        ctl.free(&mut dma, quiet);
+        assert_eq!(bench.dma_live.get(), 0, "all DMA buffers freed");
         bench.clean();
     }
 }

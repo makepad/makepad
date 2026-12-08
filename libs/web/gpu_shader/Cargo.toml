@@ -1,0 +1,11 @@
+[package]
+name = "makepad-web-gpu-shader"
+version = "0.1.0"
+edition = "2021"
+description = "Safe pure-Rust GLSL ES 1.00/3.00 and WGSL frontends with mandatory IR security passes for Makepad Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-shader = { path = "../../../platform/shader", version = "1.0.0" }
+makepad-live-id = { path = "../../live_id", version = "1.0.0" }
+makepad-web-types = { path = "../types" }

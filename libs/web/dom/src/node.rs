@@ -33,6 +33,36 @@ pub enum ShadowMode {
     Closed,
 }
 
+/// How slottables are assigned to `<slot>` elements in a shadow tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotAssignmentMode {
+    #[default]
+    Named,
+    Manual,
+}
+
+/// Options for attaching a shadow root (WHATWG DOM §4.8 `ShadowRootInit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowRootOptions {
+    pub mode: ShadowMode,
+    pub delegates_focus: bool,
+    pub slot_assignment: SlotAssignmentMode,
+    pub clonable: bool,
+    pub serializable: bool,
+}
+
+impl ShadowRootOptions {
+    pub fn new(mode: ShadowMode) -> Self {
+        Self {
+            mode,
+            delegates_focus: false,
+            slot_assignment: SlotAssignmentMode::Named,
+            clonable: false,
+            serializable: false,
+        }
+    }
+}
+
 /// Document mode chosen from the DOCTYPE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuirksMode {
@@ -160,8 +190,12 @@ impl ElementData {
         self.attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str())
     }
 
+    pub fn attr_ns(&self, ns: AttrNamespace, name: &str) -> Option<&str> {
+        self.attrs.iter().find(|a| a.ns == ns && a.name == name).map(|a| a.value.as_str())
+    }
+
     pub fn id(&self) -> Option<&str> {
-        self.attr("id")
+        self.attr_ns(AttrNamespace::None, "id")
     }
 
     pub fn has_class(&self, class: &str) -> bool {
@@ -193,7 +227,14 @@ pub enum NodeData {
     Fragment { host: Option<NodeId> },
     /// The root of a shadow tree. It has no parent; `host` is the element it
     /// is attached to.
-    ShadowRoot { host: NodeId, mode: ShadowMode, delegates_focus: bool },
+    ShadowRoot {
+        host: NodeId,
+        mode: ShadowMode,
+        delegates_focus: bool,
+        slot_assignment: SlotAssignmentMode,
+        clonable: bool,
+        serializable: bool,
+    },
 }
 
 /// One arena slot: the intrusive tree links and the node's data.
@@ -237,6 +278,12 @@ impl Node {
 
     pub fn is_shadow_root(&self) -> bool {
         matches!(self.data, NodeData::ShadowRoot { .. })
+    }
+
+    /// True for a `DocumentFragment` or `ShadowRoot` (which inherits from
+    /// `DocumentFragment` in WHATWG DOM §4.8).
+    pub(crate) fn is_fragment_like(&self) -> bool {
+        matches!(self.data, NodeData::Fragment { .. } | NodeData::ShadowRoot { .. })
     }
 
     pub fn as_element(&self) -> Option<&ElementData> {

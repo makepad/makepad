@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn declared_function_stmt(ast: &Ast, mut s: StmtId) -> Option<(StmtId, FuncNodeId)> {
+    loop {
+        match ast.stmt(s) {
+            Stmt::Labeled(_, body) => s = *body,
+            Stmt::FuncDecl(f) => return Some((s, *f)),
+            _ => return None,
+        }
+    }
+}
+
 /// Annex B.3.3: the plain function declarations nested in blocks of `stmts`
 /// (a function or script body) that also get a function-scoped `var`. One
 /// qualifies when a `var` of its name would hoist without an early error:
@@ -19,10 +29,10 @@ fn collect_annex_b_functions(ast: &Ast, stmts: &[StmtId], enclosing: &mut Vec<At
             }
         }
         for &s in stmts {
-            if let Stmt::FuncDecl(f) = ast.stmt(s) {
-                let node = ast.func(*f);
+            if let Some((fn_stmt, f)) = declared_function_stmt(ast, s) {
+                let node = ast.func(f);
                 if let Some(name) = node.name.filter(|n| !node.is_async && !node.is_generator && !enclosing.contains(n)) {
-                    out.push((s, name));
+                    out.push((fn_stmt, name));
                 }
             }
         }
@@ -135,6 +145,7 @@ impl Compiler<'_> {
             is_arrow: node.kind == FuncKind::Arrow,
             this_slot: None,
             ops: Vec::new(),
+            ic_atoms: Vec::new(),
             consts: Vec::new(),
             str_consts: HashMap::new(),
             children: Vec::new(),
@@ -145,6 +156,7 @@ impl Compiler<'_> {
             completion: None,
             body_scope_depth: 1 + usize::from(has_nfe_scope) + usize::from(!simple),
             annex_b_fns: HashSet::new(),
+            strict_ranges: Vec::new(),
             using: Vec::new(),
         });
         let saved_labels = std::mem::take(&mut self.labels);
@@ -271,9 +283,22 @@ impl Compiler<'_> {
             let mut top_lex: Vec<Atom> =
                 lexical_decls(ast, &node.body).into_iter().filter(|(_, k)| k.is_lexical()).map(|(n, _)| n).collect();
             collect_annex_b_functions(ast, &node.body, &mut top_lex, false, &mut annex_b);
-            // `arguments` gets no new binding (B.3.3.1); the copy on
-            // evaluation still reaches the function's own `arguments`.
-            annex_b.retain(|(_, name)| !param_names.contains(name) && (*name != Atom::ARGUMENTS || has_arguments));
+            // Annex B §B.3.2.1 + §10.2.11 step 22.f: when `argumentsObjectNeeded`
+            // is true, `"arguments"` is appended to `parameterNames`, so block
+            // `function arguments()` is NOT hoisted to the function's var scope.
+            let top_has_fn_arguments = node.body.iter().any(|&s| {
+                crate::scope::declared_function(ast, s)
+                    .is_some_and(|f| ast.func(f).name == Some(Atom::ARGUMENTS))
+            });
+            let arguments_object_needed = !class_initializer
+                && !is_script
+                && !is_module
+                && node.kind != FuncKind::Arrow
+                && !param_names.contains(&Atom::ARGUMENTS)
+                && (!simple || !top_has_fn_arguments);
+            annex_b.retain(|(_, name)| {
+                !param_names.contains(name) && (*name != Atom::ARGUMENTS || !arguments_object_needed)
+            });
             self.f().annex_b_fns = annex_b.iter().map(|(s, _)| s.0).collect();
         }
         self.f().binding_params = false;
@@ -340,7 +365,8 @@ impl Compiler<'_> {
         }
         let (local_count, upvalue_descs) = self.chain.pop_func();
         self.labels = saved_labels;
-        let state = self.fns.pop().expect("function state");
+        let mut state = self.fns.pop().expect("function state");
+        peephole::optimize(&mut state);
         let name = node.name.or(name_hint).unwrap_or(Atom::EMPTY);
         let name_str = self.heap.alloc_string(self.atoms.to_rc(name));
         let source = self.fn_source(id);
@@ -348,6 +374,13 @@ impl Compiler<'_> {
             CompileMode::DirectEval(site) if is_script => site.own_eval_env_index.unwrap_or(0),
             _ => 0,
         };
+        let gc_atoms = collect_gc_atoms(
+            name,
+            &state.ops,
+            &state.ic_atoms,
+            &state.eval_sites,
+            &state.dynamic_vars,
+        );
         let code = FunctionBytecode {
             module_id: self.module_id,
             is_async: node.is_async,
@@ -368,6 +401,8 @@ impl Compiler<'_> {
             uses_arguments: (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
                 || node.params.iter().any(|p| matches!(p, Pattern::Rest(_))),
             ops: state.ops,
+            ic_atoms: state.ic_atoms.into_boxed_slice(),
+            gc_atoms,
             template_sites: state.template_sites,
             eval_sites: state.eval_sites,
             dynamic_vars: state.dynamic_vars,
@@ -379,6 +414,8 @@ impl Compiler<'_> {
             source_name: self.source_name,
             source,
             mapped_params,
+            strict_ranges: state.strict_ranges,
+            is_eval: is_script && matches!(self.mode, CompileMode::DirectEval(_) | CompileMode::IndirectEval(_)),
             eval_var_env_upvalue,
         };
         Ok(self.heap.alloc_func(code))
@@ -390,12 +427,44 @@ impl Compiler<'_> {
         self.load_ident(name)?;
         let depth = self.f().body_scope_depth;
         let hidden = self.chain.hide_from(depth);
-        // A script-level copy is skipped at run time when a global lexical
-        // binding took the name (B.3.3.2).
-        let global = matches!(self.mode, CompileMode::Script) && self.chain.resolve(name) == Resolved::Global;
-        let r = if global {
-            self.emit(Op::StoreAnnexBGlobal(name));
-            Ok(())
+        let strict = self.f().strict;
+        let r = if self.is_script() {
+            match self.mode {
+                // A script-level copy is skipped at run time when a global lexical
+                // binding took the name (B.3.3.2).
+                CompileMode::Script if self.chain.resolve(name) == Resolved::Global => {
+                    self.emit(Op::StoreAnnexBGlobal(name));
+                    Ok(())
+                }
+                CompileMode::DirectEval(site) if !strict => {
+                    // Annex B.3.3.3: write to the nearest VariableEnvironment,
+                    // bypassing any enclosing `with` object environments.
+                    let in_var_env = site
+                        .bindings
+                        .iter()
+                        .any(|b| b.name == name && site.envs[..b.env_depth as usize].iter().all(|e| e.is_with));
+                    if in_var_env {
+                        match self.chain.resolve_static(name) {
+                            Resolved::Upvalue { index, .. } => {
+                                self.emit(Op::SetUpvalue(index));
+                                Ok(())
+                            }
+                            Resolved::Local { slot, .. } => {
+                                self.emit(Op::SetLocal(slot));
+                                Ok(())
+                            }
+                            _ => self.store_ident(name),
+                        }
+                    } else if site.has_own_eval_env {
+                        self.emit(Op::StoreAnnexBEvalVar(name));
+                        Ok(())
+                    } else {
+                        self.emit(Op::SetGlobal(name));
+                        Ok(())
+                    }
+                }
+                _ => self.store_ident(name),
+            }
         } else {
             self.store_ident(name)
         };
@@ -404,4 +473,41 @@ impl Compiler<'_> {
         self.emit(Op::Pop);
         Ok(())
     }
+}
+
+/// Collects and deduplicates all non-predefined, non-index `Atom`s referenced by
+/// a compiled function so GC marks `FunctionBytecode` without scanning `ops`.
+fn collect_gc_atoms(
+    name: Atom,
+    ops: &[Op],
+    ic_atoms: &[Atom],
+    eval_sites: &[crate::bytecode::DirectEvalSite],
+    dynamic_vars: &[crate::bytecode::DynamicVar],
+) -> Box<[Atom]> {
+    let mut atoms = Vec::new();
+    let mut push = |a: Atom| {
+        if a.as_index().is_none() && !crate::atom::AtomTable::is_predefined(a) {
+            atoms.push(a);
+        }
+    };
+    push(name);
+    for op in ops {
+        if let Some(a) = op.atom() {
+            push(a);
+        }
+    }
+    for &a in ic_atoms {
+        push(a);
+    }
+    for site in eval_sites {
+        for b in &site.bindings {
+            push(b.name);
+        }
+    }
+    for var in dynamic_vars {
+        push(var.name);
+    }
+    atoms.sort_unstable_by_key(|a| a.0);
+    atoms.dedup();
+    atoms.into_boxed_slice()
 }

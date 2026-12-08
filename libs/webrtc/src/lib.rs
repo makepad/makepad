@@ -49,6 +49,8 @@ pub mod data;
 pub mod data_browser;
 pub mod dtls12;
 pub mod ice;
+pub mod ice_full;
+pub mod mdns;
 pub mod media;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "browser")))]
 pub mod media_client;
@@ -56,10 +58,13 @@ pub mod media_client;
 pub mod peer;
 pub mod rtcp;
 pub mod rtp;
+pub mod rtp_mux;
 pub mod sctp;
 pub mod sdp;
+pub mod sdp_jsep;
 pub mod srtp;
 pub mod stun;
+pub mod turn;
 
 fn wipe(bytes: &mut [u8]) {
     for byte in bytes {

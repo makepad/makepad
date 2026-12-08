@@ -87,7 +87,7 @@ script_mod! {
             let src = self.image.sample_lod(self.pos, 0.0)
             if src.w <= 0.0 { return vec4(0.0) }
             let world = self.pos * self.rect_size + self.rect_pos
-            let dpi = self.draw_pass.dpi_factor
+            let dpi = max(self.draw_pass.dpi_factor, 0.0001)
             var cover = self.opacity
             if self.clip_rect.z > 0.0 {
                 let half = self.clip_rect.zw * 0.5

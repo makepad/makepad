@@ -4,13 +4,58 @@
 //! counters and list markers.
 
 use crate::effects::custom_ident;
-use crate::shorthand::{ident_in, list_style_type, set_inh, Builder};
+use crate::shorthand::{ident_in, ident_tok, set_inh, Builder, Longhand};
 use crate::style::{ComputedStyle, Content, ListStyleType, PropId};
 use crate::tokenizer::Token;
 use crate::values::{comp_function, comp_ident, split_commas, split_components};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub(crate) fn list_style_type(word: &str) -> Option<ListStyleType> {
+    Some(match word.to_ascii_lowercase().as_str() {
+        "disc" => ListStyleType::Disc,
+        "circle" => ListStyleType::Circle,
+        "square" => ListStyleType::Square,
+        "decimal" => ListStyleType::Decimal,
+        "decimal-leading-zero" => ListStyleType::DecimalLeadingZero,
+        "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+        "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+        "lower-roman" => ListStyleType::LowerRoman,
+        "upper-roman" => ListStyleType::UpperRoman,
+        "lower-greek" => ListStyleType::LowerGreek,
+        "armenian" | "upper-armenian" => ListStyleType::Armenian,
+        "georgian" => ListStyleType::Georgian,
+        "none" => ListStyleType::None,
+        _ => return None,
+    })
+}
+
+pub(crate) fn expand_list_style(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
+    // A type, a position and an image, each at most once (Lists 3 §3).
+    let (mut kind, mut position, mut image, mut nones) = (0, 0, 0, 0);
+    for c in comps {
+        if ident_in(c, &["none"]) {
+            nones += 1;
+        } else if ident_in(c, &["inside", "outside"]) {
+            position += 1;
+        } else if crate::cascade::is_url(c) {
+            image += 1;
+        } else if comp_ident(c).and_then(list_style_type).is_some() {
+            kind += 1;
+        } else {
+            return false;
+        }
+    }
+    if kind > 1 || position > 1 || image > 1 || kind + image + nones > 2 {
+        return false;
+    }
+    let kind = comps.iter().find(|c| {
+        comp_ident(c).is_some_and(|w| w.eq_ignore_ascii_case("none") || list_style_type(w).is_some())
+    });
+    out.push((PropId::ListStyleType, kind.map_or_else(|| ident_tok("initial"), |c| c.to_vec())));
+    true
+}
 
 /// One piece of a `content` value that uses a counter function.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,16 +197,15 @@ fn parse_counter_list(v: &[Token], default: i32) -> Option<Vec<(String, i32)>> {
     let mut out: Vec<(String, i32)> = Vec::new();
     let mut named = false;
     for c in split_components(v) {
-        match c {
-            [Token::Number { value, is_integer: true, .. }] if named => {
-                out.last_mut()?.1 = *value as i32;
+        if named {
+            if let Some(n) = crate::calc::parse_integer(c, &crate::LengthCtx::default()) {
+                out.last_mut()?.1 = n;
                 named = false;
-            }
-            _ => {
-                out.push((custom_ident(c, &["none"])?.to_string(), default));
-                named = true;
+                continue;
             }
         }
+        out.push((custom_ident(c, &["none"])?.to_string(), default));
+        named = true;
     }
     (!out.is_empty()).then_some(out)
 }

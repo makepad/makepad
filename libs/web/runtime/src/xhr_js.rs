@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! XMLHttpRequest uses the document fetch pool. A worker ID identifies each send,
 //! including during reentrant event handlers that abort or reopen the object.
 mod response;
@@ -6,12 +7,13 @@ pub(crate) mod upload;
 use crate::blob_js::body_from_js;
 use crate::events_js::{dispatch, install_handler, LiveEvent};
 use crate::fetch_worker::{DecodedPayload, FetchId, FetchJob, FetchPool, NavId, ResourceKind};
-use crate::js_host::{accessor, arg, field, internal, method, own, with_host, HostClass, WebHost};
+use crate::js_host::{accessor, arg, internal, method, own, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId, PropFlags};
-use makepad_web_net::{CredentialsMode, RequestMode, Url};
+use makepad_web_dom::NodeId;
+use makepad_web_net::{CredentialsMode, FetchMetadata, RedirectMode, RequestDestination, RequestMode, Url};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
@@ -26,6 +28,7 @@ enum Ready {
 }
 
 struct Request {
+    doc: NodeId,
     obj: ObjId,
     ready: Ready,
     generation: u64,
@@ -56,8 +59,9 @@ pub(crate) struct Requests {
     deadlines: BTreeSet<(u64, u64)>,
     // Keep requests in send order until the script task returns. An abort
     // or reopen in the same task drops the body before it reaches transport.
-    pending: BTreeMap<u64, (u64, FetchJob, Option<String>)>,
+    pending: BTreeMap<u64, (u64, FetchJob, FetchMetadata, Option<String>)>,
     failed: Vec<(u64, FetchId)>,
+    aborted: Vec<(u64, u64)>,
     pub navigation: Option<NavId>,
 }
 
@@ -69,6 +73,7 @@ impl Default for Requests {
             deadlines: Default::default(),
             pending: BTreeMap::new(),
             failed: vec![],
+            aborted: vec![],
             navigation: Some(NavId(0)),
         }
     }
@@ -112,21 +117,39 @@ impl Requests {
         }
     }
     pub(crate) fn submit_pending(&mut self, worker: &FetchPool) {
-        for (_, (id, job, auth)) in std::mem::take(&mut self.pending) {
+        for (_, (id, job, meta, auth)) in std::mem::take(&mut self.pending) {
             let fetch = job.fetch_id;
-            if worker.submit_with_reply(job, None, auth).is_err() {
+            if worker.submit_with_meta(job, meta, None, auth).is_err() {
                 self.failed.push((id, fetch));
             }
         }
     }
 
     pub fn wakeup(&self, now: f64) -> Option<Duration> {
-        if !self.failed.is_empty() || !self.pending.is_empty() {
+        if !self.failed.is_empty() || !self.pending.is_empty() || !self.aborted.is_empty() {
             return Some(Duration::ZERO);
         }
         let &(d, _) = self.deadlines.first()?;
         Some(Duration::from_secs_f64(((f64::from_bits(d) - now) / 1000.).max(0.)))
     }
+    pub fn abort_inflight_on_stop(&mut self, worker: &FetchPool) {
+        self.pending.clear();
+        self.deadlines.clear();
+        self.failed.clear();
+        for &id in &self.active {
+            if let Some(r) = self.states.get_mut(&id) {
+                if let Some(a) = &mut r.active {
+                    worker.cancel_fetch(a.worker);
+                    a.worker = FetchId(0);
+                    a.deadline = None;
+                }
+                if !self.aborted.iter().any(|&(aid, _)| aid == id) {
+                    self.aborted.push((id, r.generation));
+                }
+            }
+        }
+    }
+
     pub fn abandon(&mut self, nav: NavId) {
         for id in std::mem::take(&mut self.active) {
             let r = self.states.get_mut(&id).unwrap();
@@ -138,8 +161,12 @@ impl Requests {
         self.deadlines.clear();
         self.pending.clear();
         self.failed.clear();
+        self.aborted.clear();
         self.navigation = Some(nav);
     }
+
+    pub(crate) fn inflight_count(&self) -> usize { self.active.len() }
+    pub(crate) fn method_of(&self, id: u64) -> Option<&str> { self.states.get(&id).map(|r| r.method.as_str()) }
 }
 
 pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
@@ -168,6 +195,7 @@ fn construct(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue>
         h.xhrs.states.insert(
             id,
             Request {
+                doc: h.page.doc,
                 obj: value.as_obj().unwrap(),
                 ready: Ready::Unsent,
                 generation: 0,
@@ -222,6 +250,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         "status",
         "statusText",
         "responseText",
+        "responseXML",
         "responseURL",
         "upload"
     );
@@ -264,7 +293,7 @@ fn set(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str) -> JsResult<JsValu
             }
             _ => {
                 let ty = ty.unwrap();
-                if !matches!(ty.as_str(), "" | "text" | "json" | "blob" | "arraybuffer") {
+                if !matches!(ty.as_str(), "" | "text" | "json" | "blob" | "arraybuffer" | "document") {
                     return Ok(JsValue::UNDEFINED);
                 }
                 if r.ready >= Ready::Loading {
@@ -314,7 +343,9 @@ fn open(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
             upper @ ("DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") => upper.to_owned(),
             _ => raw.to_string(),
         };
-        let mut url = Url::parse_with_base(&address, &h.page.base)
+        let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
+        let base = h.document_base(doc);
+        let mut url = Url::parse_with_base(&address, &base)
             .map_err(|_| h.dom_exception(vm, "SyntaxError", "Invalid URL"))?;
         let mut basic_auth = None;
         if matches!(url.scheme(), "http" | "https") {
@@ -358,6 +389,7 @@ fn open(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let changed = r.ready != Ready::Opened;
         r.generation += 1;
         r.ready = Ready::Opened;
+        r.doc = doc;
         r.url = Some(url);
         r.basic_auth = basic_auth;
         r.method = method;
@@ -392,22 +424,11 @@ fn decode_credential(s: &str) -> Vec<u8> {
 fn fire(cx: &mut JsContext, target: JsValue, kind: &str, loaded: usize, total: Option<u64>) -> JsResult<()> {
     let ev = with_host(cx, |vm, h| {
         let progress = kind != "readystatechange";
-        let (_, v) = h.new_event(
-            vm,
-            if progress { "ProgressEvent" } else { "Event" },
-            LiveEvent::new(kind, false, false, JsValue::NULL),
-        );
+        let mut live = LiveEvent::new(kind, false, false, JsValue::NULL);
         if progress {
-            let obj = v.as_obj().unwrap();
-            field(
-                vm,
-                obj,
-                "lengthComputable",
-                JsValue::from_bool(total.is_some_and(|n| n != 0)),
-            );
-            field(vm, obj, "loaded", JsValue::number(loaded as f64));
-            field(vm, obj, "total", JsValue::number(total.unwrap_or(0) as f64));
+            live.progress = Some((total.is_some_and(|n| n != 0), loaded as f64, total.unwrap_or(0) as f64));
         }
+        let (_, v) = h.new_event(vm, if progress { "ProgressEvent" } else { "Event" }, live);
         Ok(v)
     })?;
     dispatch(cx, target, ev).map(|_| ())
@@ -450,10 +471,18 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
             body_from_js(cx, v, &mut headers)?
         }
     };
-    let (job, auth, async_mode, upload, nav, worker, sync_timeout) = with_host(cx, |vm, h| {
+    let (job, meta, auth, async_mode, upload, nav, worker, sync_timeout) = with_host(cx, |vm, h| {
         let upload = internal(vm, t, 0);
         let upload_id = h.receiver_id(vm, upload, HostClass::EventTargetObj)?;
         let listeners = !h.host_event_targets[&upload_id].is_empty();
+        let doc = h.xhrs.states[&id].doc;
+        let origin = h.document_origin(doc);
+        let meta = FetchMetadata {
+            destination: RequestDestination::Empty,
+            referrer: h.document_referrer_url(doc),
+            referrer_policy: h.document_referrer_policy(doc),
+            user_activated: false,
+        };
         let r = h.xhrs.states.get_mut(&id).unwrap();
         if r.generation != generation || r.ready != Ready::Opened || r.active.is_some() {
             return Err(h.dom_exception(vm, "InvalidStateError", "The request changed during body conversion"));
@@ -469,12 +498,13 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
                 upload_listeners: listeners,
             },
             url: r.url.clone().unwrap(),
-            origin: Some(h.page.origin.clone()),
+            origin: Some(origin),
             allow_file: h.page.is_file,
             method: r.method.clone(),
             headers,
             body,
             mode: RequestMode::Cors,
+            redirect: RedirectMode::Follow,
             credentials: if r.credentials {
                 CredentialsMode::Include
             } else {
@@ -490,6 +520,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
         });
         let result = (
             job,
+            meta,
             r.basic_auth.clone(),
             r.asynchronous,
             upload_len,
@@ -516,7 +547,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
             }
             with_host(cx, |_, h| {
                 if nav.is_some() {
-                    h.xhrs.pending.insert(fetch.0, (id, job, auth));
+                    h.xhrs.pending.insert(fetch.0, (id, job, meta, auth));
                 } else {
                     h.xhrs.failed.push((id, fetch));
                 }
@@ -526,7 +557,7 @@ fn send(cx: &mut JsContext, t: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
         } else {
             with_host(cx, |_, h| {h.xhrs.submit_pending(&worker); Ok(())})?;
             let (tx, rx) = channel();
-            let outcome = if nav.is_none() || worker.submit_with_reply(job, Some(tx), auth).is_err() {
+            let outcome = if nav.is_none() || worker.submit_with_meta(job, meta, Some(tx), auth).is_err() {
                 Err("error")
             } else {
                 rx.recv_timeout(sync_timeout).map_err(|e| {
@@ -601,6 +632,9 @@ fn fail(cx: &mut JsContext, id: u64, kind: &str) -> JsResult<()> {
         let active = h.xhrs.finish(id).expect("active XHR");
         h.worker.cancel_fetch(active.worker);
         let r = h.xhrs.states.get_mut(&id).unwrap();
+        if matches!(kind, "error" | "timeout") && makepad_web_net::diag::diag_enabled() {
+            if let Some(url) = &r.url { makepad_web_net::diag::resource_failure("xhr", url, kind); }
+        }
         r.ready = Ready::Done;
         r.response = None;
         r.generation += 1;
@@ -682,6 +716,9 @@ fn complete(cx: &mut JsContext, id: u64, fetch: FetchId, result: Result<DecodedP
     }
     with_host(cx, |_, h| {
         let r = h.xhrs.states.get_mut(&id).unwrap();
+        if status >= 400 && makepad_web_net::diag::diag_enabled() {
+            if let Some(url) = &r.url { makepad_web_net::diag::resource_failure("xhr", url, &status.to_string()); }
+        }
         r.response = Some(response::Response::new(bytes, headers, content_type, final_url, status));
         if asynchronous {
             r.ready = Ready::Headers;
@@ -754,6 +791,20 @@ impl PageSession {
     pub(crate) fn step_xhr_deadlines(&mut self, events: &mut Events) {
         let document = self.document;
         self.host.xhrs.submit_pending(&self.worker);
+        for (id, generation) in std::mem::take(&mut self.host.xhrs.aborted) {
+            let still_active = self
+                .host
+                .xhrs
+                .states
+                .get(&id)
+                .is_some_and(|r| r.active.is_some() && r.generation == generation);
+            if still_active {
+                self.xhr_task(events, |cx| fail(cx, id, "abort"));
+                if self.document != document {
+                    return;
+                }
+            }
+        }
         for (id, fetch) in std::mem::take(&mut self.host.xhrs.failed) {
             self.xhr_arrived(id, fetch, Err("Request could not start".into()), events);
             if self.document != document {

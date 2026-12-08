@@ -174,14 +174,20 @@ fn is_amd_cpu() -> bool {
         && ecx == u32::from_le_bytes(*b"cAMD")
 }
 
+fn is_hypervisor() -> bool {
+    let (_, _, ecx, _) = cpuid(1, 0);
+    ecx & (1 << 31) != 0
+}
+
 pub fn init() {
     UART.init(&Ports);
 }
 
 /// Probes AMD FCH MMIO UART0 (`0xFEDC_9000`) and UART1 (`0xFEDC_A000`) after `vmm::init` when
-/// legacy LPC COM1 (`0x3F8`) is absent on an AMD CPU. Safe no-op on Intel/QEMU or when COM1 exists.
+/// legacy LPC COM1 (`0x3F8`) is absent on bare-metal AMD silicon. Safe no-op on Intel,
+/// hypervisor guests (QEMU/KVM on an AMD host), or when COM1 exists.
 pub fn init_fch_mmio() -> bool {
-    if UART.present() || !is_amd_cpu() {
+    if UART.present() || !is_amd_cpu() || is_hypervisor() {
         return false;
     }
     for phys in [AMD_FCH_UART0_PHYS, AMD_FCH_UART1_PHYS] {

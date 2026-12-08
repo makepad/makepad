@@ -15,8 +15,12 @@
 //! library, tested here.
 #![forbid(unsafe_code)]
 
+pub mod clipboard;
+pub mod clipboard_vsock;
 pub mod compositor;
+pub mod crash_screen;
 pub mod font8x16;
+pub mod ime;
 pub mod input;
 pub mod surface;
 

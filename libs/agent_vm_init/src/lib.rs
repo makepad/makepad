@@ -4,8 +4,9 @@
 //!
 //! - `SpawnAgent` starts a program in a PTY ([`pty`]); `PtyIn`, `Resize` and
 //!   `Signal` drive it; `PtyOut` and `ExitStatus` come back on its stream.
-//! - A proxy shim on loopback ([`proxy_shim`]) is the guest's only way out:
+//! - A proxy shim on loopback ([`proxy_shim`]) handles guest network connections:
 //!   every connection becomes a `ProxyConnect` stream the host decides on.
+//! - Unix sockets ([`remote_proxy`]) bridge the host's browser and clipboard ports.
 //! - A surface socket ([`surface`]) relays pictures to the host.
 //!
 //! In the VM this runs under PID 1 over virtio-vsock (see `main.rs` and
@@ -22,6 +23,8 @@ pub mod mux;
 pub mod proxy_shim;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod pty;
+#[cfg(unix)]
+pub mod remote_proxy;
 #[cfg(unix)]
 pub mod surface;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -58,6 +61,8 @@ pub struct GuestConfig {
     pub base_env: Vec<(String, String)>,
     /// The Unix socket guest programs send surfaces to; `None` for no relay.
     pub surface_socket: Option<PathBuf>,
+    /// Starts the remote_proxy Unix sockets for the host's browser and clipboard ports.
+    pub enable_remote_bridge: bool,
 }
 
 impl GuestConfig {
@@ -77,6 +82,7 @@ impl GuestConfig {
                 ("LANG".to_string(), "C.UTF-8".to_string()),
             ],
             surface_socket: Some(PathBuf::from("/run/agent-vm/surface.sock")),
+            enable_remote_bridge: true,
         }
     }
 
@@ -91,6 +97,7 @@ impl GuestConfig {
                 ("TERM".to_string(), "xterm-256color".to_string()),
             ],
             surface_socket: None,
+            enable_remote_bridge: false,
         }
     }
 }
@@ -235,6 +242,15 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
         agent_env.extend(proxy_env(&shim.url()));
     }
 
+    #[cfg(target_os = "linux")]
+    let remote_bridge = if config.enable_remote_bridge {
+        remote_proxy::RemoteProxy::start(remote_proxy::default_routes())
+            .map_err(|err| eprintln!("agent-init: remote bridge failed: {err}"))
+            .ok()
+    } else {
+        None
+    };
+
     #[cfg(unix)]
     let surface_relay = config.surface_socket.as_ref().and_then(|path| {
         match surface::SurfaceRelay::start(path, sink.clone()) {
@@ -291,6 +307,10 @@ pub fn run_guest(transport: GuestTransport, config: GuestConfig) -> io::Result<(
     streams.close_all();
     if let Some(shim) = &shim {
         shim.stop();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(bridge) = &remote_bridge {
+        bridge.stop();
     }
     #[cfg(unix)]
     if let Some(relay) = &surface_relay {

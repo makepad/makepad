@@ -7,7 +7,7 @@ use super::loader::{self, LoadError, ModuleLoader};
 use super::{Test262Case, Test262CaseResult, Test262Flag, Test262Outcome, Test262Report, Test262RunConfig};
 use crate::bytecode::JsBudget;
 use crate::error::JsException;
-use crate::{EvalPhase, JsRuntime};
+use crate::{EvalPhase, JsRuntime, VmTemplate};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +37,31 @@ struct RunCtx<'a> {
     fixtures: &'a Arc<HashMap<String, String>>,
     disk_harness: &'a HashMap<String, String>,
     root: Option<PathBuf>,
+}
+
+/// Per-worker reusable snapshots cloned into isolated `JsRuntime` instances per
+/// test mode (`Slice 7a`), avoiding repeated builtins + `assert.js` + `sta.js` setup.
+#[derive(Default)]
+struct WorkerTemplates {
+    raw_plain: Option<VmTemplate>,
+    std_harness: Option<VmTemplate>,
+    async_harness: Option<VmTemplate>,
+}
+
+fn harness_source<'a>(ctx: &'a RunCtx<'_>, name: &str) -> Option<&'a str> {
+    ctx.disk_harness.get(name).map(String::as_str).or_else(|| harness::builtin_harness(name))
+}
+
+fn build_harness_template(ctx: &RunCtx<'_>, budget: JsBudget, is_async: bool) -> Option<VmTemplate> {
+    let mut rt = JsRuntime::with_budget(budget);
+    harness::install_test262_host_for(&mut rt, is_async, false);
+    let mut host = Test262Host::default();
+    for name in ["assert.js", "sta.js"] {
+        let src = harness_source(ctx, name)?;
+        rt.eval_with_host(src, name, &mut host).ok()?;
+    }
+    rt.collect_garbage(None);
+    rt.capture_template()
 }
 
 fn phase_name(p: EvalPhase) -> &'static str {
@@ -98,28 +123,83 @@ fn harness_files(case: &Test262Case) -> Vec<String> {
 }
 
 /// Runs one mode (`strict` prepends the directive) of `case` in a new realm.
-fn run_mode(case: &Test262Case, strict: bool, ctx: &RunCtx<'_>) -> Verdict {
+fn run_mode(case: &Test262Case, strict: bool, ctx: &RunCtx<'_>, templates: &mut WorkerTemplates) -> Verdict {
     let config = ctx.config;
-    let mut rt = JsRuntime::with_budget(JsBudget {
+    let budget = JsBudget {
         ops_remaining: config.ops_budget,
         max_call_depth: config.max_call_depth,
         max_heap_bytes: config.max_heap_bytes,
         max_regex_steps: config.max_regex_steps,
-    });
+    };
+    let meta = &case.meta;
+    let is_raw = meta.has_flag(Test262Flag::Raw);
+    let is_async = meta.has_flag(Test262Flag::Async);
+    let uses_agent = meta.includes.iter().any(|inc| inc == "atomicsHelper.js") || case.source.contains("$262.agent");
+    let can_block = !meta.has_flag(Test262Flag::CanBlockIsFalse) && (meta.has_flag(Test262Flag::CanBlockIsTrue) || uses_agent);
+    let mut prelude_loaded = false;
+    let mut rt = if !uses_agent {
+        if is_raw && !is_async {
+            let tmpl = templates.raw_plain.get_or_insert_with(|| {
+                let mut r = JsRuntime::with_budget(budget);
+                harness::install_test262_host_for(&mut r, false, false);
+                r.capture_template().expect("raw test262 template")
+            });
+            JsRuntime::from_template(tmpl, budget)
+        } else if !is_raw && !is_async {
+            if templates.std_harness.is_none() {
+                templates.std_harness = build_harness_template(ctx, budget, false);
+            }
+            if let Some(tmpl) = templates.std_harness.as_ref() {
+                prelude_loaded = true;
+                JsRuntime::from_template(tmpl, budget)
+            } else {
+                let mut r = JsRuntime::with_budget(budget);
+                harness::install_test262_host_for(&mut r, false, false);
+                r
+            }
+        } else if !is_raw && is_async {
+            if templates.async_harness.is_none() {
+                templates.async_harness = build_harness_template(ctx, budget, true);
+            }
+            if let Some(tmpl) = templates.async_harness.as_ref() {
+                prelude_loaded = true;
+                JsRuntime::from_template(tmpl, budget)
+            } else {
+                let mut r = JsRuntime::with_budget(budget);
+                harness::install_test262_host_for(&mut r, true, false);
+                r
+            }
+        } else {
+            let mut r = JsRuntime::with_budget(budget);
+            harness::install_test262_host_for(&mut r, is_async, false);
+            r
+        }
+    } else {
+        let mut r = JsRuntime::with_budget(budget);
+        harness::install_test262_host_for(&mut r, is_async, true);
+        r
+    };
+    rt.set_can_block(can_block);
+    let agent = if uses_agent {
+        let st = super::agent::AgentState::new(budget, config.max_microtasks);
+        rt.vm.wait_cancel = Some(Arc::clone(&st.cluster.cancel));
+        Some(st)
+    } else {
+        None
+    };
     let loader = ModuleLoader { case_id: case.id.clone(), root: ctx.root.clone(), fixtures: ctx.fixtures.clone(), ..Default::default() };
-    let mut host = Test262Host { loader, ..Default::default() };
-    harness::install_test262_host(&mut rt);
+    let mut host = Test262Host { loader, agent, ..Default::default() };
     rt.set_module_hooks(Some(loader::hooks()));
     rt.set_typed_import_hook(Some(loader::typed_import));
-    let meta = &case.meta;
-    if !meta.has_flag(Test262Flag::Raw) {
+    rt.set_deferred_import_hook(Some(loader::deferred_import));
+    rt.set_source_import_hook(Some(loader::source_import));
+    if !is_raw {
         for name in harness_files(case) {
-            let src = match ctx.disk_harness.get(&name) {
-                Some(s) => s.as_str(),
-                None => match harness::builtin_harness(&name) {
-                    Some(s) => s,
-                    None => return Verdict::Error(format!("harness file {name} is not available")),
-                },
+            if prelude_loaded && matches!(name.as_str(), "assert.js" | "sta.js" | "doneprintHandle.js") {
+                continue;
+            }
+            let Some(src) = harness_source(ctx, &name) else {
+                return Verdict::Error(format!("harness file {name} is not available"));
             };
             if let Err(e) = rt.eval_with_host(src, &name, &mut host) {
                 if matches!(e, JsException::BudgetExceeded) {
@@ -143,18 +223,78 @@ fn run_mode(case: &Test262Case, strict: bool, ctx: &RunCtx<'_>) -> Verdict {
         }
     };
     if matches!(exec, Exec::Completed) {
-        let drained = rt.run_microtasks_bounded(config.max_microtasks, Some(&mut host), |cx, v| {
-            let text = harness::describe(cx, v);
-            if let Some(h) = harness::host(cx) {
-                h.job_errors.push(text);
+        let loop_start = Instant::now();
+        let is_async = meta.has_flag(Test262Flag::Async);
+        loop {
+            let drained = rt.run_microtasks_bounded(config.max_microtasks, Some(&mut host), |cx, v| {
+                let text = harness::describe(cx, v);
+                if let Some(h) = harness::host(cx) {
+                    h.job_errors.push(text);
+                }
+                Ok(())
+            });
+            match drained {
+                Err(JsException::BudgetExceeded) => {
+                    exec = Exec::Timeout("budget exceeded in microtasks".into());
+                    break;
+                }
+                Err(e) => {
+                    exec = threw(&mut rt, EvalPhase::Runtime, e);
+                    break;
+                }
+                Ok(_) => {}
             }
-            Ok(())
-        });
-        match drained {
-            Err(JsException::BudgetExceeded) => exec = Exec::Timeout("budget exceeded in microtasks".into()),
-            Err(e) => exec = threw(&mut rt, EvalPhase::Runtime, e),
-            Ok(_) => {}
+            if rt.poll_async_waiters() {
+                continue;
+            }
+            if !is_async || host.done_calls > 0 || !host.job_errors.is_empty() {
+                break;
+            }
+            let due = host.agent.as_mut().map_or_else(Vec::new, |a| a.pop_due_timers());
+            if !due.is_empty() {
+                for cb in due {
+                    rt.vm.fuel = rt.vm.budget.ops_remaining;
+                    match rt.with_context(Some(&mut host), |cx| cx.call(cb, crate::value::JsValue::UNDEFINED, &[])) {
+                        Ok(_) => {}
+                        Err(JsException::BudgetExceeded) => {
+                            exec = Exec::Timeout("budget exceeded in timer".into());
+                            break;
+                        }
+                        Err(e) => {
+                            exec = threw(&mut rt, EvalPhase::Runtime, e);
+                            break;
+                        }
+                    }
+                }
+                if !matches!(exec, Exec::Completed) {
+                    break;
+                }
+                continue;
+            }
+            let has_waiters = rt.has_pending_atomic_waiters();
+            let has_timers = host.agent.as_ref().is_some_and(|a| a.has_timers());
+            if !has_waiters && !has_timers {
+                break;
+            }
+            if loop_start.elapsed() > super::agent::MAX_EVENT_LOOP_WALL {
+                exec = Exec::Timeout("async agent event loop timed out".into());
+                break;
+            }
+            let next_dl = [
+                rt.vm.next_atomic_waiter_deadline(),
+                host.agent.as_ref().and_then(|a| a.next_timer_deadline()),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let wait = next_dl.map_or(std::time::Duration::from_millis(2), |dl| {
+                dl.saturating_duration_since(Instant::now()).min(std::time::Duration::from_millis(2))
+            });
+            std::thread::sleep(wait.max(std::time::Duration::from_micros(200)));
         }
+    }
+    if let Some(agent) = host.agent.as_mut() {
+        agent.shutdown();
     }
     if is_module && matches!(exec, Exec::Completed) {
         exec = match host.module_settled.take() {
@@ -214,7 +354,7 @@ fn modes(case: &Test262Case) -> Vec<(&'static str, bool)> {
     }
 }
 
-fn run_case(case: &Test262Case, ctx: &RunCtx<'_>) -> Test262CaseResult {
+fn run_case(case: &Test262Case, ctx: &RunCtx<'_>, templates: &mut WorkerTemplates) -> Test262CaseResult {
     let start = Instant::now();
     let result = |outcome, detail: String| Test262CaseResult {
         id: case.id.clone(),
@@ -229,7 +369,7 @@ fn run_case(case: &Test262Case, ctx: &RunCtx<'_>) -> Test262CaseResult {
     // Error outranks timeout, which outranks failure.
     let mut worst: Option<(u8, Test262Outcome, String)> = None;
     for (label, strict) in modes(case) {
-        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_mode(case, strict, ctx)))
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_mode(case, strict, ctx, templates)))
             .unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
                 Verdict::Error(format!("engine panic: {}", msg.unwrap_or_default()))
@@ -290,10 +430,11 @@ pub fn run_test262_cases(cases: &[Test262Case], fixtures: Arc<HashMap<String, St
                     .stack_size(WORKER_STACK_BYTES)
                     .spawn_scoped(s, || {
                         let mut done = Vec::new();
+                        let mut templates = WorkerTemplates::default();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(case) = picked.get(i) else { break };
-                            done.push((i, run_case(case, &ctx)));
+                            done.push((i, run_case(case, &ctx, &mut templates)));
                         }
                         done
                     })

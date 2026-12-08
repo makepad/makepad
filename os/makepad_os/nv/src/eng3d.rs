@@ -415,6 +415,26 @@ impl Blend {
         src_alpha: BlendFactor::One,
         dst_alpha: BlendFactor::OneMinusSrcAlpha,
     };
+
+    /// Pure additive blending (`src + dst`, saturating to 1.0).
+    pub const ADD: Blend = Blend {
+        color_op: BlendOp::Add,
+        src_color: BlendFactor::One,
+        dst_color: BlendFactor::One,
+        alpha_op: BlendOp::Add,
+        src_alpha: BlendFactor::One,
+        dst_alpha: BlendFactor::One,
+    };
+
+    /// Per-channel maximum blending (`max(src, dst)`).
+    pub const MAX: Blend = Blend {
+        color_op: BlendOp::Max,
+        src_color: BlendFactor::One,
+        dst_color: BlendFactor::One,
+        alpha_op: BlendOp::Max,
+        src_alpha: BlendFactor::One,
+        dst_alpha: BlendFactor::One,
+    };
 }
 
 /// Viewport `[x, y, w, h]` in pixels (depth 0..1), scissor `[x, y, w, h]`, and the per-draw

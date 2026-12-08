@@ -5,7 +5,7 @@
 //! `background`, in `bg_parse`.
 
 use crate::bg_parse::{
-    box_kw, layer_list, parse_background_images, parse_background_positions, parse_background_repeats, parse_background_sizes,
+    layer_list, parse_background_images, parse_background_repeats, parse_background_sizes,
 };
 use crate::layout_props::BackgroundClip;
 use crate::shorthand::{ident_in, kw, Builder};
@@ -89,18 +89,33 @@ pub(crate) fn mask_mode(c: &[Token]) -> Option<MaskMode> {
     kw(c, &[("alpha", MaskMode::Alpha), ("luminance", MaskMode::Luminance), ("match-source", MaskMode::MatchSource)])
 }
 
-/// `add` and `intersect`, with their `-webkit-mask-composite` names. `subtract` and `exclude`
-/// are not supported, so a declaration with one is dropped.
-pub(crate) fn mask_composite(c: &[Token]) -> Option<MaskComposite> {
+/// Standard CSS Masking 1 §6.8 `mask-composite` keywords (`add | subtract | intersect | exclude`).
+pub(crate) fn mask_composite_ext(c: &[Token]) -> Option<(MaskComposite, &'static str)> {
     use MaskComposite as C;
-    kw(c, &[("add", C::Add), ("intersect", C::Intersect), ("source-over", C::Add), ("source-in", C::Intersect)])
+    kw(c, &[("add", (C::Add, "add")), ("subtract", (C::Add, "subtract")),
+        ("intersect", (C::Intersect, "intersect")), ("exclude", (C::Add, "exclude"))])
+}
+
+pub(crate) fn mask_composite(c: &[Token]) -> Option<MaskComposite> {
+    mask_composite_ext(c).map(|(m, _)| m)
 }
 
 /// `<coord-box>`: on a box with a CSS layout box `fill-box` is the content box and `stroke-box`
-/// and `view-box` are the border box (§6.5).
-pub(crate) fn coord_box(c: &[Token]) -> Option<BackgroundClip> {
+/// and `view-box` are the border box (§6.5). Returns `(paint_box, canonical_css_name)`.
+pub(crate) fn coord_box_ext(c: &[Token]) -> Option<(BackgroundClip, &'static str)> {
     use BackgroundClip as B;
-    box_kw(c).or_else(|| kw(c, &[("fill-box", B::ContentBox), ("stroke-box", B::BorderBox), ("view-box", B::BorderBox)]))
+    kw(c, &[
+        ("border-box", (B::BorderBox, "border-box")),
+        ("padding-box", (B::PaddingBox, "padding-box")),
+        ("content-box", (B::ContentBox, "content-box")),
+        ("fill-box", (B::ContentBox, "fill-box")),
+        ("stroke-box", (B::BorderBox, "stroke-box")),
+        ("view-box", (B::BorderBox, "view-box")),
+    ])
+}
+
+pub(crate) fn coord_box(c: &[Token]) -> Option<BackgroundClip> {
+    coord_box_ext(c).map(|(b, _)| b)
 }
 
 fn each<T>(v: &[Token], item: impl Fn(&[Token]) -> Option<T>) -> Option<Vec<T>> {
@@ -123,14 +138,50 @@ impl Builder<'_> {
             }};
         }
         match id {
-            P::MaskImage => set!(images, parse_background_images(v, &ctx, cc)),
+            P::MaskImage => {
+                set!(images, parse_background_images(v, &ctx, cc));
+                let css = crate::extra_props::serialize_bg_images_computed(v, &ctx, cc);
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskImage, css);
+                }
+            }
             P::MaskSize => set!(sizes, parse_background_sizes(v, &ctx)),
-            P::MaskPosition => set!(positions, parse_background_positions(v, &ctx)),
+            P::MaskPosition => set!(positions, layer_list(v, |c| crate::bg_parse::parse_position(c, &ctx, false))),
             P::MaskRepeat => set!(repeats, parse_background_repeats(v)),
-            P::MaskOrigin => set!(origins, each(v, coord_box)),
-            P::MaskClip => set!(clips, each(v, |c| if ident_in(c, &["no-clip"]) { Some(None) } else { coord_box(c).map(Some) })),
+            P::MaskOrigin => {
+                let Some(pairs) = each(v, coord_box_ext) else { return false };
+                mask.origins = pairs.iter().map(|(b, _)| *b).collect();
+                let has_svg = pairs.iter().any(|(_, s)| matches!(*s, "fill-box" | "stroke-box" | "view-box"));
+                let css = has_svg.then(|| pairs.iter().map(|(_, s)| *s).collect::<Vec<_>>().join(", "));
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskOrigin, css);
+                }
+            }
+            P::MaskClip => {
+                let Some(pairs) = each(v, |c| {
+                    if ident_in(c, &["no-clip"]) {
+                        Some((None, "no-clip"))
+                    } else {
+                        coord_box_ext(c).map(|(b, s)| (Some(b), s))
+                    }
+                }) else { return false };
+                mask.clips = pairs.iter().map(|(b, _)| *b).collect();
+                let has_svg = pairs.iter().any(|(_, s)| matches!(*s, "fill-box" | "stroke-box" | "view-box"));
+                let css = has_svg.then(|| pairs.iter().map(|(_, s)| *s).collect::<Vec<_>>().join(", "));
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskClip, css);
+                }
+            }
             P::MaskMode => set!(modes, each(v, mask_mode)),
-            P::MaskComposite => set!(composites, each(v, mask_composite)),
+            P::MaskComposite => {
+                let Some(pairs) = each(v, mask_composite_ext) else { return false };
+                mask.composites = pairs.iter().map(|(m, _)| *m).collect();
+                let has_ext = pairs.iter().any(|(_, s)| matches!(*s, "subtract" | "exclude"));
+                let css_opt = has_ext.then(|| pairs.iter().map(|(_, s)| *s).collect());
+                if css_opt.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.mask_composites_css.is_some()) {
+                    self.bx.ext.get_or_insert_with(Default::default).mask_composites_css = css_opt;
+                }
+            }
             _ => unreachable!("not a mask property"),
         }
         self.bx.mask = (mask != MaskStyle::default()).then(|| Arc::new(mask));
@@ -145,16 +196,106 @@ impl Builder<'_> {
         let from = sb.mask.as_deref().cloned().unwrap_or_default();
         let mut mask = self.bx.mask.as_deref().cloned().unwrap_or_default();
         match id {
-            P::MaskImage => mask.images = from.images,
+            P::MaskImage => {
+                mask.images = from.images;
+                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskImage)).map(str::to_owned);
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskImage, css);
+                }
+            }
             P::MaskSize => mask.sizes = from.sizes,
             P::MaskPosition => mask.positions = from.positions,
             P::MaskRepeat => mask.repeats = from.repeats,
-            P::MaskOrigin => mask.origins = from.origins,
-            P::MaskClip => mask.clips = from.clips,
+            P::MaskOrigin => {
+                mask.origins = from.origins;
+                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskOrigin)).map(str::to_owned);
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskOrigin, css);
+                }
+            }
+            P::MaskClip => {
+                mask.clips = from.clips;
+                let css = sb.ext.as_ref().and_then(|e| e.extra(P::MaskClip)).map(str::to_owned);
+                if css.is_some() || self.bx.ext.is_some() {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(P::MaskClip, css);
+                }
+            }
             P::MaskMode => mask.modes = from.modes,
-            P::MaskComposite => mask.composites = from.composites,
+            P::MaskComposite => {
+                mask.composites = from.composites;
+                let css = sb.ext.as_ref().and_then(|e| e.mask_composites_css.clone());
+                if css.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.mask_composites_css.is_some()) {
+                    self.bx.ext.get_or_insert_with(Default::default).mask_composites_css = css;
+                }
+            }
             _ => unreachable!("not a mask property"),
         }
         self.bx.mask = (mask != MaskStyle::default()).then(|| Arc::new(mask));
     }
+}
+
+/// Reconstructs the canonical `mask` shorthand from its 8 longhands:
+/// `[image, position, size, repeat, origin, clip, composite, mode]`.
+pub(crate) fn rebuild_mask(values: &[String]) -> String {
+    let wide = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"];
+    if values.len() != 8 || values.iter().any(|v| wide.iter().any(|k| v.eq_ignore_ascii_case(k))) {
+        return String::new();
+    }
+    let split = |s: &str| -> Vec<String> {
+        let toks = crate::tokenizer::tokenize(s);
+        crate::values::split_commas(&toks)
+            .into_iter()
+            .map(|p| crate::tokenizer::serialize(crate::shorthand::trim(p)).trim().to_owned())
+            .collect()
+    };
+    let imgs = split(&values[0]);
+    let poss = split(&values[1]);
+    let sizes = split(&values[2]);
+    let reps = split(&values[3]);
+    let origs = split(&values[4]);
+    let clips = split(&values[5]);
+    let comps = split(&values[6]);
+    let modes = split(&values[7]);
+    let n = imgs.len();
+    if n == 0 || poss.len() != n || sizes.len() != n || reps.len() != n || origs.len() != n || clips.len() != n || comps.len() != n || modes.len() != n {
+        return String::new();
+    }
+    let mut layers = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut parts: Vec<String> = Vec::new();
+        if imgs[i] != "none" {
+            parts.push(imgs[i].clone());
+        }
+        let has_pos = poss[i] != "0% 0%";
+        let has_size = sizes[i] != "auto" && sizes[i] != "auto auto";
+        if has_size {
+            parts.push(format!("{} / {}", poss[i], sizes[i]));
+        } else if has_pos {
+            parts.push(poss[i].clone());
+        }
+        if reps[i] != "repeat" {
+            parts.push(reps[i].clone());
+        }
+        let (o, c) = (origs[i].as_str(), clips[i].as_str());
+        if o == "border-box" && c == "border-box" {
+            // initial pair: omit both
+        } else if o == "border-box" && c == "no-clip" {
+            parts.push("no-clip".to_owned());
+        } else if o == c {
+            parts.push(o.to_owned());
+        } else {
+            parts.push(format!("{o} {c}"));
+        }
+        if comps[i] != "add" {
+            parts.push(comps[i].clone());
+        }
+        if modes[i] != "match-source" {
+            parts.push(modes[i].clone());
+        }
+        if parts.is_empty() {
+            parts.push("none".to_owned());
+        }
+        layers.push(parts.join(" "));
+    }
+    layers.join(", ")
 }

@@ -1,5 +1,5 @@
 //! Numeric views over garbage-collected byte buffers.
-use super::array_buffer::{f16_bits_to_f64, f64_to_f16_bits, require_buffer};
+use super::array_buffer::{f16_bits_to_f64, f64_to_f16_bits};
 use super::{arg, constant, constructor, getter, methods, relative_index, resizable::view_on};
 use crate::atom::Atom;
 use crate::bigint::JsBigInt;
@@ -138,6 +138,9 @@ impl Vm {
     }
 
     pub(crate) fn buffer_len(&self, b: ObjId) -> Option<usize> {
+        if let Some(block) = self.heap.shared_block(b) {
+            return Some(block.byte_len());
+        }
         match &self.heap.obj(b).kind {
             ObjectKind::ArrayBuffer { data, detached: false } => Some(data.len()),
             _ => None,
@@ -181,7 +184,8 @@ impl Vm {
     }
     fn typed_element(&self, o: ObjId, i: usize) -> Option<(TypedArrayKind, ObjId, std::ops::Range<usize>)> {
         let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = self.heap.obj(o).kind else { return None };
-        if i >= len { return None; }
+        let eff_len = self.typed_effective_len(o, kind, buffer, byte_offset, len);
+        if i >= eff_len { return None; }
         let start = byte_offset.checked_add(i.checked_mul(kind.elem_size())?)?;
         Some((kind, buffer, start..start.checked_add(kind.elem_size())?))
     }
@@ -189,6 +193,9 @@ impl Vm {
     /// or `i` is out of range.
     pub(super) fn typed_load(&self, o: ObjId, i: usize) -> Option<(TypedArrayKind, u64)> {
         let (kind, buffer, range) = self.typed_element(o, i)?;
+        if let Some(block) = self.heap.shared_block(buffer) {
+            return Some((kind, block.load_elem(range.start, kind, cfg!(target_endian = "little"))?));
+        }
         let ObjectKind::ArrayBuffer { data, detached: false } = &self.heap.obj(buffer).kind else { return None };
         Some((kind, kind.load(data.get(range)?, cfg!(target_endian = "little"))))
     }
@@ -196,6 +203,10 @@ impl Vm {
     pub(crate) fn typed_store(&mut self, o: ObjId, i: usize, bits: u64) {
         let Some((kind, buffer, range)) = self.typed_element(o, i) else { return };
         if self.heap.is_immutable(buffer) { return; }
+        if let Some(block) = self.heap.shared_block(buffer).cloned() {
+            block.store_elem(range.start, kind, bits, cfg!(target_endian = "little"));
+            return;
+        }
         let ObjectKind::ArrayBuffer { data, detached: false } = &mut self.heap.obj_mut(buffer).kind else { return };
         if let Some(bytes) = data.get_mut(range) {
             kind.store(bits, bytes, cfg!(target_endian = "little"));
@@ -394,14 +405,9 @@ pub(super) fn properties<const N: usize, const VIEW: bool>(cx: &mut JsContext, t
         Some((o, ObjectKind::DataView { buffer, byte_offset, byte_len })) if VIEW => (o, *buffer, *byte_offset, *byte_len, 1),
         _ => return Err(cx.vm.type_error(if VIEW { "Expected a DataView" } else { "Expected a typed array" })),
     };
-    // A detached or out-of-bounds array reads as empty, at offset 0; such a
-    // DataView throws from its length and offset.
+    // A detached or out-of-bounds TypedArray or DataView reads as empty, at
+    // offset 0 (ECMA-262 get {TypedArray,DataView}.prototype.{byteLength,byteOffset}).
     if N != 0 && (cx.vm.buffer_len(b).is_none() || (len == 0 && cx.vm.heap.out_of_bounds(b, o))) {
-        if VIEW {
-            let detached = cx.vm.buffer_len(b).is_none();
-            let text = if detached { "Expected an attached ArrayBuffer" } else { "The DataView is out of the bounds of its buffer" };
-            return Err(cx.vm.type_error(text));
-        }
         return Ok(JsValue::number(0.));
     }
     let bytes = len * width;
@@ -448,7 +454,7 @@ fn subarray<const COPY: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> 
 /// own `@@species` getter.
 fn builtin_species(vm: &mut Vm, ctor: ObjId) -> bool {
     let base = vm.realm.typed_array_ctor;
-    vm.heap.obj(ctor).proto == Some(base)
+    vm.heap.obj(ctor).proto() == Some(base)
         && vm.get_own(ctor, Atom::SYM_SPECIES).is_none()
         && matches!(vm.get_own(base, Atom::SYM_SPECIES), Some((SlotValue::Accessor { get: Some(g), .. }, _)) if g == vm.realm.typed_species)
 }
@@ -505,38 +511,37 @@ fn species_create(cx: &mut JsContext, exemplar: ObjId, kind: TypedArrayKind, arg
     Ok(out)
 }
 fn set(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    writable(cx, t)?;
-    let source = arg(a, 0);
-    let offset = index(cx, arg(a, 1))?;
-    let obj = cx.to_object(source)?;
-    let source = cx.root(JsValue::from_obj(obj));
-    // Read after the conversion, which ran script: a `resize` moves them.
-    let (out, kind, b, base, len) = typed(cx, t)?;
-    let n = if matches!(cx.vm.heap.obj(obj).kind, ObjectKind::TypedArray { .. }) {
-        let (_, from, _, _, len) = typed(cx, source)?;
-        same_content(cx, from, kind)?;
-        len
-    } else {
-        let n = cx.length_of(source)?;
-        require_buffer(cx, JsValue::from_obj(b))?;
-        n
+    let Some(t_obj) = t.as_obj().filter(|&o| matches!(cx.vm.heap.obj(o).kind, ObjectKind::TypedArray { .. })) else {
+        return Err(cx.vm.type_error("Expected a typed array"));
     };
-    if offset > len || n > len - offset {
-        return Err(cx.vm.range_error("Source does not fit in typed array"));
+    if cx.vm.immutable_view(t_obj) {
+        return Err(cx.vm.type_error("The typed array's buffer is immutable"));
     }
-    if let ObjectKind::TypedArray { kind: k, buffer, byte_offset, .. } = cx.vm.heap.obj(obj).kind {
-        if buffer == b && k == kind {
+    let source = arg(a, 0);
+    let offset_f = cx.to_integer(arg(a, 1))?;
+    if offset_f < 0.0 {
+        return Err(cx.vm.range_error("Invalid typed array offset"));
+    }
+    let (out, kind, b, base, len) = writable(cx, t)?;
+    let offset = if offset_f.is_infinite() { usize::MAX } else { offset_f as usize };
+    if source.as_obj().is_some_and(|o| matches!(cx.vm.heap.obj(o).kind, ObjectKind::TypedArray { .. })) {
+        let obj = source.as_obj().unwrap();
+        let (_, from, src_buf, byte_offset, n) = typed(cx, source)?;
+        if offset > len || n > len - offset {
+            return Err(cx.vm.range_error("Source does not fit in typed array"));
+        }
+        same_content(cx, from, kind)?;
+        if src_buf == b && from == kind {
             let width = kind.elem_size();
-            // Both ranges fit: nothing ran since `typed` read the two arrays.
-            cx.vm.bytes_mut(b).copy_within(byte_offset..byte_offset + n * width, base + offset * width);
+            cx.vm.copy_buffer_within(b, byte_offset, n * width, base + offset * width);
             return Ok(JsValue::UNDEFINED);
         }
-        if buffer == b {
+        if src_buf == b {
             cx.vm.check_alloc(n.saturating_mul(8))?;
             let mut values = Vec::with_capacity(n);
             for i in 0..n {
                 cx.vm.tick()?;
-                values.push(cx.vm.typed_load(obj, i).map_or(0, |(_, bits)| k.recode(bits, kind)))
+                values.push(cx.vm.typed_load(obj, i).map_or(0, |(_, bits)| from.recode(bits, kind)))
             }
             for (i, bits) in values.into_iter().enumerate() {
                 cx.vm.tick()?;
@@ -549,6 +554,12 @@ fn set(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
             cx.vm.typed_copy(obj, i, out, i + offset);
         }
         return Ok(JsValue::UNDEFINED);
+    }
+    let obj = cx.to_object(source)?;
+    let source = cx.root(JsValue::from_obj(obj));
+    let n = cx.length_of(source)?;
+    if offset > len || n > len - offset {
+        return Err(cx.vm.range_error("Source does not fit in typed array"));
     }
     for i in 0..n {
         cx.vm.tick()?;
@@ -676,7 +687,7 @@ fn copy_within(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValu
         let count = count.min(now.saturating_sub(from)).min(now.saturating_sub(to));
         let size = kind.elem_size();
         let (from, to) = (base + from * size, base + to * size);
-        cx.vm.bytes_mut(buffer).copy_within(from..from + count * size, to);
+        cx.vm.copy_buffer_within(buffer, from, count * size, to);
     }
     Ok(t)
 }
@@ -877,7 +888,7 @@ pub(crate) fn install(vm: &mut Vm) {
         vm.realm.typed_protos[k as usize] = proto;
         let ctor = constructor(vm, k.name(), 3, f, proto);
         vm.realm.typed_ctors[k as usize] = ctor;
-        vm.heap.obj_mut(ctor).proto = Some(base);
+        vm.set_object_proto(ctor, Some(base));
         for o in [ctor, proto] {
             constant(vm, o, "BYTES_PER_ELEMENT", JsValue::number(k.elem_size() as f64));
         }

@@ -3,13 +3,23 @@
 //! On a write error, keep running the known-good image and reload the journal before retrying.
 //! The new superblock may have reached the device even if its final flush reported an error.
 
-use crate::abi::crc32_ieee;
+use crate::abi::{crc32_ieee, SelfUpdateStatus};
 use crate::hal::HalError;
+use crate::kernel_verify::{self, KernelVerifyError};
 use crate::store::{BlockDevice, Store};
 
 pub const JOURNAL_TAG: &[u8] = b"/sys/boot/self_update.mac";
 pub const TICKET_KEY: &[u8] = b"/sys/boot/handoff.bin";
 pub const SELF_UPDATE_KEY: &[u8] = b"/sys/boot/self_update.bin";
+/// The trial's watchdog budget (u32 LE milliseconds), written with the trial attempt, so the
+/// trial kernel arms the same deadline its predecessor promised.
+pub const TRIAL_TIMEOUT_KEY: &[u8] = b"/sys/boot/self_update.trial";
+/// The 20-byte source commit the staged image was built from.
+pub const COMMIT_OID_KEY: &[u8] = b"/sys/boot/self_update.oid";
+/// `last_error` of a trial that booted but never committed (a hang the watchdog reset, a crash,
+/// or a failed health gate): the next boot that is not the trial rolls it back with this code.
+/// Distinct from every `OtaStatus` value.
+pub const ERR_TRIAL_UNCONFIRMED: u32 = 0x100;
 const MAGIC: [u8; 8] = *b"MKPUPD01";
 const VERSION: u32 = 1;
 const MAX_TRIES: u8 = 5;
@@ -271,6 +281,104 @@ impl SelfUpdateRecord {
     }
 }
 
+impl SelfUpdateRecord {
+    /// The PAL's view of the journal. `watchdog_active` is the kernel's to say.
+    pub fn status(&self, watchdog_active: bool) -> SelfUpdateStatus {
+        use crate::abi::*;
+        let phase = self.phase();
+        let (state, staged) = match phase {
+            UpdatePhase::Idle => (SELF_UPDATE_STATE_IDLE, false),
+            UpdatePhase::Staging | UpdatePhase::Verified => (SELF_UPDATE_STATE_STAGING, true),
+            UpdatePhase::Armed | UpdatePhase::TrialBoot => (SELF_UPDATE_STATE_TRIAL_ARMED, true),
+            UpdatePhase::Confirmed => (SELF_UPDATE_STATE_COMMITTED, false),
+            UpdatePhase::RolledBack => (SELF_UPDATE_STATE_ROLLED_BACK, false),
+        };
+        SelfUpdateStatus {
+            active_slot: self.active_slot,
+            trial_slot: if staged { self.pending_slot } else { SELF_UPDATE_NO_SLOT },
+            state,
+            watchdog_active: u8::from(watchdog_active),
+            boot_generation: self.generation as u32,
+            active_digest: self.active_sha256,
+            staged_digest: if phase == UpdatePhase::Idle { [0; 32] } else { self.pending_sha256 },
+            last_error: self.last_error,
+        }
+    }
+
+    /// The slot a new image may be staged into: the inactive one, never the committed slot (the
+    /// rollback target) and never `running_slot`, the store slot this kernel was booted from.
+    pub fn stage_target(&self, running_slot: Option<u8>) -> Result<u8, &'static str> {
+        if matches!(self.phase(), UpdatePhase::Armed | UpdatePhase::TrialBoot) {
+            return Err("a trial is outstanding");
+        }
+        let slot = 1 - self.active_slot;
+        if running_slot == Some(slot) {
+            return Err("the inactive slot holds the running kernel");
+        }
+        Ok(slot)
+    }
+
+    /// Called by a boot that is NOT the outstanding trial: that trial never committed, so it
+    /// ends here and the committed slot stays active. Returns whether the record changed.
+    pub fn end_unconfirmed_trial(&mut self) -> bool {
+        if self.phase() == UpdatePhase::Armed {
+            self.on_boot_start();
+        }
+        self.reject_trial(ERR_TRIAL_UNCONFIRMED).is_ok()
+    }
+}
+
+/// The two kinds of kernel image a slot holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelImageKind {
+    X86_64Elf,
+    Arm64Image,
+}
+
+/// Why `check_stage_image` refused an image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageReject {
+    Empty,
+    TooLarge,
+    BadImage(KernelVerifyError),
+    DigestMismatch,
+}
+
+impl StageReject {
+    /// The PAL's negative errno.
+    pub fn errno(self) -> i32 {
+        match self {
+            Self::Empty => -22,          // EINVAL
+            Self::TooLarge => -27,       // EFBIG
+            Self::BadImage(_) => -8,     // ENOEXEC
+            Self::DigestMismatch => -74, // EBADMSG
+        }
+    }
+}
+
+/// The kernel's own check of an image before it is staged or booted: the static verifier
+/// (headers, W^X, link base, and on x86_64 no SIMD/x87 at any instruction boundary), then the
+/// SHA-256 the builder promised. Returns that digest.
+pub fn check_stage_image(kind: KernelImageKind, img: &[u8], expected_sha256: &[u8; 32]) -> Result<[u8; 32], StageReject> {
+    if img.is_empty() {
+        return Err(StageReject::Empty);
+    }
+    if img.len() > kernel_verify::KEXEC_MAX_BYTES {
+        return Err(StageReject::TooLarge);
+    }
+    match kind {
+        KernelImageKind::X86_64Elf => kernel_verify::verify_x86_64_kernel_elf(img),
+        KernelImageKind::Arm64Image => kernel_verify::verify_arm64_kernel_image(img),
+    }
+    .map_err(StageReject::BadImage)?;
+    let digest = crate::ota::Sha256::digest(img);
+    let diff = digest.iter().zip(expected_sha256).fold(0u8, |d, (a, b)| d | (a ^ b));
+    if diff != 0 {
+        return Err(StageReject::DigestMismatch);
+    }
+    Ok(digest)
+}
+
 /// Authenticated RAM kexec receipt. A direct maintenance boot has no A/B slot.
 /// The journal and this receipt are committed together before the trampoline runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -477,6 +585,75 @@ mod tests {
         assert!(trial.confirm(&mut bad).is_err());
         assert_eq!(trial.confirm(&mut r), Ok(1));
         assert_eq!(trial.confirm(&mut r), Ok(1));
+    }
+
+    /// A minimal kernel ELF the static verifier accepts: one R+X `PT_LOAD` at the link base.
+    fn kernel_elf(text: &[u8]) -> std::vec::Vec<u8> {
+        let base = kernel_verify::X86_64_KERNEL_LINK_BASE;
+        let mut elf = std::vec![0u8; 4096 + text.len()];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&base.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let len = (text.len() as u64).to_le_bytes();
+        let ph = [&1u32.to_le_bytes()[..], &5u32.to_le_bytes(), &4096u64.to_le_bytes(), &base.to_le_bytes(), &base.to_le_bytes(), &len, &len, &4096u64.to_le_bytes()].concat();
+        elf[64..120].copy_from_slice(&ph);
+        elf[4096..].copy_from_slice(text);
+        elf
+    }
+
+    #[test]
+    fn self_update_stage_rejects_corrupt_or_simd_elf() {
+        use crate::ota::Sha256;
+        let x86 = KernelImageKind::X86_64Elf;
+        // mov eax, 1; fxsave64 [rax]; ret
+        let good = kernel_elf(&[0xB8, 1, 0, 0, 0, 0x48, 0x0F, 0xAE, 0x00, 0xC3]);
+        let digest = Sha256::digest(&good);
+        assert_eq!(check_stage_image(x86, &good, &digest), Ok(digest), "a clean kernel with its digest stages");
+        let mut wrong = digest;
+        wrong[31] ^= 1;
+        assert_eq!(check_stage_image(x86, &good, &wrong), Err(StageReject::DigestMismatch), "a digest that does not match");
+        let mut corrupt = good.clone();
+        corrupt[18] = 0xB7; // EM_AARCH64
+        assert!(matches!(check_stage_image(x86, &corrupt, &Sha256::digest(&corrupt)), Err(StageReject::BadImage(_))), "a damaged header");
+        // movups xmm0, [rax]; ret: SSE in kernel text, even with a matching digest.
+        let simd = kernel_elf(&[0x0F, 0x10, 0x00, 0xC3]);
+        assert!(matches!(check_stage_image(x86, &simd, &Sha256::digest(&simd)), Err(StageReject::BadImage(KernelVerifyError::ForbiddenX86SimdInsn { .. }))), "SSE");
+        let x87 = kernel_elf(&[0xD9, 0xE8, 0xC3]); // fld1
+        assert!(matches!(check_stage_image(x86, &x87, &Sha256::digest(&x87)), Err(StageReject::BadImage(KernelVerifyError::ForbiddenX86SimdInsn { .. }))), "x87");
+        assert!(matches!(check_stage_image(KernelImageKind::Arm64Image, &good, &digest), Err(StageReject::BadImage(_))), "an ELF is no arm64 Image");
+        assert_eq!(check_stage_image(x86, &[], &digest), Err(StageReject::Empty));
+        let huge = std::vec![0u8; kernel_verify::KEXEC_MAX_BYTES + 1];
+        assert_eq!(check_stage_image(x86, &huge, &digest), Err(StageReject::TooLarge));
+        assert_eq!(StageReject::DigestMismatch.errno(), -74);
+
+        // The stage target is never the committed slot nor the running one.
+        let mut r = SelfUpdateRecord::new(1, [1; 32], 3).unwrap();
+        assert_eq!(r.stage_target(None), Ok(0));
+        assert!(r.stage_target(Some(0)).is_err(), "the running kernel's slot");
+        r.begin_stage(0, digest, good.len() as u64, 4).unwrap();
+        r.mark_verified(digest).unwrap();
+        assert_eq!(r.status(false).state, crate::abi::SELF_UPDATE_STATE_STAGING);
+        r.arm_trial(1).unwrap();
+        assert_eq!(r.on_boot_start(), BootDecision::BootTrial(0));
+        assert!(r.stage_target(None).is_err(), "a trial is outstanding");
+        let s = r.status(true);
+        assert_eq!((s.active_slot, s.trial_slot, s.state, s.watchdog_active, s.staged_digest), (1, 0, crate::abi::SELF_UPDATE_STATE_TRIAL_ARMED, 1, digest));
+
+        // A boot that is not the trial (the watchdog reset it) rolls it back for good.
+        let mut lost = restart(&r);
+        assert!(lost.end_unconfirmed_trial());
+        let s = restart(&lost).status(false);
+        assert_eq!((s.active_slot, s.trial_slot, s.state, s.last_error, s.active_digest), (1, crate::abi::SELF_UPDATE_NO_SLOT, crate::abi::SELF_UPDATE_STATE_ROLLED_BACK, ERR_TRIAL_UNCONFIRMED, [1; 32]));
+        assert!(!lost.end_unconfirmed_trial(), "nothing left to end");
+        assert_eq!(lost.stage_target(None), Ok(0), "the next update may stage again");
+        assert_eq!(r.confirm_healthy(), Ok(0), "the trial itself commits");
+        assert_eq!(r.status(false).state, crate::abi::SELF_UPDATE_STATE_COMMITTED);
     }
 
     #[test]

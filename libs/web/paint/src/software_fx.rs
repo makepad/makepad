@@ -3,9 +3,13 @@
 use super::{intersect, lerp_stops, pixel_bounds, premul, scale, Clip, Frame, Kind, Layer, Px, Raster, Space, DEVICE_COORD_LIMIT};
 use makepad_web_css::map_point;
 use makepad_web_types::{
-    ellipse_mask, polygon_mask, BorderRadii, ClipShape as BasicShape, Color, CoverageMask, DecorationStyle, FilterOp,
+    polygon_mask, BorderRadii, ClipShape as BasicShape, Color, CoverageMask, DecorationStyle, FilterOp,
     GradientFill, Point, Rect, Size, MAX_FILTER_REACH_PX,
 };
+
+#[path = "software_backdrop.rs"]
+mod backdrop;
+pub(super) use backdrop::establishes_backdrop_root;
 
 impl Raster<'_> {
     /// UA geometry in units of thickness: double strokes have a one-unit gap, dots alternate 1 on/1 off, dashes 3
@@ -49,12 +53,11 @@ impl Raster<'_> {
     pub(super) fn fill_gradient(&mut self, rect: Rect, radii: BorderRadii, tile: Rect, pitch: Size, fill: &GradientFill) {
         if fill.stops.is_empty() { return; }
         let stops: Vec<(f32, Px)> = fill.stops.iter().map(|s| (s.offset, premul(s.color))).collect();
-        let size = Size::new(tile.width, tile.height);
-        self.fill_tiled(rect, radii, tile, pitch, |u| lerp_stops(&stops, fill.wrap(fill.kind.t(u, size))));
+        self.fill_tiled(rect, radii, tile, pitch, |u, size| lerp_stops(&stops, fill.wrap(fill.kind.t(u, size))));
     }
 
-    /// The shader gets a tile-local point. Spacing gaps stay transparent.
-    pub(super) fn fill_tiled(&mut self, rect: Rect, radii: BorderRadii, tile: Rect, pitch: Size, shade: impl Fn(Point) -> Px) {
+    /// The shader gets a tile-local point and effective tile size. Spacing gaps stay transparent.
+    pub(super) fn fill_tiled(&mut self, rect: Rect, radii: BorderRadii, tile: Rect, pitch: Size, shade: impl Fn(Point, Size) -> Px) {
         let Some(sp) = self.space() else { return };
         if tile.width <= 0.0 || tile.height <= 0.0 { return; }
         let single = pitch.width <= 0.0 && pitch.height <= 0.0;
@@ -70,6 +73,10 @@ impl Raster<'_> {
         }
         // The first tile starts on a pixel boundary, as the box it fills does.
         let origin = sp.snapped_local(tile);
+        let sample_size = Size::new(
+            if pitch.width <= 0.0 && origin.width > 0.0 { origin.width } else { tile.width },
+            if pitch.height <= 0.0 && origin.height > 0.0 { origin.height } else { tile.height },
+        );
         self.blit(pixel_bounds(sp.device_rect(area), 1.0), &|x, y| {
             let mut cov = sp.coverage(rect, radii, x, y);
             if single {
@@ -82,10 +89,10 @@ impl Raster<'_> {
             let p = sp.local(x, y);
             let wrap = |v: f32, pitch: f32| if pitch > 0.0 { v.rem_euclid(pitch) } else { v };
             let u = Point::new(wrap(p.x - origin.x, pitch.width), wrap(p.y - origin.y, pitch.height));
-            if !single && (u.x < 0.0 || u.y < 0.0 || u.x >= tile.width || u.y >= tile.height) {
+            if !single && (u.x < 0.0 || u.y < 0.0 || u.x >= sample_size.width || u.y >= sample_size.height) {
                 return [0.0; 4];
             }
-            scale(shade(u), cov)
+            scale(shade(u, sample_size), cov)
         });
     }
 }
@@ -102,9 +109,27 @@ impl Raster<'_> {
         if self.saturated(Kind::Clip) { return; }
         let bounds = intersect(self.clip.bounds, self.layers.last().unwrap().domain);
         let mask = match (self.space(), shape) {
-            (Some(sp), BasicShape::Ellipse { center, radii }) => ellipse_mask(bounds, sp.m, *center, *radii),
+            (Some(sp), BasicShape::Ellipse { center, radii }) => super::software_ellipse::coverage_mask(bounds, sp, *center, *radii),
             (Some(sp), BasicShape::Polygon { points, even_odd }) => {
-                let vertices: Vec<_> = points.iter().map(|&p| map_point(sp.m, p)).collect();
+                let mut vertices: Vec<_> = points.iter().map(|&p| map_point(sp.m, p)).collect();
+                // Axis-aligned (rectilinear) polygons under an axis-aligned transform snap
+                // their edges to pixel boundaries, matching how box fills and `inset()` clips snap.
+                // An edge whose reverse is also in the polygon (the bridges joining subpaths) adds
+                // no winding, so it does not count against that.
+                if sp.axis && vertices.len() >= 3 {
+                    let key = |a: Point, b: Point| [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()];
+                    let edges: std::collections::HashSet<_> =
+                        (0..vertices.len()).map(|i| key(vertices[i], vertices[(i + 1) % vertices.len()])).collect();
+                    let rectilinear = vertices.iter().enumerate().all(|(i, &a)| {
+                        let b = vertices[(i + 1) % vertices.len()];
+                        (a.x - b.x).abs() <= 1e-3 || (a.y - b.y).abs() <= 1e-3 || edges.contains(&key(b, a))
+                    });
+                    if rectilinear {
+                        for v in &mut vertices {
+                            *v = Point::new(v.x.round(), v.y.round());
+                        }
+                    }
+                }
                 polygon_mask(bounds, &vertices, *even_odd)
             }
             _ => CoverageMask { bounds: [0; 4], samples: Vec::new() },
@@ -116,7 +141,7 @@ impl Raster<'_> {
 
 /// Filter Effects 1 Gaussian approximation. For even d, offset the first two windows by opposite half pixels and
 /// centre the third (width d+1). Transparent samples outside a line still count in the divisor.
-fn blur<const N: usize>(px: &mut [[f32; N]], w: usize, h: usize, sigma: Size) {
+pub(super) fn blur<const N: usize>(px: &mut [[f32; N]], w: usize, h: usize, sigma: Size) {
     if px.is_empty() {
         return;
     }
@@ -243,7 +268,7 @@ fn shadow_behind(p: Px, color: Px, alpha: f32) -> Px {
     std::array::from_fn(|k| p[k] + color[k] * behind)
 }
 
-fn apply_ops(layer: &mut Layer, ops: &[FilterOp], sp: Space, target: [i32; 4]) {
+pub(super) fn apply_ops(layer: &mut Layer, ops: &[FilterOp], sp: Space, target: [i32; 4]) {
     let (mut need, limit) = (target, reach_limit(target));
     let outputs: Vec<_> = ops.iter().rev().map(|op| {
         let output = need;
@@ -367,46 +392,7 @@ impl Raster<'_> {
         self.blit(layer.bounds, &|x, y| layer.px[layer.index(x.floor() as i32, y.floor() as i32)]);
     }
 
-    pub(super) fn backdrop(&mut self, rect: Rect, radii: BorderRadii, ops: &[FilterOp]) {
-        let Some(sp) = self.space() else { return };
-        if self.hidden != 0 || ops.is_empty() {
-            return;
-        }
-        let current = self.layers.last_mut().expect("current layer");
-        let target = intersect(intersect(self.clip.bounds, current.domain), pixel_bounds(sp.device_rect(rect), 0.));
-        if target[0] >= target[2] || target[1] >= target[3] {
-            return;
-        }
-        // Work backwards to include pixels outside the output rectangle that
-        // contribute to blur or a shadow. Only write the rounded target back.
-        let domain = required_input(target, ops, sp, reach_limit(target));
-        let bounds = intersect(current.bounds, domain);
-        if bounds[0] == bounds[2] || bounds[1] == bounds[3] { return; }
-        let mut layer = Layer::new(bounds, [0.; 4], 1.);
-        layer.domain = domain;
-        let width = (bounds[2] - bounds[0]) as usize;
-        for y in bounds[1]..bounds[3] {
-            let src = current.index(bounds[0], y);
-            let dst = layer.index(bounds[0], y);
-            layer.px[dst..dst + width].copy_from_slice(&current.px[src..src + width]);
-        }
-        apply_ops(&mut layer, ops, sp, target);
-        let target = current.include(intersect(target, layer.bounds));
-        for y in target[1]..target[3] {
-            for x in target[0]..target[2] {
-                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let mut cov = sp.coverage(rect, radii, cx, cy);
-                for s in &self.clip.shapes {
-                    cov *= s.coverage(cx, cy);
-                }
-                let i = current.index(x, y);
-                let (src, dst) = (layer.px[layer.index(x, y)], &mut current.px[i]);
-                for k in 0..4 {
-                    dst[k] += (src[k] - dst[k]) * cov;
-                }
-            }
-        }
-    }
+
 }
 #[cfg(test)]
 mod tests {
@@ -547,7 +533,7 @@ mod tests {
         assert_eq!(fb.pixel(2, 2), Color::rgb(64, 128, 0), "the covered interior keeps the child composite");
         let shape = BasicShape::Ellipse { center: Point::new(16., 16.), radii: Size::new(14., 14.) };
         let fb = render(vec![DisplayItem::PushClipShape(shape), fill(Rect::new(8., 14., 4., 4.), Color::WHITE),
-            DisplayItem::BackdropFilter { rect: Rect::new(14., 14., 8., 4.), radii: BorderRadii::ZERO, ops: vec![
+            DisplayItem::BackdropFilter { rect: Rect::new(8., 14., 14., 4.), radii: BorderRadii::ZERO, ops: vec![
                 FilterOp::DropShadow { offset: Point::new(8., 0.), blur: 0., color: Color::WHITE }] }, DisplayItem::PopClip]);
         assert_eq!(fb.pixel(17, 16), Color::WHITE, "backdrop can spread group ink into unallocated pixels");
     }

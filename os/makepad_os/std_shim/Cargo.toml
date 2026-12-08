@@ -21,6 +21,13 @@ doctest = false
 [dependencies]
 makepad-os-core = { path = "../core" }
 
+[dev-dependencies]
+makepad-git = { path = "../../../libs/git" }
+
+[[test]]
+name = "fs_store_git_mount"
+path = "src/fs_store.rs"
+
 # One object: every exported C function stays in the link through HOST_SYMBOLS.
 [profile.release]
 panic = "abort"

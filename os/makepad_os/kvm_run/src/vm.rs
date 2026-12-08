@@ -26,7 +26,7 @@ use crate::kvm_abi::*;
 use crate::net_bridge::Bridge;
 use crate::virtio_mmio::{BlkDevice, GuestRam, InputDevice, NetDevice};
 use makepad_os_core::abi::{
-    BootArch, BootInfo, FramebufferInfo, PhysMemKind, VirtioInputEvent, PhysMemRegion, PhysSpan, PixelFormat, VirtioMmioDesc, ACPI_CREATOR_ID, BOOT_FLAG_AB_CONFIG, BOOT_FLAG_DISABLE_SMT, BOOT_FLAG_KVM,
+    BootArch, BootInfo, FramebufferInfo, NetBootCfg, PhysMemKind, VirtioInputEvent, PhysMemRegion, PhysSpan, PixelFormat, VirtioMmioDesc, ACPI_CREATOR_ID, BOOT_FLAG_AB_CONFIG, BOOT_FLAG_DISABLE_SMT, BOOT_FLAG_KVM,
     BOOT_FLAG_ROLLED_BACK, BOOT_FLAG_TRIAL_BOOT, BOOT_INFO_MAGIC, BOOT_INFO_VERSION, BSP_STACK_SIZE, MAX_BOOT_RESERVED, MAX_VIRTIO_MMIO, NET_GUEST_MAC,
     PHYS_AP_TRAMPOLINE, PHYS_LOW_RESERVED_END, PSTORE_LEN, SLOT_A, SLOT_FLAG_LAST_ROLLED_BACK, VA_BSP_STACK_TOP, VA_HHDM_BASE, VA_KERNEL_BASE, VA_WC_BASE,
     VIRTIO_BLK_GSI, VIRTIO_ID_BLK, VIRTIO_ID_INPUT, VIRTIO_ID_NET, VIRTIO_INPUT_GSI, VIRTIO_MMIO_BLK_PHYS, VIRTIO_MMIO_INPUT_PHYS, VIRTIO_MMIO_NET_PHYS,
@@ -84,6 +84,12 @@ pub struct Config {
     pub ram_store: Option<String>,
     /// `BOOT_FLAG_DISABLE_SMT`: SMT off for the whole machine (`smt=off`).
     pub smt_off: bool,
+    /// Optional `makepados.net` file (`ip=... [gw=...] [watchdog_secs=N]`) placed into `BootInfo::net`.
+    pub net_cfg: Option<String>,
+    /// Optional return-to-Linux failsafe watchdog timeout in seconds (overrides `makepados.net`).
+    pub watchdog_secs: u16,
+    /// Exit 0 (instead of 1) when the guest requests a clean hardware reboot via port `0xCF9`.
+    pub expect_reboot: bool,
 }
 
 impl Config {
@@ -484,6 +490,13 @@ fn build_guest(ram: &Mapping, kernel: &[u8], initrd: Option<&[u8]>, ram_store: O
     // The host's clock, as a loader's real-time clock would give it. 0 (a host clock before
     // 1970) tells the kernel there is none.
     bi.boot_wall_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Some(path) = &config.net_cfg {
+        let text = std::fs::read(path).map_err(|e| format!("--net {path}: {e}"))?;
+        bi.net = NetBootCfg::parse(&text).ok_or_else(|| format!("--net {path}: invalid makepados.net config"))?;
+    }
+    if config.watchdog_secs != 0 {
+        bi.net.watchdog_secs_le = config.watchdog_secs.to_le_bytes();
+    }
     unsafe { (ram.ptr.add(BOOT_DATA as usize) as *mut BootInfo).write_unaligned(bi) };
     Ok(loaded.entry_va)
 }
@@ -725,6 +738,7 @@ struct Machine {
     mock_nvme: Option<MockSsd>,
     mock_xhci: Option<MockUsb>,
     no_serial: bool,
+    expect_reboot: bool,
 }
 
 impl Machine {
@@ -872,6 +886,13 @@ impl Machine {
             }
             EXIT_PORT if value == EXIT_PASS => self.stop(0),
             EXIT_PORT if value == EXIT_FAIL => self.stop(1),
+            0xCF9 if value & 0x06 == 0x06 => {
+                if let Ok(mut uart) = self.uart.lock() {
+                    uart.flush();
+                }
+                println!("[makepad-kvm] guest hardware reboot (port 0xCF9={value:#04x})");
+                self.stop(if self.expect_reboot { 0 } else { 1 });
+            }
             _ => {}
         }
     }
@@ -1180,6 +1201,7 @@ pub fn run(config: &Config) -> Result<i32, String> {
         },
         mock_xhci: config.mock_xhci.then(|| MockUsb::new(GuestRam { ptr: ram.ptr, len: ram.len }, vm_fd)),
         no_serial: config.no_serial,
+        expect_reboot: config.expect_reboot,
     };
     let deadline = started + Duration::from_secs(config.timeout_secs);
     std::thread::scope(|scope| {

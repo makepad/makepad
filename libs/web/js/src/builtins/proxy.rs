@@ -3,7 +3,7 @@
 use super::{arg, array_like_to_vec, methods, object::PropDesc, regexp::get_method};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::object::{ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::collections::HashSet;
@@ -41,9 +41,8 @@ fn revocable(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
     let vm = &mut *cx.vm;
     let revoke = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::ProxyRevoker(proxy));
     let name = vm.new_string("");
-    let f = vm.heap.obj_mut(revoke);
-    f.shape = vm.realm.fn_shape;
-    f.slots = vec![SlotValue::Data(JsValue::from_i32(0)), SlotValue::Data(name)];
+    let fn_shape = vm.realm.fn_shape;
+    vm.heap.obj_mut(revoke).init_inline_2(fn_shape, JsValue::from_i32(0), name);
     let pair = vm.new_object();
     vm.define_value(pair, Atom::PROXY, JsValue::from_obj(proxy), PropFlags::DEFAULT);
     vm.define_value(pair, Atom::REVOKE, JsValue::from_obj(revoke), PropFlags::DEFAULT);
@@ -56,7 +55,7 @@ pub(crate) fn revoke(vm: &mut Vm, revoker: ObjId, proxy: ObjId) {
         *handler = None;
         // An inactive revoker has the same call behavior as Function.prototype.
         let ObjectKind::NativeFn { func, .. } = vm.heap.obj(vm.realm.function_proto).kind else { unreachable!() };
-        vm.heap.obj_mut(revoker).kind = ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false };
+        vm.set_object_kind(revoker, ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false });
     }
 }
 

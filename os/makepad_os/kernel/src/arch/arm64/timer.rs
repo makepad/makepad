@@ -3,7 +3,7 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
-use makepad_os_core::arm64::{ns_to_ticks, tick_tval, ticks_to_ns};
+use makepad_os_core::arm64::{next_timer_interval_ns, ns_to_ticks, ns_tval, ticks_to_ns, DEFAULT_TICK_NS, MIN_ONESHOT_NS};
 
 /// When `CNTFRQ_EL0` reads 0 (firmware did not set it): the RK3399's crystal.
 pub const RK3399_TIMER_HZ: u64 = 24_000_000;
@@ -49,11 +49,20 @@ pub fn delay_us(us: u64) {
 /// Starts the periodic tick on this core every `ms`.
 pub fn arm_tick_ms(ms: u64) {
     TICK_MS.store(ms, Ordering::Relaxed);
-    rearm();
+    arm_oneshot_ns(tick_ns());
 }
 
-fn rearm() {
-    let tval = tick_tval(TICK_MS.load(Ordering::Relaxed).max(1), freq_hz());
+pub fn tick_ns() -> u64 {
+    let ms = TICK_MS.load(Ordering::Relaxed);
+    if ms == 0 { DEFAULT_TICK_NS } else { ms.saturating_mul(1_000_000) }
+}
+
+pub fn rearm_for_deadline(deadline_ns: u64) {
+    arm_oneshot_ns(next_timer_interval_ns(monotonic_ns(), tick_ns(), deadline_ns));
+}
+
+pub fn arm_oneshot_ns(ns: u64) {
+    let tval = ns_tval(ns.max(MIN_ONESHOT_NS), freq_hz());
     // SAFETY: programming this core's EL1 physical timer.
     unsafe { asm!("msr cntp_tval_el0, {}", "mov {t}, #1", "msr cntp_ctl_el0, {t}", "isb", in(reg) u64::from(tval), t = out(reg) _, options(nomem, nostack)) };
 }
@@ -66,8 +75,8 @@ pub fn stop() {
 /// The tick interrupt: count it and schedule the next.
 pub fn on_tick() {
     if super::core_index() == 0 { TICKS.fetch_add(1, Ordering::Relaxed); }
-    super::sched_arm64::on_tick();
-    rearm();
+    let deadline_ns = super::sched_arm64::on_tick();
+    rearm_for_deadline(deadline_ns);
 }
 
 pub fn ticks() -> u64 {

@@ -7,7 +7,7 @@
 //! the checkpoint after a turn scans the document once per DOM generation
 //! for elements a definition can upgrade.
 use crate::fetch_js::Capability;
-use crate::js_host::{method, report_throw, with_host, HostClass, WebHost};
+use crate::js_host::{method, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
@@ -51,6 +51,7 @@ pub(crate) struct CustomElementDef {
     pub observed_attrs: Vec<String>,
     pub connected_cb: Option<ObjId>,
     pub disconnected_cb: Option<ObjId>,
+    pub connected_move_cb: Option<ObjId>,
     pub adopted_cb: Option<ObjId>,
     pub attr_changed_cb: Option<ObjId>,
 }
@@ -59,6 +60,7 @@ pub(crate) enum Reaction {
     Upgrade(NodeId),
     Connected(NodeId),
     Disconnected(NodeId),
+    ConnectedMove(NodeId),
     Adopted(NodeId),
     AttrChanged { node: NodeId, name: String, old: Option<String>, new: Option<String> },
 }
@@ -66,7 +68,7 @@ pub(crate) enum Reaction {
 impl Reaction {
     fn node(&self) -> NodeId {
         match self {
-            Self::Upgrade(n) | Self::Connected(n) | Self::Disconnected(n) | Self::Adopted(n) => *n,
+            Self::Upgrade(n) | Self::Connected(n) | Self::Disconnected(n) | Self::ConnectedMove(n) | Self::Adopted(n) => *n,
             Self::AttrChanged { node, .. } => *node,
         }
     }
@@ -97,7 +99,7 @@ impl CustomElementsState {
     pub fn trace(&self, tr: &mut GcTracer<'_>) {
         if let Some(r) = self.registry_obj { tr.mark_obj(r); }
         for d in self.by_name.values() {
-            for f in [Some(d.ctor), Some(d.proto), d.connected_cb, d.disconnected_cb, d.adopted_cb, d.attr_changed_cb].into_iter().flatten() {
+            for f in [Some(d.ctor), Some(d.proto), d.connected_cb, d.disconnected_cb, d.connected_move_cb, d.adopted_cb, d.attr_changed_cb].into_iter().flatten() {
                 tr.mark_obj(f);
             }
         }
@@ -197,6 +199,29 @@ pub(crate) fn inserted(h: &mut WebHost, node: NodeId) {
     }
 }
 
+/// After `node` was atomically moved via `moveBefore`: slot signals and
+/// `connectedMoveCallback` (or `disconnectedCallback` + `connectedCallback`).
+pub(crate) fn moved(h: &mut WebHost, node: NodeId) {
+    crate::shadow_js::signal_for(h, node);
+    crate::shadow_js::signal_slots_in(h, node);
+    if h.custom_elements.by_name.is_empty() || !h.page.dom.is_connected(h.page.doc, node) { return; }
+    let ce = &mut h.custom_elements;
+    for n in shadow_including(&h.page.dom, node) {
+        let dom = &h.page.dom;
+        let Some((has_move, has_disc, has_conn)) = ce.def_for(dom, n).map(|d| {
+            (d.connected_move_cb.is_some(), d.disconnected_cb.is_some(), d.connected_cb.is_some())
+        }) else { continue };
+        if dom.element_data(n).is_some_and(|e| e.custom_defined) {
+            if has_move {
+                ce.reactions.push_back(Reaction::ConnectedMove(n));
+            } else {
+                if has_disc { ce.reactions.push_back(Reaction::Disconnected(n)); }
+                if has_conn { ce.reactions.push_back(Reaction::Connected(n)); }
+            }
+        }
+    }
+}
+
 /// Queues upgrades for the elements a fragment parser just made.
 pub(crate) fn upgrade_new(h: &mut WebHost, root: NodeId) {
     if h.custom_elements.by_name.is_empty() { return; }
@@ -214,10 +239,13 @@ pub(crate) fn set_attr(h: &mut WebHost, n: NodeId, name: &str, value: Option<&st
     let slotting = name == "slot";
     if slotting { crate::shadow_js::signal_for(h, n); }
     match value {
-        Some(v) => h.page.dom.set_attr(n, name, v),
+        Some(v) => {
+            h.page.dom.set_attr(n, name, v);
+            h.attrs.sync_plain_set(n, name, v);
+        }
         None => h.page.dom.remove_attr(n, name),
     }
-    if name == "src" && value.is_some() { crate::scripts::script_connected(h,n); }
+    if (name == "src" || name == "href") && value.is_some() { crate::scripts::script_connected(h,n); }
     if name == "async" && old.is_none() && value.is_some() && h.page.dom.is_element(n,Namespace::Html,"script") {
         h.page.non_force_async.insert(n);
     }
@@ -290,6 +318,7 @@ fn callback(cx: &mut JsContext, r: Reaction) -> JsResult<()> {
         let cb = match &r {
             Reaction::Connected(_) => d.connected_cb,
             Reaction::Disconnected(_) => d.disconnected_cb,
+            Reaction::ConnectedMove(_) => d.connected_move_cb,
             Reaction::Adopted(_) => d.adopted_cb,
             Reaction::AttrChanged { .. } => d.attr_changed_cb,
             Reaction::Upgrade(_) => None,
@@ -311,7 +340,7 @@ fn callback(cx: &mut JsContext, r: Reaction) -> JsResult<()> {
     let result = match call {
         Ok(Some((cb, this, args))) => match cx.call(JsValue::from_obj(cb), this, &args) {
             Ok(_) => Ok(()),
-            Err(JsException::Thrown(e)) => { cx.root(e); report_throw(cx, e) }
+            Err(JsException::Thrown(e)) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0) }
             Err(e) => Err(e),
         },
         Ok(None) => Ok(()),
@@ -363,7 +392,7 @@ fn upgrade(cx: &mut JsContext, n: NodeId) -> JsResult<()> {
     });
     let reported = match (outcome, result) {
         (Err(e), _) => Err(e),
-        (Ok(Some(JsException::Thrown(e))), _) | (Ok(None), Err(JsException::Thrown(e))) => { cx.root(e); report_throw(cx, e) }
+        (Ok(Some(JsException::Thrown(e))), _) | (Ok(None), Err(JsException::Thrown(e))) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0) }
         (Ok(Some(e)), _) | (Ok(None), Err(e)) => Err(e),
         (Ok(None), Ok(_)) => Ok(()),
     };
@@ -394,7 +423,7 @@ fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsVal
         // The existing wrapper keeps its identity and takes the class's prototype.
         h.page.dom.set_custom_defined(node, true);
         let wrapper = h.wrap_node(vm, node);
-        vm.heap.obj_mut(wrapper.as_obj().unwrap()).proto = Some(proto);
+        vm.set_object_proto(wrapper.as_obj().unwrap(), Some(proto));
         Ok(Err(wrapper))
     })?;
     let (name, proto) = match found { Err(upgraded) => return Ok(upgraded), Ok(def) => def };
@@ -405,7 +434,7 @@ fn html_element(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsVal
         h.page.dom.set_custom_defined(n, true);
         h.detached_roots.insert(n);
         let wrapper = h.wrap_node(vm, n);
-        vm.heap.obj_mut(wrapper.as_obj().unwrap()).proto = Some(proto);
+        vm.set_object_proto(wrapper.as_obj().unwrap(), Some(proto));
         Ok(wrapper)
     })
 }
@@ -431,10 +460,10 @@ pub(crate) fn create_defined(cx: &mut JsContext, name: &str) -> JsResult<Option<
             })))?;
             if ok { Ok(Some(v)) } else {
                 let e = cx.vm.type_error("Custom element constructor returned a wrong element");
-                match e { JsException::Thrown(e) => { cx.root(e); report_throw(cx, e).map(|_| None) } e => Err(e) }
+                match e { JsException::Thrown(e) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0).map(|_| None) } e => Err(e) }
             }
         }
-        Err(JsException::Thrown(e)) => { cx.root(e); report_throw(cx, e).map(|_| None) }
+        Err(JsException::Thrown(e)) => { cx.root(e); crate::events_extra::report_exception_at(cx, e, "", 0, 0).map(|_| None) }
         Err(e) => Err(e),
     };
     cx.root_reset(mark);
@@ -463,12 +492,12 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     }
     with_host(cx, |_, h| { h.custom_elements.defining.insert(name.clone()); Ok(()) })?;
     let mark = cx.root_mark();
-    let read = (|| -> JsResult<(ObjId, [Option<ObjId>; 4], Vec<String>)> {
+    let read = (|| -> JsResult<(ObjId, [Option<ObjId>; 5], Vec<String>)> {
         let proto = cx.get_v(ctor, Atom::PROTOTYPE)?;
         let Some(proto_obj) = proto.as_obj() else { return Err(cx.vm.type_error("Custom element prototype is not an object")) };
         cx.root(proto);
-        let mut cbs = [None; 4];
-        for (i, key) in ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback"].iter().enumerate() {
+        let mut cbs = [None; 5];
+        for (i, key) in ["connectedCallback", "disconnectedCallback", "adoptedCallback", "attributeChangedCallback", "connectedMoveCallback"].iter().enumerate() {
             let v = cx.get_named(proto, key)?;
             if v.is_undefined() { continue; }
             if !cx.vm.is_callable(v) { return Err(cx.vm.type_error(&format!("{key} is not a function"))); }
@@ -486,11 +515,11 @@ fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     })();
     let caps = with_host(cx, |vm, h| {
         h.custom_elements.defining.remove(&name);
-        let (proto, [connected_cb, disconnected_cb, adopted_cb, attr_changed_cb], observed_attrs) = read?;
+        let (proto, [connected_cb, disconnected_cb, adopted_cb, attr_changed_cb, connected_move_cb], observed_attrs) = read?;
         if taken(h) { return Err(h.dom_exception(vm, "NotSupportedError", "This name or constructor is already defined")); }
         let ce = &mut h.custom_elements;
         ce.by_name.insert(name.clone(), CustomElementDef {
-            name: name.clone(), ctor: ctor_obj, proto, observed_attrs, connected_cb, disconnected_cb, adopted_cb, attr_changed_cb,
+            name: name.clone(), ctor: ctor_obj, proto, observed_attrs, connected_cb, disconnected_cb, connected_move_cb, adopted_cb, attr_changed_cb,
         });
         ce.by_ctor.insert(ctor_obj, name.clone());
         for n in shadow_including(&h.page.dom, h.page.doc) {

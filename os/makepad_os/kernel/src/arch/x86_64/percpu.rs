@@ -51,6 +51,14 @@ pub struct CpuLocal {
     pub rt_owner_handle: AtomicU64,
     /// `PairCoRun`: the core that runs the other thread of the pair; `u32::MAX` when none.
     pub rt_paired_sibling: AtomicU32,
+    // --- x86_64 hardware hypervisor state (`arch::x86_64::{svm, vmx, vmm}`) ---
+    pub hv_enabled: AtomicBool,
+    pub hv_active_vmcs_pa: AtomicU64,
+    pub hv_pending_vmclear_pa: AtomicU64,
+    pub hv_asid_gen: AtomicU64,
+    pub hv_next_asid: AtomicU32,
+    pub hv_host_area_pa: AtomicU64,
+    pub hv_host_vmcb_pa: AtomicU64,
 }
 
 impl CpuLocal {
@@ -85,6 +93,13 @@ impl CpuLocal {
             rt_stop_requested: AtomicBool::new(false),
             rt_owner_handle: AtomicU64::new(0),
             rt_paired_sibling: AtomicU32::new(u32::MAX),
+            hv_enabled: AtomicBool::new(false),
+            hv_active_vmcs_pa: AtomicU64::new(0),
+            hv_pending_vmclear_pa: AtomicU64::new(0),
+            hv_asid_gen: AtomicU64::new(1),
+            hv_next_asid: AtomicU32::new(1),
+            hv_host_area_pa: AtomicU64::new(0),
+            hv_host_vmcb_pa: AtomicU64::new(0),
         }
     }
 

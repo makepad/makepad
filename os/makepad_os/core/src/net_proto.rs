@@ -8,6 +8,25 @@
 use crate::abi::OTA_CHUNK_MAGIC;
 use crate::ota::{OtaStatus, OTA_HEADER_LEN};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetLink {
+    pub up: bool,
+    pub speed_mbps: u16,
+    pub full_duplex: bool,
+}
+
+/// Non-blocking, allocation-free Ethernet frames, excluding the frame check sequence.
+pub trait NetDevice {
+    fn mac(&self) -> [u8; 6];
+    fn link(&self) -> NetLink;
+    /// False when the frame is invalid or the transmit ring is full.
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// Copies the next good frame, truncated to the provided buffer.
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize>;
+    fn tx_idle(&mut self) -> bool;
+    fn rx_bad(&self) -> u64 { 0 }
+}
+
 pub const ETH_HDR_LEN: usize = 14;
 pub const ETH_MIN_FRAME: usize = 60; // without the frame check sequence
 pub const ETH_MAX_FRAME: usize = 1514;
@@ -486,6 +505,138 @@ impl ChunkAssembler {
     }
 }
 
+/// Incremental RFC 1624 checksum update when replacing an IPv4 address (`old_ip` -> `new_ip`).
+pub fn checksum_update_ip(old_sum: u16, old_ip: [u8; 4], new_ip: [u8; 4]) -> u16 {
+    let mut sum = u32::from(!old_sum);
+    for (o, n) in [
+        (u16::from_be_bytes([old_ip[0], old_ip[1]]), u16::from_be_bytes([new_ip[0], new_ip[1]])),
+        (u16::from_be_bytes([old_ip[2], old_ip[3]]), u16::from_be_bytes([new_ip[2], new_ip[3]])),
+    ] {
+        sum += u32::from(!o) + u32::from(n);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    checksum_finish(sum)
+}
+
+/// Rewrites an Ethernet IPv4 frame's source or destination IP (`ip_offset` = 12 for src, 16 for
+/// dst) when it equals `from_ip`, updating IPv4 and TCP/UDP checksums incrementally (RFC 1624).
+/// Returns `true` when the address matched and was rewritten.
+fn rewrite_ipv4_addr(frame: &mut [u8], ip_offset: usize, from_ip: [u8; 4], to_ip: [u8; 4]) -> bool {
+    if from_ip == to_ip || frame.len() < ETH_HDR_LEN + IPV4_HDR_LEN {
+        return false;
+    }
+    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
+        return false;
+    }
+    let ip = &mut frame[ETH_HDR_LEN..];
+    let ihl = usize::from(ip[0] & 0x0F) * 4;
+    let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if ip[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || total < ihl || total > ip.len() {
+        return false;
+    }
+    if ip[ip_offset..ip_offset + 4] != from_ip {
+        return false;
+    }
+    let proto = ip[9];
+    ip[ip_offset..ip_offset + 4].copy_from_slice(&to_ip);
+    let old_ip_sum = u16::from_be_bytes([ip[10], ip[11]]);
+    let new_ip_sum = checksum_update_ip(old_ip_sum, from_ip, to_ip);
+    ip[10..12].copy_from_slice(&new_ip_sum.to_be_bytes());
+
+    let l4 = &mut ip[ihl..total];
+    match proto {
+        IP_PROTO_TCP if l4.len() >= TCP_HDR_LEN => {
+            let old = u16::from_be_bytes([l4[16], l4[17]]);
+            let new = checksum_update_ip(old, from_ip, to_ip);
+            l4[16..18].copy_from_slice(&new.to_be_bytes());
+        }
+        IP_PROTO_UDP if l4.len() >= UDP_HDR_LEN => {
+            let old = u16::from_be_bytes([l4[6], l4[7]]);
+            if old != 0 {
+                let mut new = checksum_update_ip(old, from_ip, to_ip);
+                if new == 0 {
+                    new = 0xFFFF;
+                }
+                l4[6..8].copy_from_slice(&new.to_be_bytes());
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Rewrites `dst_ip == from_ip` -> `to_ip` in an Ethernet IPv4 frame (1:1 stateless ingress NAT).
+pub fn rewrite_ipv4_dst(frame: &mut [u8], from_ip: [u8; 4], to_ip: [u8; 4]) -> bool {
+    rewrite_ipv4_addr(frame, 16, from_ip, to_ip)
+}
+
+/// Rewrites `src_ip == from_ip` -> `to_ip` in an Ethernet IPv4 frame (1:1 stateless egress NAT)
+/// and, when `dst_mac` is given, sets the Ethernet destination MAC.
+pub fn rewrite_ipv4_src_and_dst_mac(frame: &mut [u8], from_ip: [u8; 4], to_ip: [u8; 4], dst_mac: Option<[u8; 6]>) -> bool {
+    let rewritten = rewrite_ipv4_addr(frame, 12, from_ip, to_ip);
+    if let Some(mac) = dst_mac {
+        if frame.len() >= ETH_HDR_LEN {
+            frame[0..6].copy_from_slice(&mac);
+        }
+    }
+    rewritten
+}
+
+/// Returns the IPv4 next hop for `dst_ip`: `dst_ip` itself when on the same subnet as
+/// `local_ip`/`prefix` (or when `gateway` is `0.0.0.0`), else `gateway`.
+pub const fn next_hop_ip(dst_ip: [u8; 4], local_ip: [u8; 4], prefix: u8, gateway: [u8; 4]) -> [u8; 4] {
+    if gateway[0] == 0 && gateway[1] == 0 && gateway[2] == 0 && gateway[3] == 0 {
+        return dst_ip;
+    }
+    let shift = 32u32.saturating_sub(prefix as u32);
+    let mask = if shift >= 32 { 0 } else { u32::MAX << shift };
+    let dst = u32::from_be_bytes(dst_ip);
+    let loc = u32::from_be_bytes(local_ip);
+    if (dst & mask) == (loc & mask) {
+        dst_ip
+    } else {
+        gateway
+    }
+}
+
+/// Fixed-capacity allocation-free IPv4 -> Ethernet MAC neighbor cache for bare-metal L2 egress.
+#[derive(Clone, Copy, Debug)]
+pub struct NeighborCache<const N: usize> {
+    entries: [([u8; 4], [u8; 6], bool); N],
+    next_evict: usize,
+}
+
+impl<const N: usize> NeighborCache<N> {
+    pub const fn new() -> Self {
+        Self { entries: [([0; 4], [0; 6], false); N], next_evict: 0 }
+    }
+
+    pub fn learn(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+        if N == 0 || ip == [0; 4] || mac == [0; 6] || mac[0] & 1 != 0 {
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.2 && entry.0 == ip {
+                entry.1 = mac;
+                return;
+            }
+        }
+        for entry in &mut self.entries {
+            if !entry.2 {
+                *entry = (ip, mac, true);
+                return;
+            }
+        }
+        let slot = self.next_evict % N;
+        self.entries[slot] = (ip, mac, true);
+        self.next_evict = (slot + 1) % N;
+    }
+
+    pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        self.entries.iter().find(|e| e.2 && e.0 == ip).map(|e| e.1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +821,53 @@ mod tests {
         let sum = internet_checksum(&short[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
         short[ETH_HDR_LEN + 10..ETH_HDR_LEN + 12].copy_from_slice(&sum.to_be_bytes());
         assert_eq!(parse_frame(&short[..n]), Err(NetError::Truncated), "12 bytes are no TCP header");
+    }
+
+    #[test]
+    fn stateless_nat_rewrite_and_neighbor_cache_roundtrip() {
+        let mac_client = [0x02, 0x00, 0x00, 0x00, 0x00, 0x50];
+        let mac_server = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
+        let client_ip = [192, 0, 2, 50];
+        let baremetal_ip = [192, 0, 2, 10];
+        let gw_ip = [192, 0, 2, 1];
+        let client = Endpoint::new(mac_client, client_ip, 54321);
+        let server_bm = Endpoint::new(mac_server, baremetal_ip, 8790);
+        let server_guest = Endpoint::new(mac_server, NET_GUEST_IP, 8790);
+
+        // Ingress TCP: dst baremetal_ip -> NET_GUEST_IP keeps valid IP and TCP checksums.
+        let mut frame = [0u8; ETH_MAX_FRAME];
+        let hdr = TcpHeader { seq: 0x1122_3344, ack: 0x5566_7788, flags: TCP_PSH | TCP_ACK, window: 32768, mss: None };
+        let n = build_tcp(&mut frame, &client, &server_bm, 42, &hdr, b"desklink-tls-hello").unwrap();
+        assert!(rewrite_ipv4_dst(&mut frame[..n], baremetal_ip, NET_GUEST_IP));
+        assert_eq!(parse_frame(&frame[..n]), Ok(Packet::Tcp { src: client, dst: server_guest, header: hdr, payload: b"desklink-tls-hello" }));
+
+        // Egress TCP: src NET_GUEST_IP -> baremetal_ip and dst_mac -> client MAC keeps valid checksums.
+        let mut reply = [0u8; ETH_MAX_FRAME];
+        let bogus_client = Endpoint::new(NET_HOST_MAC, client_ip, 54321);
+        let rn = build_tcp(&mut reply, &server_guest, &bogus_client, 43, &hdr, b"desklink-h264-idr!").unwrap();
+        assert!(rewrite_ipv4_src_and_dst_mac(&mut reply[..rn], NET_GUEST_IP, baremetal_ip, Some(mac_client)));
+        assert_eq!(parse_frame(&reply[..rn]), Ok(Packet::Tcp { src: server_bm, dst: client, header: hdr, payload: b"desklink-h264-idr!" }));
+
+        // UDP rewrite keeps checksum valid too.
+        let mut udp = [0u8; ETH_MAX_FRAME];
+        let un = build_udp(&mut udp, &server_guest, &bogus_client, 44, b"ping").unwrap();
+        assert!(rewrite_ipv4_src_and_dst_mac(&mut udp[..un], NET_GUEST_IP, baremetal_ip, Some(mac_client)));
+        assert_eq!(parse_frame(&udp[..un]), Ok(Packet::Udp { src: server_bm, dst: client, payload: b"ping" }));
+
+        // Next-hop routing and neighbor cache eviction.
+        assert_eq!(next_hop_ip([192, 0, 2, 50], baremetal_ip, 24, gw_ip), [192, 0, 2, 50]);
+        assert_eq!(next_hop_ip([198, 51, 100, 10], baremetal_ip, 24, gw_ip), gw_ip);
+        assert_eq!(next_hop_ip([198, 51, 100, 10], baremetal_ip, 24, [0; 4]), [198, 51, 100, 10]);
+
+        let mut cache = NeighborCache::<2>::new();
+        cache.learn([192, 0, 2, 1], [0x02, 0, 0, 0, 0, 1]);
+        cache.learn([192, 0, 2, 2], [0x02, 0, 0, 0, 0, 2]);
+        assert_eq!(cache.lookup([192, 0, 2, 1]), Some([0x02, 0, 0, 0, 0, 1]));
+        cache.learn([192, 0, 2, 3], [0x02, 0, 0, 0, 0, 3]);
+        assert_eq!(cache.lookup([192, 0, 2, 1]), None);
+        assert_eq!(cache.lookup([192, 0, 2, 3]), Some([0x02, 0, 0, 0, 0, 3]));
+        // Multicast MACs are ignored.
+        cache.learn([192, 0, 2, 4], [0xFF; 6]);
+        assert_eq!(cache.lookup([192, 0, 2, 4]), None);
     }
 }

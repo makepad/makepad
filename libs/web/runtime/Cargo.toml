@@ -5,14 +5,48 @@ edition = "2021"
 description = "Headless static HTML+CSS page runtime, async fetch worker, DOM/CSS/Layout/Paint glue, history, and interaction for the MakepadOS Web Browser"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["web-3d", "wasm", "audio", "rtc"]
+wasm = ["dep:makepad-web-wasm"]
+# WebGL 1/2 and WebGPU for page script. Built in by default; still off at run time until
+# `RuntimeConfig::web_gpu_policy` and a `gpu_backend` turn them on.
+webgl = ["dep:makepad-web-webgl"]
+webgpu = ["dep:makepad-web-webgpu"]
+web-3d = ["webgl", "webgpu"]
+# WebAudio (AudioContext, OfflineAudioContext). Built in by default; still off at run time until
+# `RuntimeConfig::web_audio_policy` turns it on.
+audio = ["dep:makepad-web-audio"]
+# getUserMedia, MediaStream and RTCPeerConnection. Built in by default; still off at run time until
+# `RuntimeConfig::rtc_config` and `media_device_policy` / `media_device_host` turn them on.
+rtc = ["dep:makepad-web-rtc"]
+
 [dependencies]
+makepad-fast-inflate = { path = "../../fast_inflate" }
+makepad-web-wasm = { path = "../wasm", optional = true }
+makepad-web-crypto = { path = "../crypto" }
 makepad-web-types = { path = "../types" }
 makepad-web-net = { path = "../net" }
+makepad-web-idb = { path = "../idb" }
 makepad-web-dom = { path = "../dom" }
 makepad-web-css = { path = "../css" }
 makepad-web-layout = { path = "../layout" }
 makepad-web-paint = { path = "../paint" }
+makepad-opus = { path = "../../opus" }
+makepad-audio-decode = { path = "../../audio_decode" }
+jpeg-encoder = { path = "../../jpeg-encoder" }
 makepad-image-decode = { path = "../../image_decode" }
 makepad-svg = { path = "../../svg" }
 makepad-js = { path = "../js" }
 makepad-base64 = { path = "../../base64" }
+makepad-mp4-index = { path = "../../mp4_index" }
+makepad-webm-demux = { path = "../../webm_demux" }
+makepad-web-webgl = { path = "../webgl", optional = true }
+makepad-web-webgpu = { path = "../webgpu", optional = true }
+makepad-web-audio = { path = "../audio", optional = true }
+makepad-web-rtc = { path = "../rtc", optional = true }
+
+[dev-dependencies]
+# The e2e tests draw through the host's real GPU service.
+makepad-web-gpu-core = { path = "../gpu_core" }
+# The scene tests compile every page shader with the real compiler in front of a recording GPU.
+makepad-web-gpu-shader = { path = "../gpu_shader" }

@@ -108,12 +108,12 @@ pub enum Expr {
     Yield(Option<ExprId>,bool),
     Await(ExprId),
     ImportMeta,
-    DynamicImport(ExprId, Option<ExprId>),
+    DynamicImport(ExprId, Option<ExprId>, crate::module::ImportPhase),
     PrivateKey(Atom),
     HasPrivate(Atom, ExprId),
     ClassInit(ClassInit),
     Spread(ExprId),
-    Template { tag: Option<ExprId>, cooked: Vec<Option<Rc<str>>>, raw: Vec<Rc<str>>, values: Vec<ExprId> },
+    Template { tag: Option<ExprId>, cooked: Vec<Option<crate::wtf16::LiteralStr>>, raw: Vec<Rc<str>>, values: Vec<ExprId> },
     OptionalChain { base: ExprId, parts: Vec<(bool, ChainPart)> },
     PatternAssign(Box<Pattern>, ExprId),
     LogicalAssign(LogOp, ExprId, ExprId),
@@ -121,6 +121,7 @@ pub enum Expr {
     /// A BigInt literal: decimal or `0x`/`0o`/`0b` digits.
     BigInt(Rc<str>),
     Str(Rc<str>),
+    StrUtf16(Rc<[u16]>),
     Ident(Atom),
     This,
     Null,
@@ -187,6 +188,8 @@ impl Pattern {
 pub enum ForInHead {
     Pattern(Pattern),
     Decl(VarKind, Pattern),
+    /// Annex B §B.3.5: non-strict `for (var ident = init in expr)`.
+    VarInit(Atom, ExprId),
     Target(ExprId),
 }
 
@@ -266,12 +269,13 @@ pub enum MemberKind {
     Method,
     Get,
     Set,
+    Accessor,
 }
 
 #[derive(Clone, Debug)]
 pub enum ClassInit {
     Brand(Atom),
-    Field { key: Atom, computed: Option<Atom>, private: bool, value: Option<ExprId> },
+    Field { key: Atom, computed: Option<Atom>, private: bool, value: Option<ExprId>, init_fn: Option<Atom> },
     Method { key: Atom, saved: Atom, kind: MemberKind },
     Block(Atom),
 }
@@ -280,11 +284,16 @@ pub enum ClassInit {
 pub struct ClassMember {
     pub private: bool,
     pub saved: Option<Atom>,
+    pub saved_set: Option<Atom>,
+    pub storage: Option<Atom>,
+    pub init_fn: Option<Atom>,
     pub computed: Option<ExprId>,
     pub key: Atom,
     pub is_static: bool,
     pub kind: MemberKind,
     pub func: Option<FuncNodeId>,
+    pub setter: Option<FuncNodeId>,
+    pub decorators: Vec<ExprId>,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +304,7 @@ pub struct ClassNode {
     pub initializers: [Option<FuncNodeId>; 2],
     pub brands: [Option<Atom>; 2],
     pub members: Vec<ClassMember>,
+    pub decorators: Vec<ExprId>,
 }
 
 pub use crate::module::ImportName as ModuleImportKind;
@@ -317,6 +327,10 @@ pub struct ParsedModule {
     pub requests: Vec<Rc<str>>,
     /// The `type` attribute of each request.
     pub request_types: Vec<crate::module::ModuleType>,
+    /// The sorted `(key, value)` import attributes of each request.
+    pub request_attributes: Vec<Vec<(Rc<str>, Rc<str>)>>,
+    /// The evaluation phase (`Evaluation` or `Defer`) of each request.
+    pub request_phases: Vec<crate::module::ImportPhase>,
     pub imports: Vec<ImportSpec>,
     pub exports: Vec<ExportSpec>,
 }
@@ -334,6 +348,9 @@ pub struct Ast {
     pub sources: Vec<Rc<str>>,
     /// The source span of each function that has one, by function index.
     pub func_spans: Vec<Option<FnSource>>,
+    /// Expression indices wrapped in parentheses (suppresses `IsIdentifierRef`
+    /// and destructuring-literal reinterpretation).
+    pub parenthesized: std::collections::HashSet<u32>,
 }
 
 impl Ast {

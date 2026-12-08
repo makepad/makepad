@@ -147,10 +147,15 @@ pub(super) fn normalized(s: &str, compatibility: bool, composed: bool) -> Option
     if s.chars().all(|c| c < stable) {
         return None;
     }
+    let out = normalize_cps(s.chars().map(|c| c as u32), s.len(), compatibility, composed);
+    Some(out.into_iter().map(|cp| char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+}
+
+fn normalize_cps(cps: impl Iterator<Item = u32>, cap: usize, compatibility: bool, composed: bool) -> Vec<u32> {
     let t = tables();
-    let mut marks = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        t.decompose(c as u32, compatibility, &mut marks);
+    let mut marks = Vec::with_capacity(cap);
+    for cp in cps {
+        t.decompose(cp, compatibility, &mut marks);
     }
     // Canonical ordering: each run of non-starters, by class, stably.
     for run in marks.chunk_by_mut(|a, b| a.0 != 0 && b.0 != 0) {
@@ -176,7 +181,12 @@ pub(super) fn normalized(s: &str, compatibility: bool, composed: bool) -> Option
         blocking = class;
         out.push(cp);
     }
-    Some(out.into_iter().map(|cp| char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+    out
+}
+
+/// The Unicode 17.0 canonical combining class of `cp` (`0` for a starter, `230` for Above).
+pub(crate) fn combining_class(cp: u32) -> u8 {
+    tables().class(cp)
 }
 
 pub(super) fn normalize(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -193,7 +203,19 @@ pub(super) fn normalize(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue])
         "NFKD" => (true, false),
         _ => return Err(cx.vm.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD")),
     };
-    let s = cx.to_string(text)?;
+    let id = text.as_str_id().expect("to_string_value returns string");
+    if cx.vm.heap.is_ill_formed(id) {
+        let cps = cx.vm.js_str(id).code_points();
+        cx.vm.charge_fuel(cps.len() as u64 / 8 + 1)?;
+        let out_cps = normalize_cps(cps.iter().copied(), cps.len(), compatibility, composed);
+        cx.vm.check_string_len(out_cps.len().saturating_mul(2))?;
+        let mut b = crate::wtf16::Utf16Builder::new();
+        for cp in out_cps {
+            b.push_code_point(cp);
+        }
+        return Ok(b.finish_value(cx.vm));
+    }
+    let s = cx.vm.str_of(id).clone();
     // A decomposition is at most 18 code points of at most 4 bytes.
     cx.vm.charge_fuel(s.len() as u64 / 8 + 1)?;
     match normalized(&s, compatibility, composed) {

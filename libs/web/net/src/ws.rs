@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! RFC 6455 client. One worker owns the entire stream, including TLS state.
+//!
+//! `wss://` runs over the browser's own pure-Rust TLS 1.3 (`BrowserStream`) offering only
+//! `http/1.1` in ALPN: the RFC 6455 opening handshake is an HTTP/1.1 Upgrade.
+use crate::h3::TlsForHost;
+use crate::tls_stream::BrowserStream;
 use crate::{Host, Origin, Url};
-use makepad_network::{
-    digest::{base64_encode, Sha1},
-    SocketStream,
-};
+use makepad_network::digest::{base64_encode, Sha1};
+use makepad_os_net::tls13::TlsClientConfig;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -116,30 +119,60 @@ pub trait WsStream: Read + Write + Send {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn shutdown(&mut self);
 }
-impl WsStream for SocketStream {
+impl WsStream for BrowserStream {
     fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
-        SocketStream::set_read_timeout(self, t)
+        BrowserStream::set_read_timeout(self, t)
     }
     fn shutdown(&mut self) {
-        SocketStream::shutdown(self)
+        BrowserStream::shutdown(self)
     }
 }
 pub trait WsTransport: Send + Sync {
     fn connect(&self, url: &Url, timeout: Duration) -> Result<Box<dyn WsStream>, WsError>;
 }
+/// TCP for `ws://`, pure-Rust TLS 1.3 with Web PKI verification for `wss://`.
 #[derive(Default)]
 pub struct SocketWsTransport;
+impl SocketWsTransport {
+    /// A transport that takes each `wss` host's TLS client config (its verification) from
+    /// `tls`; ALPN is always `http/1.1` alone.
+    pub fn with_tls(tls: impl Fn(&str) -> TlsClientConfig + Send + Sync + 'static) -> impl WsTransport {
+        TlsWsTransport(Box::new(tls))
+    }
+}
 impl WsTransport for SocketWsTransport {
     fn connect(&self, url: &Url, timeout: Duration) -> Result<Box<dyn WsStream>, WsError> {
-        let host = match url.host().ok_or(WsError::InvalidUrl("missing host"))? {
-            Host::Ipv6(addr) => addr.to_string(),
-            h => h.to_string(),
-        };
-        let port = url.effective_port().ok_or(WsError::InvalidUrl("missing port"))?;
-        let socket = SocketStream::connect_timeout(&host, &port.to_string(), url.scheme() == "wss", false, timeout)?;
-        socket.set_write_timeout(Some(Duration::from_millis(15)))?;
-        Ok(Box::new(socket))
+        connect_ws(url, None, timeout)
     }
+}
+struct TlsWsTransport(TlsForHost);
+impl WsTransport for TlsWsTransport {
+    fn connect(&self, url: &Url, timeout: Duration) -> Result<Box<dyn WsStream>, WsError> {
+        connect_ws(url, Some(&self.0), timeout)
+    }
+}
+/// The one protocol a WebSocket over TLS may negotiate (RFC 6455 §4.1; never `h2`).
+const WS_ALPN: [&[u8]; 1] = [b"http/1.1"];
+fn connect_ws(url: &Url, tls: Option<&TlsForHost>, timeout: Duration) -> Result<Box<dyn WsStream>, WsError> {
+    let host = match url.host().ok_or(WsError::InvalidUrl("missing host"))? {
+        Host::Ipv6(addr) => addr.to_string(),
+        h => h.to_string(),
+    };
+    let port = url.effective_port().ok_or(WsError::InvalidUrl("missing port"))?;
+    let socket = match (url.scheme() == "wss", tls) {
+        (true, None) => BrowserStream::connect_https(&host, port, &WS_ALPN, timeout)?,
+        (true, Some(tls)) => {
+            let mut cfg = tls(&host);
+            cfg.alpn = WS_ALPN.iter().map(|p| p.to_vec()).collect();
+            BrowserStream::connect_tls(&host, port, cfg, timeout)?
+        }
+        (false, _) => BrowserStream::connect_plain(&host, port, timeout)?,
+    };
+    if socket.negotiated_alpn().is_some_and(|p| p != b"http/1.1") {
+        return Err(WsError::HandshakeFailed("the server chose a protocol other than http/1.1".into()));
+    }
+    socket.set_write_timeout(Some(Duration::from_millis(15)))?;
+    Ok(Box::new(socket))
 }
 
 pub struct WsConnection {
@@ -217,6 +250,9 @@ pub fn valid_protocol(s: &str) -> bool {
 fn validate(req: &WsHandshakeRequest) -> Result<(), WsError> {
     if !matches!(req.url.scheme(), "ws" | "wss") || req.url.host().is_none() || req.url.fragment().is_some() {
         return Err(WsError::InvalidUrl("expected a ws or wss URL without a fragment"));
+    }
+    if crate::fetch::is_blocked_port(&req.url) {
+        return Err(WsError::InvalidUrl("blocked port"));
     }
     let mut seen = std::collections::HashSet::new();
     if req.protocols.iter().any(|p| !valid_protocol(p) || !seen.insert(p)) {

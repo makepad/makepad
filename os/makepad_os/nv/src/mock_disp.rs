@@ -1,5 +1,5 @@
-//! The mock display: one head with the raster the firmware set up, one window on
-//! it, and that window's channel (Slice 6D).
+//! The mock display: head 0 with the raster the firmware set up, one window on it, and that
+//! window's channel (Slice 6D); `mock_disp_aux` adds the other heads and their monitors.
 //!
 //! Like the rest of the mock it decides nothing from what it expects a driver to do. At boot
 //! the window shows the firmware's surface (the linear framebuffer, in system memory). A
@@ -21,6 +21,7 @@
 
 use crate::disp::*;
 use crate::gsp_rpc::{le32, le64, put32, put64};
+use crate::mock_disp_aux::{mock_edid, MockHead};
 use crate::mock_hw::MockMem;
 use crate::regs::*;
 use std::collections::VecDeque;
@@ -114,8 +115,8 @@ struct Latch {
     immediate: bool,
 }
 
-struct Win {
-    handle: u32,
+pub(crate) struct Win {
+    pub(crate) handle: u32,
     ptr_mask: u32,
     pb: u64,
     pb_words: u32,
@@ -144,7 +145,7 @@ pub struct MockDisp {
     /// Wake events to post (their bodies), which `MockBlackwell` takes after each call.
     pub events: Vec<Vec<u8>>,
     armed: Image,
-    win: Option<Win>,
+    pub(crate) win: Option<Win>,
     /// The wake event's object and its notifier index.
     event: Option<(u32, u32)>,
     /// The display objects RM holds: `(handle, class)`.
@@ -153,6 +154,8 @@ pub struct MockDisp {
     scans: VecDeque<MockScan>,
     scan_count: u64,
     scan_index: u32,
+    /// Head 0 first (its channel is the fields above); the others carry their own (`mock_disp_aux`).
+    pub heads: Vec<MockHead>,
 }
 
 fn mem_read(mem: &dyn MockMem, target: u32, address: u64, dst: &mut [u8]) -> bool {
@@ -190,6 +193,7 @@ impl MockDisp {
             scans: VecDeque::new(),
             scan_count: 0,
             scan_index: 0,
+            heads: vec![MockHead::new(config, 1, mock_edid(&config, b"MKP HEAD 0"), None)],
         }
     }
 
@@ -203,11 +207,13 @@ impl MockDisp {
         if self.event.is_some_and(|(h, _)| !live(h)) {
             self.event = None;
         }
+        self.subs_mut().for_each(|s| s.sync(live));
     }
 
     /// The classes of the display objects RM holds, in order.
     pub fn object_classes(&self) -> Vec<u32> {
         let mut c: Vec<u32> = self.objects.iter().map(|&(_, class)| class).collect();
+        c.extend(self.heads.iter().filter_map(|h| h.sub.as_ref()).flat_map(|s| s.object_classes()));
         c.sort_unstable();
         c
     }
@@ -232,6 +238,7 @@ impl MockDisp {
 
     /// A display object for RM: its reply, or the status it is refused with.
     pub fn rm_alloc(&mut self, mem: &dyn MockMem, h: u32, parent_class: u32, class: u32, params: &[u8]) -> Result<Option<Vec<u8>>, u32> {
+        if let Some(taken) = self.rm_alloc_extra(mem, h, parent_class, class, params) { return taken }
         let has = |objects: &[(u32, u32)], f: &dyn Fn(u32) -> bool| objects.iter().any(|&(_, c)| f(c));
         let root_set = DISP_CLASS_SETS.iter().find(|s| s.root == parent_class);
         let out = if class == NV04_DISPLAY_COMMON {
@@ -246,9 +253,9 @@ impl MockDisp {
             if has(&self.objects, &|c| DISP_CLASS_SETS.iter().any(|s| s.root == c)) {
                 return Err(NV_ERR_INVALID_STATE);
             }
-            // One head, one output, no DSI.
-            let mut r = Vec::new();
-            for n in [1, 1, 0] {
+            // A head and an output for each `MockHead`, no DSI.
+            let (mut r, n) = (Vec::new(), self.heads.len() as u32);
+            for n in [n, n, 0] {
                 put32(&mut r, n);
             }
             Some(r)
@@ -293,23 +300,24 @@ impl MockDisp {
         if class != Some(NV04_DISPLAY_COMMON) {
             return (NV_ERR_INVALID_OBJECT_HANDLE, None);
         }
-        if params.len() < FwScanout::LEN || le32(params, 0) != 0 {
+        let head = if params.len() < FwScanout::LEN { usize::MAX } else { le32(params, 0) as usize };
+        let Some(c) = self.heads.get(head).filter(|h| h.connected).map(|h| h.config) else {
             return (NV_ERR_INVALID_ARGUMENT, None);
-        }
-        let c = &self.config;
-        let fw = FwScanout { head: 0, window: u32::from(c.fw_window), w: c.w, h: c.h, format: c.format, pitch: c.pitch, target: c.fb_target(), address: c.fb_phys, refresh_hz: c.refresh_hz };
+        };
+        let fw = FwScanout { head: head as u32, window: u32::from(c.fw_window), w: c.w, h: c.h, format: c.format, pitch: c.pitch, target: c.fb_target(), address: c.fb_phys, refresh_hz: c.refresh_hz };
         (NV_OK, Some(fw.to_bytes()))
     }
 
     // --- BAR0 ---
 
     /// The window whose user area holds `off`, when it is the one with a channel.
-    fn user_reg(&self, off: u32) -> Option<u32> {
+    pub(crate) fn user_reg(&self, off: u32) -> Option<u32> {
         let rel = off.checked_sub(MOCK_DISP_USER_BASE)?;
         (self.win.is_some() && rel / MOCK_DISP_USER_STRIDE == 1 + u32::from(self.config.fw_window)).then_some(rel % MOCK_DISP_USER_STRIDE)
     }
 
     pub fn bar0_read32(&mut self, off: u32) -> u32 {
+        if let Some(s) = self.sub_for_user(off) { return s.bar0_read32(off) }
         if let Some(reg) = self.user_reg(off) {
             let Some(w) = &self.win else { return 0 };
             return match reg {
@@ -342,6 +350,7 @@ impl MockDisp {
     }
 
     pub fn bar0_write32(&mut self, off: u32, val: u32, mem: &dyn MockMem) {
+        if let Some(s) = self.sub_for_user(off) { s.bar0_write32(off, val, mem); return self.gather_sub_events() }
         if let Some(reg) = self.user_reg(off) {
             if reg == NVCC7E_PUT {
                 if let Some(w) = self.win.as_mut() {
@@ -563,7 +572,8 @@ impl MockDisp {
     pub fn vblank(&mut self, mem: &dyn MockMem) {
         self.stats.vblanks += 1;
         let mut latches = std::mem::take(&mut self.latches_since_vblank);
-        if let Some(l) = self.win.as_mut().filter(|_| !self.hold_latch).and_then(|w| w.pending.take()) {
+        self.vblank_extra_heads(mem);
+        if let Some(l) = self.win.as_mut().filter(|_| !self.hold_latch && self.heads[0].connected).and_then(|w| w.pending.take()) {
             self.latch(l, mem);
             latches += 1;
         }

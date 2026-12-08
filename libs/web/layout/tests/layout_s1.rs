@@ -91,6 +91,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             image: Some(ImageHandle(7)),
             svg: None,
             canvas: None,
+            video: None,
             form: None,
             marker: None,
         },

@@ -74,7 +74,8 @@ pub(crate) fn is_image(c: &[Token]) -> bool {
         [Token::Url(_)] => true,
         [Token::Function(name), ..] => {
             let n = name.to_ascii_lowercase();
-            n == "url" || n.ends_with("-gradient") || n == "image-set" || n == "image"
+            n == "url" || n == "src" || n.ends_with("-gradient") || n == "image-set"
+                || n == "-webkit-image-set" || n == "image" || n == "light-dark" || n == "cross-fade"
         }
         _ => false,
     }
@@ -86,7 +87,7 @@ pub(crate) fn url_value(c: &[Token]) -> Option<&str> {
         _ => {
             let (name, args) = comp_function(c)?;
             match crate::shorthand::trim(args) {
-                [Token::String(url)] if name.eq_ignore_ascii_case("url") => Some(url),
+                [Token::String(url)] if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") => Some(url),
                 _ => None,
             }
         }
@@ -95,13 +96,139 @@ pub(crate) fn url_value(c: &[Token]) -> Option<&str> {
 
 /// One `<image>` or `none`.
 pub(crate) fn parse_image(c: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<BackgroundImage> {
+    parse_image_inner(c, ctx, cc, true, true)
+}
+
+pub(crate) fn parse_image_inner(c: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_none: bool, allow_set: bool) -> Option<BackgroundImage> {
     if let Some(url) = url_value(c) {
         return Some(BackgroundImage::Url(url.to_owned()));
     }
     if let Some((name, args)) = comp_function(c) {
+        let lower = name.to_ascii_lowercase();
+        if allow_set && matches!(lower.as_str(), "image-set" | "-webkit-image-set") {
+            return parse_image_set(args, ctx, cc);
+        }
+        if lower == "image" {
+            return parse_image_fn(args, ctx, cc, allow_set);
+        }
+        if lower == "cross-fade" {
+            return crate::gradient_serialize::parse_cross_fade(args, ctx, cc, allow_set, 0).map(|fade| fade.fallback().clone());
+        }
+        if lower == "light-dark" {
+            let parts = split_commas(args);
+            let [light, dark] = parts.as_slice() else { return None };
+            let lc = split_components(light);
+            let dc = split_components(dark);
+            let ([l], [d]) = (lc.as_slice(), dc.as_slice()) else { return None };
+            let li = parse_image_inner(l, ctx, cc, true, allow_set)?;
+            let di = parse_image_inner(d, ctx, cc, true, allow_set)?;
+            let chosen = if cc.dark_mode { di } else { li };
+            return Some(match chosen {
+                BackgroundImage::None => BackgroundImage::Gradient(Gradient {
+                    shape: crate::gradient::GradientShape::Linear { angle_deg: 180.0 },
+                    repeating: false,
+                    stops: vec![crate::gradient::GradientStopSpec { color: Color::TRANSPARENT, pos: None, hint: None }],
+                }),
+                other => other,
+            });
+        }
         return parse_gradient(name, args, ctx, cc).map(BackgroundImage::Gradient);
     }
-    ident_in(c, &["none"]).then_some(BackgroundImage::None)
+    (allow_none && ident_in(c, &["none"])).then_some(BackgroundImage::None)
+}
+
+fn supported_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp"
+            | "image/svg+xml" | "image/qoi" | "image/x-icon" | "image/vnd.microsoft.icon"
+    )
+}
+
+/// CSS Images 4 §2.2 `image-set(<image-set-option>#)`.
+fn parse_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<BackgroundImage> {
+    let parts = split_commas(args);
+    let mut best: Option<(f32, BackgroundImage)> = None;
+    for part in parts {
+        let comps = split_components(part);
+        let Some((first, rest)) = comps.split_first() else { return None };
+        let img = match *first {
+            [Token::String(s)] => BackgroundImage::Url(s.clone()),
+            other => parse_image_inner(other, ctx, cc, false, false)?,
+        };
+        let (mut res, mut mime_ok, mut saw_type) = (None::<f32>, true, false);
+        for opt in rest {
+            if let Some((fname, fargs)) = comp_function(opt).filter(|(n, _)| n.eq_ignore_ascii_case("type")) {
+                if saw_type || fname.is_empty() {
+                    return None;
+                }
+                let [Token::String(mime)] = crate::shorthand::trim(fargs) else { return None };
+                mime_ok = supported_image_mime(mime);
+                saw_type = true;
+            } else if res.is_none() {
+                let r = crate::calc::parse_resolution(opt, ctx)?;
+                // Literal negative resolution is invalid; calc() clamps to 0.
+                if matches!(opt, [Token::Dimension { value, .. }] if *value < 0.0) {
+                    return None;
+                }
+                res = Some(r);
+            } else {
+                return None;
+            }
+        }
+        let r = res.unwrap_or(1.0);
+        if mime_ok && r > 0.0 && r.is_finite() {
+            let take = match &best {
+                None => true,
+                Some((br, _)) => {
+                    if *br >= 1.0 {
+                        r >= 1.0 && r < *br
+                    } else {
+                        r >= 1.0 || r > *br
+                    }
+                }
+            };
+            if take {
+                best = Some((r, img));
+            }
+        }
+    }
+    Some(best.map_or(BackgroundImage::None, |(_, img)| img))
+}
+
+/// CSS Images 4 §2.4 `image(<image-tags>? [<image-src>#, <color>? | <color>])`.
+fn parse_image_fn(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, allow_set: bool) -> Option<BackgroundImage> {
+    let parts = split_commas(args);
+    let mut selected: Option<BackgroundImage> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let comps = split_components(part);
+        let last = idx + 1 == parts.len();
+        match comps.as_slice() {
+            [one] if last && parse_color_ctx(one, cc).is_some() => {
+                let c = parse_color_ctx(one, cc)?;
+                if selected.is_none() {
+                    selected = Some(BackgroundImage::Gradient(Gradient {
+                        shape: crate::gradient::GradientShape::Linear { angle_deg: 180.0 },
+                        repeating: false,
+                        stops: vec![crate::gradient::GradientStopSpec { color: c, pos: None, hint: None }],
+                    }));
+                }
+            }
+            [[Token::String(s)]] => {
+                if selected.is_none() {
+                    selected = Some(BackgroundImage::Url(s.clone()));
+                }
+            }
+            [one] => {
+                let img = parse_image_inner(one, ctx, cc, false, allow_set)?;
+                if selected.is_none() {
+                    selected = Some(img);
+                }
+            }
+            _ => return None,
+        }
+    }
+    selected
 }
 
 /// A comma-separated list where each item is parsed by `item` from its components.
@@ -110,24 +237,46 @@ pub(crate) fn layer_list<T>(v: &[Token], mut item: impl FnMut(&[&[Token]]) -> Op
 }
 
 pub(crate) fn parse_background_images(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<Vec<BackgroundImage>> {
-    let list = layer_list(v, |c| match c {
-        [one] => parse_image(one, ctx, cc),
-        _ => None,
-    })?;
-    // A lone `none` is the empty list, the initial value.
-    Some(if list.iter().all(|i| *i == BackgroundImage::None) && list.len() == 1 { Vec::new() } else { list })
+    parse_background_layers(v, ctx, cc).map(|(images, _)| images)
+}
+
+pub(crate) fn parse_background_layers(v: &[Token], ctx: &LengthCtx, cc: ColorCtx)
+    -> Option<(Vec<BackgroundImage>, Option<Vec<Option<crate::CrossFade>>>)>
+{
+    let mut blends: Option<Vec<Option<crate::CrossFade>>> = None;
+    let mut images = Vec::new();
+    for layer in split_commas(v) {
+        let value = crate::shorthand::single(crate::shorthand::trim(layer))?;
+        if let Some((_, args)) = comp_function(value).filter(|(name, _)| name.eq_ignore_ascii_case("cross-fade")) {
+            let blend = crate::gradient_serialize::parse_cross_fade(args, ctx, cc, true, 0)?;
+            images.push(blend.fallback().clone());
+            blends.get_or_insert_with(|| vec![None; images.len() - 1]).push(Some(blend));
+        } else {
+            images.push(parse_image(value, ctx, cc)?);
+            if let Some(blends) = &mut blends { blends.push(None); }
+        }
+    }
+    if images.as_slice() == [BackgroundImage::None] { images.clear(); }
+    Some((images, blends))
 }
 
 fn size_value(c: &[Token], ctx: &LengthCtx) -> Option<LengthOrAuto> {
     if ident_in(c, &["auto"]) {
         return Some(LengthOrAuto::Auto);
     }
+    if matches!(c, [Token::Dimension { value, .. } | Token::Percentage(value)] if *value < 0.0) {
+        return None;
+    }
     let lp = parse_length_percentage(c, ctx)?;
-    let negative = match &lp {
-        LengthPercentage::Px(v) | LengthPercentage::Percent(v) => *v < 0.0,
-        LengthPercentage::Calc(_) => false,
+    let clamped = match lp {
+        LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
+        LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
+        LengthPercentage::Calc(n) => LengthPercentage::Calc(Arc::new(CalcNode::Max(vec![
+            (*n).clone(),
+            CalcNode::Value { px: 0.0, percent: 0.0 },
+        ]))),
     };
-    (!negative).then_some(LengthOrAuto::Length(lp))
+    Some(LengthOrAuto::Length(clamped))
 }
 
 fn background_size(c: &[&[Token]], ctx: &LengthCtx) -> Option<BackgroundSize> {
@@ -165,14 +314,23 @@ enum Kw {
     Center,
 }
 
-fn pos_kw(c: &[Token]) -> Option<Kw> {
-    kw(c, &[("left", Kw::Left), ("right", Kw::Right), ("top", Kw::Top), ("bottom", Kw::Bottom), ("center", Kw::Center)])
+fn pos_kw(c: &[Token], rtl: bool) -> Option<Kw> {
+    let xs = if rtl { Kw::Right } else { Kw::Left };
+    let xe = if rtl { Kw::Left } else { Kw::Right };
+    kw(c, &[
+        ("left", Kw::Left), ("right", Kw::Right), ("top", Kw::Top), ("bottom", Kw::Bottom), ("center", Kw::Center),
+        ("x-start", xs), ("x-end", xe), ("y-start", Kw::Top), ("y-end", Kw::Bottom),
+    ])
 }
 
 /// `<position>` (Values 4 §9.1) with the 3-value form of `<bg-position>`
 /// when `three` is set: `right 10px bottom 20px` is
 /// `calc(100% - 10px) calc(100% - 20px)`.
 pub(crate) fn parse_position(c: &[&[Token]], ctx: &LengthCtx, three: bool) -> Option<BackgroundPosition> {
+    parse_position_dir(c, ctx, three, false)
+}
+
+pub(crate) fn parse_position_dir(c: &[&[Token]], ctx: &LengthCtx, three: bool, rtl: bool) -> Option<BackgroundPosition> {
     use LengthPercentage as L;
     let at = |k: Kw, off: Option<L>| -> L {
         match (k, off) {
@@ -186,12 +344,12 @@ pub(crate) fn parse_position(c: &[&[Token]], ctx: &LengthCtx, three: bool) -> Op
     let vertical = |k: Kw| matches!(k, Kw::Top | Kw::Bottom);
     let lp = |t: &[Token]| parse_length_percentage(t, ctx);
     let (x, y) = match c {
-        [a] => match pos_kw(a) {
+        [a] => match pos_kw(a, rtl) {
             Some(k) if vertical(k) => (L::Percent(50.0), at(k, None)),
             Some(k) => (at(k, None), L::Percent(50.0)),
             None => (lp(a)?, L::Percent(50.0)),
         },
-        [a, b] => match (pos_kw(a), pos_kw(b)) {
+        [a, b] => match (pos_kw(a, rtl), pos_kw(b, rtl)) {
             (Some(ka), Some(kb)) => {
                 if horizontal(ka) && horizontal(kb) || vertical(ka) && vertical(kb) {
                     return None;
@@ -212,9 +370,9 @@ pub(crate) fn parse_position(c: &[&[Token]], ctx: &LengthCtx, three: bool) -> Op
             let mut groups: Vec<(Kw, Option<L>)> = Vec::new();
             let mut i = 0;
             while i < c.len() {
-                let k = pos_kw(c[i])?;
+                let k = pos_kw(c[i], rtl)?;
                 let off = match c.get(i + 1) {
-                    Some(t) if pos_kw(t).is_none() => Some(lp(t)?),
+                    Some(t) if pos_kw(t, rtl).is_none() => Some(lp(t)?),
                     _ => None,
                 };
                 if k == Kw::Center && off.is_some() {
@@ -289,7 +447,7 @@ fn join(comps: &[&[Token]]) -> Vec<Token> {
 }
 
 fn is_position_part(c: &[Token]) -> bool {
-    pos_kw(c).is_some() || parse_length_percentage(c, &LengthCtx::default()).is_some()
+    pos_kw(c, false).is_some() || parse_length_percentage(c, &LengthCtx::default()).is_some()
 }
 
 /// The `background` shorthand: comma-separated layers of
@@ -321,7 +479,7 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
     let cc = ColorCtx { current: Color::BLACK, dark_mode: false };
     let layers = split_commas(value);
     let n = layers.len();
-    let mut lists: [Vec<Token>; 8] = Default::default();
+    let mut lists: [Vec<Token>; 9] = Default::default();
     let mut color: Option<Vec<Token>> = None;
     for (li, layer) in layers.iter().enumerate() {
         let comps = split_components(layer);
@@ -330,15 +488,24 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
         }
         let (mut image, mut pos, mut size, mut repeat) = (None, None, None, None);
         let mut boxes: Vec<&[Token]> = Vec::new();
-        let (mut attachment, mut no_clip, mut composite, mut mode) = (false, false, None, None);
+        let mut extra_clips: Vec<&str> = Vec::new();
+        let (mut attachment, mut no_clip, mut composite, mut mode) = (None, false, None, None);
         let mut i = 0;
         while i < comps.len() {
             let c = comps[i];
             if image.is_none() && (is_image(c) || ident_in(c, &["none"])) {
-                parse_image(c, &ctx, cc)?;
-                image = Some(c.to_vec());
-                i += 1;
-            } else if pos.is_none() && is_position_part(c) {
+                if parse_image(c, &ctx, cc).is_some() {
+                    image = Some(c.to_vec());
+                    i += 1;
+                    continue;
+                }
+                // `light-dark(...)` can be either `<image>` or `<color>`; fall
+                // through to the `<color>` branch when its args are colors.
+                if !matches!(c, [Token::Function(n), ..] if n.eq_ignore_ascii_case("light-dark")) {
+                    return None;
+                }
+            }
+            if pos.is_none() && is_position_part(c) {
                 let mut j = i;
                 while j < comps.len() && j - i < 4 && is_position_part(comps[j]) {
                     j += 1;
@@ -377,11 +544,16 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
                 background_repeat(&comps[i..e])?;
                 repeat = Some(join(&comps[i..e]));
                 i = e;
-            } else if !mask && !attachment && ident_in(c, &["scroll", "fixed", "local"]) {
-                attachment = true;
+            } else if !mask && attachment.is_none() && ident_in(c, &["scroll", "fixed", "local"]) {
+                attachment = Some(c.to_vec());
                 i += 1;
-            } else if boxes.len() < 2 && if mask { coord_box(c).is_some() } else { box_kw(c).is_some() } {
+            } else if boxes.len() + usize::from(!extra_clips.is_empty()) < 2 && if mask { coord_box(c).is_some() } else { box_kw(c).is_some() } {
                 boxes.push(c);
+                i += 1;
+            } else if !mask && boxes.len() < 2 && ident_in(c, &["border-area", "text"]) {
+                let w = if ident_in(c, &["border-area"]) { "border-area" } else { "text" };
+                if extra_clips.contains(&w) { return None; }
+                extra_clips.push(w);
                 i += 1;
             } else if mask && !no_clip && ident_in(c, &["no-clip"]) {
                 no_clip = true;
@@ -402,11 +574,22 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
         if no_clip && boxes.len() == 2 {
             return None;
         }
-        let origin = boxes.first().map(|b| b.to_vec()).unwrap_or_else(|| ident_tok(if mask { "border-box" } else { "padding-box" }));
-        let clip = match boxes.get(1).or(boxes.first()) {
-            _ if no_clip => ident_tok("no-clip"),
-            Some(clip) => clip.to_vec(),
-            None => ident_tok("border-box"),
+        let has_border_area = extra_clips.contains(&"border-area");
+        let origin = boxes.first().map(|b| b.to_vec()).unwrap_or_else(|| {
+            ident_tok(if mask || has_border_area { "border-box" } else { "padding-box" })
+        });
+        let clip = if !extra_clips.is_empty() {
+            if extra_clips.len() == 2 {
+                vec![Token::Ident("border-area".into()), Token::Whitespace, Token::Ident("text".into())]
+            } else {
+                ident_tok(extra_clips[0])
+            }
+        } else {
+            match boxes.get(1).or(boxes.first()) {
+                _ if no_clip => ident_tok("no-clip"),
+                Some(clip) => clip.to_vec(),
+                None => ident_tok("border-box"),
+            }
         };
         let parts = [
             image.unwrap_or_else(|| ident_tok("none")),
@@ -417,15 +600,17 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
             clip,
             composite.unwrap_or_else(|| ident_tok("add")),
             mode.unwrap_or_else(|| ident_tok("match-source")),
+            attachment.unwrap_or_else(|| ident_tok("scroll")),
         ];
         for (list, part) in lists.iter_mut().zip(parts) {
             if li > 0 {
                 list.push(Token::Comma);
+                list.push(Token::Whitespace);
             }
             list.extend(part);
         }
     }
-    let [images, positions, sizes, repeats, origins, clips, composites, modes] = lists;
+    let [images, positions, sizes, repeats, origins, clips, composites, modes, attachments] = lists;
     use PropId as P;
     if mask {
         out.extend([(P::MaskImage, images), (P::MaskPosition, positions), (P::MaskSize, sizes), (P::MaskRepeat, repeats),
@@ -433,7 +618,7 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
     } else {
         out.push((P::BackgroundColor, color.unwrap_or_else(|| ident_tok("transparent"))));
         out.extend([(P::BackgroundImage, images), (P::BackgroundPosition, positions), (P::BackgroundSize, sizes),
-            (P::BackgroundRepeat, repeats), (P::BackgroundOrigin, origins), (P::BackgroundClip, clips)]);
+            (P::BackgroundRepeat, repeats), (P::BackgroundAttachment, attachments), (P::BackgroundOrigin, origins), (P::BackgroundClip, clips)]);
     }
     Some(())
 }
@@ -445,14 +630,26 @@ pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, current: Color) -> 
     let mut out = Vec::new();
     for layer in split_commas(v) {
         let mut lengths = Vec::new();
+        let mut lengths_done = false;
         let mut color = None;
         let mut inset = false;
         for c in split_components(layer) {
             if ident_in(c, &["inset"]) && !inset {
+                if !lengths.is_empty() {
+                    lengths_done = true;
+                }
                 inset = true;
-            } else if let Some(l) = parse_length(c, ctx) {
+            } else if !lengths_done && parse_length(c, ctx).is_some() {
+                let l = parse_length(c, ctx)?;
+                // The third length (blur radius) may not be a literal negative.
+                if lengths.len() == 2 && matches!(c, [Token::Dimension { value, .. }] if *value < 0.0) {
+                    return None;
+                }
                 lengths.push(l);
             } else if color.is_none() {
+                if !lengths.is_empty() {
+                    lengths_done = true;
+                }
                 color = Some(parse_color(c, current)?);
             } else {
                 return None;

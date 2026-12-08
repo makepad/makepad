@@ -1,0 +1,12 @@
+# MakepadOS source-driver manifest for class-compliant USB Audio devices (UAC 1.0 and 2.0):
+# AudioControl (01:01) and AudioStreaming (01:02) interfaces of DACs, microphones and interfaces.
+[driver]
+name = "usb_audio"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_audio_probe"
+remove = "usb_audio_remove"
+stage = "hotplug"
+allow_unsafe = false
+usb_class = ["01:01:*", "01:02:*"]
+caps = ["usb"]

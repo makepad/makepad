@@ -44,6 +44,7 @@ pub const VEC_TLB_SHOOTDOWN: u8 = 0xF0;
 pub const VEC_WATCHDOG: u8 = 0xF1;
 pub const VEC_RESCHEDULE: u8 = 0xF2;
 pub const VEC_ICACHE_SYNC: u8 = 0xF3;
+pub const VEC_HV_SYNC: u8 = 0xF4;
 pub const VEC_HALT: u8 = 0xFE;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
@@ -317,6 +318,11 @@ pub unsafe fn build() {
     }
 }
 
+/// Read-only `(base, limit)` descriptor for the shared IDT (used by VMX host-state setup).
+pub fn idt_desc() -> (u64, u16) {
+    (IDT.get() as u64, (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16)
+}
+
 /// Loads the shared IDT on the calling core.
 pub fn load() {
     let ptr = DescriptorPointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: IDT.get() as u64 };
@@ -382,7 +388,7 @@ extern "C" fn x64_trap_stage(frame: &mut TrapFrame) -> u64 {
     if frame.vector >= 32 {
         // The watchdog's verdict is final wherever it lands; everything else is handled on the
         // stack it interrupted, below that stack's red zone.
-        if frame.vector != VEC_WATCHDOG as u64 && percpu::ready_here() && on_stack(at, cpu_local().nmi_stack_top.load(Ordering::Relaxed), NMI_STACK_SIZE) {
+        if frame.vector != VEC_WATCHDOG as u64 && frame.vector != VEC_HALT as u64 && percpu::ready_here() && on_stack(at, cpu_local().nmi_stack_top.load(Ordering::Relaxed), NMI_STACK_SIZE) {
             frame.vector |= STAGE_MOVED;
             return interrupt_frame_target(frame);
         }
@@ -549,8 +555,16 @@ fn interrupt(frame: &mut TrapFrame) {
             cpuid(0, 0); // serialising: nothing decoded before the patch survives
             apic::eoi();
         }
+        v if v == VEC_HV_SYNC as u64 => {
+            cpu_local().ipi_received.fetch_add(1, Ordering::Relaxed);
+            super::vmm::service_hv_sync_ipi();
+            apic::eoi();
+        }
         v if v == VEC_HALT as u64 => {
             apic::eoi();
+            if super::smp::shutdown_halt_requested() {
+                super::smp::park_this_core_forever();
+            }
             crate::kexec::on_halt_ipi();
         }
         v if v == VEC_SPURIOUS as u64 => {} // no EOI for the spurious vector

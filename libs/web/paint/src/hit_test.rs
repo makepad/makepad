@@ -1,10 +1,17 @@
 //! Hit testing: the paint-order list walked with the point, so the hit is
 //! the last thing painted under it.
 
-use crate::stacking::{build_ops, Op};
+use crate::effects::{node_paint_transform, sticky_offset, transform_reference_box};
+use crate::painter::{effective_scroll_offset, line_clamp_float_clip, overflow_clip};
+use crate::spatial::{node_clips_overflow, PaintIndex, StackingEntry, FLAG_FIXED_SUBTREE, FLAG_FLOAT_SUBTREE, FLAG_STICKY};
+use crate::stacking::{
+    build_ops, has_inline_effects, is_context, is_flex_or_grid, is_float, is_hoisted,
+    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, Op,
+};
 use makepad_web_css::{ComputedStyle, Cursor, PointerEvents, Visibility};
-use makepad_web_layout::{LayoutNodeId, LineItem, PaintableTree};
-use makepad_web_types::{CursorKind, DisplayItem, Point};
+use makepad_web_layout::{LayoutNodeId, LineItem, PaintContent, PaintableTree};
+use makepad_web_types::{CursorKind, DisplayItem, Point, Rect};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitResult {
@@ -23,6 +30,15 @@ fn hittable(style: &ComputedStyle) -> bool {
     style.inherited.pointer_events != PointerEvents::None && style.inherited.visibility == Visibility::Visible
 }
 
+/// True when a hit at `depth` paints over one at `old`: always, unless both are planes of the
+/// same 3D rendering context and the new one is farther.
+fn nearer(depth: Option<(usize, f64)>, old: Option<(usize, f64)>) -> bool {
+    match (depth, old) {
+        (Some((a, z)), Some((b, old_z))) if a == b => z >= old_z - 1e-9,
+        _ => true,
+    }
+}
+
 /// Finds what is under `point`, given in viewport coordinates.
 ///
 /// Honours paint order (z-index and stacking contexts), overflow clips,
@@ -36,76 +52,118 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
     // The point in the coordinates of what is being painted, and whether
     // it is inside every open clip.
     let (mut p, mut inside) = (point, true);
-    let mut saved: Vec<(Point, bool)> = Vec::new();
+    // In a 3D rendering context: its number and the point in its space, and the depth of the
+    // plane being painted. A hit on a plane replaces one from the same context only from nearer.
+    let (mut depth, mut scene): (Option<(usize, f64)>, Option<(usize, Point)>) = (None, None);
+    let (mut scenes, mut hit_depth) = (0, None);
+    let mut saved: Vec<(Point, bool, Option<(usize, f64)>, Option<(usize, Point)>)> = Vec::new();
     // Box index, text node, point.
     let mut hit: Option<(usize, Option<LayoutNodeId>, Point)> = None;
     for op in build_ops(tree) {
         match op {
             Op::PushRootScroll => {
-                saved.push((p, inside));
+                saved.push((p, inside, depth, scene));
                 p = Point::new(p.x + tree.viewport_scroll.x, p.y + tree.viewport_scroll.y);
             }
             Op::PushFixed => {
-                saved.push((p, inside));
+                saved.push((p, inside, depth, scene));
                 p = Point::new(p.x - tree.viewport_scroll.x, p.y - tree.viewport_scroll.y);
             }
             Op::PushSticky(i) => {
-                saved.push((p, inside));
-                let s = tree.sticky_offset(i);
+                saved.push((p, inside, depth, scene));
+                let s = crate::effects::sticky_offset(tree, i);
                 p = Point::new(p.x - s.x, p.y - s.y);
             }
+            Op::PushScene3D => {
+                saved.push((p, inside, depth, scene));
+                scenes += 1;
+                scene = Some((scenes, p));
+            }
+            Op::PushTransform(i) if crate::software::transform_3d::role(tree, i).plane => {
+                saved.push((p, inside, depth, scene));
+                match scene.and_then(|(id, at)| Some((id, crate::software::transform_3d::hit_plane(tree, i, at)?))) {
+                    Some((id, (local, z))) => (p, depth) = (local, Some((id, z))),
+                    None => inside = false,
+                }
+            }
             Op::PushTransform(i) => {
-                saved.push((p, inside));
-                match tree.node_transform(i).and_then(makepad_web_css::invert_affine) {
+                saved.push((p, inside, depth, scene));
+                match crate::effects::node_paint_transform(&tree.nodes[i]).and_then(makepad_web_css::invert_affine) {
                     Some(m) => p = makepad_web_css::map_point(m, p),
                     None => inside = false,
                 }
             }
             Op::PushClip(i) => {
-                saved.push((p, inside));
+                saved.push((p, inside, depth, scene));
                 let (rect, radii) = crate::painter::overflow_clip(&tree.nodes[i]);
                 inside &= rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0;
             }
+            Op::PushLineClampFloatClip(i) => {
+                saved.push((p, inside, depth, scene));
+                let rect = crate::painter::line_clamp_float_clip(&tree.nodes[i]);
+                inside &= rect.contains(p);
+            }
             Op::PushScroll(i) => {
-                saved.push((p, inside));
-                let s = tree.nodes[i].scroll_offset;
+                saved.push((p, inside, depth, scene));
+                let s = crate::painter::effective_scroll_offset(&tree.nodes[i]);
                 p = Point::new(p.x + s.x, p.y + s.y);
             }
             Op::PushClipPath(i) => {
-                saved.push((p, inside));
+                saved.push((p, inside, depth, scene));
                 if inside {
                     let n = &tree.nodes[i];
-                    inside = match crate::effects::box_clip_item(&n.style.box_style, n.border_box) {
+                    inside = match crate::software::svg_defs_bridge::clip_item(tree, i, n.border_box) {
                         Some(DisplayItem::PushClip { rect, radii }) =>
                             rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0,
                         Some(DisplayItem::PushClipShape(shape)) => crate::effects::shape_contains(&shape, p),
-                        _ => unreachable!("clip path established by stacking"),
+                        // An SVG `<clipPath>`, or a shape that does not parse: the box is hit as it is.
+                        _ => true,
                     };
                 }
             }
-            Op::PushOpacity(_) | Op::PushFilter(_) | Op::PushMask(_) | Op::PushBlend(_) | Op::PushIsolate => saved.push((p, inside)),
+            Op::PushInlineClipPath { node, rect } => {
+                saved.push((p, inside, depth, scene));
+                if inside {
+                    inside = match crate::software::svg_defs_bridge::clip_item(tree, node, rect) {
+                        Some(DisplayItem::PushClip { rect, radii }) =>
+                            rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0,
+                        Some(DisplayItem::PushClipShape(shape)) => crate::effects::shape_contains(&shape, p),
+                        _ => true,
+                    };
+                }
+            }
+            Op::PushOpacity(_) | Op::PushFilter(_) | Op::PushInlineFilter { .. } | Op::PushMask(_) | Op::PushInlineMask { .. } | Op::PushBlend(_) | Op::PushIsolate | Op::PushBackdropHost => saved.push((p, inside, depth, scene)),
             Op::Pop => {
                 if let Some(state) = saved.pop() {
-                    (p, inside) = state;
+                    (p, inside, depth, scene) = state;
                 }
             }
             Op::Decor(i) | Op::Content(i) => {
                 let n = &tree.nodes[i];
                 if inside && hittable(&n.style) && n.border_box.contains(p) {
-                    hit = Some((i, None, p));
+                    if nearer(depth, hit_depth) {
+                        hit = Some((i, None, p));
+                        hit_depth = depth;
+                    }
                 }
             }
             Op::InlineDecor { block, line, item } => {
                 if let LineItem::InlineBox { node, rect } = &tree.nodes[block].lines[line].items[item] {
                     if inside && hittable(&tree.nodes[*node].style) && rect.contains(p) {
+                        if nearer(depth, hit_depth) {
                         hit = Some((*node, None, p));
+                        hit_depth = depth;
+                    }
                     }
                 }
             }
             Op::Text { block, line, item } => {
                 if let LineItem::Text(t) = &tree.nodes[block].lines[line].items[item] {
                     if inside && hittable(&tree.nodes[t.owner].style) && t.rect.contains(p) {
+                        if nearer(depth, hit_depth) {
                         hit = Some((t.owner, t.node, p));
+                        hit_depth = depth;
+                    }
                     }
                 }
             }
@@ -123,6 +181,512 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
         }
     };
     let n = &tree.nodes[index];
+    let cursor = match n.style.inherited.cursor {
+        Cursor::Auto if text_node.is_some() => CursorKind::Text,
+        Cursor::Auto | Cursor::Default => CursorKind::Default,
+        Cursor::Pointer => CursorKind::Pointer,
+        Cursor::Text => CursorKind::Text,
+        Cursor::Move => CursorKind::Move,
+        Cursor::Crosshair => CursorKind::Crosshair,
+        Cursor::NotAllowed => CursorKind::NotAllowed,
+    };
+    Some(HitResult {
+        node,
+        text_node,
+        point: at,
+        local: Point::new(at.x - n.border_box.x, at.y - n.border_box.y),
+        cursor,
+    })
+}
+
+struct HitWalker<'a> {
+    tree: &'a PaintableTree,
+    index: &'a PaintIndex,
+    hit: Option<(usize, Option<LayoutNodeId>, Point)>,
+}
+
+impl<'a> HitWalker<'a> {
+    #[inline]
+    fn may_hit_node(&self, i: usize, p: Point) -> bool {
+        (self.index.flags[i] & FLAG_FIXED_SUBTREE) != 0 || self.index.subtree_bounds[i].contains_point(p)
+    }
+
+    fn clip_pass(&self, i: usize, p: Point) -> Option<Point> {
+        let n = &self.tree.nodes[i];
+        if !node_clips_overflow(i, n) {
+            return Some(p);
+        }
+        let (rect, radii) = overflow_clip(n);
+        if !(rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0) {
+            return None;
+        }
+        let max = n.max_scroll();
+        let scroll = effective_scroll_offset(n);
+        if n.style.box_style.is_scroll_container()
+            && (max.x > 0.0 || max.y > 0.0 || scroll.x != 0.0 || scroll.y != 0.0)
+        {
+            Some(Point::new(p.x + scroll.x, p.y + scroll.y))
+        } else {
+            Some(p)
+        }
+    }
+
+    fn clip_path_contains(&self, i: usize, rect: Rect, p: Point) -> bool {
+        match crate::software::svg_defs_bridge::clip_item(self.tree, i, rect) {
+            Some(DisplayItem::PushClip { rect, radii }) => {
+                rect.contains(p) && crate::rounded_rect_sdf(p, rect, radii) <= 0.0
+            }
+            Some(DisplayItem::PushClipShape(shape)) => crate::effects::shape_contains(&shape, p),
+            _ => true,
+        }
+    }
+
+    fn apply_ancestor_clips(&self, root: usize, chain: &[usize], mut p: Point) -> Option<Point> {
+        for &a in chain.iter().rev() {
+            if a != root && self.tree.nodes[a].style.box_style.legacy_clip().is_some() {
+                if !self.clip_path_contains(a, self.tree.nodes[a].border_box, p) {
+                    return None;
+                }
+            }
+            p = self.clip_pass(a, p)?;
+        }
+        Some(p)
+    }
+
+    fn enclosing_line_clamp_float(&self, i: usize, root: usize, chain: &[usize]) -> Option<usize> {
+        let mut cur = Some(i);
+        while let Some(node) = cur {
+            if let Some(lc) = line_clamp_float_owner(self.tree, node) {
+                if lc == root || chain.contains(&lc) {
+                    return Some(lc);
+                }
+            }
+            if node == root {
+                break;
+            }
+            cur = self.tree.nodes[node].parent;
+        }
+        None
+    }
+
+    fn visit_children(&mut self, i: usize, p: Point, mut f: impl FnMut(&mut Self, usize)) {
+        let children = &self.tree.nodes[i].children;
+        if let Some(bvh) = self.index.child_bvh.get(&i) {
+            bvh.visit_y(p.y, p.y, |k| f(self, children[k]));
+        } else {
+            for &c in children {
+                f(self, c);
+            }
+        }
+    }
+
+    fn block_decor(&mut self, i: usize, p: Point) {
+        let n = &self.tree.nodes[i];
+        if !n.lines.is_empty() || is_flex_or_grid(n.style.box_style.display) {
+            return;
+        }
+        self.visit_children(i, p, |s, c| {
+            if s.tree.nodes[c].content == PaintContent::Inline
+                || is_hoisted(s.tree, c)
+                || is_float(s.tree, c)
+                || !s.may_hit_node(c, p)
+            {
+                return;
+            }
+            let cn = &s.tree.nodes[c];
+            if hittable(&cn.style) && cn.border_box.contains(p) {
+                s.hit = Some((c, None, p));
+            }
+            if let Some(cp) = s.clip_pass(c, p) {
+                s.block_decor(c, cp);
+            }
+        });
+    }
+
+    fn floats(&mut self, i: usize, p: Point) {
+        if (self.index.flags[i] & FLAG_FLOAT_SUBTREE) == 0
+            || is_flex_or_grid(self.tree.nodes[i].style.box_style.display)
+        {
+            return;
+        }
+        let has_lines = !self.tree.nodes[i].lines.is_empty();
+        self.visit_children(i, p, |s, c| {
+            if is_hoisted(s.tree, c) || !s.may_hit_node(c, p) {
+                return;
+            }
+            if is_float(s.tree, c) {
+                if let Some(lc) = line_clamp_float_owner(s.tree, c) {
+                    if !line_clamp_float_clip(&s.tree.nodes[lc]).contains(p) {
+                        return;
+                    }
+                }
+                s.paint(c, false, &[], p);
+            } else if !has_lines {
+                if let Some(cp) = s.clip_pass(c, p) {
+                    s.floats(c, cp);
+                }
+            }
+        });
+    }
+
+    fn hit_line_item(&mut self, block: usize, line: usize, item: usize, p: Point) {
+        match &self.tree.nodes[block].lines[line].items[item] {
+            LineItem::InlineBox { node, rect } => {
+                if hittable(&self.tree.nodes[*node].style) && rect.contains(p) {
+                    self.hit = Some((*node, None, p));
+                }
+            }
+            LineItem::Text(t) => {
+                if hittable(&self.tree.nodes[t.owner].style) && t.rect.contains(p) {
+                    self.hit = Some((t.owner, t.node, p));
+                }
+            }
+            LineItem::Atomic { node } => {
+                if !is_hoisted(self.tree, *node) && self.may_hit_node(*node, p) {
+                    self.paint(*node, false, &[], p);
+                }
+            }
+        }
+    }
+
+    fn hit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool, mut p: Point) {
+        if with_sticky {
+            let s = sticky_offset(self.tree, u);
+            p = Point::new(p.x - s.x, p.y - s.y);
+        }
+        let bs = &self.tree.nodes[u].style.box_style;
+        if crate::software::svg_defs_bridge::has_clip(bs) {
+            let n = &self.tree.nodes[block];
+            let rect = list
+                .iter()
+                .find_map(|&(gl, gi)| match n.lines[gl].items[gi] {
+                    LineItem::InlineBox { node, rect } if node == u => Some(rect),
+                    _ => None,
+                })
+                .unwrap_or(self.tree.nodes[u].border_box);
+            if !self.clip_path_contains(u, rect, p) {
+                return;
+            }
+        }
+        for &(gl, gi) in list {
+            self.hit_line_item(block, gl, gi, p);
+        }
+    }
+
+    fn hit_hoisted_inline(&mut self, u: usize, p: Point) {
+        let Some(block) = self.tree.nodes[u].parent else { return };
+        let n = &self.tree.nodes[block];
+        let mut list = Vec::new();
+        for (line, l) in n.lines.iter().enumerate() {
+            let mut active: Vec<(usize, Rect)> = Vec::new();
+            for (item, it) in l.items.iter().enumerate() {
+                let (r, owner_hint) = match it {
+                    LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
+                    LineItem::Text(t) => (t.rect, Some(t.owner)),
+                    LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
+                };
+                while let Some(&(a, ur)) = active.last() {
+                    if owner_hint == Some(a) {
+                        break;
+                    }
+                    if r.width > 0.0 && ur.right() <= r.x + 0.5 {
+                        active.pop();
+                    } else {
+                        break;
+                    }
+                }
+                if let LineItem::InlineBox { node, rect } = it {
+                    if is_hoisted_inline(self.tree, *node) {
+                        active.push((*node, *rect));
+                    }
+                }
+                if active.last().is_some_and(|&(a, _)| a == u) {
+                    list.push((line, item));
+                }
+            }
+        }
+        if !list.is_empty() {
+            self.hit_inline_group(block, u, &list, true, p);
+        }
+    }
+
+    fn inline_content(&mut self, i: usize, p: Point) {
+        let n = &self.tree.nodes[i];
+        if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
+            if hittable(&n.style) && n.border_box.contains(p) {
+                self.hit = Some((i, None, p));
+            }
+        }
+        if !n.lines.is_empty() {
+            let any_inline_fx = n.lines.iter().flat_map(|l| &l.items).any(|it| match it {
+                LineItem::InlineBox { node, .. } => {
+                    has_inline_effects(&self.tree.nodes[*node].style.box_style)
+                        || is_hoisted_inline(self.tree, *node)
+                }
+                _ => false,
+            });
+            if !any_inline_fx {
+                if let Some(bvh) = self.index.line_bvh.get(&i) {
+                    bvh.visit_y(p.y, p.y, |line| {
+                        let count = self.tree.nodes[i].lines[line].items.len();
+                        for item in 0..count {
+                            self.hit_line_item(i, line, item, p);
+                        }
+                    });
+                } else {
+                    for line in 0..n.lines.len() {
+                        let count = self.tree.nodes[i].lines[line].items.len();
+                        for item in 0..count {
+                            self.hit_line_item(i, line, item, p);
+                        }
+                    }
+                }
+            } else {
+                let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(n.lines.len());
+                let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+                for (line, l) in n.lines.iter().enumerate() {
+                    let mut active: Vec<(usize, Rect)> = Vec::new();
+                    let mut groups = Vec::with_capacity(l.items.len());
+                    for (item, it) in l.items.iter().enumerate() {
+                        let (r, owner_hint) = match it {
+                            LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
+                            LineItem::Text(t) => (t.rect, Some(t.owner)),
+                            LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
+                        };
+                        while let Some(&(u, ur)) = active.last() {
+                            if owner_hint == Some(u) {
+                                break;
+                            }
+                            if r.width > 0.0 && ur.right() <= r.x + 0.5 {
+                                active.pop();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let LineItem::InlineBox { node, rect } = it {
+                            if has_inline_effects(&self.tree.nodes[*node].style.box_style)
+                                || is_hoisted_inline(self.tree, *node)
+                            {
+                                active.push((*node, *rect));
+                            }
+                        }
+                        let hoisted = active.iter().rev().find(|&&(u, _)| is_hoisted_inline(self.tree, u)).map(|&(u, _)| u);
+                        let g = hoisted.or_else(|| active.first().map(|&(u, _)| u));
+                        if let Some(u) = g {
+                            if !is_hoisted_inline(self.tree, u) {
+                                group_items.entry(u).or_default().push((line, item));
+                            }
+                        }
+                        groups.push(g);
+                    }
+                    item_group.push(groups);
+                }
+                let mut emitted = HashMap::<usize, bool>::new();
+                for (line, l) in n.lines.iter().enumerate() {
+                    for item in 0..l.items.len() {
+                        match item_group[line][item] {
+                            None => self.hit_line_item(i, line, item, p),
+                            Some(u) if is_hoisted_inline(self.tree, u) => {}
+                            Some(u) => {
+                                if emitted.insert(u, true).is_none() {
+                                    let list = group_items.get(&u).map(Vec::as_slice).unwrap_or(&[]);
+                                    self.hit_inline_group(i, u, list, false, p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if is_flex_or_grid(n.style.box_style.display) {
+            if let Some(ordered) = self.index.flex_order.get(&i) {
+                for &c in ordered {
+                    if self.may_hit_node(c, p) {
+                        self.paint(c, false, &[], p);
+                    }
+                }
+            } else {
+                self.visit_children(i, p, |s, c| {
+                    if s.tree.nodes[c].content != PaintContent::Inline
+                        && !is_hoisted(s.tree, c)
+                        && s.may_hit_node(c, p)
+                    {
+                        s.paint(c, false, &[], p);
+                    }
+                });
+            }
+            return;
+        }
+        self.visit_children(i, p, |s, c| {
+            if s.tree.nodes[c].content == PaintContent::Inline
+                || is_hoisted(s.tree, c)
+                || is_float(s.tree, c)
+                || !s.may_hit_node(c, p)
+            {
+                return;
+            }
+            if let Some(cp) = s.clip_pass(c, p) {
+                s.inline_content(c, cp);
+            }
+        });
+    }
+
+    fn paint_hoisted(&mut self, root: usize, c: usize, shared_clip: bool, root_extra_clips: &[usize], p: Point) {
+        let mut chain = Vec::new();
+        let mut child = c;
+        let mut reached_root = false;
+        while let Some(a) = self.tree.nodes[child].parent {
+            if a == root {
+                reached_root = true;
+                if !shared_clip {
+                    chain.push(root);
+                }
+                break;
+            }
+            if self.tree.nodes[child].stacking_parent == Some(root) {
+                break;
+            }
+            chain.push(a);
+            child = a;
+        }
+        if reached_root && !root_extra_clips.is_empty() {
+            chain.extend_from_slice(root_extra_clips);
+        }
+        let real = is_context(self.tree, c);
+        if real && self.index.reparented.contains_key(&c) && !chain.is_empty() {
+            self.paint(c, real, &chain, p);
+            return;
+        }
+        let Some(cp) = self.apply_ancestor_clips(root, &chain, p) else { return };
+        if let Some(lc) = self.enclosing_line_clamp_float(c, root, &chain) {
+            if !line_clamp_float_clip(&self.tree.nodes[lc]).contains(cp) {
+                return;
+            }
+        }
+        if is_hoisted_inline(self.tree, c) {
+            self.hit_hoisted_inline(c, cp);
+        } else if self.may_hit_node(c, cp) {
+            self.paint(c, real, &[], cp);
+        }
+    }
+
+    fn visit_hoisted_slice(
+        &mut self,
+        root: usize,
+        entry: &StackingEntry,
+        neg: bool,
+        shared_clip: bool,
+        extra_clips: &[usize],
+        p: Point,
+    ) {
+        let (range, bvh) = if neg {
+            (0..entry.split, entry.neg_bvh.as_ref())
+        } else {
+            (entry.split..entry.hoisted.len(), entry.pos_bvh.as_ref())
+        };
+        if range.is_empty() {
+            return;
+        }
+        if let Some(bvh) = bvh {
+            bvh.visit_y(p.y, p.y, |local| {
+                let idx = range.start + local;
+                if entry.hoisted_bounds[idx].contains_point(p) {
+                    self.paint_hoisted(root, entry.hoisted[idx], shared_clip, extra_clips, p);
+                }
+            });
+        } else {
+            for idx in range {
+                if entry.hoisted_bounds[idx].contains_point(p) {
+                    self.paint_hoisted(root, entry.hoisted[idx], shared_clip, extra_clips, p);
+                }
+            }
+        }
+    }
+
+    fn paint(&mut self, i: usize, real: bool, extra_clips: &[usize], mut p: Point) {
+        let n = &self.tree.nodes[i];
+        let bs = &n.style.box_style;
+        if (bs.backface_hidden && bs.backface_culled(transform_reference_box(n)))
+            || crate::effects::is_singular_3d_transform(n)
+        {
+            return;
+        }
+        if i != 0 && is_viewport_fixed(self.tree, i) {
+            p = Point::new(p.x - self.tree.viewport_scroll.x, p.y - self.tree.viewport_scroll.y);
+        }
+        if (self.index.flags[i] & FLAG_STICKY) != 0 {
+            let s = sticky_offset(self.tree, i);
+            p = Point::new(p.x - s.x, p.y - s.y);
+        }
+        if let Some(m) = node_paint_transform(n) {
+            match makepad_web_css::invert_affine(m) {
+                Some(inv) => p = makepad_web_css::map_point(inv, p),
+                None => return,
+            }
+        }
+        if crate::software::svg_defs_bridge::has_clip(bs) {
+            if !self.clip_path_contains(i, n.border_box, p) {
+                return;
+            }
+        }
+        if let Some(dp) = self.apply_ancestor_clips(usize::MAX, extra_clips, p) {
+            if hittable(&n.style) && n.border_box.contains(dp) {
+                self.hit = Some((i, None, dp));
+            }
+        }
+        let shared_clip = (!real || !self.index.reparented.contains_key(&i)) && extra_clips.is_empty();
+        let p_in = if shared_clip {
+            match self.clip_pass(i, p) {
+                Some(cp) => cp,
+                None => return,
+            }
+        } else {
+            p
+        };
+        let entry = if real { self.index.stacking.get(&i) } else { None };
+        if let Some(entry) = entry {
+            self.visit_hoisted_slice(i, entry, true, shared_clip, extra_clips, p_in);
+        }
+        let flow_p = if shared_clip {
+            Some(p_in)
+        } else {
+            self.apply_ancestor_clips(usize::MAX, extra_clips, p_in)
+                .and_then(|ep| self.clip_pass(i, ep))
+        };
+        if let Some(fp) = flow_p {
+            self.block_decor(i, fp);
+            self.floats(i, fp);
+            self.inline_content(i, fp);
+        }
+        if let Some(entry) = entry {
+            self.visit_hoisted_slice(i, entry, false, shared_clip, extra_clips, p_in);
+        }
+    }
+}
+
+/// Spatial-index accelerated hit test: O(log N + depth), zero `Vec<Op>` allocation.
+/// Returns the exact same `HitResult` as [`hit_test`].
+pub fn hit_test_indexed(tree: &PaintableTree, index: &PaintIndex, point: Point) -> Option<HitResult> {
+    if !(0.0..tree.viewport.width).contains(&point.x) || !(0.0..tree.viewport.height).contains(&point.y) {
+        return None;
+    }
+    if tree.nodes.is_empty() || index.node_count != tree.nodes.len() || index.has_3d {
+        return hit_test(tree, point);
+    }
+    let doc_point = Point::new(point.x + tree.viewport_scroll.x, point.y + tree.viewport_scroll.y);
+    let mut walker = HitWalker { tree, index, hit: None };
+    walker.paint(0, true, &[], doc_point);
+    let (mut idx, text_node, at) = walker.hit?;
+    let node = loop {
+        let n = &tree.nodes[idx];
+        match (n.id, n.parent) {
+            (Some(id), _) => break id,
+            (None, Some(parent)) => idx = parent,
+            (None, None) => return None,
+        }
+    };
+    let n = &tree.nodes[idx];
     let cursor = match n.style.inherited.cursor {
         Cursor::Auto if text_node.is_some() => CursorKind::Text,
         Cursor::Auto | Cursor::Default => CursorKind::Default,

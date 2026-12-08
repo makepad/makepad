@@ -14,42 +14,104 @@ license = "MIT OR Apache-2.0"
 description = "MakepadOS resident JIT image"
 publish = false
 
+[lib]
+name = "makepad_os_jit_host"
+path = "src/lib.rs"
+test = false
+bench = false
+
 [[bin]]
 name = "makepad-jit"
 path = "src/main.rs"
+required-features = ["relax"]
 test = false
 bench = false
+
+[features]
+default = ["relax"]
+# The provided crates (src/provided_host.rs) and their `#[relax_api]` tables come with the JIT
+# only: a static app image (default-features = false) builds them as plain crates.
+relax = [
+    "dep:relax-compiler",
+    "dep:relax-api",
+    "relax-api/host-shims",
+    "dep:makepad-live-id",
+    "makepad-live-id/host-shims",
+    "dep:makepad-script",
+    "makepad-script/host-shims",
+    "dep:makepad-script-std",
+    "makepad-script-std/host-shims",
+    "dep:makepad-script-census",
+    "makepad-script-census/host-shims",
+    "dep:makepad-script-compute",
+    "makepad-script-compute/host-shims",
+    "makepad-script-compute/vm",
+    "dep:makepad-cpu-budget",
+    "makepad-cpu-budget/host-shims",
+    "makepad-shader/host-shims",
+    "makepad-hal/host-shims",
+    "dep:makepad-os-amd",
+    "dep:makepad-os-amd-isa",
+    "dep:makepad-os-intel",
+    "dep:makepad-os-intel-isa",
+    "dep:makepad-os-fs-common",
+    "dep:makepad-os-fs-part",
+    "dep:makepad-draw",
+    "dep:makepad-widgets",
+    "dep:relax-boot",
+]
+perf-trace = []
 
 [dependencies]
 makepad-os-core = { path = "../core", features = ["alloc"] }
 makepad-os-std-shim = { path = "../std_shim" }
-relax-compiler = { path = "../../../libs/relax/compiler", features = ["makepados"] }
-# Slice 3B: the NVIDIA driver, and the SASS compiler and shader IR the gate compiles with.
-makepad-os-nv = { path = "../nv" }
-makepad-os-nv-sass = { path = "../nv_sass" }
+makepad-os-fs-common = { path = "../drivers/fs_common", optional = true }
+makepad-os-fs-part = { path = "../drivers/fs_part", optional = true }
+relax-compiler = { path = "../../../libs/relax/compiler", features = ["makepados"], optional = true }
 # Clean-room AMD GCN5 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware GPU driver and shader compiler.
-makepad-os-amd = { path = "../amd" }
-makepad-os-amd-isa = { path = "../amd_isa" }
+makepad-os-amd = { path = "../amd", optional = true }
+makepad-os-amd-isa = { path = "../amd_isa", optional = true }
 # Clean-room Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 hardware GPU driver and EU/XVE shader compiler.
-makepad-os-intel = { path = "../intel" }
-makepad-os-intel-isa = { path = "../intel_isa" }
+makepad-os-intel = { path = "../intel", optional = true }
+makepad-os-intel-isa = { path = "../intel_isa", optional = true }
 # ARM Mali-T860 MP4 hardware GPU driver, Midgard VLIW compiler, and Rigol DHO924S drivers.
 makepad-os-mali = { path = "../mali" }
 makepad-os-mali-midgard = { path = "../mali_midgard" }
 makepad-os-driver-dho900-fpga = { path = "../drivers/dho900_fpga" }
 makepad-os-driver-rk3399-pcie-xdma = { path = "../drivers/rk3399_pcie_xdma" }
+makepad-os-driver-rk3399-display = { path = "../drivers/rk3399_display" }
 makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
 makepad-shader = { path = "../../../platform/shader" }
+# The crates makepad-jit provides to JIT code natively (src/provided_host.rs), under `relax`.
+relax-api = { path = "../../../libs/relax_api", optional = true }
+makepad-live-id = { path = "../../../libs/live_id", optional = true }
+makepad-script = { path = "../../../platform/script", optional = true }
+makepad-script-std = { path = "../../../platform/script/std", optional = true }
+makepad-script-census = { path = "../../../platform/script/census", optional = true }
+makepad-script-compute = { path = "../../../platform/script/compute", optional = true }
+makepad-cpu-budget = { path = "../../../libs/cpu_budget", optional = true }
 # Slice 6C: the HAL below Cx, its core alone (`--cfg makepad_os` in .cargo/config.toml).
 makepad-hal = { path = "../../../platform/hal" }
 makepad-platform = { path = "../../../platform" }
-makepad-draw = { path = "../../../draw" }
-makepad-widgets = { path = "../../../widgets", default-features = false }
+makepad-draw = { path = "../../../draw", optional = true }
+makepad-widgets = { path = "../../../widgets", default-features = false, optional = true }
+# makepad-jit only (src/main.rs: the verify gates, dso_host, app_boot), never the static app library
+relax-boot = { path = "../../../tools/run/boot", default-features = false, features = ["baremetal"], optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# Slice 3B: the NVIDIA driver, and the SASS compiler and shader IR the gate compiles with.
+makepad-os-nv = { path = "../nv" }
+makepad-os-nv-sass = { path = "../nv_sass" }
+# PCI HDA audio (src/audio_bridge.rs, built on x86_64 only).
+makepad-os-driver-intel-hda = { path = "../drivers/intel_hda" }
+# The userspace Linux VMM: vm_bridge's PalHypervisor (x86_64 only) implements its HypervisorBackend.
+makepad-os-vmm = { path = "../vmm" }
 
 [profile.release]
 panic = "unwind"
-opt-level = 2
+opt-level = "z"
 lto = false
+codegen-units = 1
 debug = false
 strip = "symbols"
 incremental = false

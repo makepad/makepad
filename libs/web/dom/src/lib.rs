@@ -5,24 +5,37 @@
 //! and mutation-observer bookkeeping. It depends on `std` alone; script
 //! callbacks are opaque ids the script runtime resolves.
 
+mod dirty;
 pub mod entities;
 pub mod events;
+pub mod name_validation;
 pub mod node;
 mod serialize;
 mod shadow;
 pub mod tokenizer;
 pub mod tree;
 pub mod tree_builder;
+mod tree_replace;
 
+pub use dirty::DomDirtyFlags;
 pub use events::{
-    composed_path_for, compute_composed_event_path, compute_event_path, dispatch_event, Event, EventDispatch,
-    EventPathStep, EventPhase, Invocation, ListenerId, ListenerOptions, MutationKind, MutationObserverInit,
-    MutationRecord, ObserverId,
+    composed_path_for, compute_composed_event_path, compute_composed_event_path_with_related,
+    compute_event_path, dispatch_event, Event, EventDispatch, EventPathStep, EventPhase, Invocation,
+    ListenerId, ListenerOptions, MutationKind, MutationObserverInit, MutationRecord, ObserverId,
+};
+pub use name_validation::{
+    is_valid_attribute_local_name, is_valid_attribute_local_name_utf16, is_valid_doctype_name,
+    is_valid_doctype_name_utf16, is_valid_element_local_name, is_valid_element_local_name_utf16,
+    is_valid_namespace_prefix, is_valid_namespace_prefix_utf16, is_valid_processing_instruction,
+    is_valid_processing_instruction_utf16, is_valid_xml_name, is_valid_xml_name_utf16,
+    validate_and_extract_attr_ns, validate_and_extract_element_ns, NameValidationError,
+    XMLNS_NAMESPACE, XML_NAMESPACE,
 };
 pub use node::{
     Attr, AttrNamespace, DoctypeData, DomError, ElementData, FormControlState, Namespace, Node, NodeData,
-    NodeId, PseudoState, QuirksMode, ShadowMode,
+    NodeId, PseudoState, QuirksMode, ShadowMode, ShadowRootOptions, SlotAssignmentMode,
 };
+pub use serialize::HtmlSerializeOptions;
 pub use shadow::{
     is_valid_shadow_host_tag, DOCUMENT_POSITION_CONTAINED_BY, DOCUMENT_POSITION_CONTAINS,
     DOCUMENT_POSITION_DISCONNECTED, DOCUMENT_POSITION_FOLLOWING, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,

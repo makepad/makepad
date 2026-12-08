@@ -230,6 +230,89 @@ pub fn protect_page(va: u64, flags: PteFlags) -> Result<(), HalError> {
     Ok(())
 }
 
+const BATCH_TLBI_THRESHOLD_PAGES: u64 = 64;
+const CHUNK: usize = 128;
+
+pub fn tlbi_all_el1is() {
+    // SAFETY: invalidate stage-1 translations across the inner-shareable domain.
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack, preserves_flags)) }
+}
+
+pub fn unmap_range_batched(base: u64, len: u64, mut on_freed: impl FnMut(u64)) {
+    let pages = len.div_ceil(PAGE_SIZE);
+    if pages < BATCH_TLBI_THRESHOLD_PAGES {
+        for page in 0..pages {
+            if let Ok((pa, true)) = unmap_page(base + page * PAGE_SIZE) { on_freed(pa); }
+        }
+        return;
+    }
+    for first in (0..pages).step_by(CHUNK) {
+        let mut freed = [0u64; CHUNK];
+        let mut n = 0;
+        {
+            let _guard = LOCK.lock();
+            let mut cleared = false;
+            for page in first..pages.min(first + CHUNK as u64) {
+                let Ok(e) = entry_ptr(base + page * PAGE_SIZE, 3, false) else { continue };
+                // SAFETY: the lock protects this live L3 entry through the invalidation.
+                let d = unsafe { e.read_volatile() };
+                if !desc_is_valid(d) { continue; }
+                unsafe { e.write_volatile(0) };
+                cleared = true;
+                if d & DESC_SW_OWNED != 0 {
+                    freed[n] = desc_pa(d);
+                    n += 1;
+                }
+            }
+            if cleared { tlbi_all_el1is(); }
+        }
+        for &pa in &freed[..n] { on_freed(pa); }
+    }
+}
+
+pub fn protect_range_batched(base: u64, len: u64, flags: Option<PteFlags>, on_freed: impl FnMut(u64)) -> Result<(), HalError> {
+    let Some(flags) = flags else {
+        unmap_range_batched(base, len, on_freed);
+        return Ok(());
+    };
+    let pages = len.div_ceil(PAGE_SIZE);
+    if pages < BATCH_TLBI_THRESHOLD_PAGES {
+        for page in 0..pages {
+            let va = base + page * PAGE_SIZE;
+            if translate(va).is_some() { protect_page(va, flags)?; }
+        }
+        return Ok(());
+    }
+    for first in (0..pages).step_by(CHUNK) {
+        let mut entries = [(core::ptr::null_mut::<u64>(), 0u64); CHUNK];
+        let mut n = 0;
+        let _guard = LOCK.lock();
+        // Validate the walks before breaking any mappings. An error must leave the chunk intact.
+        for page in first..pages.min(first + CHUNK as u64) {
+            let e = match entry_ptr(base + page * PAGE_SIZE, 3, false) {
+                Ok(e) => e,
+                Err(HalError::NotMapped) => continue,
+                Err(e) => return Err(e),
+            };
+            let d = unsafe { e.read_volatile() };
+            if desc_is_valid(d) {
+                entries[n] = (e, d);
+                n += 1;
+            }
+        }
+        if n == 0 { continue; }
+        // SAFETY: the same lock protects each recorded L3 entry across break-before-make.
+        for &(e, _) in &entries[..n] { unsafe { e.write_volatile(0) }; }
+        tlbi_all_el1is();
+        for &(e, d) in &entries[..n] {
+            unsafe { e.write_volatile(page_desc(desc_pa(d), flags) | (d & DESC_SW_OWNED)) };
+        }
+        dsb_ishst();
+        unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    }
+    Ok(())
+}
+
 /// The physical address `va` translates to, from the tables (not the TLB).
 pub fn translate(va: u64) -> Option<u64> {
     let mut table = root_pa(va);
@@ -313,9 +396,7 @@ pub fn map_dma_nc(pa: u64, len: u64) -> Result<u64, HalError> {
 }
 
 pub fn unmap_dma_nc(va: u64, len: u64) {
-    for off in (0..len.next_multiple_of(PAGE_SIZE)).step_by(PAGE_SIZE as usize) {
-        let _ = unmap_page(va + off);
-    }
+    unmap_range_batched(va, len.next_multiple_of(PAGE_SIZE), |_| {});
 }
 
 fn dline() -> usize {

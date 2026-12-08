@@ -1,8 +1,22 @@
-//! Offline host tool. Inputs are regular files. m1n1 consumes the gzip member and then
+//! Host tool for Apple boot images, device trees, and the stage-1 CDC console.
+//! For a packed file, the chain loader consumes the gzip member and then
 //! checks the following DTB's board compatible against the machine it is running on.
+//! `stage1` packs the pure-Rust stage-1 for `kmutil configure-boot`; `status`, `prepare`,
+//! `install` and `uninstall` are the installer (installer.rs); `stage-brcm-fw` copies this Mac's
+//! own Broadcom Bluetooth firmware onto a MakepadOS volume (brcm_fw.rs).
+mod brcm_fw;
+mod install_script;
+mod installer;
+mod usb_host;
+
+use makepad_os_core::apple_adt::{AdtView, synthesize_apple_fdt, MAX_FDT_SIZE};
+
+use makepad_os_core::apple_macho::{pack_stage1, validate_stage1, Stage1Format, STAGE1_VMA_BASE};
 use makepad_os_core::apple_silicon::{ApplePlatformInfo, APPLE_SOC_TABLE, PAGE_SIZE_16K};
 use makepad_os_core::arm64::ImageHeader;
 use makepad_os_core::dtb::DtbView;
+use makepad_os_core::elf::{ParsedElf64, EM_AARCH64};
+use makepad_os_core::kernel_verify::{verify_arm64_kernel_image, KEXEC_MAX_BYTES};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -40,7 +54,7 @@ fn pack(image: &[u8], dtb: &[u8]) -> Result<Vec<u8>> {
         return Err("FDT exceeds the 2 MiB arm64 boot protocol limit".into());
     }
     platform(dtb)?;
-    // Only a self-delimiting kernel member can be followed by another m1n1 payload.
+    // Only a self-delimiting kernel member can be followed by another chain-loader payload.
     let mut bundle = makepad_fast_inflate::gzip_compress(image, 6);
     bundle.extend_from_slice(dtb);
     Ok(bundle)
@@ -178,8 +192,127 @@ fn output(path: &Path, inputs: &[PathBuf], bundle: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Packs a stage-1 ELF into the flat `--raw` image or the six-segment SPTM Mach-O.
+fn stage1(elf: &[u8], fmt: Stage1Format, out: &mut impl Write) -> Result<Vec<u8>> {
+    let layout = validate_stage1(elf).map_err(|e| format!("stage-1 ELF rejected: {e:?}"))?;
+    let mut image = vec![0; layout.total_bytes];
+    let r = pack_stage1(elf, fmt, &mut image).map_err(|e| format!("stage-1 ELF rejected: {e:?}"))?;
+    writeln!(
+        out,
+        "stage1 {fmt:?}: __TEXT {:#x} + __TEXT_EXEC {:#x} + __TEXT_BOOT_EXEC @{:#x} + __PRELINK_INFO @{:#x} + __DATA @{:#x} {:#x} + __LINKEDIT @{:#x} = {:#x} bytes, {} R_AARCH64_RELATIVE (all in __DATA), kcep = {:#x} + {:#x}",
+        r.ro_bytes, r.exec_bytes, r.boot_exec_offset, r.prelink_offset, r.data_offset, r.data_bytes,
+        r.linkedit_offset, r.total_bytes, r.rela_count, STAGE1_VMA_BASE, r.boot_exec_offset
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(image)
+}
+
+/// Flattens the kernel ELF's `PT_LOAD` segments into the raw arm64 `Image` a loader copies as
+/// is: byte 0 is the lowest segment's first byte (the Image header, `text_offset` 0), segments
+/// sit at their offset from it with the linker's alignment gaps zeroed, and the file ends with
+/// the last file-backed byte. BSS stays out of the file; the header's `image_size` covers it.
+/// Cost: one pass over the ELF, the Image is at most 16 MiB.
+fn elf_to_image(elf: &[u8], out: &mut impl Write) -> Result<Vec<u8>> {
+    let parsed = ParsedElf64::parse(elf, EM_AARCH64).map_err(|e| format!("kernel ELF rejected: {e:?}"))?;
+    if parsed.tls.is_present() {
+        return Err("kernel ELF rejected: a flat Image cannot carry PT_TLS".into());
+    }
+    let segments = parsed.segments();
+    let base = segments.iter().map(|s| s.vaddr).min().ok_or("kernel ELF has no PT_LOAD segment")?;
+    let file_end = segments.iter().map(|s| s.vaddr + s.filesz).max().unwrap_or(base);
+    let mem_end = segments.iter().map(|s| s.vaddr + s.memsz).max().unwrap_or(base);
+    if parsed.entry_va != base {
+        return Err(format!("entry {:#x} is not the Image header at the first PT_LOAD byte {base:#x}", parsed.entry_va));
+    }
+    let len = usize::try_from(file_end - base)
+        .ok()
+        .filter(|&n| n <= KEXEC_MAX_BYTES)
+        .ok_or("flattened Image exceeds the 16 MiB arm64 kernel limit")?;
+    let mut image = vec![0; len];
+    for s in segments {
+        let at = (s.vaddr - base) as usize;
+        // ParsedElf64 bounds every segment's file range and rejects overlapping segments.
+        image[at..at + s.filesz as usize].copy_from_slice(&elf[s.offset as usize..(s.offset + s.filesz) as usize]);
+    }
+    validate_image(&image)?;
+    let header = ImageHeader::parse(&image).map_err(|_| "flattened Image has no header")?;
+    if header.image_size < mem_end - base {
+        return Err(format!("Image image_size {:#x} does not cover the BSS end {:#x}", header.image_size, mem_end - base));
+    }
+    let info = verify_arm64_kernel_image(&image).map_err(|e| format!("flattened Image rejected: {e:?}"))?;
+    writeln!(
+        out,
+        "Image: {len:#x} bytes from {} PT_LOAD segments at {base:#x}, image_size {:#x} (BSS included), 16 KiB pages",
+        segments.len(),
+        info.image_size
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(image)
+}
+
+const USAGE: &str = "usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb> <out.bin>
+       | stage1 [--raw|--macho] <in.elf> <out> | elf-to-image <in.elf> <out.Image>
+       | inspect-adt <adt> | adt-to-fdt <adt> <out.dtb>
+       | ping <dev> | reboot <dev> | tty <dev> | pull-adt <dev> <out.adt> | hotload <dev> <Image_or_gz> [dtb]
+       | status
+       | prepare --stage1 <makepad-stage1.bin> [--macho <makepad-stage1.macho>] [--volume <name>]
+                 [--target-volume /Volumes/<name>] [--out-dir <dir>] [--dry-run]
+       | prepare --create-stub-guide [--volume <name>] [--size-gb <n>] [--apply-volume]
+       | install <prepare options>
+       | uninstall [--volume <name>] [--dry-run]
+       | stage-brcm-fw --chip <4377|4378|4387|4388> --rev <c0> --board <board> [--vendor <usi>]
+                       [--source <dir>] --target-volume /Volumes/<name>";
+
 fn run(args: &[OsString], out: &mut impl Write) -> Result<()> {
     match args {
+        [cmd, rest @ ..] if cmd == "stage1" => {
+            let (fmt, files) = match rest {
+                [flag, files @ ..] if flag == "--raw" => (Stage1Format::Raw, files),
+                [flag, files @ ..] if flag == "--macho" => (Stage1Format::Macho, files),
+                files => (Stage1Format::Raw, files),
+            };
+            let [elf, dest] = files else { return Err(USAGE.into()) };
+            let (elf_path, elf) = input(Path::new(elf))?;
+            let image = stage1(&elf, fmt, out)?;
+            output(Path::new(dest), &[elf_path], &image)
+        }
+        [cmd, elf, dest] if cmd == "elf-to-image" => {
+            let (elf_path, elf) = input(Path::new(elf))?;
+            let image = elf_to_image(&elf, out)?;
+            output(Path::new(dest), &[elf_path], &image)
+        }
+        [cmd, file] if cmd == "inspect-adt" => {
+            let (_, bytes) = input(Path::new(file))?;
+            let adt = AdtView::parse(&bytes).map_err(|e| format!("invalid ADT: {e:?}"))?;
+            let hw = adt.summarize().map_err(|e| format!("ADT discovery: {e:?}"))?;
+            writeln!(out, "chip {:#x}, board {:#x}, {} die(s)", hw.chip_id, hw.board_id, hw.die_count)
+                .and_then(|_| writeln!(out, "AIC {:?}  WDT {:x?}", hw.aic, hw.wdt))
+                .and_then(|_| writeln!(out, "S5L UART {:x?}  dockchannel UART {:x?}", hw.s5l_uart, hw.dockchannel_uart))
+                .and_then(|_| writeln!(out, "USB-DRD/DART {:x?}  PMGR {:x?}", hw.usb_dfu, hw.pmgr))
+                .and_then(|_| writeln!(out, "memory-map {:x?}", hw.reserved.as_slice())).map_err(|e| e.to_string())
+        }
+        [cmd, file, dest] if cmd == "adt-to-fdt" => {
+            let (src, bytes) = input(Path::new(file))?;
+            let adt = AdtView::parse(&bytes).map_err(|e| format!("invalid ADT: {e:?}"))?;
+            let chosen = adt.find_path("/chosen").ok_or("missing /chosen")?;
+            let dram = |key| chosen.prop(key).and_then(|v| v.try_into().ok()).map(u64::from_le_bytes)
+                .ok_or_else(|| format!("missing or invalid /chosen/{key}"));
+            let mut tree = vec![0; MAX_FDT_SIZE];
+            let n = synthesize_apple_fdt(&adt, None, dram("dram-base")?, dram("dram-size")?, &[], &mut tree)
+                .map_err(|e| format!("FDT synthesis: {e:?}"))?;
+            output(Path::new(dest), &[src], &tree[..n])
+        }
+        [cmd, dev] if cmd == "ping" => usb_host::ping(Path::new(dev), out),
+        [cmd, dev] if cmd == "reboot" => usb_host::reboot(Path::new(dev), out),
+        [cmd, dev] if cmd == "tty" => usb_host::tty(Path::new(dev), out),
+        [cmd, dev, dest] if cmd == "pull-adt" => usb_host::pull_adt(Path::new(dev), Path::new(dest)),
+        [cmd, dev, image, rest @ ..] if cmd == "hotload" && rest.len() <= 1 =>
+            usb_host::hotload(Path::new(dev), Path::new(image), rest.first().map(Path::new), out),
+        [cmd] if cmd == "status" => installer::status(out),
+        [cmd, rest @ ..] if cmd == "prepare" => installer::prepare(rest, out),
+        [cmd, rest @ ..] if cmd == "install" => installer::install(rest, out),
+        [cmd, rest @ ..] if cmd == "uninstall" => installer::uninstall(rest, out),
+        [cmd, rest @ ..] if cmd == "stage-brcm-fw" => brcm_fw::run(rest, out),
         [cmd] if cmd == "matrix" => matrix(out).map_err(|e| e.to_string()),
         [cmd, dtb] if cmd == "inspect" => inspect(&input(Path::new(dtb))?.1, out),
         [cmd, image, dtb, dest] if cmd == "pack" => {
@@ -188,7 +321,7 @@ fn run(args: &[OsString], out: &mut impl Write) -> Result<()> {
             let bundle = pack(&image, &dtb)?;
             output(Path::new(dest), &[image_path, dtb_path], &bundle)
         }
-        _ => Err("usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb> <out.bin>".into()),
+        _ => Err(USAGE.into()),
     }
 }
 
@@ -207,14 +340,14 @@ mod tests {
     use super::*;
     use makepad_os_core::arm64::{branch_to, IMAGE_HEADER_LEN};
 
-    fn image() -> Vec<u8> {
+    pub(super) fn image() -> Vec<u8> {
         let header = ImageHeader { code0: branch_to(64), text_offset: 0, image_size: 0x8000, flags: 0xc };
         let mut bytes = header.encode().to_vec();
         bytes.extend((0..256).map(|i| i as u8));
         bytes
     }
 
-    fn fdt() -> Vec<u8> {
+    pub(super) fn fdt() -> Vec<u8> {
         // Root-only v17 tree with two compatibles and a complete reservation terminator.
         let compatible = b"apple,j-test\0apple,t8132\0";
         let mut structure = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3];
@@ -232,8 +365,62 @@ mod tests {
         bytes
     }
 
+    /// A kernel ELF as the arm64 linker script lays it out: code (with the Image header first),
+    /// constants and data with BSS, each 16 KiB aligned. `flags`/`machine` patch the header.
+    fn kernel_elf(image_flags: u64, image_size: u64, data_flags: u32, machine: u16) -> Vec<u8> {
+        const BASE: u64 = 0xffff_ffff_8000_0000;
+        let header = ImageHeader { code0: branch_to(64), text_offset: 0, image_size, flags: image_flags };
+        let mut text = header.encode().to_vec();
+        text.extend((0..192).map(|i| i as u8));
+        // (flags, vaddr offset, file offset, bytes, memsz)
+        let segs = [(5u32, 0u64, 0x4000u64, text, 0x100u64), (4, 0x4000, 0x8000, vec![0xaa; 0x10], 0x10), (data_flags, 0x8000, 0xc000, vec![0x55; 0x20], 0x4000)];
+        let mut elf = vec![0; 0xc020];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4..7].copy_from_slice(&[2, 1, 1]);
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&BASE.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+        for (i, (flags, va, off, bytes, memsz)) in segs.into_iter().enumerate() {
+            let ph = &mut elf[64 + i * 56..][..56];
+            ph[..4].copy_from_slice(&1u32.to_le_bytes());
+            ph[4..8].copy_from_slice(&flags.to_le_bytes());
+            for (at, v) in [(8, off), (16, BASE + va), (24, BASE + va), (32, bytes.len() as u64), (40, memsz), (48, 0x4000)] {
+                ph[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            elf[off as usize..off as usize + bytes.len()].copy_from_slice(&bytes);
+        }
+        elf
+    }
+
     #[test]
-    fn m1n1_consumes_one_image_member_then_the_complete_fdt() {
+    fn elf_to_image_flattens_segments_and_checks_the_16k_header() {
+        let elf = kernel_elf(0xc, 0xc000, 6, EM_AARCH64);
+        let mut log = Vec::new();
+        let image = elf_to_image(&elf, &mut log).unwrap();
+        assert_eq!(image.len(), 0x8020, "ends with the last file byte; BSS is the header's");
+        assert_eq!(image[..0x100], elf[0x4000..0x4100], "header and code at offset 0");
+        assert!(image[0x100..0x4000].iter().all(|&b| b == 0), "alignment gap zeroed");
+        assert_eq!((&image[0x4000..0x4010], &image[0x8000..0x8020]), (&elf[0x8000..0x8010], &elf[0xc000..0xc020]));
+        assert_eq!(verify_arm64_kernel_image(&image).unwrap().image_size, 0xc000);
+        assert!(String::from_utf8(log).unwrap().contains("3 PT_LOAD segments"));
+        for (bad, why) in [
+            (kernel_elf(0xa, 0xc000, 6, EM_AARCH64), "4 KiB Image flags"),
+            (kernel_elf(0xc, 0x8000, 6, EM_AARCH64), "image_size short of BSS"),
+            (kernel_elf(0xc, 0xc000, 7, EM_AARCH64), "W+X segment"),
+            (kernel_elf(0xc, 0xc000, 6, 0x3e), "x86_64 machine"),
+            (elf[..0xc01f].to_vec(), "truncated segment"),
+        ] {
+            assert!(elf_to_image(&bad, &mut Vec::new()).is_err(), "{why}");
+        }
+    }
+
+    #[test]
+    fn loader_consumes_one_image_member_then_the_complete_fdt() {
         let (image, dtb) = (image(), fdt());
         let bundle = pack(&image, &dtb).unwrap();
         let mut unpacked = vec![0; image.len()];
@@ -297,5 +484,43 @@ mod tests {
             assert!(input(Path::new("/dev/null")).is_err());
         }
         assert!(input(&root).is_err());
+
+        // Exercise both public ADT commands from disk, including the offline
+        // DRAM source and protection of a previously valid output on failure.
+        fn node(name: &[u8], props: &[(&str, &[u8])], children: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = ((props.len() + 1) as u32).to_le_bytes().to_vec();
+            out.extend_from_slice(&(children.len() as u32).to_le_bytes());
+            for (key, value) in std::iter::once(("name", name)).chain(props.iter().copied()) {
+                let mut k = [0; 32];
+                k[..key.len()].copy_from_slice(key.as_bytes());
+                out.extend_from_slice(&k);
+                out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                out.extend_from_slice(value);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+            children.iter().for_each(|n| out.extend_from_slice(n));
+            out
+        }
+        let adt_path = root.join("firmware.adt");
+        let dram = 0x8_0000_0000u64;
+        let size = 0x4000_0000u64;
+        let chosen = node(b"chosen\0", &[("chip-id", &0x8132u32.to_le_bytes()),
+            ("dram-base", &dram.to_le_bytes()), ("dram-size", &size.to_le_bytes())], &[]);
+        let adt = node(b"device-tree\0", &[("target-type", b"J773gAP\0")], &[chosen]);
+        fs::write(&adt_path, &adt).unwrap();
+        let mut summary = Vec::new();
+        run(&["inspect-adt".into(), adt_path.clone().into()], &mut summary).unwrap();
+        assert!(String::from_utf8(summary).unwrap().contains("chip 0x8132"));
+        let convert = ["adt-to-fdt".into(), adt_path.clone().into(), dest.clone().into()];
+        run(&convert, &mut Vec::new()).unwrap();
+        let converted = fs::read(&dest).unwrap();
+        let parsed = DtbView::parse(&converted).unwrap();
+        assert!(parsed.machine_is("apple,t8132"));
+        assert_eq!(parsed.memory_regions().as_slice(), &[makepad_os_core::dtb::DtbMemRegion {base:dram, size}]);
+        assert_eq!(&converted[20..24], &17u32.to_be_bytes());
+        fs::write(&adt_path, &adt[..adt.len()-1]).unwrap();
+        assert!(run(&convert, &mut Vec::new()).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), converted);
+
     }
 }

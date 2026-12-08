@@ -17,6 +17,7 @@ pub use makepad_web_types as wt;
 pub mod domain_ipc;
 mod ipc_items;
 pub mod draw_web_box;
+pub mod draw_web_nv12;
 mod draw_web_blend;
 mod draw_web_calls;
 mod draw_web_fx;
@@ -25,21 +26,30 @@ mod form_controls;
 mod layers;
 mod paint_plan;
 pub mod painter;
+pub mod perf_stats;
+pub mod spatial_plan;
+pub mod svg_tier;
 mod affine;
 pub mod text_measurer;
 pub mod web_surface;
 
 pub use domain_ipc::IpcError;
 pub use draw_web_box::DrawWebBox;
-pub use image_store::{WebResourceStore, IMAGE_LIMITS};
+pub use draw_web_nv12::DrawWebNv12;
+pub use image_store::{WebResourceStore, WebSvg, WebVideoFrame, WebVideoTextures, IMAGE_LIMITS};
 pub use painter::{plan_paint, plan_paint_with, BackdropPlan, DisplayListPainter, LayerKind, LayerPlan, PaintOp, PaintPlan, PaintStats, PlanEnv};
+pub use paint_plan::{LayerSpec, PaintPlanScratch, PlanOp, PlanEnv as LayerBudget};
+pub use perf_stats::{CacheHitCounter, RenderProfileSnapshot};
+pub use spatial_plan::{can_reuse_for_scroll_update, plan_paint_indexed, plan_windowed, plan_windowed_into, DisplayListSpatialIndex};
+pub use svg_tier::{classify_svg_tier, SvgRenderTier};
 pub use text_measurer::{MakepadTextMeasurer, WebFonts};
-pub use web_surface::{WebSurface, WebSurfaceAction, WebSurfaceRef, WebSurfaceWidgetRefExt};
+pub use web_surface::{SurfaceScrollPhase, WebSurface, WebSurfaceAction, WebSurfaceRef, WebSurfaceWidgetRefExt};
 
 /// Register shaders (`DrawWebBox`) and widgets (`WebSurface`) with the Makepad Splash VM, after
 /// `makepad_widgets::script_mod`.
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
     draw_web_box::script_mod(vm);
+    draw_web_nv12::script_mod(vm);
     draw_web_blend::script_mod(vm);
     layers::script_mod(vm);
     draw_web_fx::script_mod(vm);

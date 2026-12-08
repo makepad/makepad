@@ -1,0 +1,22 @@
+# MakepadOS source-driver manifest, in the flat format `makepad_os_core::driver` parses.
+# The driver manager loads this crate only when the hardware matches, compiles it ahead of time
+# and caches the result.
+[driver]
+name = "wireless"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+deps = ["makepad_os_core"]
+# Intel Wi-Fi 6/6E/7 PCIe NICs are network controllers of class 02:80; `driver_probe` keeps
+# only the device ids of `iwlwifi::regs::IWL_PCI_IDS`.
+pci_class = "02:80"
+# Apple Broadcom PCIe Bluetooth (BCM4377/4378/4387/4388), bound by id whatever class code the
+# function reports (02:80 or 0d:11); `driver_probe` keeps only `bt::bcm_pcie_regs::BCM_BT_PCI_IDS`.
+pci = ["14e4:5fa0", "14e4:5f69", "14e4:5f71", "14e4:5f72"]
+# USB Bluetooth: Wireless Controller, RF, Bluetooth programming interface.
+usb_class = "e0:01:01"
+# Pure safe Rust: MMIO, DMA and USB come from the kernel as safe capabilities.
+allow_unsafe = false
+caps = ["pci", "mmio", "dma", "irq", "usb", "network", "input"]
+# Bluetooth keyboards work at boot; Wi-Fi firmware comes from makepad-store once it is mounted.
+stage = "both"

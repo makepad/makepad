@@ -6,16 +6,18 @@
 //! list items. Building input is a document-order walk with counter updates on
 //! the elements that use them. A scroll runs neither.
 
-use crate::dom_adapter::{is_checked, ScopedElement};
+use crate::dom_adapter::is_checked;
 pub(crate) use crate::form_build::*;
 use makepad_web_css::{
-    marker_text, parse_inline_style, parse_stylesheet, BackgroundImage, BgPicture, ComputedStyle, ContainerEntry, ContainerScope,
-    Content, CounterState, CssRule, Display, MediaQueryList,
-    MediaRule, PseudoElement, RuleSet, ShadowStyleCtx, StyleEngine, Stylesheet, ViewportCtx,
+    marker_text, parse_stylesheet, BackgroundImage, BackgroundSize, BgPicture, ComputedStyle,
+    Content, CounterState, CssRule, Display, LengthOrAuto, LengthPercentage, MediaQueryList,
+    MediaRule, ObjectFit, RuleSet, StyleEngine, Stylesheet, ViewportCtx,
 };
 use makepad_web_dom::{Dom, ElementData, Namespace, NodeData, NodeId, PseudoState, MAX_TREE_DEPTH};
 use makepad_web_layout::{LayoutInputNode, LayoutNodeId, MarkerInput, TableSpan};
-use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, PictureRef, Size, SvgHandle, TextMeasurer};
+use makepad_web_types::{
+    media::VideoHandle, CanvasHandle, FormControlKind, ImageHandle, PictureRef, Size, SvgHandle, TextMeasurer,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
@@ -66,6 +68,8 @@ pub(crate) struct SheetSlot {
     pub media: Option<MediaQueryList>,
     /// The sheets this one imports, in its order.
     pub imports: Vec<usize>,
+    /// The `<style>` or `<link>` element that introduced this root sheet.
+    pub origin: Option<NodeId>,
 }
 
 /// The author sheets of a document, in cascade order whatever order they
@@ -78,9 +82,15 @@ pub(crate) struct Sheets {
 }
 
 impl Sheets {
-    pub fn add(&mut self, parent: Option<usize>, media: Option<MediaQueryList>, base: makepad_web_net::Url) -> usize {
+    pub fn add(
+        &mut self,
+        parent: Option<usize>,
+        media: Option<MediaQueryList>,
+        base: makepad_web_net::Url,
+        origin: Option<NodeId>,
+    ) -> usize {
         let slot = self.slots.len();
-        self.slots.push(SheetSlot { base, sheet: None, media, imports: Vec::new() });
+        self.slots.push(SheetSlot { base, sheet: None, media, imports: Vec::new(), origin });
         match parent {
             Some(parent) => self.slots[parent].imports.push(slot),
             None => self.roots.push(slot),
@@ -151,7 +161,7 @@ pub(crate) fn presentational_hints(dom: &Dom, doc: NodeId) -> Stylesheet {
         let Some(e) = dom.element_data(node) else { continue };
         let tag = e.tag.as_str();
         let sized = match e.ns {
-            Namespace::Html => matches!(tag, "img" | "video" | "iframe" | "table" | "td" | "th" | "hr")
+            Namespace::Html => matches!(tag, "img" | "video" | "iframe" | "embed" | "object" | "table" | "td" | "th" | "hr")
                 || (tag == "input" && input_type(e) == "image"),
             Namespace::Svg => tag == "svg",
             Namespace::MathMl => false,
@@ -182,7 +192,7 @@ fn direct_cells(table: &str) -> String {
 /// Table attributes can change through generic DOM setters. On each style
 /// pass, index their current, whitelisted values as zero-specificity hints.
 /// Scrolling does not rebuild or match the rules.
-fn table_hints(dom: &Dom, doc: NodeId) -> RuleSet {
+pub(crate) fn table_hints(dom: &Dom, doc: NodeId) -> RuleSet {
     let mut rules = BTreeSet::new();
     for node in dom.descendants(doc) {
         let Some(e) = dom.element_data(node) else { continue };
@@ -262,7 +272,7 @@ fn table_span(e: &ElementData) -> TableSpan {
 
 /// List attributes are hints on the element itself. Only their parsed integer
 /// enters the cascade, including when script changes an attribute in a shadow tree.
-fn list_hint(e: &ElementData) -> Option<RuleSet> {
+pub(crate) fn list_hint(e: &ElementData) -> Option<RuleSet> {
     let (attr, property) = if e.is_html("ol") {
         ("start", "counter-reset")
     } else if e.is_html("li") {
@@ -315,11 +325,11 @@ fn rendered_text(dom: &Dom, styles: &Styles, node: NodeId) -> String {
 }
 
 /// Elements whose children are not boxes of their own.
-fn is_replaced(e: &ElementData) -> bool {
+pub(crate) fn is_replaced(e: &ElementData) -> bool {
     match e.ns {
         Namespace::Html => matches!(
             e.tag.as_str(),
-            "img" | "input" | "select" | "textarea" | "button" | "canvas" | "iframe" | "video" | "audio" | "br"
+            "img" | "embed" | "input" | "select" | "textarea" | "button" | "canvas" | "iframe" | "video" | "audio" | "br"
         ),
         Namespace::Svg => e.tag == "svg",
         Namespace::MathMl => false,
@@ -328,119 +338,29 @@ fn is_replaced(e: &ElementData) -> bool {
 
 /// The children of `node` in the flat tree, allocating only for a shadow
 /// host or a slot.
-fn flat_kids<'a>(dom: &'a Dom, node: NodeId, data: &ElementData) -> impl Iterator<Item = NodeId> + 'a {
-    let flat = (data.shadow_root.is_some() || data.is_html("slot")).then(|| dom.flat_children(node));
+pub(crate) fn flat_kids<'a>(
+    dom: &'a Dom,
+    node: NodeId,
+    data: &ElementData,
+    shadow: &crate::shadow_js::DocumentShadow,
+) -> impl Iterator<Item = NodeId> + 'a {
+    let flat = if data.is_html("slot") {
+        let root = dom.subtree_root(node);
+        if shadow.manual_roots.contains(&root) {
+            Some(shadow.manual_slot_children(dom, node))
+        } else {
+            Some(dom.flat_children(node))
+        }
+    } else if data.shadow_root.is_some() {
+        Some(dom.flat_children(node))
+    } else {
+        None
+    };
     let plain = flat.is_none().then(|| dom.children(node));
     flat.into_iter().flatten().chain(plain.into_iter().flatten())
 }
 
-/// The engine whose rules an element is matched in: its shadow tree's, or
-/// the bare user-agent engine for a shadow tree without one, never the
-/// document's for an element inside a shadow tree.
-fn engine_for_node<'a>(
-    dom: &Dom, node: NodeId, doc_engine: &'a StyleEngine, shadow_engines: &'a HashMap<NodeId, StyleEngine>,
-    ua_engine: &'a StyleEngine,
-) -> &'a StyleEngine {
-    let root = dom.subtree_root(node);
-    if dom.shadow_host(root).is_some() { shadow_engines.get(&root).unwrap_or(ua_engine) } else { doc_engine }
-}
-
-/// What one style pass shares across the flat tree.
-struct StyleScope<'a> {
-    dom: &'a Dom,
-    doc_engine: &'a StyleEngine,
-    shadows: &'a HashMap<NodeId, StyleEngine>,
-    ua: std::cell::OnceCell<StyleEngine>,
-    hints: RuleSet,
-    sizes: &'a HashMap<NodeId, Option<Size>>,
-    vp: ViewportCtx,
-}
-
-impl StyleScope<'_> {
-    fn ua(&self) -> &StyleEngine { self.ua.get_or_init(StyleEngine::new) }
-}
-
-/// The styles of the elements that are rendered, walking the flat tree:
-/// nothing under `display: none` is computed. A shadow tree's elements are
-/// matched in its own engine, with `:host` and `::slotted()` rules from the
-/// trees around them (CSS Scoping).
-pub(crate) fn compute_styles(
-    dom: &Dom, doc: NodeId, engine: &StyleEngine, shadows: &HashMap<NodeId, StyleEngine>, vp: ViewportCtx,
-    sizes: &HashMap<NodeId, Option<Size>>,
-) -> Styles {
-    let mut styles = Styles::default();
-    if let Some(root) = dom.document_element(doc) {
-        let scope = StyleScope { dom, doc_engine: engine, shadows, ua: Default::default(), hints: table_hints(dom, doc), sizes, vp };
-        style_element(&scope, engine, root, None, &mut styles, &mut Vec::new(), 0);
-    }
-    styles
-}
-
-fn style_element(
-    s: &StyleScope<'_>,
-    engine: &StyleEngine,
-    node: NodeId,
-    parent: Option<&ComputedStyle>,
-    styles: &mut Styles,
-    ancestors: &mut Vec<ContainerEntry>,
-    depth: usize,
-) {
-    let dom = s.dom;
-    let Some(data) = dom.element_data(node) else { return };
-    let element = ScopedElement::new(dom, node);
-    let host_engine = data.shadow_root.map(|sr| s.shadows.get(&sr).unwrap_or_else(|| s.ua()));
-    let slot = dom.assigned_slot(node);
-    let slot_engine = slot.and_then(|slot| s.shadows.get(&dom.subtree_root(slot)).zip(Some(slot)));
-    let ctx = || ShadowStyleCtx {
-        host_engine: host_engine.map(|e| (e, ScopedElement::shadow_host(dom, node))),
-        slotted_engine: slot_engine.map(|(e, slot)| (e, ScopedElement::new(dom, slot))),
-    };
-    let inline = data.attr("style").map(parse_inline_style).unwrap_or_default();
-    // Table hints and list hints apply to disjoint sets of elements.
-    let list_hint = list_hint(data);
-    let hints = list_hint.as_ref().unwrap_or(&s.hints);
-    let containers = ContainerScope { ancestors };
-    let style = engine.compute_style_scoped_cq(element, parent, &inline, s.vp, Some(hints), ctx(), containers);
-    let pseudo_style = |pseudo| engine.compute_pseudo_style_scoped_cq(element, pseudo, &style, s.vp, ctx(), containers);
-    if style.box_style.display == Display::ListItem {
-        if let Some(marker) = pseudo_style(PseudoElement::Marker) {
-            styles.marker.insert(node, marker);
-        }
-    }
-    let has_children = style.box_style.display != Display::None && !is_replaced(data);
-    if has_children {
-        for (pseudo, into) in [(PseudoElement::Before, &mut styles.before), (PseudoElement::After, &mut styles.after)] {
-            if let Some(generated) = pseudo_style(pseudo) {
-                if matches!(generated.box_style.content, Content::Text(_) | Content::Items(_)) {
-                    into.insert(node, generated);
-                }
-            }
-        }
-    }
-    let bs = &style.box_style;
-    let is_container = bs.display != Display::None && bs.is_query_container();
-    if is_container {
-        let size = s.sizes.get(&node).copied().flatten();
-        styles.containers.insert(node, size);
-        ancestors.push(ContainerEntry { names: bs.container_names.clone(), kind: bs.container_type, size });
-        styles.max_container_depth = styles.max_container_depth.max(ancestors.len());
-    }
-    // A native button is one layout box, but its label still depends on
-    // computed display values inside the button (including author CSS).
-    let style_label = data.is_html("button") && style.box_style.display != Display::None;
-    if (has_children || style_label) && depth < MAX_TREE_DEPTH {
-        // A host's shadow children use its tree's engine; a slot's
-        // assigned nodes keep the engine of the tree they live in.
-        let inner = host_engine.unwrap_or(engine);
-        for child in flat_kids(dom, node, data) {
-            let child_engine = if dom.parent(child) == Some(node) || host_engine.is_some() { inner }
-                else { engine_for_node(dom, child, s.doc_engine, s.shadows, s.ua()) };
-            style_element(s, child_engine, child, Some(&style), styles, ancestors, depth + 1);
-        }
-    }
-    if is_container { ancestors.pop(); }
-    styles.elements.insert(node, style);
-}
+pub(crate) use crate::style_parallel::compute_styles;
 
 // ----- layout input -----
 
@@ -449,7 +369,7 @@ fn style_element(
 pub(crate) enum ImageState {
     Pending,
     Raster { handle: ImageHandle, size: Size },
-    Svg { handle: SvgHandle, size: Size },
+    Svg { handle: SvgHandle, size: Size, intrinsic: crate::svg_embed::SvgIntrinsic },
     Failed,
 }
 
@@ -461,11 +381,61 @@ pub(crate) struct Pictures {
     pub canvases: HashMap<NodeId, CanvasHandle>,
     /// `img` element to its entry of `states`.
     pub images: HashMap<NodeId, usize>,
+    /// Decoded RGBA pixels by image index (bounded; used by `CanvasRenderingContext2D.drawImage`).
+    pub raster_rgba: HashMap<usize, (u32, u32, Vec<u8>)>,
     /// Inline `<svg>` elements, registered when the document was read.
     pub svgs: HashMap<NodeId, (SvgHandle, Size)>,
+    /// Live `<video>` elements with a presented frame handle and natural size.
+    pub videos: HashMap<NodeId, (VideoHandle, Size)>,
+    /// Sizes the last rendering update measured (`remembered_size.rs`): the child document's
+    /// content size of a `frame-sizing` `<iframe>`, and last remembered content-box sizes.
+    pub frame_natural: HashMap<NodeId, Size>,
+    pub remembered: HashMap<NodeId, Size>,
 }
 
 impl Pictures {
+    fn resolve_svg_bg_sizes(&self, images: &[BackgroundImage], sizes: &mut Vec<BackgroundSize>) {
+        let mut adjusted = false;
+        let mut next: Vec<BackgroundSize> = Vec::new();
+        for (i, img) in images.iter().enumerate() {
+            let cur = sizes.get(i % sizes.len().max(1)).cloned().unwrap_or(BackgroundSize::Auto);
+            let mut out = cur.clone();
+            if let BackgroundImage::Url(url) = img {
+                if let Some(ImageState::Svg { intrinsic, .. }) = self.background_urls.get(url).map(|&idx| self.states[idx]) {
+                    if intrinsic.abs_w.is_none() && intrinsic.abs_h.is_none() && intrinsic.has_viewbox {
+                        if matches!(cur, BackgroundSize::Auto | BackgroundSize::Explicit(LengthOrAuto::Auto, LengthOrAuto::Auto)) {
+                            out = BackgroundSize::Contain;
+                        }
+                    } else if !intrinsic.has_viewbox && (intrinsic.abs_w.is_none() || intrinsic.abs_h.is_none()) {
+                        let full = LengthOrAuto::Length(LengthPercentage::Percent(100.0));
+                        let iw = intrinsic.abs_w.map_or(full.clone(), LengthOrAuto::px);
+                        let ih = intrinsic.abs_h.map_or(full.clone(), LengthOrAuto::px);
+                        out = match cur.clone() {
+                            BackgroundSize::Cover | BackgroundSize::Contain => BackgroundSize::Explicit(full.clone(), full),
+                            BackgroundSize::Auto => BackgroundSize::Explicit(iw, ih),
+                            BackgroundSize::Explicit(w, h) => BackgroundSize::Explicit(
+                                if w == LengthOrAuto::Auto { iw } else { w },
+                                if h == LengthOrAuto::Auto { ih } else { h },
+                            ),
+                        };
+                    }
+                }
+            }
+            if out != cur {
+                if !adjusted {
+                    adjusted = true;
+                    next = (0..i).map(|j| sizes.get(j % sizes.len().max(1)).cloned().unwrap_or(BackgroundSize::Auto)).collect();
+                }
+            }
+            if adjusted {
+                next.push(out);
+            }
+        }
+        if adjusted {
+            *sizes = next;
+        }
+    }
+
     fn used_style(&self, style: &ComputedStyle) -> ComputedStyle {
         let mut used = style.clone();
         let bs = &mut used.box_style;
@@ -474,18 +444,20 @@ impl Pictures {
             let BackgroundImage::Url(url) = img else { return None };
             let (picture, natural) = match self.states[*self.background_urls.get(url)?] {
                 ImageState::Raster { handle, size } => (PictureRef::Image(handle), size),
-                ImageState::Svg { handle, size } => (PictureRef::Svg(handle), size),
+                ImageState::Svg { handle, size, .. } => (PictureRef::Svg(handle), size),
                 ImageState::Pending | ImageState::Failed => return None,
             };
             Some(BgPicture { picture, natural })
         };
         if has_url(&bs.background_images) {
             bs.background_pictures = bs.background_images.iter().map(picture).collect();
+            self.resolve_svg_bg_sizes(&bs.background_images, &mut bs.background_sizes);
         }
         // Mask layers are images like background layers and share their table.
         if let Some(mask) = bs.mask.as_mut().filter(|mask| has_url(&mask.images)) {
             let mask = std::sync::Arc::make_mut(mask);
             mask.pictures = mask.images.iter().map(picture).collect();
+            self.resolve_svg_bg_sizes(&mask.images, &mut mask.sizes);
         }
         used
     }
@@ -495,6 +467,7 @@ pub(crate) struct BuildContext<'a> {
     pub dom: &'a Dom,
     pub styles: &'a Styles,
     pub pictures: &'a Pictures,
+    pub shadow: &'a crate::shadow_js::DocumentShadow,
     /// The focused element and the caret in it, in `char`s.
     pub focus: Option<NodeId>,
     pub caret: usize,
@@ -528,6 +501,7 @@ struct Replacement {
     image: Option<ImageHandle>,
     svg: Option<SvgHandle>,
     canvas: Option<CanvasHandle>,
+    video: Option<VideoHandle>,
     form: Option<FormControlKind>,
 }
 
@@ -579,24 +553,84 @@ impl Builder<'_> {
         let tag = data.tag.as_str();
         let mut children = Vec::new();
         let mut replacement = Replacement { table_span: table_span(data), ..Replacement::default() };
-        let replaced = is_replaced(data);
-        if replaced && tag != "br" {
+        let mut replaced = is_replaced(data);
+        if replaced && data.is_html("button") {
+            let structured = matches!(
+                style.box_style.display,
+                Display::Contents | Display::Grid | Display::InlineGrid | Display::Flex | Display::InlineFlex
+            ) || style.box_style.line_clamp.is_some()
+                || style.box_style.std_line_clamp.is_some()
+                || styles.before.contains_key(&node)
+                || styles.after.contains_key(&node)
+                || dom.children(node).any(|c| styles.elements.get(&c).is_some_and(|cs| {
+                    !matches!(cs.box_style.display, Display::Inline | Display::None)
+                        || cs.box_style.position != makepad_web_css::Position::Static
+                        || !cs.box_style.transform.is_empty()
+                }));
+            if structured {
+                replaced = false;
+            }
+        }
+        let mut svg_intr = None;
+        if !replaced && data.is_html("object") {
+            match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
+                Some(ImageState::Raster { handle, size }) => {
+                    replacement.image = Some(handle);
+                    replacement.intrinsic_size = Some(size);
+                    replaced = true;
+                }
+                Some(ImageState::Svg { handle, size, intrinsic }) => {
+                    replacement.svg = Some(handle);
+                    replacement.intrinsic_size = Some(size);
+                    svg_intr = Some(intrinsic);
+                    replaced = true;
+                }
+                Some(ImageState::Pending) => {
+                    replacement.intrinsic_size = Some(Size::ZERO);
+                    replaced = true;
+                }
+                Some(ImageState::Failed) | None => {}
+            }
+        }
+        let mut inline_svg_vb_only: Option<(f32, f32)> = None;
+        if replaced && tag != "br" && !data.is_html("object") {
             match (data.ns, tag) {
-                (Namespace::Svg, _) => match self.cx.pictures.svgs.get(&node) {
-                    Some(&(handle, size)) => {
+                (Namespace::Svg, _) => {
+                    if let Some(&(handle, _)) = self.cx.pictures.svgs.get(&node) {
                         replacement.svg = Some(handle);
-                        replacement.intrinsic_size = Some(size);
                     }
-                    None => replacement.intrinsic_size = Some(Size::ZERO),
-                },
+                    let abs_w = data.attr("width").and_then(crate::svg_embed_props::parse_abs_svg_len);
+                    let abs_h = data.attr("height").and_then(crate::svg_embed_props::parse_abs_svg_len);
+                    let vb = data
+                        .attr("viewBox")
+                        .or_else(|| data.attr("viewbox"))
+                        .and_then(crate::svg_embed_props::parse_svg_viewbox);
+                    replacement.intrinsic_size = Some(match (abs_w, abs_h, vb) {
+                        (Some(w), Some(h), _) if w > 0.0 && h > 0.0 => Size::new(w, h),
+                        (Some(w), Some(h), Some((vw, vh))) if w > 0.0 && h == 0.0 => Size::new(w, w * vh / vw),
+                        (Some(w), Some(h), Some((vw, vh))) if w == 0.0 && h > 0.0 => Size::new(h * vw / vh, h),
+                        (Some(w), Some(h), _) => Size::new(w, h),
+                        (Some(w), None, Some((vw, vh))) => Size::new(w, w * vh / vw),
+                        (Some(w), None, None) => Size::new(w, 150.0),
+                        (None, Some(h), Some((vw, vh))) => Size::new(h * vw / vh, h),
+                        (None, Some(h), None) => Size::new(300.0, h),
+                        (None, None, Some(ratio)) => {
+                            inline_svg_vb_only = Some(ratio);
+                            Size::ZERO
+                        }
+                        (None, None, None) if style.box_style.aspect_ratio.ratio.is_some() => Size::ZERO,
+                        (None, None, None) => Size::new(300.0, 150.0),
+                    });
+                }
                 (_, "img") => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
                     Some(ImageState::Raster { handle, size }) => {
                         replacement.image = Some(handle);
                         replacement.intrinsic_size = Some(size);
                     }
-                    Some(ImageState::Svg { handle, size }) => {
+                    Some(ImageState::Svg { handle, size, intrinsic }) => {
                         replacement.svg = Some(handle);
                         replacement.intrinsic_size = Some(size);
+                        svg_intr = Some(intrinsic);
                     }
                     Some(ImageState::Pending) => replacement.intrinsic_size = Some(Size::ZERO),
                     // A picture that never comes reads as its alternative text.
@@ -608,6 +642,38 @@ impl Builder<'_> {
                         None => replacement.intrinsic_size = Some(Size::ZERO),
                     },
                 },
+                (_, "embed") => match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
+                    Some(ImageState::Raster { handle, size }) => {
+                        replacement.image = Some(handle);
+                        replacement.intrinsic_size = Some(size);
+                    }
+                    Some(ImageState::Svg { handle, size, intrinsic }) => {
+                        replacement.svg = Some(handle);
+                        replacement.intrinsic_size = Some(size);
+                        svg_intr = Some(intrinsic);
+                    }
+                    Some(ImageState::Pending) => replacement.intrinsic_size = Some(Size::ZERO),
+                    Some(ImageState::Failed) | None => replacement.intrinsic_size = Some(Size::new(300.0, 150.0)),
+                },
+                (_, "video") => {
+                    if let Some(&(handle, size)) = self.cx.pictures.videos.get(&node) {
+                        replacement.video = Some(handle);
+                        replacement.intrinsic_size = Some(size);
+                    } else {
+                        match self.cx.pictures.images.get(&node).map(|&i| self.cx.pictures.states[i]) {
+                            Some(ImageState::Raster { handle, size }) => {
+                                replacement.image = Some(handle);
+                                replacement.intrinsic_size = Some(size);
+                            }
+                            Some(ImageState::Svg { handle, size, intrinsic }) => {
+                                replacement.svg = Some(handle);
+                                replacement.intrinsic_size = Some(size);
+                                svg_intr = Some(intrinsic);
+                            }
+                            _ => replacement.intrinsic_size = Some(Size::new(300.0, 150.0)),
+                        }
+                    }
+                }
                 (_, "canvas") => {
                     let (w,h) = crate::canvas2d::canvas_dimensions(data);
                     replacement.intrinsic_size = Some(Size::new(w as f32,h as f32));
@@ -636,7 +702,9 @@ impl Builder<'_> {
                     replacement.form = Some(FormControlKind::Select { selected_label: label.unwrap_or_default() });
                 }
                 (_, "audio") => return None,
-                _ => replacement.intrinsic_size = Some(Size::new(300.0, 150.0)),
+                // A responsive `<iframe>` takes its child document's size on its `frame-sizing` axis.
+                _ => replacement.intrinsic_size = Some(crate::observers_js::frame_natural_size(data, style,
+                    self.cx.pictures.frame_natural.get(&node).copied())),
             }
         }
         let list_item = style.box_style.display == Display::ListItem;
@@ -646,7 +714,7 @@ impl Builder<'_> {
             if let Some(before) = styles.before.get(&node) {
                 children.extend(self.pseudo(node, "::before", before, depth as u32 + 1));
             }
-            for child in flat_kids(dom, node, data) {
+            for child in flat_kids(dom, node, data, self.cx.shadow) {
                 match dom.node(child).map(|n| &n.data) {
                     Some(NodeData::Text(text)) => {
                         children.push(LayoutInputNode::Text { id: layout_id(child), text: text.clone() });
@@ -660,7 +728,64 @@ impl Builder<'_> {
             }
         }
         self.counters.leave(depth as u32);
-        Some(element_node(layout_id(node), tag, self.cx.pictures.used_style(style), children, replacement, marker))
+        let mut used = self.cx.pictures.used_style(style);
+        if let Some(&size) = self.cx.pictures.remembered.get(&node) { crate::observers_js::apply_remembered(&mut used, size); }
+        if !replaced && data.is_html("button") && used.box_style.display == Display::Flex && used.box_style.width == LengthOrAuto::Auto {
+            used.box_style.width = LengthOrAuto::MaxContent;
+        }
+        if let Some((vw, vh)) = inline_svg_vb_only {
+            if used.box_style.aspect_ratio.auto {
+                used.box_style.aspect_ratio = makepad_web_css::AspectRatio { auto: true, ratio: Some((vw, vh)) };
+            }
+            let is_auto_or_intrinsic = |l: &LengthOrAuto| {
+                matches!(
+                    l,
+                    LengthOrAuto::Auto | LengthOrAuto::MaxContent | LengthOrAuto::MinContent | LengthOrAuto::FitContent(_)
+                )
+            };
+            let has_height_constraint =
+                !matches!(used.box_style.min_height, LengthOrAuto::Auto)
+                    || !matches!(used.box_style.max_height, LengthOrAuto::Auto);
+            if is_auto_or_intrinsic(&used.box_style.width) && is_auto_or_intrinsic(&used.box_style.height) {
+                if has_height_constraint {
+                    replacement.intrinsic_size = Some(Size::new(vw, vh));
+                } else {
+                    used.box_style.width = LengthOrAuto::Length(LengthPercentage::Percent(100.0));
+                }
+            }
+        }
+        // CSS 2.1 §10.3.2 & SVG Integration: an `<object>` SVG without a viewBox has no
+        // intrinsic ratio; omitted/percentage width resolves to 100% of the containing block
+        // and omitted/percentage height defaults to 150px without scaling via a 2:1 fallback.
+        if let Some(intr) = svg_intr {
+            if data.is_html("object") && !intr.has_viewbox {
+                if used.box_style.width == LengthOrAuto::Auto {
+                    used.box_style.width = LengthOrAuto::Length(match intr.abs_w {
+                        Some(w) => LengthPercentage::Px(w),
+                        None => LengthPercentage::Percent(100.0),
+                    });
+                }
+                if used.box_style.height == LengthOrAuto::Auto {
+                    used.box_style.height = LengthOrAuto::px(intr.abs_h.unwrap_or(150.0));
+                }
+            }
+            // CSS Images 3 §4.5 & §5.3.1: `object-fit` sizing for SVGs missing intrinsic dimensions.
+            if intr.abs_w.is_none() && intr.abs_h.is_none() {
+                if intr.has_viewbox {
+                    if matches!(used.box_style.object_fit, ObjectFit::None | ObjectFit::ScaleDown) {
+                        used.box_style.object_fit = ObjectFit::Contain;
+                    }
+                } else {
+                    used.box_style.object_fit = ObjectFit::Fill;
+                }
+            } else if !intr.has_viewbox
+                && (intr.abs_w.is_none() || intr.abs_h.is_none())
+                && matches!(used.box_style.object_fit, ObjectFit::Contain | ObjectFit::Cover)
+            {
+                used.box_style.object_fit = ObjectFit::Fill;
+            }
+        }
+        Some(element_node(layout_id(node), tag, used, children, replacement, marker))
     }
 
     fn input(&mut self, node: NodeId, data: &ElementData) -> Option<FormControlKind> {
@@ -717,6 +842,7 @@ fn element_node(
         image: replacement.image,
         svg: replacement.svg,
         canvas: replacement.canvas,
+        video: replacement.video,
         form: replacement.form,
         marker,
     }

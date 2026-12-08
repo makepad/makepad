@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `Function` and `Function.prototype` (ECMA-262 §20.2).
 
 use super::{arg, array_like_to_vec, constructor, methods};
@@ -11,11 +12,11 @@ pub(super) fn install(vm: &mut Vm) {
     let proto = vm.realm.function_proto;
     let func = crate::object::NativeFnId(vm.natives.len() as u32);
     vm.natives.push(|_, _, _| Ok(JsValue::UNDEFINED));
-    vm.heap.obj_mut(proto).kind = ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false };
+    vm.set_object_kind(proto, ObjectKind::NativeFn { func, name: Atom::EMPTY, length: 0, is_ctor: false });
     let flags = PropFlags(PropFlags::CONFIGURABLE);
     let empty = vm.new_string("");
-    vm.define_value(proto, Atom::NAME, empty, flags);
     vm.define_value(proto, Atom::LENGTH, JsValue::from_i32(0), flags);
+    vm.define_value(proto, Atom::NAME, empty, flags);
     vm.realm.function_ctor = constructor(vm, "Function", 1, function_ctor, proto);
     methods(vm, proto, &[("call", 1, call), ("apply", 2, apply), ("bind", 1, bind), ("toString", 0, to_string)]);
     let has_instance = vm.new_native_fn("[Symbol.hasInstance]", 1, has_instance, false);
@@ -26,9 +27,54 @@ pub(super) fn install(vm: &mut Vm) {
     vm.realm.throw_type_error = tte;
     let poison = SlotValue::Accessor { get: Some(tte), set: Some(tte) };
     let caller = vm.atoms.intern("caller");
+    vm.realm.caller_atom = caller;
     for key in [caller, Atom::ARGUMENTS] {
         vm.define_own(proto, key, poison, PropFlags(PropFlags::ACCESSOR | PropFlags::CONFIGURABLE));
     }
+}
+
+/// Legacy web-compat `fn.caller` and `fn.arguments` on a sloppy ordinary
+/// function when read through `Function.prototype` (`%ThrowTypeError%`).
+/// Never leaks strict, async, generator, or top-level script frames.
+pub(crate) fn sloppy_fn_prop(vm: &mut Vm, key: Atom, receiver: JsValue) -> Option<JsValue> {
+    let is_caller = key == vm.realm.caller_atom;
+    if !is_caller && key != Atom::ARGUMENTS {
+        return None;
+    }
+    let callee = receiver.as_obj()?;
+    let ObjectKind::Closure { func, .. } = vm.heap.obj(callee).kind else { return None };
+    let code = vm.heap.func(func);
+    if code.strict
+        || code.kind != crate::bytecode::FuncKind::Normal
+        || code.is_arrow
+        || code.is_async
+        || code.is_generator
+    {
+        return None;
+    }
+    let Some(mut i) = vm.frames.iter().rposition(|f| f.closure == callee) else {
+        return Some(JsValue::NULL);
+    };
+    if !is_caller {
+        return Some(crate::vm::ops::build_frame_arguments(vm, i, true, false));
+    }
+    while i > 0 {
+        i -= 1;
+        let caller = &vm.frames[i];
+        let cc = vm.heap.func(caller.func);
+        if cc.is_eval && !cc.strict {
+            continue;
+        }
+        if cc.strict
+            || cc.is_async
+            || cc.is_generator
+            || matches!(cc.kind, crate::bytecode::FuncKind::Script | crate::bytecode::FuncKind::Module)
+        {
+            return Some(JsValue::NULL);
+        }
+        return Some(JsValue::from_obj(caller.closure));
+    }
+    Some(JsValue::NULL)
 }
 
 fn throw_type_error(cx: &mut JsContext<'_>, _this: JsValue, _args: &[JsValue]) -> JsResult<JsValue> {
@@ -52,23 +98,61 @@ pub(crate) fn create_dynamic_function(
     default_proto: ObjId,
 ) -> JsResult<JsValue> {
     let mut parts = Vec::new();
-    for &arg in args { cx.vm.tick()?; parts.push(cx.to_string(arg)?); }
+    if let Some(hook) = cx.vm.compile_strings_hook {
+        if args.is_empty() {
+            let empty = JsValue::from_str_id(cx.vm.empty_str);
+            let id = hook(cx, empty, "Function", false)?.expect("Function hook returns StrId");
+            parts.push(cx.vm.heap.str(id).clone());
+        }
+        for &arg in args {
+            cx.vm.tick()?;
+            let id = hook(cx, arg, "Function", false)?.expect("Function hook returns StrId");
+            parts.push(cx.vm.heap.str(id).clone());
+        }
+    } else {
+        for &arg in args { cx.vm.tick()?; parts.push(cx.to_string(arg)?); }
+    }
     let body = parts.pop().unwrap_or_else(|| std::rc::Rc::from(""));
     let params = parts.join(",");
-    let vm = &mut *cx.vm;
-    vm.check_alloc(params.len().saturating_add(body.len()))?;
-    let filename = vm.heap.alloc_string(std::rc::Rc::from("<Function>"));
-    let compiled = crate::parser::parse_function_flags(&params, &body, &mut vm.atoms, is_async, is_generator)
-        .and_then(|(ast, root)| crate::compiler::compile_script(&ast, root, &vm.atoms, &mut vm.heap, filename));
-    vm.charge_atoms();
-    let func = compiled.map_err(|e| vm.throw_error(crate::error::ErrorKind::SyntaxError, &e.message))?;
-    let value = cx.closure_object(func, Vec::new(), None);
+    let value = compile_function_parts(cx, &params, &body, is_async, is_generator)?;
     cx.root(value);
     if !cx.vm.native_new_target.is_undefined() {
         let proto = cx.prototype_for_new(cx.vm.native_new_target, default_proto)?;
-        cx.vm.heap.obj_mut(value.as_obj().unwrap()).proto = Some(proto);
+        cx.vm.set_object_proto(value.as_obj().unwrap(), Some(proto));
     }
     Ok(value)
+}
+
+impl JsContext<'_> {
+    /// Compile a host-provided function body in the global scope. The host checks
+    /// its own script sink before calling this, e.g. when assigning an HTML handler.
+    pub fn compile_function_body(&mut self, params: &str, body: &str) -> JsResult<JsValue> {
+        self.vm.tick()?;
+        compile_function_parts(self, params, body, false, false)
+    }
+}
+
+fn compile_function_parts(
+    cx: &mut JsContext<'_>, params: &str, body: &str, is_async: bool, is_generator: bool,
+) -> JsResult<JsValue> {
+    let vm = &mut *cx.vm;
+    vm.check_alloc(params.len().saturating_add(body.len()))?;
+    let active_module = vm.frames.last().and_then(|f| vm.heap.func(f.func).module_id);
+    let filename = vm.heap.alloc_string(std::rc::Rc::from("<Function>"));
+    let compiled = crate::parser::parse_function_flags(params, body, &mut vm.atoms, is_async, is_generator)
+        .and_then(|(ast, root)| {
+            crate::compiler::compile(
+                &ast,
+                root,
+                &vm.atoms,
+                &mut vm.heap,
+                filename,
+                crate::compiler::CompileMode::DynamicFunction(active_module),
+            )
+        });
+    vm.charge_atoms();
+    let func = compiled.map_err(|e| vm.throw_error(crate::error::ErrorKind::SyntaxError, &e.message))?;
+    Ok(cx.closure_object(func, Vec::new(), None))
 }
 
 fn call(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -110,9 +194,8 @@ fn bind(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsV
         ObjectKind::BoundFn { target, bound_this: arg(args, 0), bound_args },
     );
     let name = vm.new_string(&format!("bound {name}"));
-    let o = vm.heap.obj_mut(obj);
-    o.shape = vm.realm.fn_shape;
-    o.slots = vec![SlotValue::Data(JsValue::number(length)), SlotValue::Data(name)];
+    let fn_shape = vm.realm.fn_shape;
+    vm.heap.obj_mut(obj).init_inline_2(fn_shape, JsValue::number(length), name);
     Ok(JsValue::from_obj(obj))
 }
 
@@ -120,7 +203,8 @@ fn to_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResu
     if !cx.vm.is_callable(this) {
         return Err(cx.vm.type_error("Function.prototype.toString requires that 'this' be a Function"));
     }
-    if this.as_obj().is_some_and(|o| cx.vm.is_proxy(o)) { return Ok(cx.vm.new_string("function () { [native code] }")); }
+    let body = if cx.vm.safari_compat { "{\n    [native code]\n}" } else { "{ [native code] }" };
+    if this.as_obj().is_some_and(|o| cx.vm.is_proxy(o)) { return Ok(cx.vm.new_string(&format!("function () {body}"))); }
     // Script functions answer with their exact source text.
     if let Some(ObjectKind::Closure { func, .. }) = this.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
         if let Some(source) = cx.vm.heap.func(*func).source {
@@ -136,7 +220,25 @@ fn to_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResu
     }
     let name = cx.get_v(this, Atom::NAME)?;
     let name = if name.is_string() { cx.to_string(name)?.to_string() } else { String::new() };
-    Ok(cx.vm.new_string(&format!("function {name}() {{ [native code] }}")))
+    let name = if is_valid_native_name(&name) { &name } else { "" };
+    Ok(cx.vm.new_string(&format!("function {name}() {body}")))
+}
+
+/// Whether `name` fits `NativeFunctionAccessor_opt PropertyName_opt` in
+/// ECMA-262 `NativeFunction` syntax (so `function {name}() { [native code] }`
+/// parses as a valid NativeFunction, e.g. excluding `get $&`).
+fn is_valid_native_name(name: &str) -> bool {
+    let rest = name.strip_prefix("get ").or_else(|| name.strip_prefix("set ")).unwrap_or(name);
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return !inner.contains(['[', ']', '\n', '\r', '"', '\'']);
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else { return true };
+    (first.is_ascii_alphabetic() || matches!(first, '_' | '$'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
 }
 
 fn has_instance(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

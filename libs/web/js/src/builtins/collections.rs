@@ -55,10 +55,10 @@ fn construct<const K: usize>(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue
     let nt = cx.vm.native_new_target;
     if nt.is_undefined() { return Err(cx.vm.type_error("Collection constructor requires new")); }
     let kind = match K {
-        MAP => ObjectKind::Map(MapData::default()),
-        SET => ObjectKind::Set(MapData::default()),
-        WEAK_MAP => ObjectKind::WeakMap(Vec::new()),
-        _ => ObjectKind::WeakSet(Vec::new()),
+        MAP => ObjectKind::Map(Default::default()),
+        SET => ObjectKind::Set(Default::default()),
+        WEAK_MAP => ObjectKind::WeakMap(Default::default()),
+        _ => ObjectKind::WeakSet(Default::default()),
     };
     let proto = cx.prototype_for_new(nt, cx.vm.realm.collection_protos[K])?;
     let obj = JsValue::from_obj(cx.vm.alloc_object(Some(proto), kind));
@@ -98,7 +98,7 @@ fn group_by(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<Js
     let (items, callback) = (arg(args,0), arg(args,1));
     if items.is_nullish() { return Err(cx.vm.type_error("Map.groupBy requires an iterable")); }
     if !cx.vm.is_callable(callback) { return Err(cx.vm.type_error("Callback must be a function")); }
-    let map = cx.vm.alloc_object(Some(cx.vm.realm.collection_protos[MAP]), ObjectKind::Map(MapData::default()));
+    let map = cx.vm.alloc_object(Some(cx.vm.realm.collection_protos[MAP]), ObjectKind::Map(Default::default()));
     cx.root(JsValue::from_obj(map));
     let method = cx.get_v(items, Atom::SYM_ITERATOR)?;
     iterator::consume(cx, items, method, |cx, item, i| {
@@ -119,7 +119,7 @@ fn group_by(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<Js
 
 /// A new empty `Set`, kept alive for the rest of the native call.
 pub(super) fn new_set(cx: &mut JsContext<'_>) -> ObjId {
-    let set = cx.vm.alloc_object(Some(cx.vm.realm.collection_protos[SET]), ObjectKind::Set(MapData::default()));
+    let set = cx.vm.alloc_object(Some(cx.vm.realm.collection_protos[SET]), ObjectKind::Set(Default::default()));
     cx.root(JsValue::from_obj(set));
     set
 }
@@ -144,7 +144,7 @@ pub(super) fn data_mut(vm: &mut Vm, id: ObjId) -> &mut MapData {
 
 fn hash(vm: &Vm, key: JsValue) -> u64 {
     let mut h = DefaultHasher::new();
-    if let Some(s) = key.as_str_id() { vm.str_of(s).hash(&mut h); }
+    if let Some(s) = key.as_str_id() { vm.js_str(s).hash_utf16(&mut h); }
     else if let Some(n) = key.as_number() { (if n == 0.0 { 0 } else { n.to_bits() }).hash(&mut h); }
     else if let Some(b) = vm.bigint_of(key) { b.hash(&mut h); }
     else { key.bits().hash(&mut h); }
@@ -197,21 +197,11 @@ fn find(cx: &mut JsContext<'_>, obj: ObjId, key: JsValue) -> JsResult<Option<(us
     match &cx.vm.heap.obj(obj).kind {
         ObjectKind::WeakMap(pairs) => {
             if !can_be_held_weakly(cx.vm, key) { return Ok(None); }
-            for i in 0..pairs.len() {
-                cx.vm.tick()?;
-                let ObjectKind::WeakMap(pairs) = &cx.vm.heap.obj(obj).kind else { unreachable!() };
-                if pairs[i].0 == key { return Ok(Some((i, pairs[i].1))); }
-            }
-            Ok(None)
+            Ok(pairs.get(&key).map(|&v| (0, v)))
         }
         ObjectKind::WeakSet(keys) => {
             if !can_be_held_weakly(cx.vm, key) { return Ok(None); }
-            for i in 0..keys.len() {
-                cx.vm.tick()?;
-                let ObjectKind::WeakSet(keys) = &cx.vm.heap.obj(obj).kind else { unreachable!() };
-                if keys[i] == key { return Ok(Some((i, key))); }
-            }
-            Ok(None)
+            Ok(keys.contains(&key).then_some((0, key)))
         }
         _ => Ok(position(cx.vm, obj, key, hash(cx.vm, key))
             .and_then(|i| data(cx.vm, obj).entries[i].map(|(_,v)| (i,v)))),
@@ -224,12 +214,13 @@ fn insert<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue
     let value = if K == SET || K == WEAK_SET { key } else { arg(args,1) };
     if K >= WEAK_MAP {
         if !can_be_held_weakly(cx.vm, key) { return Err(cx.vm.type_error("Invalid weak collection key")); }
-        let pos = find(cx, id, key)?;
-        match (&mut cx.vm.heap.obj_mut(id).kind, pos) {
-            (ObjectKind::WeakMap(pairs), Some((at,_))) => pairs[at].1 = value,
-            (ObjectKind::WeakMap(pairs), None) => { pairs.push((key,value)); cx.vm.heap.note_alloc(std::mem::size_of::<(JsValue, JsValue)>()); }
-            (ObjectKind::WeakSet(keys), None) => { keys.push(key); cx.vm.heap.note_alloc(std::mem::size_of::<JsValue>()); }
-            _ => {}
+        let added = match &mut cx.vm.heap.obj_mut(id).kind {
+            ObjectKind::WeakMap(pairs) => pairs.insert(key, value).is_none(),
+            ObjectKind::WeakSet(keys) => keys.insert(key),
+            _ => false,
+        };
+        if added {
+            cx.vm.heap.note_alloc(if K == WEAK_MAP { std::mem::size_of::<(JsValue, JsValue)>() } else { std::mem::size_of::<JsValue>() });
         }
     } else {
         table_insert(cx.vm, id, key, value);
@@ -266,13 +257,12 @@ fn get<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) 
 fn delete<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let id = receiver::<K>(cx,this)?;
     let key = arg(args,0);
-    let Some((at,_)) = find(cx,id,key)? else { return Ok(JsValue::FALSE) };
-    match &mut cx.vm.heap.obj_mut(id).kind {
-        ObjectKind::WeakMap(pairs) => { pairs.swap_remove(at); }
-        ObjectKind::WeakSet(keys) => { keys.swap_remove(at); }
-        _ => { table_delete(cx.vm, id, key); }
-    }
-    Ok(JsValue::TRUE)
+    let removed = match &mut cx.vm.heap.obj_mut(id).kind {
+        ObjectKind::WeakMap(pairs) => pairs.remove(&key).is_some(),
+        ObjectKind::WeakSet(keys) => keys.remove(&key),
+        _ => table_delete(cx.vm, id, key),
+    };
+    Ok(JsValue::from_bool(removed))
 }
 
 fn size<const K: usize>(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult<JsValue> {

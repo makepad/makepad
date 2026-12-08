@@ -1,6 +1,6 @@
 //! The libm functions the image's code calls: `log`, `log2`, `exp2`, `sincos`, `sin`, `cos`,
 //! `tan`, `asin`, `atan2`, `exp`, `hypot`, `log10`, `pow`, and in single precision `sinf`,
-//! `sincosf`, `tanf`, `acosf`, `atan2f`, `expf`, `logf`, `powf`.
+//! `sincosf`, `tanf`, `acosf`, `atan2f`, `expf`, `hypotf`, `logf`, `powf`.
 //!
 //! Each is argument reduction plus a short series in double precision, good to within a few
 //! units in the last place; `log2` of a power of two and `exp2` of a whole number are exact.
@@ -252,6 +252,11 @@ pub unsafe extern "C" fn sincosf(x: f32, sin: *mut f32, cos: *mut f32) {
 #[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn sinf(x: f32) -> f32 {
     sin_cos_f32(x).0 as f32
+}
+
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn cosf(x: f32) -> f32 {
+    sin_cos_f32(x).1 as f32
 }
 
 #[cfg_attr(not(test), no_mangle)]
@@ -639,6 +644,12 @@ pub extern "C" fn expf(x: f32) -> f32 {
     exp(f64::from(x)) as f32
 }
 
+/// 2^x in double precision, rounded once to single.
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn exp2f(x: f32) -> f32 {
+    exp2(f64::from(x)) as f32
+}
+
 /// ln x as a double-double for a positive finite `x`, to about 2^-70 of itself: what `pow`
 /// needs for results up to 2^1024.
 ///
@@ -875,6 +886,12 @@ pub extern "C" fn hypot(x: f64, y: f64) -> f64 {
     let root = sqrt(sh);
     let (rr, rr_lo) = two_prod(root, root);
     scale(root + (((sh - rr) - rr_lo) + sl) / (2.0 * root), shift)
+}
+
+/// hypot in double precision, rounded once to single: within a unit in the last place.
+#[cfg_attr(not(test), no_mangle)]
+pub extern "C" fn hypotf(x: f32, y: f32) -> f32 {
+    hypot(f64::from(x), f64::from(y)) as f32
 }
 
 /// Round a positive integer scaled by 2^-shift to nearest, ties to even.
@@ -1220,6 +1237,11 @@ mod tests {
             check("expf", expf(x), x.exp(), x);
             let (y, x) = (args.scaled(-149..=127) as f32, args.scaled(-149..=127) as f32);
             assert!(same32(atan2f(y, x), y.atan2(x)) || ulps(atan2f(y, x), y.atan2(x)) <= 1, "atan2f({y:e}, {x:e})");
+            assert!(same32(hypotf(x, y), x.hypot(y)) || ulps(hypotf(x, y), x.hypot(y)) <= 1, "hypotf({x:e}, {y:e})");
+            let (y, x) = (args.scaled(110..=127) as f32, args.scaled(110..=127) as f32);
+            assert!(same32(hypotf(x, y), x.hypot(y)) || ulps(hypotf(x, y), x.hypot(y)) <= 1, "hypotf({x:e}, {y:e})");
+            let (y, x) = (args.scaled(-149..=-120) as f32, args.scaled(-149..=-120) as f32);
+            assert!(same32(hypotf(x, y), x.hypot(y)) || ulps(hypotf(x, y), x.hypot(y)) <= 1, "hypotf({x:e}, {y:e})");
         }
         for x in [1.0f32, -1.0, 0.5, -0.5, 0.0, -0.0, 1.5, f32::NAN] {
             check("acosf", acosf(x), x.acos(), x);
@@ -1267,6 +1289,8 @@ mod tests {
             for (a, b) in [(xf, yf), (yf, xf), (xf, xf)] {
                 let (got, want) = (atan2f(a, b), a.atan2(b));
                 assert!(same32(got, want) || (got.is_finite() && ulps(got, want) <= 1), "atan2f({a:e}, {b:e}) = {got:e}, host {want:e}");
+                let (got, want) = (hypotf(a, b), a.hypot(b));
+                assert!(same32(got, want) || (got.is_finite() && ulps(got, want) <= 1), "hypotf({a:e}, {b:e}) = {got:e}, host {want:e}");
             }
         }
         // Exact results.

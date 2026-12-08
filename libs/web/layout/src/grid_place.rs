@@ -2,8 +2,76 @@
 
 use crate::box_tree::BoxNode;
 use makepad_web_css::{GridAutoFlow, GridLine, MAX_GRID_TRACKS};
+use makepad_web_types::{EdgeSizes, Rect};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+/// Track geometry cached on a grid container fragment so any out-of-flow descendant
+/// whose containing block is that grid container can resolve its grid-area CB (Grid 1 §9.1).
+pub(crate) struct GridAbsInfo {
+    pub inline: crate::grid_subgrid::InlineGroups,
+    pub x_start: Vec<f32>,
+    pub x_end: Vec<f32>,
+    pub y_start: Vec<f32>,
+    pub y_end: Vec<f32>,
+    pub explicit: [Range<usize>; 2],
+    pub names: [Vec<(String, usize)>; 2],
+    pub padding: EdgeSizes,
+    pub width: f32,
+    pub height: f32,
+    /// Columns run along the physical y axis (`rtl`: from the bottom);
+    /// rows along x, from the right edge when `Some(true)`.
+    pub vertical: Option<bool>,
+    pub rtl: bool,
+}
+
+impl GridAbsInfo {
+    /// Grid-area containing block in the grid container's padding-box coordinates.
+    pub(crate) fn area_for(&self, b: &BoxNode<'_>) -> Rect {
+        let cs = &b.style.box_style;
+        let vertical = self.vertical.is_some();
+        // Track counts and positions per logical axis: columns, rows.
+        let lines = |axis: usize| if (axis == 0) != vertical { (&self.x_start, &self.x_end) } else { (&self.y_start, &self.y_end) };
+        let span = |axis: usize, start, end| {
+            abspos_span(start, end, self.explicit[axis].len(), self.explicit[axis].start, lines(axis).0.len(), &self.names[axis])
+        };
+        let col = span(0, &cs.grid_column_start, &cs.grid_column_end);
+        let row = span(1, &cs.grid_row_start, &cs.grid_row_end);
+        let (xs, ys, x_rev, y_rev) = match self.vertical {
+            Some(block_rev) => (row, col, block_rev, self.rtl),
+            None => (col, row, self.rtl, false),
+        };
+        let p = &self.padding;
+        let (gx, gw) = axis_bounds(xs, &self.x_start, &self.x_end, if x_rev { p.right } else { p.left }, self.width,
+            if x_rev { p.left } else { p.right }, x_rev);
+        let (gy, gh) = axis_bounds(ys, &self.y_start, &self.y_end, if y_rev { p.bottom } else { p.top }, self.height,
+            if y_rev { p.top } else { p.bottom }, y_rev);
+        Rect::new(gx + self.padding.left, gy + self.padding.top, gw, gh)
+    }
+}
+
+fn axis_bounds(
+    span: (Option<usize>, Option<usize>),
+    start: &[f32],
+    end: &[f32],
+    pad_start: f32,
+    extent: f32,
+    pad_end: f32,
+    rtl: bool,
+) -> (f32, f32) {
+    let n = start.len();
+    let line_start = |k: usize| if n == 0 { 0.0 } else if k < n { start[k] } else { end[n - 1] };
+    let line_end = |k: usize| if n == 0 { 0.0 } else if k > 0 { end[k - 1] } else { start[0] };
+    let lo = span.0.map_or(-pad_start, line_start);
+    let hi = span.1.map_or(extent + pad_end, line_end);
+    if rtl {
+        let r_lo = extent - hi;
+        let r_hi = extent - lo;
+        (r_lo, (r_hi - r_lo).max(0.0))
+    } else {
+        (lo, (hi - lo).max(0.0))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
@@ -34,10 +102,10 @@ fn span_to(names: &[(String, usize)], name: &str, n: u16, from: i32, forward: bo
     let n = usize::from(n.max(1));
     if forward {
         let after: Vec<i32> = lines.into_iter().filter(|l| *l > from).collect();
-        after.get(n - 1).copied().unwrap_or(from.max(explicit as i32) + (n - after.len()) as i32)
+        after.get(n - 1).copied().unwrap_or_else(|| from.max(explicit as i32) + (n - after.len()) as i32)
     } else {
         let before: Vec<i32> = lines.into_iter().filter(|l| *l < from).collect();
-        before.len().checked_sub(n).map_or(from.min(0) - (n - before.len()) as i32, |i| before[i])
+        before.len().checked_sub(n).map_or_else(|| from.min(0) - (n - before.len()) as i32, |i| before[i])
     }
 }
 
@@ -72,10 +140,76 @@ pub(crate) fn request(start: &GridLine, end: &GridLine, explicit: usize, names: 
     }
 }
 
+/// Grid 1 §9.1: resolve a grid-placement pair for an absolutely positioned child.
+/// Returns `(start, end)` as 0-based line indices into `0..=total` (existing grid),
+/// where `None` means `auto` (the grid container's corresponding padding edge).
+pub(crate) fn abspos_span(
+    start: &GridLine,
+    end: &GridLine,
+    explicit: usize,
+    leading: usize,
+    total: usize,
+    names: &[(String, usize)],
+) -> (Option<usize>, Option<usize>) {
+    let line = |l: &GridLine, side: &str| match l {
+        GridLine::Line(n) if *n > 0 => Some(*n - 1),
+        GridLine::Line(n) if *n < 0 => Some(explicit as i32 + 1 + *n),
+        GridLine::Named(name, 0) => {
+            let edge = format!("{name}-{side}");
+            if names.iter().any(|(m, _)| *m == edge) {
+                Some(named_line(names, &edge, 1, explicit))
+            } else {
+                Some(named_line(names, name, 1, explicit))
+            }
+        }
+        GridLine::Named(name, n) => Some(named_line(names, name, *n, explicit)),
+        _ => None,
+    };
+    let (a, b) = match (line(start, "start"), line(end, "end")) {
+        (Some(a), Some(b)) => {
+            if a > b {
+                (Some(b), Some(a))
+            } else if a == b {
+                (Some(a), None)
+            } else {
+                (Some(a), Some(b))
+            }
+        }
+        (Some(a), None) => match end {
+            GridLine::Span(k) => (Some(a), Some(a + i32::from((*k).max(1)))),
+            GridLine::SpanNamed(k, name) => (Some(a), Some(span_to(names, name, *k, a, true, explicit))),
+            _ => (Some(a), None),
+        },
+        (None, Some(b)) => match start {
+            GridLine::Span(k) => (Some(b - i32::from((*k).max(1))), Some(b)),
+            GridLine::SpanNamed(k, name) => (Some(span_to(names, name, *k, b, false, explicit)), Some(b)),
+            _ => (None, Some(b)),
+        },
+        (None, None) => (None, None),
+    };
+    let check = |v: Option<i32>| {
+        v.and_then(|x| {
+            let s = x + leading as i32;
+            (0..=total as i32).contains(&s).then_some(s as usize)
+        })
+    };
+    (check(a), check(b))
+}
+
 pub(crate) struct Item<'a> {
     pub(crate) node: &'a BoxNode<'a>,
+    pub(crate) inline_baseline: Option<bool>,
     pub(crate) request: [Request; 2],
     pub(crate) area: [Range<usize>; 2], // columns, rows
+}
+
+pub(crate) fn inline_baseline_mode(item: &makepad_web_css::BoxStyle, parent: &makepad_web_css::BoxStyle) -> Option<bool> {
+    use crate::align_util::{resolve_justify_self, SelfKw};
+    match resolve_justify_self(item, parent).kw {
+        SelfKw::FirstBaseline => Some(false),
+        SelfKw::LastBaseline => Some(true),
+        _ => None,
+    }
 }
 
 // Allocate only occupied (row, column) pairs. The reserved column at the

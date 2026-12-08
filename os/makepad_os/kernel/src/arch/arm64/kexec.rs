@@ -148,6 +148,11 @@ pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
     if !psci::park_secondaries() {
         psci::system_reset();
     }
+    // The USB controllers' threads are parked or stopped; the controllers still hold rings and
+    // buffers in RAM the next kernel owns.
+    if !super::dwc3_usb::quiesce() {
+        psci::system_reset();
+    }
     pstore_console::handoff();
     mmu::dcache_clean_invalidate_range(plan.image.as_ptr() as u64, plan.image.len());
     mmu::dcache_clean_invalidate_range(mmu::phys_to_virt(plan.dst.base), plan.dst.size as usize);

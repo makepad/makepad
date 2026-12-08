@@ -16,7 +16,8 @@ dho900-img patch-dtb <in> <out> --append|--set-bootargs <args>
 dho900-img check-image <Image>                            check an arm64 Image header
 dho900-img rsce <device tree> <out>                       an RSCE with rk-kernel.dtb
 dho900-img rsce-list <rsce>                               the entries of an RSCE
-dho900-img store <out> <MiB> [--std DIR] [--drivers DIR]  a makepad-store RAM disk
+dho900-img store <out> <MiB> [--std DIR] [--drivers DIR] [--git-pack EXT] [--commercial-git-pack EXT]
+                             [--put KEY=FILE] [--tree PREFIX=DIR]
 dho900-img boot <out> --kernel F --dtb F [--ramdisk F] [--name N]
                                                           the recovery boot image
 dho900-img inspect <boot image>                           header, sections, id check
@@ -87,17 +88,40 @@ fn run(args: &[String]) -> Result<()> {
         }
         "store" => {
             let mib: u64 = arg(2)?.parse().map_err(|_| "MiB: a whole number".to_string())?;
-            let std = match option(args, "--std") {
-                Some(dir) => store_img::collect_tree(Path::new(dir), &|_| true)?,
-                None => Vec::new(),
-            };
-            let drivers = match option(args, "--drivers") {
-                Some(dir) => store_img::collect_tree(Path::new(dir), &store_img::is_driver_source)?,
-                None => Vec::new(),
-            };
-            let (bytes, s) = store_img::build(mib * 256, &std, &drivers)?;
+            let mut std = Vec::new();
+            let mut drivers = Vec::new();
+            let mut git_pack = None;
+            let mut commercial_git_pack = None;
+            let mut extra_kv: Vec<(String, Vec<u8>)> = Vec::new();
+            for pair in args[3..].chunks(2) {
+                let flag = pair[0].as_str();
+                let value = pair.get(1).ok_or_else(|| format!("{flag} requires a value"))?;
+                match flag {
+                    "--std" => std = store_img::collect_tree(Path::new(value), &|_| true)?,
+                    "--drivers" => drivers = store_img::collect_tree(Path::new(value), &store_img::is_driver_source)?,
+                    "--git-pack" => git_pack = Some(read(value)?),
+                    "--commercial-git-pack" => commercial_git_pack = Some(read(value)?),
+                    "--put" => {
+                        let (key, path) = value.split_once('=').ok_or("--put expects <store-key>=<local-file>")?;
+                        extra_kv.push((key.to_string(), read(path)?));
+                    }
+                    "--tree" => {
+                        let (prefix, dir) = value.split_once('=').ok_or("--tree expects <store-prefix>=<local-dir>")?;
+                        let prefix = prefix.trim_end_matches('/');
+                        let tree = store_img::collect_tree(Path::new(dir), &|rel| {
+                            !rel.starts_with(".git/") && !rel.contains("/.git/")
+                        })?;
+                        for (rel, data) in tree {
+                            extra_kv.push((format!("{prefix}/{rel}"), data));
+                        }
+                    }
+                    _ => return Err(format!("store: unknown option {flag}")),
+                }
+            }
+            let (bytes, s) = store_img::build_with_git_packs(mib * 256, &std, &drivers, &extra_kv, git_pack, commercial_git_pack)?;
             write(arg(1)?, &bytes)?;
-            println!("makepad-store: {} blocks, std bundle {} files ({} bytes), {} driver keys", s.blocks, s.std_files, s.std_bytes, s.driver_keys);
+            println!("makepad-store: {} blocks, std bundle {} files ({} bytes), {} kv keys, {} bytes free",
+                s.blocks, s.std_files, s.std_bytes, s.kv_count, s.free_bytes);
         }
         "boot" => {
             let kernel = image::load_kernel(read(option(args, "--kernel").ok_or("--kernel is required")?)?)?;
@@ -127,6 +151,17 @@ fn run(args: &[String]) -> Result<()> {
             let info = bootimg::verify(&read(arg(1)?)?)?;
             print_boot(&info);
             println!("ok: the stock loader's checks pass");
+        }
+        "std-bundle" => {
+            use makepad_os_core::store::{bundle_encode, bundle_len, Bundle};
+            let std = store_img::collect_tree(Path::new(arg(1)?), &|_| true)?;
+            let refs: Vec<(&[u8], &[u8])> = std.iter().map(|(p, d)| (p.as_bytes(), d.as_slice())).collect();
+            let len = bundle_len(refs.iter().map(|(p, d)| (p.len(), d.len())));
+            let mut bytes = vec![0u8; len];
+            bundle_encode(&refs, &mut bytes).map_err(|e| format!("bundle encode: {e:?}"))?;
+            Bundle::parse(&bytes).map_err(|e| format!("bundle verify: {e:?}"))?;
+            write(arg(2)?, &bytes)?;
+            println!("std-bundle: {} files, {} bytes", std.len(), bytes.len());
         }
         "unpack" => {
             let parts = bootimg::unpack(&read(arg(1)?)?)?;

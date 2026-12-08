@@ -657,6 +657,11 @@ impl<M: MmioSpace> SdBlockDevice<M> {
     pub fn is_writable(&self) -> bool {
         self.writable
     }
+
+    /// Inclusive-start, exclusive-end 512-byte sector LBA range of this partition on the SD card.
+    pub fn lba_range(&self) -> (u64, u64) {
+        (self.first_lba, self.first_lba + self.sectors)
+    }
 }
 
 const SECTORS_PER_BLOCK: u64 = (STORE_BLOCK_SIZE / SECTOR) as u64;
@@ -1002,5 +1007,95 @@ mod tests {
         let first = 0x6c000 + 8192;
         assert!(m.dev.borrow().sectors.keys().any(|&s| s >= first), "store data landed in the makepad partition");
         assert!(m.dev.borrow().sectors.keys().all(|&s| s == dho900_card::PARM_LBA || s == 1_000 || (1_000..1_008).contains(&s) || s >= first), "nothing else on the card was written");
+    }
+
+    #[test]
+    fn sd_block_device_writable_bounds_check() {
+        // DHO900 layout with explicit `uboot`, `boot`, `recovery`, `system`, `makepad`, `rigol`, `userdata`.
+        const FULL_PARM: &str = "FIRMWARE_VER:6.0.1\nMACHINE_MODEL:DHO900\nCMDLINE: console=ttyFIQ0 mtdparts=rk29xxnand:0x00002000@0x00002000(uboot),0x00002000@0x00004000(trust),0x00002000@0x00006000(misc),0x00008000@0x0000c000(kernel),0x00008000@0x00014000(resource),0x00010000@0x0001c000(boot),0x00020000@0x0002c000(recovery),0x00020000@0x0004c000(system),0x00040000@0x0006c000(makepad),0x00100000@0x004ce440(rigol),-@0x005ce440(userdata:grow)\n";
+        let total = 16 * 1024 * 1024 * 2; // 16 GiB card
+        let mut card = Card::new(total);
+        card.sectors.insert(dho900_card::PARM_LBA, parm_block(FULL_PARM));
+        let m = MockMmio::with_device(card);
+        let mut host = DwMmc::new(&m, SDMMC_BASE, 50_000_000);
+        host.init_card(25_000_000).unwrap();
+
+        let mut parm = [0u8; 512];
+        host.read_sectors(dho900_card::PARM_LBA, &mut parm).unwrap();
+        let table = ParmTable::parse(&parm, dho900_card::PARM_LBA).unwrap();
+        table.verify_dho900().unwrap();
+
+        // 1. Every stock partition MUST reject writes even when `allow_write = true`.
+        let block = [0xA5u8; STORE_BLOCK_SIZE];
+        for stock in ["uboot", "trust", "misc", "kernel", "resource", "boot", "recovery", "system", "rigol", "userdata"] {
+            let h = DwMmc { mmio: &m, base: SDMMC_BASE, ciu_hz: 50_000_000, card: host.card };
+            let mut dev = SdBlockDevice::open(h, &table, stock, true).expect(stock);
+            assert!(!dev.is_writable(), "stock partition `{stock}` must never be writable");
+            assert_eq!(dev.write_blocks(0, &block), Err(HalError::Unsupported), "write to `{stock}` block 0 must fail");
+            let last = dev.block_count() - 1;
+            assert_eq!(dev.write_blocks(last, &block), Err(HalError::Unsupported), "write to `{stock}` last block must fail");
+        }
+
+        // Even a synthetic partition named `PARM` must never be writable.
+        let mut parm_table = table.clone();
+        parm_table.parts.push(ParmPartition { name: String::from("PARM"), lba: dho900_card::PARM_LBA, sectors: Some(8) });
+        let mut parm_dev = SdBlockDevice::open(
+            DwMmc { mmio: &m, base: SDMMC_BASE, ciu_hz: 50_000_000, card: host.card },
+            &parm_table,
+            "PARM",
+            true,
+        )
+        .unwrap();
+        assert!(!parm_dev.is_writable(), "PARM must never be writable");
+        assert_eq!(parm_dev.write_blocks(0, &block), Err(HalError::Unsupported));
+
+        // 2. `makepad` opened with `allow_write = false` rejects writes.
+        let mut ro_dev = SdBlockDevice::open(
+            DwMmc { mmio: &m, base: SDMMC_BASE, ciu_hz: 50_000_000, card: host.card },
+            &table,
+            dho900_card::MAKEPAD_PARTITION,
+            false,
+        )
+        .unwrap();
+        assert!(!ro_dev.is_writable());
+        assert_eq!(ro_dev.write_blocks(0, &block), Err(HalError::Unsupported));
+
+        // 3. `makepad` opened with `allow_write = true` allows writes strictly inside its LBA range
+        //    and hard-rejects every out-of-bounds / overflow / unaligned write.
+        let mut rw_dev = SdBlockDevice::open(host, &table, dho900_card::MAKEPAD_PARTITION, true).unwrap();
+        assert!(rw_dev.is_writable());
+        let (lba_start, lba_end) = rw_dev.lba_range();
+        let blocks = rw_dev.block_count();
+        assert_eq!(lba_start, 0x0006_c000 + dho900_card::PARM_LBA);
+        assert_eq!(lba_end - lba_start, 0x0004_0000);
+        assert_eq!(blocks, 0x0004_0000 / 8);
+
+        // First block and last block succeed and round-trip.
+        let first_pat = [0x11u8; STORE_BLOCK_SIZE];
+        let last_pat = [0x22u8; STORE_BLOCK_SIZE];
+        assert_eq!(rw_dev.write_blocks(0, &first_pat), Ok(()));
+        assert_eq!(rw_dev.write_blocks(blocks - 1, &last_pat), Ok(()));
+        let mut rd = [0u8; STORE_BLOCK_SIZE];
+        rw_dev.read_blocks(0, &mut rd).unwrap();
+        assert_eq!(rd, first_pat);
+        rw_dev.read_blocks(blocks - 1, &mut rd).unwrap();
+        assert_eq!(rd, last_pat);
+
+        // Out-of-bounds, straddling, overflow, and unaligned writes are hard-rejected.
+        assert_eq!(rw_dev.write_blocks(blocks, &block), Err(HalError::InvalidArg));
+        assert_eq!(rw_dev.write_blocks(blocks + 100, &block), Err(HalError::InvalidArg));
+        assert_eq!(rw_dev.write_blocks(u64::MAX, &block), Err(HalError::InvalidArg));
+        let two_blocks = [0x33u8; STORE_BLOCK_SIZE * 2];
+        assert_eq!(rw_dev.write_blocks(blocks - 1, &two_blocks), Err(HalError::InvalidArg));
+        assert_eq!(rw_dev.write_blocks(0, &[0u8; 512]), Err(HalError::InvalidArg));
+
+        // Verify strictly ZERO sectors outside `[lba_start..lba_end)` (other than the initial PARM block) were touched.
+        let written_sectors: Vec<u64> = m.dev.borrow().sectors.keys().copied().collect();
+        for s in written_sectors {
+            assert!(
+                s == dho900_card::PARM_LBA || (s >= lba_start && s < lba_end),
+                "unexpected write to sector {s} outside makepad range {lba_start}..{lba_end}"
+            );
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! The 8-byte NaN-boxed `JsValue` and the arena ids it carries.
 
-use std::fmt;
+#[path = "value_conv.rs"]
+mod value_conv;
+pub use value_conv::{f64_to_int32, is_js_whitespace, number_to_radix_string, number_to_string, string_to_number};
 
 /// Compact 8-byte JavaScript value using negative quiet-NaN boxing.
 ///
@@ -14,7 +16,6 @@ use std::fmt;
 pub struct JsValue(u64);
 
 const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
-const TAG_MASK: u64 = 0xFFF8_0000_0000_0000;
 const TAG_BASE: u64 = 0xFFF8_0000_0000_0000;
 const TAG_FULL: u64 = 0xFFFF_0000_0000_0000;
 
@@ -26,8 +27,18 @@ const TAG_BIGINT: u64 = 0xFFFD_0000_0000_0000;
 const TAG_OBJ: u64 = 0xFFFE_0000_0000_0000;
 const TAG_CATCH: u64 = 0xFFFF_0000_0000_0000;
 
+const CATCH_SUBTAG_MASK: u64 = 0xFFFF_0000_0000;
+const CATCH_SUBTAG_CATCH: u64 = 0;
+const CATCH_SUBTAG_PRIVATE: u64 = 1 << 32;
+const CATCH_SUBTAG_ACCESSOR: u64 = 2 << 32;
+
+const _: () = assert!(std::mem::size_of::<JsValue>() == 8);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjId(pub u32);
+impl ObjId {
+    pub const NONE: ObjId = ObjId(u32::MAX);
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StrId(pub u32);
 /// A symbol: the index of its entry in the atom table.
@@ -42,6 +53,9 @@ pub struct UpvalueId(pub u32);
 /// Index of a compiled `FunctionBytecode` in the heap's function arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FuncId(pub u32);
+/// Index of an `AccessorPair` (`get`/`set`) in the heap's accessor arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AccessorId(pub u32);
 
 impl JsValue {
     pub const UNDEFINED: JsValue = JsValue(TAG_SPECIAL);
@@ -110,19 +124,52 @@ impl JsValue {
     /// The VM's internal sentinel; scripts never see it.
     #[inline]
     pub const fn catch_marker(offset: u32) -> Self {
-        Self(TAG_CATCH | offset as u64)
+        Self(TAG_CATCH | CATCH_SUBTAG_CATCH | offset as u64)
     }
 
+    #[inline]
     pub const fn private_key(key: Atom) -> Self {
-        Self(TAG_CATCH | (1 << 32) | key.0 as u64)
+        Self(TAG_CATCH | CATCH_SUBTAG_PRIVATE | key.0 as u64)
     }
 
+    #[inline]
     pub const fn as_private_key(self) -> Option<Atom> {
-        if self.tag() == TAG_CATCH && self.0 & (1 << 32) != 0 {
+        if self.tag() == TAG_CATCH && (self.0 & CATCH_SUBTAG_MASK) == CATCH_SUBTAG_PRIVATE {
             Some(Atom(self.0 as u32))
         } else {
             None
         }
+    }
+
+    /// Internal property-slot sentinel referencing an `AccessorPair` in `GcHeap::accessors`.
+    #[inline]
+    pub const fn accessor(id: AccessorId) -> Self {
+        Self(TAG_CATCH | CATCH_SUBTAG_ACCESSOR | id.0 as u64)
+    }
+
+    #[inline]
+    pub const fn as_accessor(self) -> Option<AccessorId> {
+        if self.tag() == TAG_CATCH && (self.0 & CATCH_SUBTAG_MASK) == CATCH_SUBTAG_ACCESSOR {
+            Some(AccessorId(self.0 as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Single-branch check that BOTH operands are `TAG_INT32`.
+    #[inline]
+    pub const fn both_ints(a: JsValue, b: JsValue) -> Option<(i32, i32)> {
+        if (((a.0 ^ TAG_INT32) | (b.0 ^ TAG_INT32)) >> 32) == 0 {
+            Some((a.0 as u32 as i32, b.0 as u32 as i32))
+        } else {
+            None
+        }
+    }
+
+    /// True for values carrying a GC-traced arena id or internal tag (`>= TAG_STR`).
+    #[inline]
+    pub const fn needs_gc_mark(self) -> bool {
+        self.0 >= TAG_STR
     }
 
     #[inline]
@@ -140,9 +187,10 @@ impl JsValue {
         self.0 as u32
     }
 
+    /// Branchless single-compare check (all NaNs are canonicalized to `CANON_NAN < TAG_BASE`).
     #[inline]
     pub const fn is_f64(self) -> bool {
-        (self.0 & TAG_MASK) != TAG_BASE
+        self.0 < TAG_BASE
     }
 
     #[inline]
@@ -150,9 +198,10 @@ impl JsValue {
         self.tag() == TAG_INT32
     }
 
+    /// Branchless single-compare check for `f64` or `i32`.
     #[inline]
     pub const fn is_number(self) -> bool {
-        self.is_f64() || self.is_int()
+        self.0 < TAG_SPECIAL
     }
 
     #[inline]
@@ -202,7 +251,7 @@ impl JsValue {
 
     #[inline]
     pub const fn is_catch_marker(self) -> bool {
-        self.tag() == TAG_CATCH && self.0 & (1 << 32) == 0
+        self.tag() == TAG_CATCH && (self.0 & CATCH_SUBTAG_MASK) == CATCH_SUBTAG_CATCH
     }
 
     #[inline]
@@ -274,186 +323,6 @@ impl JsValue {
     }
 }
 
-impl fmt::Debug for JsValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(n) = self.as_number() {
-            write!(f, "{n}")
-        } else if self.is_undefined() {
-            write!(f, "undefined")
-        } else if self.is_null() {
-            write!(f, "null")
-        } else if let Some(b) = self.as_bool() {
-            write!(f, "{b}")
-        } else if self.is_hole() {
-            write!(f, "<hole>")
-        } else if let Some(id) = self.as_str_id() {
-            write!(f, "str#{}", id.0)
-        } else if let Some(id) = self.as_sym() {
-            write!(f, "sym#{}", id.0)
-        } else if let Some(id) = self.as_bigint() {
-            write!(f, "bigint#{}", id.0)
-        } else if let Some(id) = self.as_obj() {
-            write!(f, "obj#{}", id.0)
-        } else {
-            write!(f, "<internal {:#x}>", self.0)
-        }
-    }
-}
-
-/// `Number::toString(10)` (ECMA-262 §6.1.6.1.20): the shortest digits that
-/// round-trip, laid out the way scripts expect.
-pub fn number_to_string(n: f64) -> String {
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n == 0.0 {
-        return "0".into();
-    }
-    if n.is_infinite() {
-        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        return format!("{}", n as i64);
-    }
-    // Rust's `{:e}` prints the shortest round-trip digits: `d.ddde±x`.
-    let sci = format!("{:e}", n.abs());
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    let point = exp.parse::<i32>().unwrap_or(0) + 1; // the spec's `n`
-    let mut out = String::new();
-    if n < 0.0 {
-        out.push('-');
-    }
-    if k <= point && point <= 21 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat('0').take((point - k) as usize));
-    } else if 0 < point && point <= 21 {
-        out.push_str(&digits[..point as usize]);
-        out.push('.');
-        out.push_str(&digits[point as usize..]);
-    } else if -6 < point && point <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat('0').take((-point) as usize));
-        out.push_str(&digits);
-    } else {
-        let e = point - 1;
-        out.push_str(&digits[..1]);
-        if k > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        out.push(if e < 0 { '-' } else { '+' });
-        out.push_str(&e.abs().to_string());
-    }
-    out
-}
-
-/// `Number::toString(radix)` for a radix other than 10.
-pub fn number_to_radix_string(n: f64, radix: u32) -> String {
-    if n.is_nan() {
-        return "NaN".into();
-    }
-    if n.is_infinite() {
-        return if n > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let negative = n < 0.0;
-    let n = n.abs();
-    let mut int = n.trunc();
-    let mut frac = n - int;
-    let mut buf = Vec::new();
-    if int == 0.0 {
-        buf.push(b'0');
-    }
-    while int > 0.0 {
-        let d = (int % radix as f64) as usize;
-        buf.push(DIGITS[d]);
-        int = (int / radix as f64).trunc();
-    }
-    if negative {
-        buf.push(b'-');
-    }
-    buf.reverse();
-    if frac > 0.0 {
-        buf.push(b'.');
-        // 52 bits of fraction is all a double holds.
-        let mut left = 52;
-        while frac > 0.0 && left > 0 {
-            frac *= radix as f64;
-            let d = frac.trunc();
-            buf.push(DIGITS[d as usize]);
-            frac -= d;
-            left -= 1;
-        }
-    }
-    String::from_utf8(buf).unwrap_or_default()
-}
-
-/// `StringToNumber` (ECMA-262 §7.1.4.1.1): whitespace is trimmed, the empty
-/// string is `0`, anything unparsable is `NaN`.
-pub fn string_to_number(s: &str) -> f64 {
-    let t = s.trim_matches(is_js_whitespace);
-    if t.is_empty() {
-        return 0.0;
-    }
-    let radix_literal = |prefix: [&str; 2], radix: u32| -> Option<f64> {
-        let rest = t.strip_prefix(prefix[0]).or_else(|| t.strip_prefix(prefix[1]))?;
-        if rest.is_empty() {
-            return Some(f64::NAN);
-        }
-        let mut v = 0.0f64;
-        for c in rest.chars() {
-            match c.to_digit(radix) {
-                Some(d) => v = v * radix as f64 + d as f64,
-                None => return Some(f64::NAN),
-            }
-        }
-        Some(v)
-    };
-    if let Some(v) = radix_literal(["0x", "0X"], 16)
-        .or_else(|| radix_literal(["0o", "0O"], 8))
-        .or_else(|| radix_literal(["0b", "0B"], 2))
-    {
-        return v;
-    }
-    match t {
-        "Infinity" | "+Infinity" => return f64::INFINITY,
-        "-Infinity" => return f64::NEG_INFINITY,
-        _ => {}
-    }
-    // Rust's parser also takes "inf", "nan" and friends; scripts must not.
-    if !t.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) {
-        return f64::NAN;
-    }
-    t.parse::<f64>().unwrap_or(f64::NAN)
-}
-
-/// WhiteSpace and LineTerminator code points (ECMA-262 §12.2, §12.3).
-pub fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}' | '\u{A}' | '\u{B}' | '\u{C}' | '\u{D}' | ' ' | '\u{A0}' | '\u{1680}'
-            | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}'
-            | '\u{3000}' | '\u{FEFF}'
-    )
-}
-
-/// `ToInt32` on a double (ECMA-262 §7.1.6).
-#[inline]
-pub fn f64_to_int32(n: f64) -> i32 {
-    if n.is_finite() && n.abs() < 2147483648.0 {
-        return n as i32;
-    }
-    if !n.is_finite() {
-        return 0;
-    }
-    let m = n.trunc() % 4294967296.0;
-    let m = if m < 0.0 { m + 4294967296.0 } else { m };
-    m as u32 as i32
-}
-
 // ---- conversions (ECMA-262 §7.1) and comparisons (§7.2) ----
 
 use crate::atom::Atom;
@@ -481,25 +350,39 @@ impl Vm {
         } else if let Some(n) = v.as_number() {
             n != 0.0 && !n.is_nan()
         } else if let Some(s) = v.as_str_id() {
-            !self.heap.str(s).is_empty()
+            !self.heap.str_entry(s).is_empty()
+        } else if let Some(o) = v.as_obj() {
+            !matches!(self.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda)
         } else {
-            v == JsValue::TRUE || v.is_object() || v.is_symbol() || self.bigint_of(v).is_some_and(|b| !b.is_zero())
+            v == JsValue::TRUE || v.is_symbol() || self.bigint_of(v).is_some_and(|b| !b.is_zero())
         }
     }
 
     /// `===`
+    #[inline]
     pub fn strict_equals(&self, a: JsValue, b: JsValue) -> bool {
-        if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
-            return x == y;
+        if a.bits() == b.bits() {
+            return a.bits() != CANON_NAN;
         }
-        if a == b {
-            return true;
+        if a.is_number() && b.is_number() {
+            return a.as_number().unwrap() == b.as_number().unwrap();
         }
+        self.strict_equals_slow(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn strict_equals_slow(&self, a: JsValue, b: JsValue) -> bool {
         if let (Some(x), Some(y)) = (a.as_bigint(), b.as_bigint()) {
             return self.heap.bigint(x) == self.heap.bigint(y);
         }
         match (a.as_str_id(), b.as_str_id()) {
-            (Some(x), Some(y)) => self.heap.str(x) == self.heap.str(y),
+            (Some(x), Some(y)) => {
+                if self.heap.str_entry(x).utf16_len() != self.heap.str_entry(y).utf16_len() {
+                    return false;
+                }
+                self.heap.js_str(x).eq_str(self.heap.js_str(y))
+            }
             _ => false,
         }
     }
@@ -534,6 +417,8 @@ impl Vm {
             5
         } else if v.is_bigint() {
             7
+        } else if v.as_obj().is_some_and(|o| matches!(self.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda)) {
+            0
         } else if self.is_callable(v) {
             6
         } else {
@@ -653,6 +538,13 @@ impl JsContext<'_> {
         if v.is_string() {
             return Ok(v);
         }
+        if let Some(i) = v.as_int() {
+            return Ok(JsValue::from_str_id(self.vm.int_to_str_id(i)));
+        }
+        if v.is_object() {
+            let p = self.to_primitive(v, Hint::String)?;
+            return self.to_string_value(p);
+        }
         let s = self.to_string(v)?;
         Ok(self.vm.new_string_rc(s))
     }
@@ -668,7 +560,10 @@ impl JsContext<'_> {
         }
         if let Some(s) = v.as_str_id() {
             let vm = &*self.vm;
-            return Ok(vm.atoms.lookup(vm.heap.str(s)));
+            return Ok(match vm.heap.ill_formed.get(&s.0) {
+                Some(u) => vm.atoms.lookup_utf16(u),
+                None => vm.atoms.lookup(vm.heap.str(s)),
+            });
         }
         if let Some(sym) = v.as_sym() {
             return Ok(Some(Atom(sym.0)));
@@ -691,7 +586,10 @@ impl JsContext<'_> {
         }
         if let Some(s) = v.as_str_id() {
             let vm = &mut *self.vm;
-            return Ok(vm.atoms.intern_rc(vm.heap.str(s)));
+            return Ok(match vm.heap.ill_formed.get(&s.0) {
+                Some(u) => vm.atoms.intern_utf16(u),
+                None => vm.atoms.intern_rc(vm.heap.str(s)),
+            });
         }
         if let Some(sym) = v.as_sym() {
             return Ok(Atom(sym.0));
@@ -721,7 +619,10 @@ impl JsContext<'_> {
             return Ok(self.vm.strict_equals(a, b));
         }
         if a.is_nullish() || b.is_nullish() {
-            return Ok(a.is_nullish() && b.is_nullish());
+            let dda = |v: JsValue| {
+                v.as_obj().is_some_and(|o| matches!(self.vm.heap.obj(o).kind, crate::object::ObjectKind::HtmlDda))
+            };
+            return Ok((a.is_nullish() || dda(a)) && (b.is_nullish() || dda(b)));
         }
         if a.is_object() && b.is_object() || a.is_symbol() && b.is_symbol() || a.is_bool() && b.is_bool() {
             return Ok(a == b);
@@ -756,13 +657,15 @@ impl JsContext<'_> {
         self.vm.temp_roots.pop();
         let b = b?;
         if a.is_string() || b.is_string() {
-            let x = self.to_string(a)?;
-            let y = self.to_string(b)?;
-            self.vm.check_string_len(x.len() + y.len())?;
-            let mut s = String::with_capacity(x.len() + y.len());
-            s.push_str(&x);
-            s.push_str(&y);
-            return Ok(self.vm.new_string(&s));
+            self.vm.temp_roots.push(b);
+            let x = self.to_str_id(a);
+            self.vm.temp_roots.pop();
+            let x = x?;
+            self.vm.temp_roots.push(JsValue::from_str_id(x));
+            let y = self.to_str_id(b);
+            self.vm.temp_roots.pop();
+            let y = y?;
+            return self.vm.concat_str_ids(x, y);
         }
         if a.is_bigint() || b.is_bigint() {
             return self.binary_slow(crate::bytecode::Op::Add, a, b);
@@ -790,11 +693,7 @@ impl JsContext<'_> {
             pa = r?;
         }
         if let (Some(x), Some(y)) = (pa.as_str_id(), pb.as_str_id()) {
-            let (x, y) = (self.vm.heap.str(x), self.vm.heap.str(y));
-            // UTF-16 code unit order differs from UTF-8 byte order only for
-            // code points above U+FFFF.
-            let lt = if x.is_ascii() && y.is_ascii() { x < y } else { x.encode_utf16().lt(y.encode_utf16()) };
-            return Ok(Some(lt));
+            return Ok(Some(self.vm.js_str(x).cmp_utf16(self.vm.js_str(y)).is_lt()));
         }
         if pa.is_bigint() || pb.is_bigint() {
             return self.bigint_less_than(pa, pb);

@@ -3,7 +3,7 @@ use crate::charset::{self, Charset};
 use crate::events_js::EventInit;
 use crate::history::HistoryEntry;
 use crate::js_host::{accessor, arg, field, internal, method, own, prop, with_host, HostAction, HostClass, WebHost};
-use crate::session::{page_event, Events, Intent, PageSession, Restore};
+use crate::session::{page_event, Events, PageSession, Restore};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind, GcTracer};
@@ -46,7 +46,7 @@ pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
             let fallback = with_host(cx, |_,h| Ok(h.protos["DOMException"]))?;
             let proto = cx.prototype_for_new(cx.vm.native_new_target,fallback)?;
             with_host(cx, |vm, h| match h.dom_exception(vm, &name, &msg) {
-                JsException::Thrown(v) => { vm.heap.obj_mut(v.as_obj().unwrap()).proto = Some(proto); Ok(v) },
+                JsException::Thrown(v) => { vm.set_object_proto(v.as_obj().unwrap(), Some(proto)); Ok(v) },
                 e => Err(e),
             })
         },
@@ -62,21 +62,21 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         if name == "location" {
             h.location = v.as_obj();
             accessor(vm,vm.global,"location",Some(|cx,_,_| with_host(cx,|_,h| Ok(JsValue::from_obj(h.location.unwrap())))),
-                Some(|cx,_,a| set_location(cx,arg(a,0),"href",false)));
+                Some(|cx,t,a| set_location(cx,t,arg(a,0),"href",false)));
         } else { field(vm,vm.global,name,v); }
     }
     for (class, location) in [("URL",false),("Location",true)] {
         let p = h.protos[class];
         macro_rules! parts { ($($key:literal),*) => { $(if location {
-            accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,true)),Some(|cx,_,a| set_location(cx,arg(a,0),$key,false)));
+            accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,true)),Some(|cx,t,a| set_location(cx,t,arg(a,0),$key,false)));
         } else {
             accessor(vm,p,$key,Some(|cx,t,_| part(cx,t,$key,false)),Some(|cx,t,a| set_url(cx,t,arg(a,0),$key)));
         })* }; }
         parts!("href","protocol","host","hostname","port","pathname","search","hash");
         if location {
             accessor(vm,p,"origin",Some(|cx,t,_| part(cx,t,"origin",true)),None);
-            method(vm,p,"assign",1,|cx,_,a| set_location(cx,arg(a,0),"href",false));
-            method(vm,p,"replace",1,|cx,_,a| set_location(cx,arg(a,0),"href",true));
+            method(vm,p,"assign",1,|cx,t,a| set_location(cx,t,arg(a,0),"href",false));
+            method(vm,p,"replace",1,|cx,t,a| set_location(cx,t,arg(a,0),"href",true));
             method(vm,p,"reload",0,|cx,_,_| with_host(cx,|_,h| {h.actions.push(HostAction::LocationReload);Ok(JsValue::UNDEFINED)}));
             method(vm,p,"toString",0,|cx,t,_| part(cx,t,"href",true));
         } else {
@@ -90,23 +90,25 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     }
     let url = own(vm, vm.global, "URL").as_obj().unwrap();
     method(vm, url, "createObjectURL", 1, |cx, _, a| with_host(cx, |vm, h| {
+        if let Some(u) = crate::mse_js::try_create_media_source_url(vm, h, arg(a, 0))? { return Ok(u); }
         let id = h.receiver_id(vm, arg(a, 0), HostClass::Blob)?;
         if h.blob_urls.len() >= h.config.max_blob_urls {
             return Err(h.dom_exception(vm, "QuotaExceededError", "Object URL quota exceeded"));
         }
-        let blob = &h.host_blobs[&id];
+        let blob = h.host_blobs[&id].clone();
         vm.check_alloc(blob.len)?;
         let url = h.worker.register_blob(&h.page.origin, &blob.mime, blob.slice_bytes().to_vec())
             .map_err(|_| vm.type_error("Could not register object URL"))?.to_string();
-        h.blob_urls.insert(url.clone());
+        h.blob_urls.insert(url.clone(), blob);
         Ok(vm.new_string(&url))
     }));
     method(vm, url, "revokeObjectURL", 1, |cx, _, a| {
         let raw = cx.to_string(arg(a, 0))?;
         with_host(cx, |_, h| {
+            crate::mse_js::revoke_media_source_url(h, &raw);
             if let Ok(url) = Url::parse(&raw) {
                 let key = url.to_string();
-                if h.blob_urls.remove(key.split('#').next().unwrap()) {
+                if h.blob_urls.remove(key.split('#').next().unwrap()).is_some() {
                     h.worker.revoke_blob(&h.page.origin, &url);
                 }
             }
@@ -185,7 +187,7 @@ fn new_url(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 
 impl WebHost {
     pub fn revoke_document_blobs(&mut self) {
-        for raw in self.blob_urls.drain() {
+        for (raw, _) in self.blob_urls.drain() {
             if let Ok(url) = Url::parse(&raw) { self.worker.revoke_blob(&self.page.origin, &url); }
         }
     }
@@ -233,6 +235,9 @@ fn visit_iterator(cx: &mut JsContext, source: JsValue, method: JsValue,
 }
 
 pub(crate) fn init_pairs(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<(String,String)>> {
+    init_pairs_checked(cx, v, false)
+}
+pub(crate) fn init_pairs_checked(cx: &mut JsContext, v: JsValue, byte_string: bool) -> JsResult<Vec<(String,String)>> {
     let Some(o) = v.as_obj() else { return Err(cx.vm.type_error("Expected a sequence or record")); };
     let mut pairs = Vec::new();
     let method = cx.get_v(v, makepad_js::Atom::SYM_ITERATOR)?;
@@ -250,14 +255,29 @@ pub(crate) fn init_pairs(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<(String
             Ok(())
         })?;
     } else {
-        let keys = cx.vm.own_keys(o);
+        let keys = cx.mop_own_keys(o)?;
         cx.root_atoms(&keys);
+        let is_proxy = cx.vm.is_proxy(o);
         for key in keys {
             cx.vm.tick()?;
-            if cx.vm.atoms.is_symbol(key) || !cx.vm.own_flags(o,key).is_some_and(|f| f.0 & makepad_js::PropFlags::ENUMERABLE != 0) { continue; }
+            let is_sym = cx.vm.atoms.is_symbol(key);
+            let enumerable = if is_proxy {
+                let obj_ctor = crate::js_host::own(cx.vm, cx.vm.global, "Object");
+                let gopd = obj_ctor.as_obj().map(|oo| crate::js_host::own(cx.vm, oo, "getOwnPropertyDescriptor")).unwrap_or(JsValue::UNDEFINED);
+                let k_val = if is_sym { JsValue::from_sym(makepad_js::value::SymId(key.0)) } else { cx.vm.new_string(&cx.vm.atoms.to_rc(key)) };
+                let desc = cx.call(gopd, obj_ctor, &[v, k_val])?;
+                desc.is_object() && { let e = cx.get_named(desc, "enumerable")?; cx.vm.truthy(e) }
+            } else {
+                cx.vm.own_flags(o, key).is_some_and(|f| f.0 & makepad_js::PropFlags::ENUMERABLE != 0)
+            };
+            if !enumerable { continue; }
+            if is_sym { return Err(cx.vm.type_error("Cannot convert a Symbol value to a string")); }
             let name = cx.vm.atoms.to_rc(key).to_string();
-            let value = cx.get_v(v,key)?;
-            pairs.push((name,cx.to_string(value)?.to_string()));
+            if byte_string && name.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
+            let value = cx.get_v(v, key)?;
+            let val = cx.to_string(value)?.to_string();
+            if byte_string && val.chars().any(|c| c as u32 > 255) { return Err(cx.vm.type_error("Invalid ByteString")); }
+            pairs.push((name, val));
         }
     }
     Ok(pairs)
@@ -272,7 +292,7 @@ fn new_params(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue
     with_host(cx,|vm,h| { let id = h.fresh_id();h.host_params.insert(id,params);Ok(h.alloc(vm,HostClass::UrlSearchParams,id,vec![])) })
 }
 
-fn component(u: &Url, key: &str) -> String {
+pub(crate) fn component(u: &Url, key: &str) -> String {
     let host = || u.host().map(|h| h.to_string()).unwrap_or_default();
     match key {
         "protocol" => format!("{}:", u.scheme()),
@@ -292,8 +312,8 @@ fn component(u: &Url, key: &str) -> String {
 fn part(cx: &mut JsContext, t: JsValue, key: &str, location: bool) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         let u = if location {
-            h.receiver_id(vm, t, HostClass::Location)?;
-            &h.page.url
+            let id = h.receiver_id(vm, t, HostClass::Location)?;
+            h.frames.location_url(id).unwrap_or(&h.page.url)
         } else {
             let id = h.receiver_id(vm, t, HostClass::Url)?;
             &h.host_urls[&id]
@@ -302,7 +322,7 @@ fn part(cx: &mut JsContext, t: JsValue, key: &str, location: bool) -> JsResult<J
     })
 }
 
-fn rebuild_url(old: &Url, key: &str, input: &str) -> Option<Url> {
+pub(crate) fn rebuild_url(old: &Url, key: &str, input: &str) -> Option<Url> {
     if key == "href" {
         return Url::parse(input).ok();
     }
@@ -477,8 +497,11 @@ fn state_change(cx: &mut JsContext, a: &[JsValue], replace: bool) -> JsResult<Js
     })
 }
 
-fn set_location(cx: &mut JsContext, v: JsValue, key: &str, replace: bool) -> JsResult<JsValue> {
+fn set_location(cx: &mut JsContext, t: JsValue, v: JsValue, key: &str, replace: bool) -> JsResult<JsValue> {
     let text = cx.to_string(v)?;
+    if let Some(fid) = with_host(cx, |vm, h| Ok(crate::frames_nav::location_frame_id(vm, h, t)))? {
+        return crate::frames_nav::set_frame_location(cx, fid, &text, key);
+    }
     with_host(cx, |vm, h| {
         let old = h.page.url.clone();
         let u = if key == "href" { Url::parse_with_base(&text, &h.page.base).ok() } else { rebuild_url(&old, key, &text) };
@@ -503,7 +526,7 @@ fn set_location(cx: &mut JsContext, v: JsValue, key: &str, replace: bool) -> JsR
                 h.actions.push(HostAction::LocationHash(old, u, replace));
             }
         } else {
-            h.actions.push(HostAction::LocationNavigate(u, replace));
+            h.actions.push(HostAction::LocationNavigate { url: u, replace, user_activated: h.has_user_activation() });
         }
         Ok(JsValue::UNDEFINED)
     })
@@ -546,11 +569,12 @@ impl PageSession {
             HostAction::LocationHash(_, u, _) => (u, None),
             HostAction::HistoryGo(delta) => return self.traverse(delta, events),
             HostAction::LocationReload => return self.reload(events),
-            HostAction::LocationNavigate(u, true) => {
-                let restore = u.fragment().map(|f| Restore::Fragment(f.into()));
-                return self.fetch_document(u, Intent::ReplaceDocument, restore, events);
+            HostAction::LocationNavigate { url: u, .. } if u.scheme() == "javascript" => {
+                let raw = u.to_string();
+                let code = crate::events_extra::percent_decode(raw.strip_prefix("javascript:").unwrap_or(""));
+                return self.eval_javascript_url(&code, events);
             }
-            HostAction::LocationNavigate(u, false) => return self.navigate(u, false, events),
+            HostAction::LocationNavigate { url, replace, user_activated } => return self.navigate_location(url, replace, user_activated, events),
             _ => unreachable!(),
         };
         self.save_scroll();
@@ -646,7 +670,7 @@ fn decoder_get(cx: &mut JsContext,t: JsValue,key: &str) -> JsResult<JsValue> {
     with_host(cx,|vm,h| {
         let id=h.receiver_id(vm,t,HostClass::TextDecoder)?;let d=&h.host_decoders[&id];
         Ok(match key {"fatal"=>JsValue::from_bool(d.fatal),"ignoreBOM"=>JsValue::from_bool(d.ignore_bom),
-            _=>vm.new_string(match d.charset {Charset::Utf8=>"utf-8",Charset::Utf16Le=>"utf-16le",Charset::Utf16Be=>"utf-16be",Charset::Windows1252=>"windows-1252"})})
+            _=>vm.new_string(d.charset.encoding_name())})
     })
 }
 pub(crate) fn utf8_lossy_len(bytes: &[u8]) -> usize {
@@ -657,29 +681,23 @@ fn decode(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
         let id=h.receiver_id(vm,t,HostClass::TextDecoder)?;
         let d=&h.host_decoders[&id];let v=arg(a,0);
         if !v.is_undefined() && vm.as_bytes_view(v).is_none() {return Err(vm.type_error("Expected a buffer"));}
-        let bom:&[u8]=match d.charset {Charset::Utf8=>b"\xef\xbb\xbf",Charset::Utf16Le=>b"\xff\xfe",Charset::Utf16Be=>b"\xfe\xff",Charset::Windows1252=>b""};
-        let bytes = vm.as_bytes_view(v).unwrap_or_default();
-        let skip = if !d.ignore_bom && bytes.starts_with(bom) {bom.len()} else {0};
-        let bytes = &bytes[skip..];
-        let required = match d.charset {
-            Charset::Utf8 => {
-                if d.fatal && std::str::from_utf8(bytes).is_err() {return Err(vm.type_error("Invalid UTF-8"));}
-                utf8_lossy_len(bytes)
-            }
-            Charset::Utf16Le | Charset::Utf16Be => {
-                let words = bytes.chunks_exact(2).map(|p|if d.charset==Charset::Utf16Le {u16::from_le_bytes([p[0],p[1]])} else {u16::from_be_bytes([p[0],p[1]])});
-                let mut len = 0;
-                for c in char::decode_utf16(words) {
-                    if d.fatal && c.is_err() {return Err(vm.type_error("Invalid UTF-16"));}
-                    len += c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8();
-                }
-                if d.fatal && bytes.len()%2!=0 {return Err(vm.type_error("Incomplete UTF-16"));}
-                len + 3*(bytes.len()%2)
-            }
-            Charset::Windows1252 => bytes.len().saturating_mul(3),
+        let charset = d.charset;
+        let fatal = d.fatal;
+        let bom = charset.bom();
+        let skip = {
+            let bytes = vm.as_bytes_view(v).unwrap_or_default();
+            let skip = if !d.ignore_bom && !bom.is_empty() && bytes.starts_with(bom) {bom.len()} else {0};
+            let slice = &bytes[skip..];
+            let required = match charset {
+                Charset::Utf8 => utf8_lossy_len(slice),
+                Charset::Utf16Le | Charset::Utf16Be => slice.len().saturating_mul(2).saturating_add(3),
+                _ => slice.len().saturating_mul(3),
+            };
+            (skip, required)
         };
-        vm.check_string_len(required)?;
-        let decoded=charset::decode_with(&vm.as_bytes_view(v).unwrap_or_default()[skip..],d.charset);
+        vm.check_string_len(skip.1)?;
+        let decoded = charset::decode_with_fatal(&vm.as_bytes_view(v).unwrap_or_default()[skip.0..], charset, fatal)
+            .map_err(|_| vm.type_error("The encoded data was not valid"))?;
         Ok(vm.new_string(&decoded))
     })
 }

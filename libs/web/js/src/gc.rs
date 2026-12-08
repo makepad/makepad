@@ -7,10 +7,21 @@
 use crate::atom::{Atom, AtomTable};
 use crate::bigint::JsBigInt;
 use crate::bytecode::{ConstEntry, FunctionBytecode};
-use crate::object::{HostClassId, JsObject, ObjectKind, SlotValue};
+use crate::fast_hash::{FastHashMap, FastHashSet};
+use crate::ic::{IcSite, MegaCache};
+use crate::js_string::JsString;
+use crate::object::{HostClassId, JsObject, ObjectKind};
 use crate::shape::ShapeTable;
-use crate::value::{BigIntId, FuncId, JsValue, ObjId, ShapeId, StrId, UpvalueId};
+use crate::value::{AccessorId, BigIntId, FuncId, JsValue, ObjId, ShapeId, StrId, UpvalueId};
 use std::rc::Rc;
+
+/// Out-of-line getter/setter pair stored in `GcHeap::accessors` so property
+/// slots stay 8 bytes (`JsValue`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessorPair {
+    pub get: Option<ObjId>,
+    pub set: Option<ObjId>,
+}
 
 /// A captured variable: still in its stack slot, or moved out of it.
 #[derive(Clone, Copy, Debug)]
@@ -19,20 +30,30 @@ pub enum Upvalue {
     Closed(JsValue),
 }
 
-#[derive(Default)]
-struct BitSet {
-    words: Vec<u64>,
+#[derive(Clone, Default)]
+pub(crate) struct BitSet {
+    pub(crate) words: Vec<u64>,
 }
 
 impl BitSet {
-    fn reset(&mut self, bits: usize) {
+    pub(crate) fn reset(&mut self, bits: usize) {
         self.words.clear();
         self.words.resize(bits.div_ceil(64), 0);
     }
 
+    /// Sets bit `i`, growing `words` if needed.
+    #[inline]
+    pub(crate) fn set_grow(&mut self, i: usize) {
+        let w = i / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        self.words[w] |= 1u64 << (i % 64);
+    }
+
     /// Sets bit `i`; true when it was clear.
     #[inline]
-    fn set(&mut self, i: usize) -> bool {
+    pub(crate) fn set(&mut self, i: usize) -> bool {
         let (w, b) = (i / 64, 1u64 << (i % 64));
         match self.words.get_mut(w) {
             Some(word) if *word & b == 0 => {
@@ -44,25 +65,38 @@ impl BitSet {
     }
 
     #[inline]
-    fn get(&self, i: usize) -> bool {
+    pub(crate) fn get(&self, i: usize) -> bool {
         self.words.get(i / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0)
     }
 }
 
 #[derive(Default)]
-struct Marks {
-    atoms: BitSet,
-    objects: BitSet,
-    strings: BitSet,
-    bigints: BitSet,
-    upvalues: BitSet,
-    funcs: BitSet,
-    shapes: BitSet,
+pub(crate) struct Marks {
+    pub(crate) atoms: BitSet,
+    pub(crate) objects: BitSet,
+    pub(crate) strings: BitSet,
+    pub(crate) bigints: BitSet,
+    pub(crate) upvalues: BitSet,
+    pub(crate) funcs: BitSet,
+    pub(crate) shapes: BitSet,
+    pub(crate) accessors: BitSet,
+}
+
+#[derive(Default)]
+pub(crate) struct GcScratch {
+    pub(crate) iter_targets: FastHashSet<ObjId>,
+    pub(crate) weak_maps: Vec<ObjId>,
+    pub(crate) weak_sets: Vec<ObjId>,
+    pub(crate) weak_cells: Vec<ObjId>,
+    pub(crate) compact_maps: Vec<ObjId>,
+    pub(crate) ephemeron_waiters: FastHashMap<u32, Vec<JsValue>>,
+    pub(crate) regex_programs: FastHashSet<usize>,
 }
 
 #[derive(Clone, Copy)]
 pub enum GcMarkItem {
     Obj(ObjId),
+    Str(StrId),
     Upvalue(UpvalueId),
     Func(FuncId),
 }
@@ -71,10 +105,15 @@ pub enum GcMarkItem {
 pub struct GcTracer<'a> {
     worklist: &'a mut Vec<GcMarkItem>,
     marks: &'a mut Marks,
+    has_ropes: bool,
 }
 
 impl GcTracer<'_> {
+    #[inline]
     pub fn mark_value(&mut self, v: JsValue) {
+        if !v.needs_gc_mark() {
+            return;
+        }
         if let Some(id) = v.as_obj() {
             self.mark_obj(id);
         } else if let Some(id) = v.as_str_id() {
@@ -86,6 +125,11 @@ impl GcTracer<'_> {
         } else if let Some(id) = v.as_bigint() {
             self.mark_bigint(id);
         }
+    }
+
+    #[inline]
+    pub(crate) fn mark_accessor(&mut self, id: AccessorId) -> bool {
+        self.marks.accessors.set(id.0 as usize)
     }
 
     /// A BigInt is a leaf: it has no worklist entry.
@@ -106,7 +150,9 @@ impl GcTracer<'_> {
     }
 
     pub fn mark_str(&mut self, id: StrId) {
-        self.marks.strings.set(id.0 as usize);
+        if self.marks.strings.set(id.0 as usize) && self.has_ropes {
+            self.worklist.push(GcMarkItem::Str(id));
+        }
     }
 
     pub fn mark_upvalue(&mut self, id: UpvalueId) {
@@ -145,6 +191,11 @@ pub trait HostTraceHook {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
     }
+
+    /// Optional typed extension lookup for decoupled host subsystems (e.g. WebGL, WebGPU).
+    fn host_extension_mut(&mut self, _type_id: core::any::TypeId) -> Option<&mut dyn core::any::Any> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,22 +216,42 @@ const MAX_LIMIT_HEADROOM: usize = 64 * 1024;
 pub(crate) const OBJECT_BYTES: usize = 64;
 pub(crate) const STRING_BYTES: usize = 24;
 pub(crate) const BIGINT_BYTES: usize = 32;
-const UPVALUE_BYTES: usize = 16;
+pub(crate) const UPVALUE_BYTES: usize = 16;
+pub(crate) const ACCESSOR_BYTES: usize = 16;
+
+pub const HAS_SHARED: u8 = 1;
+pub const HAS_RESIZABLE: u8 = 2;
+pub const HAS_IMMUTABLE: u8 = 4;
 
 pub struct GcHeap {
-    objects: Vec<Option<JsObject>>,
-    free_objects: Vec<u32>,
-    strings: Vec<Option<Rc<str>>>,
-    free_strings: Vec<u32>,
-    bigints: Vec<Option<JsBigInt>>,
-    free_bigints: Vec<u32>,
-    upvalues: Vec<Option<Upvalue>>,
-    free_upvalues: Vec<u32>,
-    funcs: Vec<Option<Rc<FunctionBytecode>>>,
-    free_funcs: Vec<u32>,
+    /// Buffer side tables with live entries. Sweeping the last entry clears its bit.
+    pub buffer_flags: u8,
+    /// Zero for periodic polling, u32::MAX to service the next bytecode safepoint.
+    pub(crate) safepoint_threshold: Rc<std::cell::Cell<u32>>,
+    pub(crate) objects: Vec<Option<JsObject>>,
+    pub(crate) free_objects: Vec<u32>,
+    pub(crate) alloc_objects: BitSet,
+    pub(crate) strings: Vec<Option<JsString>>,
+    pub(crate) free_strings: Vec<u32>,
+    pub(crate) alloc_strings: BitSet,
+    pub(crate) has_ropes: bool,
+    pub(crate) bigints: Vec<Option<JsBigInt>>,
+    pub(crate) free_bigints: Vec<u32>,
+    pub(crate) alloc_bigints: BitSet,
+    pub(crate) upvalues: Vec<Option<Upvalue>>,
+    pub(crate) free_upvalues: Vec<u32>,
+    pub(crate) alloc_upvalues: BitSet,
+    pub(crate) funcs: Vec<Option<Rc<FunctionBytecode>>>,
+    pub(crate) free_funcs: Vec<u32>,
+    pub(crate) alloc_funcs: BitSet,
+    pub(crate) ic_tables: Vec<Vec<IcSite>>,
+    pub(crate) accessors: Vec<Option<AccessorPair>>,
+    pub(crate) free_accessors: Vec<u32>,
+    pub(crate) alloc_accessors: BitSet,
     pub shapes: ShapeTable,
-    marks: Marks,
-    worklist: Vec<GcMarkItem>,
+    pub(crate) marks: Marks,
+    pub(crate) worklist: Vec<GcMarkItem>,
+    pub(crate) scratch: GcScratch,
     pub allocated_bytes: usize,
     pub next_gc_threshold: usize,
     pub gc_needed: bool,
@@ -189,9 +260,16 @@ pub struct GcHeap {
     /// cleanup jobs.
     pub pending_registries: Vec<ObjId>,
     /// The resizable buffers, by object id (`builtins/resizable.rs`).
-    pub(crate) resizable: std::collections::HashMap<u32, crate::builtins::resizable::ResizableBuffer>,
+    pub(crate) resizable: FastHashMap<u32, crate::builtins::resizable::ResizableBuffer>,
     /// The immutable buffers, by object id (`builtins/immutable.rs`).
-    pub(crate) immutable: std::collections::HashSet<u32>,
+    pub(crate) immutable: FastHashSet<u32>,
+    /// ECMA-262 [[ArrayBufferDetachKey]] for buffers owned by an embedder.
+    pub(crate) detach_keys: FastHashMap<u32, u64>,
+    /// The shared buffers, by object id (`builtins/shared_buffer.rs`).
+    pub(crate) shared: FastHashMap<u32, std::sync::Arc<crate::builtins::shared_buffer::SharedBlock>>,
+    /// Exact UTF-16 code units of strings containing unpaired surrogates, by
+    /// `StrId` (`wtf16.rs`). Well-formed strings live only in `strings`.
+    pub(crate) ill_formed: FastHashMap<u32, Rc<[u16]>>,
 }
 
 impl Default for GcHeap {
@@ -200,32 +278,47 @@ impl Default for GcHeap {
     }
 }
 
-fn arena_insert<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>, item: T) -> u32 {
-    if let Some(i) = free.pop() {
+fn arena_insert<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>, alloc: &mut BitSet, item: T) -> u32 {
+    let idx = if let Some(i) = free.pop() {
         slots[i as usize] = Some(item);
         i
     } else {
         slots.push(Some(item));
         slots.len() as u32 - 1
-    }
+    };
+    alloc.set_grow(idx as usize);
+    idx
 }
 
 impl GcHeap {
     pub fn new() -> Self {
         GcHeap {
+            buffer_flags: 0,
+            safepoint_threshold: Default::default(),
             objects: Vec::new(),
             free_objects: Vec::new(),
+            alloc_objects: BitSet::default(),
             strings: Vec::new(),
             free_strings: Vec::new(),
+            alloc_strings: BitSet::default(),
+            has_ropes: false,
             bigints: Vec::new(),
             free_bigints: Vec::new(),
+            alloc_bigints: BitSet::default(),
             upvalues: Vec::new(),
             free_upvalues: Vec::new(),
+            alloc_upvalues: BitSet::default(),
             funcs: Vec::new(),
             free_funcs: Vec::new(),
+            alloc_funcs: BitSet::default(),
+            ic_tables: Vec::new(),
+            accessors: Vec::new(),
+            free_accessors: Vec::new(),
+            alloc_accessors: BitSet::default(),
             shapes: ShapeTable::new(),
             marks: Marks::default(),
             worklist: Vec::new(),
+            scratch: GcScratch::default(),
             allocated_bytes: 0,
             next_gc_threshold: MIN_GC_THRESHOLD,
             gc_needed: false,
@@ -233,7 +326,20 @@ impl GcHeap {
             pending_registries: Vec::new(),
             resizable: Default::default(),
             immutable: Default::default(),
+            detach_keys: Default::default(),
+            shared: Default::default(),
+            ill_formed: Default::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_detach_key(&self, buffer: ObjId) -> bool {
+        !self.detach_keys.is_empty() && self.detach_keys.contains_key(&buffer.0)
+    }
+
+    #[inline]
+    pub(crate) fn detach_key(&self, buffer: ObjId) -> Option<u64> {
+        if self.detach_keys.is_empty() { None } else { self.detach_keys.get(&buffer.0).copied() }
     }
 
     /// Counts `bytes` of new allocation towards the next collection.
@@ -242,44 +348,136 @@ impl GcHeap {
         self.allocated_bytes = self.allocated_bytes.saturating_add(bytes);
         if self.allocated_bytes >= self.next_gc_threshold {
             self.gc_needed = true;
+            self.safepoint_threshold.set(u32::MAX);
         }
     }
 
     pub fn update_gc_threshold(&mut self, max_heap_bytes: usize) {
-        let headroom = (max_heap_bytes / 16).min(MAX_LIMIT_HEADROOM);
-        let cap = if self.allocated_bytes.saturating_add(headroom) <= max_heap_bytes {
-            max_heap_bytes
-        } else {
-            max_heap_bytes.saturating_add(headroom)
-        };
+        let cap = max_heap_bytes.max(self.allocated_bytes.saturating_add(1));
         let min_threshold = MIN_GC_THRESHOLD.min(max_heap_bytes);
         self.next_gc_threshold = self.allocated_bytes.saturating_mul(2).max(min_threshold).min(cap);
         self.gc_needed = self.allocated_bytes >= self.next_gc_threshold;
+        if self.gc_needed { self.safepoint_threshold.set(u32::MAX); }
+    }
+
+    /// Grants one recovery headroom window after a top-level `BudgetExceeded`
+    /// so a subsequent host entry can clear globals or inspect state.
+    pub(crate) fn grant_limit_headroom(&mut self, max_heap_bytes: usize) {
+        let headroom = (max_heap_bytes / 16).min(MAX_LIMIT_HEADROOM);
+        let target = self.allocated_bytes.saturating_add(headroom);
+        if target > self.next_gc_threshold {
+            self.next_gc_threshold = target;
+            self.gc_needed = false;
+        }
     }
 
     pub fn alloc_object(&mut self, obj: JsObject) -> ObjId {
         self.note_alloc(OBJECT_BYTES);
-        ObjId(arena_insert(&mut self.objects, &mut self.free_objects, obj))
+        ObjId(arena_insert(&mut self.objects, &mut self.free_objects, &mut self.alloc_objects, obj))
     }
 
     pub fn alloc_string(&mut self, s: Rc<str>) -> StrId {
         self.note_alloc(STRING_BYTES + s.len());
-        StrId(arena_insert(&mut self.strings, &mut self.free_strings, s))
+        StrId(arena_insert(&mut self.strings, &mut self.free_strings, &mut self.alloc_strings, JsString::from_rc(s)))
+    }
+
+    pub(crate) fn alloc_string_meta(&mut self, s: Rc<str>, utf16_len: u32, is_ascii: bool) -> StrId {
+        self.note_alloc(STRING_BYTES + s.len());
+        StrId(arena_insert(&mut self.strings, &mut self.free_strings, &mut self.alloc_strings, JsString::from_rc_meta(s, utf16_len, is_ascii)))
+    }
+
+    pub(crate) fn alloc_rope(&mut self, left: StrId, right: StrId, byte_len: u32, utf16_len: u32, is_ascii: bool, charge: usize) -> StrId {
+        self.has_ropes = true;
+        self.note_alloc(STRING_BYTES + charge);
+        StrId(arena_insert(&mut self.strings, &mut self.free_strings, &mut self.alloc_strings, JsString::from_rope(left, right, byte_len, utf16_len, is_ascii)))
+    }
+
+    /// Allocates a string from UTF-16 code units: folds well-formed sequences
+    /// into pure UTF-8 and stores lone-surrogate sequences in `ill_formed`.
+    pub(crate) fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
+        if crate::wtf16::is_well_formed_utf16(units) {
+            let s = String::from_utf16(units).expect("well-formed utf16");
+            let is_ascii = s.is_ascii();
+            return self.alloc_string_meta(Rc::from(s), units.len() as u32, is_ascii);
+        }
+        let lossy = String::from_utf16_lossy(units);
+        let id = self.alloc_string_meta(Rc::from(lossy), units.len() as u32, false);
+        self.note_alloc(units.len().saturating_mul(2));
+        self.ill_formed.insert(id.0, Rc::from(units));
+        id
+    }
+
+    #[inline]
+    pub(crate) fn is_ill_formed(&self, id: StrId) -> bool {
+        !self.ill_formed.is_empty() && self.ill_formed.contains_key(&id.0)
+    }
+
+    #[inline]
+    pub(crate) fn js_str(&self, id: StrId) -> crate::wtf16::JsStr<'_> {
+        if !self.ill_formed.is_empty() {
+            if let Some(units) = self.ill_formed.get(&id.0) {
+                return crate::wtf16::JsStr::Utf16(units);
+            }
+        }
+        crate::wtf16::JsStr::Utf8(self.str(id))
     }
 
     pub fn alloc_bigint(&mut self, b: JsBigInt) -> BigIntId {
         self.note_alloc(BIGINT_BYTES + b.byte_size());
-        BigIntId(arena_insert(&mut self.bigints, &mut self.free_bigints, b))
+        BigIntId(arena_insert(&mut self.bigints, &mut self.free_bigints, &mut self.alloc_bigints, b))
     }
 
     pub fn alloc_upvalue(&mut self, up: Upvalue) -> UpvalueId {
         self.note_alloc(UPVALUE_BYTES);
-        UpvalueId(arena_insert(&mut self.upvalues, &mut self.free_upvalues, up))
+        UpvalueId(arena_insert(&mut self.upvalues, &mut self.free_upvalues, &mut self.alloc_upvalues, up))
     }
 
     pub fn alloc_func(&mut self, f: FunctionBytecode) -> FuncId {
+        let ic_len = f.ic_atoms.len();
         self.note_alloc(f.ops.len() * 8 + regex_constants(&f).map(|re| re.approx_bytes()).sum::<usize>());
-        FuncId(arena_insert(&mut self.funcs, &mut self.free_funcs, Rc::new(f)))
+        let idx = arena_insert(&mut self.funcs, &mut self.free_funcs, &mut self.alloc_funcs, Rc::new(f));
+        let table = if ic_len == 0 { Vec::new() } else { vec![IcSite::default(); ic_len] };
+        if (idx as usize) == self.ic_tables.len() {
+            self.ic_tables.push(table);
+        } else {
+            self.ic_tables[idx as usize] = table;
+        }
+        FuncId(idx)
+    }
+
+    #[inline(always)]
+    pub(crate) fn ic_site(&self, func: FuncId, ic: u16) -> &IcSite {
+        &self.ic_tables[func.0 as usize][ic as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn ic_site_mut(&mut self, func: FuncId, ic: u16) -> &mut IcSite {
+        &mut self.ic_tables[func.0 as usize][ic as usize]
+    }
+
+    pub fn alloc_accessor(&mut self, pair: AccessorPair) -> AccessorId {
+        self.note_alloc(ACCESSOR_BYTES);
+        AccessorId(arena_insert(&mut self.accessors, &mut self.free_accessors, &mut self.alloc_accessors, pair))
+    }
+
+    #[inline]
+    pub fn accessor(&self, id: AccessorId) -> AccessorPair {
+        self.accessors[id.0 as usize].expect("live accessor")
+    }
+
+    #[inline]
+    pub fn set_accessor(&mut self, id: AccessorId, pair: AccessorPair) {
+        self.accessors[id.0 as usize] = Some(pair);
+    }
+
+    #[inline]
+    pub fn live_accessors(&self) -> usize {
+        self.accessors.len() - self.free_accessors.len()
+    }
+
+    #[inline]
+    pub fn is_live_obj(&self, id: ObjId) -> bool {
+        self.objects.get(id.0 as usize).is_some_and(Option::is_some)
     }
 
     #[inline]
@@ -294,6 +492,11 @@ impl GcHeap {
 
     #[inline]
     pub fn str(&self, id: StrId) -> &Rc<str> {
+        self.strings[id.0 as usize].as_ref().expect("live string").as_rc(&self.strings)
+    }
+
+    #[inline]
+    pub(crate) fn str_entry(&self, id: StrId) -> &JsString {
         self.strings[id.0 as usize].as_ref().expect("live string")
     }
 
@@ -337,7 +540,8 @@ impl GcHeap {
     pub fn collect(
         &mut self,
         atoms: &mut AtomTable,
-        template_cache: &mut std::collections::HashMap<(FuncId,u32),ObjId>,
+        template_cache: &mut FastHashMap<(FuncId, u32), ObjId>,
+        mega_cache: &mut MegaCache,
         roots: &mut dyn FnMut(&mut GcTracer<'_>),
         mut host: Option<&mut dyn HostTraceHook>,
     ) {
@@ -348,38 +552,53 @@ impl GcHeap {
         self.marks.upvalues.reset(self.upvalues.len());
         self.marks.funcs.reset(self.funcs.len());
         self.marks.shapes.reset(self.shapes.slot_count());
+        self.marks.accessors.reset(self.accessors.len());
         self.worklist.clear();
         self.marks.shapes.set(ShapeTable::ROOT.0 as usize);
 
+        let has_ropes = self.has_ropes;
         {
-            let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks };
+            let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks, has_ropes };
             roots(&mut tracer);
             if let Some(h) = host.as_deref_mut() {
                 h.mark_host_roots(&mut tracer);
             }
         }
-        let mut iter_targets = std::collections::HashSet::new();
-        let mut weak_maps = Vec::new();
-        let mut weak_sets = Vec::new();
-        let mut weak_cells = Vec::new();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.iter_targets.clear();
+        scratch.weak_maps.clear();
+        scratch.weak_sets.clear();
+        scratch.weak_cells.clear();
+        scratch.compact_maps.clear();
+        scratch.ephemeron_waiters.clear();
+        scratch.regex_programs.clear();
+        let mut live_marked_bytes = 0usize;
+        let mut scanned_weak_maps = 0usize;
+        let mut scanned_weak_sets = 0usize;
         loop {
             while let Some(item) = self.worklist.pop() {
-                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks };
+                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks, has_ropes };
                 match item {
                     GcMarkItem::Obj(id) => {
-                        let Some(obj) = self.objects[id.0 as usize].as_ref() else { continue };
-                        match obj.kind {
-                            ObjectKind::MapIterator { target: Some(target), .. }
-                            | ObjectKind::SetIterator { target: Some(target), .. } => { iter_targets.insert(target); }
-                            ObjectKind::WeakMap(_) => weak_maps.push(id),
-                            ObjectKind::WeakSet(_) => weak_sets.push(id),
-                            ObjectKind::WeakRef { .. } | ObjectKind::FinalizationRegistry(_) => weak_cells.push(id),
-                            _ => {}
+                        if !scratch.ephemeron_waiters.is_empty() {
+                            if let Some(vals) = scratch.ephemeron_waiters.remove(&id.0) {
+                                for v in vals { tracer.mark_value(v); }
+                            }
                         }
-                        trace_object(obj, &self.shapes, &mut tracer);
+                        let Some(obj) = self.objects[id.0 as usize].as_ref() else { continue };
+                        live_marked_bytes += crate::gc_sweep::account_marked_obj(id, obj, &mut scratch);
+                        trace_object(obj, &self.shapes, &self.accessors, &mut tracer);
                         if let ObjectKind::Host { class_id, data_id, .. } = obj.kind {
                             if let Some(h) = host.as_deref_mut() {
                                 h.trace_host_object(class_id, data_id, &mut tracer);
+                            }
+                        }
+                    }
+                    GcMarkItem::Str(id) => {
+                        if let Some(s) = self.strings[id.0 as usize].as_ref() {
+                            if let Some((l, r)) = s.unflattened_rope() {
+                                tracer.mark_str(l);
+                                tracer.mark_str(r);
                             }
                         }
                     }
@@ -390,16 +609,21 @@ impl GcHeap {
                     }
                     GcMarkItem::Func(id) => {
                         let Some(f) = self.funcs[id.0 as usize].as_ref() else { continue };
-                        tracer.mark_atom(f.name);
+                        live_marked_bytes += f.ops.len() * 8
+                            + regex_constants(f)
+                                .map(|re| {
+                                    if scratch.regex_programs.insert(Rc::as_ptr(re) as usize) {
+                                        re.approx_bytes()
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .sum::<usize>();
+                        for &atom in &f.gc_atoms {
+                            tracer.marks.atoms.set(atom.0 as usize);
+                        }
                         for (cooked, raw) in &f.template_sites {
                             for &s in cooked.iter().flatten().chain(raw) { tracer.mark_str(s); }
-                        }
-                        for site in &f.eval_sites {
-                            for binding in &site.bindings { tracer.mark_atom(binding.name); }
-                        }
-                        for var in &f.dynamic_vars { tracer.mark_atom(var.name); }
-                        for op in &f.ops {
-                            if let Some(atom) = op.atom() { tracer.mark_atom(atom); }
                         }
                         tracer.mark_str(f.source_name);
                         tracer.mark_str(f.name_str);
@@ -417,25 +641,33 @@ impl GcHeap {
                     }
                 }
             }
-            for id in &weak_maps {
+            for &id in &scratch.weak_maps[scanned_weak_maps..] {
                 let Some(obj) = &self.objects[id.0 as usize] else { continue };
                 let ObjectKind::WeakMap(entries) = &obj.kind else { unreachable!() };
-                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks };
-                for &(key, value) in entries {
+                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks, has_ropes };
+                for (&key, &value) in entries.iter() {
                     match key.as_obj() {
-                        Some(k) => if tracer.marks.objects.get(k.0 as usize) { tracer.mark_value(value); },
+                        Some(k) => {
+                            if tracer.marks.objects.get(k.0 as usize) {
+                                tracer.mark_value(value);
+                            } else {
+                                scratch.ephemeron_waiters.entry(k.0).or_default().push(value);
+                            }
+                        }
                         // A symbol key is held strongly while its map lives.
                         None => { tracer.mark_value(key); tracer.mark_value(value); }
                     }
                 }
             }
-            for id in &weak_sets {
+            scanned_weak_maps = scratch.weak_maps.len();
+            for &id in &scratch.weak_sets[scanned_weak_sets..] {
                 let Some(obj) = &self.objects[id.0 as usize] else { continue };
                 let ObjectKind::WeakSet(entries) = &obj.kind else { unreachable!() };
-                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks };
+                let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks, has_ropes };
                 for key in entries.iter().filter(|key| !key.is_object()) { tracer.mark_value(*key); }
             }
-            let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks };
+            scanned_weak_sets = scratch.weak_sets.len();
+            let mut tracer = GcTracer { worklist: &mut self.worklist, marks: &mut self.marks, has_ropes };
             for (&(func,_), &obj) in template_cache.iter() {
                 if tracer.marks.funcs.get(func.0 as usize) { tracer.mark_obj(obj); }
             }
@@ -454,9 +686,19 @@ impl GcHeap {
             (_, Some(s)) => AtomTable::is_predefined(Atom(s.0)) || marks.atoms.get(s.0 as usize),
             _ => true,
         };
+        // Compact eligible Map/Set objects and account their post-compact bytes.
+        for &id in &scratch.compact_maps {
+            let Some(obj) = self.objects[id.0 as usize].as_mut() else { continue };
+            if !scratch.iter_targets.contains(&id) {
+                if let ObjectKind::Map(data) | ObjectKind::Set(data) = &mut obj.kind {
+                    data.compact();
+                }
+            }
+            live_marked_bytes += crate::gc_sweep::non_ordinary_obj_bytes(obj, &mut scratch.regex_programs);
+        }
         // Dead targets: a WeakRef forgets its own, a registry moves the held
         // value to its queue. O(weak refs + registry cells).
-        for id in weak_cells {
+        for &id in &scratch.weak_cells {
             let Some(obj) = &mut self.objects[id.0 as usize] else { continue };
             match &mut obj.kind {
                 ObjectKind::WeakRef { target } if !live(*target) => *target = JsValue::UNDEFINED,
@@ -474,162 +716,90 @@ impl GcHeap {
                 }
                 _ => {}
             }
+            live_marked_bytes += crate::gc_sweep::non_ordinary_obj_bytes(obj, &mut scratch.regex_programs);
         }
-        for id in weak_maps {
+        for &id in &scratch.weak_maps {
             let Some(obj) = &mut self.objects[id.0 as usize] else { continue };
             if let ObjectKind::WeakMap(entries) = &mut obj.kind {
-                entries.retain(|(key, _)| key.as_obj().is_none_or(|k| self.marks.objects.get(k.0 as usize)));
+                entries.retain(|key, _| key.as_obj().is_none_or(|k| self.marks.objects.get(k.0 as usize)));
             }
+            live_marked_bytes += crate::gc_sweep::non_ordinary_obj_bytes(obj, &mut scratch.regex_programs);
         }
-        for id in weak_sets {
+        for &id in &scratch.weak_sets {
             let Some(obj) = &mut self.objects[id.0 as usize] else { continue };
             if let ObjectKind::WeakSet(entries) = &mut obj.kind {
                 entries.retain(|key| key.as_obj().is_none_or(|k| self.marks.objects.get(k.0 as usize)));
             }
+            live_marked_bytes += crate::gc_sweep::non_ordinary_obj_bytes(obj, &mut scratch.regex_programs);
         }
-        self.sweep(host, &iter_targets);
+        self.sweep_arenas(host, live_marked_bytes, mega_cache);
+        scratch.iter_targets.clear();
+        scratch.weak_maps.clear();
+        scratch.weak_sets.clear();
+        scratch.weak_cells.clear();
+        scratch.compact_maps.clear();
+        scratch.ephemeron_waiters.clear();
+        scratch.regex_programs.clear();
+        self.scratch = scratch;
         atoms.sweep(&|i| self.marks.atoms.get(i));
         self.allocated_bytes += atoms.estimated_bytes();
         self.gc_runs += 1;
         self.gc_needed = false;
         self.next_gc_threshold = self.allocated_bytes.saturating_mul(2).max(MIN_GC_THRESHOLD);
     }
-
-    fn sweep(&mut self, mut host: Option<&mut dyn HostTraceHook>, iter_targets: &std::collections::HashSet<ObjId>) {
-        let mut live = 0usize;
-        // The records of dead buffers and views go before their ids are reused.
-        if !self.resizable.is_empty() {
-            let marks = &self.marks.objects;
-            self.resizable.retain(|&buffer, state| {
-                state.views.retain(|record| marks.get(record.view as usize));
-                live += std::mem::size_of_val(state) + std::mem::size_of_val(&state.views[..]);
-                marks.get(buffer as usize)
-            });
-        }
-        if !self.immutable.is_empty() {
-            let marks = &self.marks.objects;
-            self.immutable.retain(|&buffer| marks.get(buffer as usize));
-            live += self.immutable.len() * std::mem::size_of::<u64>();
-        }
-        // Literal instances and bytecode constants share the compiled program.
-        let mut programs = std::collections::HashSet::new();
-        let mut regex_bytes = |re: &Rc<crate::regexp::CompiledRegExp>| {
-            if programs.insert(Rc::as_ptr(re)) { re.approx_bytes() } else { 0 }
-        };
-        for i in 0..self.objects.len() {
-            let Some(obj) = self.objects[i].as_mut() else { continue };
-            if self.marks.objects.get(i) {
-                if let ObjectKind::Map(data) | ObjectKind::Set(data) = &mut obj.kind {
-                    if data.active_for_each == 0 && data.entries.len() > data.size.saturating_mul(2).max(16)
-                        && !iter_targets.contains(&ObjId(i as u32)) {
-                        data.compact();
-                    }
-                }
-                live += OBJECT_BYTES + obj.slots.len() * 16;
-                live += match &obj.kind {
-                    ObjectKind::Map(data) | ObjectKind::Set(data) => data.entries.len() * std::mem::size_of::<Option<(JsValue, JsValue)>>()
-                        + data.size * std::mem::size_of::<usize>() + data.buckets.len() * std::mem::size_of::<(u64, Vec<usize>)>(),
-                    ObjectKind::WeakMap(entries) => entries.len() * std::mem::size_of::<(JsValue, JsValue)>(),
-                    ObjectKind::WeakSet(entries) => entries.len() * std::mem::size_of::<JsValue>(),
-                    ObjectKind::FinalizationRegistry(registry) => registry.bytes(),
-                    ObjectKind::IteratorHelper(_) => std::mem::size_of::<crate::object::HelperData>(),
-                    ObjectKind::Intl(_) => std::mem::size_of::<crate::object::IntlObject>(),
-                    ObjectKind::NativeAsync(state) => state.bytes(),
-                    ObjectKind::DisposableStack(data) => data.bytes(),
-                    ObjectKind::ModuleNamespace { exports } => exports.capacity() * std::mem::size_of::<(Atom, UpvalueId)>(),
-                    ObjectKind::RegExp(re) => regex_bytes(re),
-                    ObjectKind::Generator(g) => g.bytes(),
-                    ObjectKind::AsyncContext{frame,..}=>frame.as_ref().map_or(0,|f|f.bytes()),
-                    ObjectKind::Promise(data) => data.reaction_bytes(),
-                    ObjectKind::ArrayBuffer {data,..} => data.len(),
-                    ObjectKind::Array { elements, .. } => elements.len() * 8,
-                    ObjectKind::Arguments { map } => map.len() * std::mem::size_of::<Option<UpvalueId>>(),
-                    _ => 0,
-                };
-                continue;
-            }
-            if let ObjectKind::Host { class_id, data_id, .. } = obj.kind {
-                if let Some(h) = host.as_deref_mut() {
-                    h.finalize_host_object(class_id, data_id);
-                }
-            }
-            self.objects[i] = None;
-            self.free_objects.push(i as u32);
-        }
-        for i in 0..self.strings.len() {
-            let Some(s) = self.strings[i].as_ref() else { continue };
-            if self.marks.strings.get(i) {
-                live += STRING_BYTES + s.len();
-            } else {
-                self.strings[i] = None;
-                self.free_strings.push(i as u32);
-            }
-        }
-        for i in 0..self.bigints.len() {
-            let Some(b) = self.bigints[i].as_ref() else { continue };
-            if self.marks.bigints.get(i) {
-                live += BIGINT_BYTES + b.byte_size();
-            } else {
-                self.bigints[i] = None;
-                self.free_bigints.push(i as u32);
-            }
-        }
-        for i in 0..self.upvalues.len() {
-            if self.upvalues[i].is_none() {
-                continue;
-            }
-            if self.marks.upvalues.get(i) {
-                live += UPVALUE_BYTES;
-            } else {
-                self.upvalues[i] = None;
-                self.free_upvalues.push(i as u32);
-            }
-        }
-        for i in 0..self.funcs.len() {
-            let Some(f) = self.funcs[i].as_ref() else { continue };
-            if self.marks.funcs.get(i) {
-                live += f.ops.len() * 8 + regex_constants(f).map(&mut regex_bytes).sum::<usize>();
-            } else {
-                self.funcs[i] = None;
-                self.free_funcs.push(i as u32);
-            }
-        }
-        let shape_marks = &self.marks.shapes;
-        self.shapes.sweep(&|i| shape_marks.get(i));
-        self.allocated_bytes = live;
-    }
 }
 
-fn regex_constants(f: &FunctionBytecode) -> impl Iterator<Item = &Rc<crate::regexp::CompiledRegExp>> {
+pub(crate) fn regex_constants(f: &FunctionBytecode) -> impl Iterator<Item = &Rc<crate::regexp::CompiledRegExp>> {
     f.consts.iter().filter_map(|c| match c {
         ConstEntry::RegExp(re) => Some(re),
         _ => None,
     })
 }
 
-fn trace_object(obj: &JsObject, shapes: &ShapeTable, tracer: &mut GcTracer<'_>) {
-    if let Some(p) = obj.proto {
+#[inline]
+fn trace_slot(v: JsValue, accessors: &[Option<AccessorPair>], tracer: &mut GcTracer<'_>) {
+    if !v.needs_gc_mark() {
+        return;
+    }
+    if let Some(id) = v.as_accessor() {
+        if tracer.mark_accessor(id) {
+            if let Some(pair) = accessors[id.0 as usize] {
+                if let Some(g) = pair.get {
+                    tracer.mark_obj(g);
+                }
+                if let Some(s) = pair.set {
+                    tracer.mark_obj(s);
+                }
+            }
+        }
+    } else {
+        tracer.mark_value(v);
+    }
+}
+
+fn trace_object(
+    obj: &JsObject,
+    shapes: &ShapeTable,
+    accessors: &[Option<AccessorPair>],
+    tracer: &mut GcTracer<'_>,
+) {
+    if let Some(p) = obj.proto() {
         tracer.mark_obj(p);
     }
     // A shared shape keeps its ancestors: transitions are found through them.
-    let mut shape = Some(obj.shape);
+    let mut shape = Some(obj.shape());
     while let Some(id) = shape {
         if !tracer.marks.shapes.set(id.0 as usize) {
             break;
         }
         shape = shapes.parent_of(id);
     }
-    for slot in &obj.slots {
-        match *slot {
-            SlotValue::Data(v) => tracer.mark_value(v),
-            SlotValue::Accessor { get, set } => {
-                if let Some(g) = get {
-                    tracer.mark_obj(g);
-                }
-                if let Some(s) = set {
-                    tracer.mark_obj(s);
-                }
-            }
+    for &v in &obj.inline_slots {
+        trace_slot(v, accessors, tracer);
+    }
+    if let Some(overflow) = obj.overflow.as_deref() {
+        for &v in overflow {
+            trace_slot(v, accessors, tracer);
         }
     }
     match &obj.kind {
@@ -640,7 +810,7 @@ fn trace_object(obj: &JsObject, shapes: &ShapeTable, tracer: &mut GcTracer<'_>) 
             if let Some(o) = target { tracer.mark_obj(*o); }
             if let Some(o) = handler { tracer.mark_obj(*o); }
         }
-        ObjectKind::ModuleNamespace { exports } => for &(name, cell) in exports { tracer.mark_atom(name); tracer.mark_upvalue(cell); },
+        ObjectKind::ModuleNamespace(ns) => for &(name, cell) in &ns.exports { tracer.mark_atom(name); tracer.mark_upvalue(cell); },
         ObjectKind::ProxyRevoker(proxy) => tracer.mark_obj(*proxy),
         ObjectKind::Generator(g)=>g.trace(tracer),
         ObjectKind::AsyncContext{promise,frame}=>{tracer.mark_obj(*promise);if let Some(f)=frame{f.trace(tracer);}},
@@ -666,41 +836,28 @@ fn trace_object(obj: &JsObject, shapes: &ShapeTable, tracer: &mut GcTracer<'_>) 
             if let Some(obj) = target { tracer.mark_obj(*obj); }
         }
         ObjectKind::RegExp(_) => {}
-        ObjectKind::RegExpStringIterator { regexp, string, .. } => {
-            tracer.mark_obj(*regexp);
-            tracer.mark_str(*string);
+        ObjectKind::RegExpStringIterator(it) => {
+            tracer.mark_obj(it.regexp);
+            tracer.mark_str(it.string);
         }
-        ObjectKind::StringIterator { string, .. } => tracer.mark_str(*string),
+        ObjectKind::StringIterator { string, .. } | ObjectKind::ModuleSource(string) => tracer.mark_str(*string),
         ObjectKind::NativeFn { name, .. } => tracer.mark_atom(*name),
         ObjectKind::Arguments { map } => for &cell in map.iter().flatten() { tracer.mark_upvalue(cell); },
-        ObjectKind::Date(_) | ObjectKind::Ordinary | ObjectKind::Error => {}
-        ObjectKind::Array { elements, .. } => {
-            for v in elements {
-                tracer.mark_value(*v);
-            }
-        }
+        ObjectKind::Date(_) | ObjectKind::Ordinary | ObjectKind::Error | ObjectKind::HtmlDda | ObjectKind::ShadowRealm(_) | ObjectKind::Temporal(_) => {}
+        ObjectKind::WrappedFunction { target, .. } => tracer.mark_obj(*target),
+        ObjectKind::Array { elements, .. } => elements.iter().for_each(|&v| tracer.mark_value(v)),
         ObjectKind::Closure { func, upvalues, field_init, home_object, .. } => {
             if let Some(f) = field_init { tracer.mark_obj(*f); }
             tracer.mark_func(*func);
-            for u in upvalues {
-                tracer.mark_upvalue(*u);
-            }
-            if let Some(h) = home_object {
-                tracer.mark_obj(*h);
-            }
+            for &u in upvalues { tracer.mark_upvalue(u); }
+            if let Some(h) = home_object { tracer.mark_obj(*h); }
         }
         ObjectKind::BoundFn { target, bound_this, bound_args } => {
             tracer.mark_obj(*target);
             tracer.mark_value(*bound_this);
-            for v in bound_args {
-                tracer.mark_value(*v);
-            }
+            for &v in bound_args { tracer.mark_value(v); }
         }
         ObjectKind::BoxedPrimitive(v) => tracer.mark_value(*v),
-        ObjectKind::Host { internal, .. } => {
-            for v in internal {
-                tracer.mark_value(*v);
-            }
-        }
+        ObjectKind::Host { internal, .. } => internal.iter().for_each(|&v| tracer.mark_value(v)),
     }
 }

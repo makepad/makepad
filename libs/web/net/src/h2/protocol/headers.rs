@@ -1,5 +1,5 @@
 use crate::http::{request_limits, token, values};
-use crate::{Headers, NetError, NetLimits, RawHttpRequest};
+use crate::{H2Profile, Headers, NetError, NetLimits, RawHttpRequest};
 
 pub(super) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -10,10 +10,19 @@ fn connection_field(name: &str) -> bool {
     )
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     req: &RawHttpRequest,
     limits: &NetLimits,
     peer_limit: usize,
+) -> Result<Fields, NetError> {
+    request_for_profile(req, limits, peer_limit, H2Profile::Safari)
+}
+
+pub(super) fn request_for_profile(
+    req: &RawHttpRequest,
+    limits: &NetLimits,
+    peer_limit: usize,
+    profile: H2Profile,
 ) -> Result<Fields, NetError> {
     let limits = request_limits(limits);
     if req.method == "CONNECT" {
@@ -36,12 +45,16 @@ pub(super) fn request(
     if let Some(port) = req.url.port() {
         authority.push_str(&format!(":{port}"));
     }
+    // Pseudo-header fields in the order Safari sends them (RFC 9113 §8.3.1 allows any order).
     let mut fields = vec![
         (b":method".to_vec(), req.method.as_bytes().to_vec()),
         (b":scheme".to_vec(), req.url.scheme().as_bytes().to_vec()),
-        (b":authority".to_vec(), authority.into_bytes()),
         (b":path".to_vec(), req.url.target().into_bytes()),
+        (b":authority".to_vec(), authority.into_bytes()),
     ];
+    if profile == H2Profile::Chromium {
+        fields[1..].rotate_right(1);
+    }
     if !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
         fields.push((
             b"content-length".to_vec(),

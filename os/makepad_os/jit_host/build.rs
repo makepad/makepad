@@ -3,6 +3,9 @@
 //! here; every C symbol comes from makepad-os-std-shim, and the unwinder from a local static
 //! `libgcc_eh.a` or `libunwind.a` (nothing is downloaded).
 //!
+//! With the `relax` feature (the JIT) it also writes the source identity of each crate the JIT
+//! provides natively (`PROVIDED`; src/provided_host.rs registers them), as tools/run/build.rs does.
+//!
 //! Building on Linux x86-64:
 //!   cargo build --release --target x86_64-unknown-linux-gnu
 //!
@@ -14,6 +17,29 @@
 //!     build --release --target aarch64-unknown-linux-gnu
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "../../../libs/relax/base/src/json.rs"]
+#[allow(dead_code)]
+mod json;
+#[path = "../../../libs/relax/base/src/srchash.rs"]
+#[allow(dead_code)]
+mod srchash;
+#[path = "../../../libs/relax/build_stamp.rs"]
+#[allow(dead_code)]
+mod build_stamp;
+use build_stamp::vfs;
+
+/// The crates makepad-jit provides to JIT code (src/provided_host.rs registers them).
+const PROVIDED: &[&str] = &[
+    "makepad-live-id",
+    "makepad-script",
+    "makepad-script-std",
+    "makepad-script-census",
+    "makepad-script-compute",
+    "makepad-shader",
+    "makepad-cpu-budget",
+    "makepad-hal",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -31,6 +57,51 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
+    link_image(&dir, &out, &target_arch);
+    // the provided crates' source identities, for the JIT only (a static app image, built with
+    // default-features = false, provides nothing and runs no nested cargo)
+    if std::env::var_os("CARGO_FEATURE_RELAX").is_some() {
+        emit_provided_srchashes(&dir, &out);
+    }
+}
+
+/// RELAX_SRC_<crate> and `<crate>.src.bin`: the source identity (srchash.rs) of each provided
+/// crate as this build compiles it (its resolved features and dependencies), what
+/// `provided::check_sources` compares the device's `/src` copy with. The nested
+/// `cargo build --unit-graph` runs in this folder, so .cargo/config.toml here (`--cfg makepad_os`)
+/// applies to it as to this build.
+fn emit_provided_srchashes(dir: &Path, out: &Path) {
+    println!("cargo:rerun-if-changed=.cargo/config.toml");
+    println!("cargo:rerun-if-changed=../../../libs/relax/base/src/json.rs");
+    println!("cargo:rerun-if-changed=../../../libs/relax/base/src/srchash.rs");
+    println!("cargo:rerun-if-changed=../../../libs/relax/build_stamp.rs");
+    let g = build_stamp::graph(dir);
+    for name in PROVIDED {
+        let root = g.pkgs.iter().position(|p| p.name == *name).unwrap_or_else(|| panic!("{name} is not a dependency"));
+        let manifest = srchash::closure_manifest(&g.pkgs, root);
+        std::fs::write(out.join(format!("{name}.src.bin")), srchash::encode_manifest(&manifest)).expect("write provided source manifest");
+        for i in g.closure(root) {
+            let p = &g.pkgs[i];
+            if p.dir.contains("/.cargo/registry/") || p.dir.contains("/.cargo/git/") {
+                continue;
+            }
+            let src = PathBuf::from(&p.dir).join("src");
+            if src.is_dir() {
+                println!("cargo:rerun-if-changed={}", src.display());
+            }
+            let key = format!("{}@{}", p.name.replace('-', "_"), p.version);
+            for ((package, path), _) in &manifest {
+                if (package == &key || package == &format!("host:{key}")) && !path.starts_with('\0') {
+                    println!("cargo:rerun-if-changed={}", PathBuf::from(&p.dir).join(path).display());
+                }
+            }
+        }
+        println!("cargo:rustc-env=RELAX_SRC_{}={:016x}", name.replace('-', "_"), srchash::manifest_hash(&manifest));
+    }
+}
+
+/// The static image's link lines for `target_arch`.
+fn link_image(dir: &Path, out: &Path, target_arch: &str) {
     if target_arch == "x86_64" {
         // An archive with no members: the 8-byte magic alone.
         for lib in ["c", "m", "rt", "pthread", "dl", "util", "gcc_s"] {
@@ -69,7 +140,9 @@ fn main() {
     let direct_lld = linker_is_lld(&linker) || encoded_flags.contains("linker-flavor=ld.lld") || (linker.is_empty() && cfg!(target_os = "macos"));
 
     if direct_lld {
-        for arg in ["-static", "--eh-frame-hdr", "-z", "noexecstack", "--error-limit=0"] {
+        // `-z nostart-stop-gc`: the #[relax_api] entries sit in the `relax_api` section, reached
+        // only through __start_/__stop_relax_api (the linker script also KEEPs it)
+        for arg in ["-static", "--gc-sections", "--icf=safe", "--eh-frame-hdr", "-z", "noexecstack", "-z", "nostart-stop-gc", "--error-limit=0"] {
             println!("cargo:rustc-link-arg-bins={arg}");
         }
         println!("cargo:rustc-link-arg-bins=-T{}", ld_script.display());

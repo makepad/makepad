@@ -1,0 +1,24 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_pcie"
+crate = "makepad-os-driver-apple-pcie"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
+# The root complex comes up at boot: Ethernet, Wi-Fi/Bluetooth and the PCIe xHCI sit behind it.
+load_stage = "boot"
+
+[match]
+# M1 (t8103), M1 Pro/Max/Ultra (t6000), M2..M5 (t8112, t6020, t8122, t6030, t8132, t6040, t6050, t6051).
+dtb_compatible = ["apple,pcie", "apple,t8103-pcie", "apple,t8112-pcie", "apple,t6000-pcie", "apple,t6020-pcie", "apple,t8122-pcie", "apple,t6030-pcie", "apple,t8132-pcie", "apple,t6040-pcie", "apple,t6050-pcie", "apple,t6051-pcie"]
+
+[capabilities]
+# ECAM, the root-complex core block and one block per port, from the node's `reg`.
+mmio = "dtb"
+irq = true
+# Endpoint DMA goes through the port's DART; Apple Silicon DMA is cache coherent.
+dma = "coherent"

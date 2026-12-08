@@ -1,0 +1,8 @@
+[package]
+name = "makepad-webm-demux"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust, zero-dependency, streaming WebM/Matroska EBML demuxer for MSE and progressive media playback"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

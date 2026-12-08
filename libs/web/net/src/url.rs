@@ -1,6 +1,12 @@
 //! URL records retain encoded components. Decoding a path before resolving it would
 //! turn an encoded slash into a directory separator.
+mod idna;
+
 use crate::origin::Origin;
+use idna::{
+    is_forbidden_domain_char, is_forbidden_host_char, map_domain, punycode_encode,
+    validate_xn_label,
+};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -25,19 +31,41 @@ impl fmt::Display for Host {
             Self::Domain(name) => f.write_str(name),
             Self::Ipv4(addr) => addr.fmt(f),
             Self::Ipv6(addr) => {
-                // std uses dotted decimal for mapped addresses. URL serialization
-                // always prints eight hexadecimal pieces before zero compression.
-                if let Some(ipv4) = addr.to_ipv4_mapped() {
-                    let [a, b, c, d] = ipv4.octets();
-                    write!(
-                        f,
-                        "[::ffff:{:x}:{:x}]",
-                        u16::from_be_bytes([a, b]),
-                        u16::from_be_bytes([c, d])
-                    )
-                } else {
-                    write!(f, "[{addr}]")
+                // WHATWG URL §3.6 IPv6 serializer: always 8 hex pieces with
+                // the longest run of >1 zero pieces compressed to `::`.
+                let segs = addr.segments();
+                let (mut best_start, mut best_len) = (0usize, 0usize);
+                let mut i = 0;
+                while i < 8 {
+                    if segs[i] == 0 {
+                        let start = i;
+                        while i < 8 && segs[i] == 0 {
+                            i += 1;
+                        }
+                        let len = i - start;
+                        if len > 1 && len > best_len {
+                            best_start = start;
+                            best_len = len;
+                        }
+                    } else {
+                        i += 1;
+                    }
                 }
+                f.write_str("[")?;
+                let mut idx = 0;
+                while idx < 8 {
+                    if best_len > 1 && idx == best_start {
+                        f.write_str("::")?;
+                        idx += best_len;
+                        continue;
+                    }
+                    if idx > 0 && !(best_len > 1 && idx == best_start + best_len) {
+                        f.write_str(":")?;
+                    }
+                    write!(f, "{:x}", segs[idx])?;
+                    idx += 1;
+                }
+                f.write_str("]")
             }
         }
     }
@@ -74,7 +102,7 @@ fn encode(input: &str, set: Encode) -> String {
             Encode::Fragment => b" \"<>`".contains(&b),
             Encode::Query => b" \"#<>".contains(&b),
             Encode::SpecialQuery => b" \"#<>'".contains(&b),
-            Encode::Path => b" \"#<>?^`{}".contains(&b),
+            Encode::Path => b" \"#<>?`{}".contains(&b),
             Encode::User => b" \"#<>?^`{}/:;=@[\\]|".contains(&b),
             Encode::Form => !b.is_ascii_alphanumeric() && !b"*-._".contains(&b),
         };
@@ -116,21 +144,31 @@ impl UrlSearchParams {
     pub fn parse(query: &str) -> Self {
         Self::from_query(query.strip_prefix('?').unwrap_or(query))
     }
-    fn from_query(query: &str) -> Self {
-        fn decode(s: &str) -> String {
-            String::from_utf8_lossy(&percent_bytes(s.replace('+', " ").as_bytes()).collect::<Vec<_>>())
-                .into_owned()
+    /// Parses an `application/x-www-form-urlencoded` byte payload per WHATWG URL §5.1
+    /// (preserves leading `?`, replaces `+` with space, percent-decodes raw bytes,
+    /// and UTF-8 decodes with replacement).
+    pub fn parse_urlencoded_bytes(input: &[u8]) -> Self {
+        fn decode_bytes(raw: &[u8]) -> String {
+            let plus_as_space: Vec<u8> = raw
+                .iter()
+                .map(|&b| if b == b'+' { b' ' } else { b })
+                .collect();
+            let decoded: Vec<u8> = percent_bytes(&plus_as_space).collect();
+            String::from_utf8_lossy(&decoded).into_owned()
         }
         Self(
-            query
-                .split('&')
+            input
+                .split(|&b| b == b'&')
                 .filter(|pair| !pair.is_empty())
-                .map(|pair| {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    (decode(k), decode(v))
+                .map(|pair| match pair.iter().position(|&b| b == b'=') {
+                    Some(eq) => (decode_bytes(&pair[..eq]), decode_bytes(&pair[eq + 1..])),
+                    None => (decode_bytes(pair), String::new()),
                 })
                 .collect(),
         )
+    }
+    fn from_query(query: &str) -> Self {
+        Self::parse_urlencoded_bytes(query.as_bytes())
     }
     pub fn append(&mut self, key: &str, value: &str) {
         self.0.push((key.into(), value.into()));
@@ -147,12 +185,18 @@ impl UrlSearchParams {
     pub fn has(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
+    pub fn has_value(&self, key: &str, value: &str) -> bool {
+        self.0.iter().any(|(k, v)| k == key && v == value)
+    }
     pub fn sort(&mut self) {
         self.0
             .sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
     }
     pub fn delete(&mut self, key: &str) {
         self.0.retain(|(k, _)| k != key);
+    }
+    pub fn delete_value(&mut self, key: &str, value: &str) {
+        self.0.retain(|(k, v)| !(k == key && v == value));
     }
     pub fn set(&mut self, key: &str, value: &str) {
         let mut found = false;
@@ -211,6 +255,7 @@ fn parse_ipv4(name: &str) -> Result<Option<Ipv4Addr>, UrlError> {
         && (last.bytes().all(|b| b.is_ascii_digit())
             || last
                 .strip_prefix("0x")
+                .or_else(|| last.strip_prefix("0X"))
                 .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit())));
     if !numeric {
         return Ok(None);
@@ -237,70 +282,6 @@ fn parse_ipv4(name: &str) -> Result<Option<Ipv4Addr>, UrlError> {
     Ok(Some(result.into()))
 }
 
-// RFC 3492 Bootstring encoding for internationalized DNS labels.
-fn punycode(s: &str) -> Result<String, UrlError> {
-    fn digit(n: u64) -> char {
-        if n < 26 {
-            (b'a' + n as u8) as char
-        } else {
-            (b'0' + (n - 26) as u8) as char
-        }
-    }
-    let chars: Vec<u64> = s.chars().map(|c| c as u64).collect();
-    let mut out: String = s.chars().filter(char::is_ascii).collect();
-    let basic = out.len();
-    let mut handled = basic;
-    if basic > 0 {
-        out.push('-');
-    }
-    let (mut n, mut delta, mut bias) = (128u64, 0u64, 72u64);
-    while handled < chars.len() {
-        let m = *chars
-            .iter()
-            .filter(|&&c| c >= n)
-            .min()
-            .ok_or(UrlError("invalid IDN"))?;
-        delta = (m - n)
-            .checked_mul(handled as u64 + 1)
-            .and_then(|v| v.checked_add(delta))
-            .ok_or(UrlError("IDN overflow"))?;
-        n = m;
-        for &c in &chars {
-            if c < n {
-                delta = delta.checked_add(1).ok_or(UrlError("IDN overflow"))?;
-            }
-            if c != n {
-                continue;
-            }
-            let mut q = delta;
-            let mut k = 36u64;
-            loop {
-                let t = k.saturating_sub(bias).clamp(1, 26);
-                if q < t {
-                    break;
-                }
-                out.push(digit(t + (q - t) % (36 - t)));
-                q = (q - t) / (36 - t);
-                k += 36;
-            }
-            out.push(digit(q));
-            let scaled = delta / if handled == basic { 700 } else { 2 };
-            let mut d = scaled + scaled / (handled as u64 + 1);
-            bias = 0;
-            while d > 455 {
-                d /= 35;
-                bias += 36;
-            }
-            bias += 36 * d / (d + 38);
-            handled += 1;
-            delta = 0;
-        }
-        delta += 1;
-        n += 1;
-    }
-    Ok(format!("xn--{out}"))
-}
-
 fn parse_host(input: &str, is_special: bool) -> Result<Host, UrlError> {
     if input.starts_with('[') {
         let addr = input
@@ -310,32 +291,16 @@ fn parse_host(input: &str, is_special: bool) -> Result<Host, UrlError> {
             .ok_or(UrlError("invalid IPv6 literal"))?;
         return Ok(Host::Ipv6(addr));
     }
-    let forbidden = |c: char| "\0\t\n\r #/:<>?@[\\]^|".contains(c);
     if !is_special {
-        if input.chars().any(forbidden) {
+        if input.chars().any(is_forbidden_host_char) {
             return Err(UrlError("invalid opaque host"));
         }
         return Ok(Host::Domain(encode(input, Encode::Opaque)));
     }
     let bytes = percent_bytes(input.as_bytes()).collect::<Vec<_>>();
     let domain = std::str::from_utf8(&bytes).map_err(|_| UrlError("invalid UTF-8 in host"))?;
-    let mapped: String = domain
-        .chars()
-        .filter_map(|c| match c {
-            '\u{00ad}' => None,
-            '\u{3002}' | '\u{ff61}' => Some('.'),
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0),
-            c => Some(c),
-        })
-        .flat_map(char::to_lowercase)
-        .collect();
-    if mapped.chars().any(|c| {
-        forbidden(c)
-            || c == '%'
-            || c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{fffd}')
-    }) {
+    let mapped = map_domain(domain);
+    if mapped.chars().any(is_forbidden_domain_char) {
         return Err(UrlError("forbidden domain character"));
     }
     let mut ascii = String::new();
@@ -344,9 +309,12 @@ fn parse_host(input: &str, is_special: bool) -> Result<Host, UrlError> {
             ascii.push('.');
         }
         if label.is_ascii() {
+            if label.starts_with("xn--") {
+                validate_xn_label(label)?;
+            }
             ascii.push_str(label);
         } else {
-            ascii.push_str(&punycode(label)?);
+            ascii.push_str(&punycode_encode(label)?);
         }
     }
     if !input.is_empty() && ascii.is_empty() {
@@ -450,7 +418,7 @@ impl Url {
         });
         let mut url = if relative {
             let mut url = base.ok_or(UrlError("base URL required"))?.clone();
-            if url.opaque_path && !(main.is_empty() && query.is_none() && frag.is_some()) {
+            if url.opaque_path && !main.is_empty() {
                 return Err(UrlError("cannot resolve a relative path against an opaque URL"));
             }
             if !rest.is_empty() || query.is_some() {
@@ -505,18 +473,25 @@ impl Url {
             if rest.starts_with('/') {
                 let first = rest[1..].split('/').next().unwrap_or("");
                 let old = url.path.trim_start_matches('/').split('/').next().unwrap_or("");
-                url.path = if file && drive(old) && !drive(first) {
+                let base_host_empty = matches!(&url.host, Some(Host::Domain(h)) if h.is_empty());
+                if file && explicit {
+                    // WHATWG URL §4.3 `file slash state`: explicit `file:/...` clears host.
+                    url.host = Some(Host::Domain(String::new()));
+                }
+                url.path = if file && (!explicit || base_host_empty) && drive(old) && !drive(first) {
                     path(&format!("/{old}{rest}"), true)
                 } else {
                     path(&rest, file)
                 };
             } else if !rest.is_empty() {
                 let dir = url.path.rsplit_once('/').map_or("", |(d, _)| d);
-                url.path = if file && drive(rest.split('/').next().unwrap_or("")) {
-                    path(&rest, true)
+                if file && drive(rest.split('/').next().unwrap_or("")) {
+                    // WHATWG URL §4.3 `file state`: a Windows drive letter clears host.
+                    url.host = Some(Host::Domain(String::new()));
+                    url.path = path(&rest, true);
                 } else {
-                    path(&format!("{dir}/{rest}"), file)
-                };
+                    url.path = path(&format!("{dir}/{rest}"), file);
+                }
             }
         } else if rest.starts_with('/') || file {
             if file {
@@ -592,6 +567,9 @@ impl Url {
     pub fn path(&self) -> &str {
         &self.path
     }
+    pub fn has_opaque_path(&self) -> bool {
+        self.opaque_path
+    }
     pub fn query(&self) -> Option<&str> {
         self.query.as_deref()
     }
@@ -633,6 +611,14 @@ impl Url {
         }
         self.opaque_origin.clone()
     }
+    /// True when the URL string (after stripping leading/trailing C0+space)
+    /// contains both an ASCII tab or newline (`\t`, `\n`, `\r`) and `<`,
+    /// matching WHATWG Fetch §4.2 dangling-markup mitigation for subresource URLs.
+    pub fn contains_dangling_markup(raw: &str) -> bool {
+        let trimmed = raw.trim_matches(|c: char| c <= ' ');
+        trimmed.contains(['\t', '\n', '\r']) && trimmed.contains('<')
+    }
+
     pub fn as_str(&self) -> String {
         self.to_string()
     }

@@ -57,6 +57,52 @@ pub struct ParsedCssFont {
     pub size_px: f32,
 }
 
+/// The descriptors needed to select Ahem metrics, including later sources at equal weight.
+pub(crate) struct AhemFaceSpec {
+    family: String,
+    min: u16,
+    max: u16,
+    order: usize,
+}
+
+impl crate::RuleSet {
+    pub(crate) fn add_font_face(&mut self, rule: &FontFaceRule, order: usize) {
+        let Some(face) = parse_font_face_rule(rule) else { return };
+        let ahem = face.srcs.iter().any(|src| match src {
+            FontSrc::Url { url, .. } => url.as_bytes().windows(4).any(|s| s.eq_ignore_ascii_case(b"ahem")),
+            FontSrc::Local(local) => local.eq_ignore_ascii_case("ahem"),
+        });
+        let faces = if ahem { &mut self.ahem_font_faces } else { &mut self.other_font_faces };
+        faces.push(AhemFaceSpec { family: face.family, min: face.weight_min, max: face.weight_max, order });
+    }
+
+    pub(crate) fn is_ahem_family(&self, families: &[String], weight: u16) -> bool {
+        if self.ahem_font_faces.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case("ahem")) {
+            return false;
+        }
+        const KNOWN: &[&str] = &[
+            "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+            "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded",
+            "arial", "helvetica", "helvetica neue", "times", "times new roman",
+            "courier", "courier new", "georgia", "verdana", "tahoma", "trebuchet ms",
+            "dejavu sans", "dejavu serif", "dejavu sans mono", "liberation sans",
+            "liberation serif", "liberation mono", "noto sans", "roboto",
+        ];
+        for family in families {
+            if family.eq_ignore_ascii_case("ahem") { return true; }
+            let candidates = self.ahem_font_faces.iter().map(|f| (f, true))
+                .chain(self.other_font_faces.iter().map(|f| (f, false)));
+            if let Some((_, ahem)) = candidates.filter(|(f, _)| family.eq_ignore_ascii_case(&f.family))
+                .min_by_key(|(f, _)| (weight.abs_diff(weight.clamp(f.min, f.max)), std::cmp::Reverse(f.order)))
+            {
+                return ahem;
+            }
+            if KNOWN.iter().any(|name| family.eq_ignore_ascii_case(name)) { return false; }
+        }
+        false
+    }
+}
+
 fn name(tokens: &[Token]) -> Option<String> {
     match trim(tokens) {
         [Token::String(s)] if !s.is_empty() => Some(s.clone()),

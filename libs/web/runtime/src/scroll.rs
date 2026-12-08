@@ -34,11 +34,31 @@ impl ScrollMove {
 struct Motion { from: Point, to: Point, start_ms: f64 }
 
 #[derive(Default)]
-pub(crate) struct SmoothScrolls(BTreeMap<ScrollPort, Motion>);
+pub(crate) struct SmoothScrolls {
+    motions: BTreeMap<ScrollPort, Motion>,
+    /// Ports with a pending `"scroll"` event for the next frame.
+    pending_scroll: Vec<ScrollPort>,
+    /// Ports with a pending `"scrollend"` event for the next frame.
+    pending_scrollend: Vec<ScrollPort>,
+}
 
 impl SmoothScrolls {
-    pub fn is_active(&self) -> bool { !self.0.is_empty() }
-    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn is_active(&self) -> bool {
+        !self.motions.is_empty() || !self.pending_scroll.is_empty() || !self.pending_scrollend.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.motions.clear();
+        self.pending_scroll.clear();
+        self.pending_scrollend.clear();
+    }
+    pub(crate) fn queue_scroll(&mut self, port: ScrollPort, end: bool) {
+        if !self.pending_scroll.contains(&port) {
+            self.pending_scroll.push(port);
+        }
+        if end && !self.pending_scrollend.contains(&port) {
+            self.pending_scrollend.push(port);
+        }
+    }
 }
 
 impl WebHost {
@@ -53,13 +73,17 @@ impl WebHost {
     /// animation. A new request supersedes any motion on this scrollport.
     pub(crate) fn finish_scroll(&mut self, movement: ScrollMove, smooth: bool, now: f64) {
         let ScrollMove { port, from, to } = movement;
-        self.smooth_scrolls.0.remove(&port);
+        self.smooth_scrolls.motions.remove(&port);
         if from == to { return; }
         if smooth {
             set_offset(&mut self.paint_tree, port, from);
-            self.smooth_scrolls.0.insert(port, Motion { from, to, start_ms: now });
+            self.smooth_scrolls.motions.insert(port, Motion { from, to, start_ms: now });
         } else {
             self.dirty.paint = true;
+            if port.is_some() {
+                self.paint_cache.invalidate_inner_scroll();
+            }
+            self.smooth_scrolls.queue_scroll(port, true);
         }
     }
 }
@@ -70,7 +94,20 @@ impl PageSession {
         let now = self.host.clock.now();
         let host = &mut self.host;
         let mut changed = Vec::new();
-        host.smooth_scrolls.0.retain(|&port, motion| {
+        let mut ended = Vec::new();
+        let resolve = |port: ScrollPort| -> Option<makepad_web_dom::NodeId> {
+            match port {
+                Some(id) => crate::tree_build::dom_node(id, &host.owners),
+                None => Some(host.page.doc),
+            }
+        };
+        for port in std::mem::take(&mut host.smooth_scrolls.pending_scroll) {
+            if let Some(node) = resolve(port) { changed.push((node, port.is_none())); }
+        }
+        for port in std::mem::take(&mut host.smooth_scrolls.pending_scrollend) {
+            if let Some(node) = resolve(port) { ended.push((node, port.is_none())); }
+        }
+        host.smooth_scrolls.motions.retain(|&port, motion| {
             let Some(old) = offset(&host.paint_tree, port) else { return false };
             // A quarter-second ease-in-out, with exact endpoints.
             let progress = ((now - motion.start_ms) / 250.).clamp(0., 1.) as f32;
@@ -81,15 +118,32 @@ impl PageSession {
             ) };
             if set_offset(&mut host.paint_tree, port, p) != Some(old) {
                 host.dirty.paint = true;
-                let node = match port { Some(id) => host.owners.get(&id).copied(), None => Some(host.page.doc) };
-                if let Some(node) = node { changed.push((node, port.is_none())); }
+                if port.is_some() {
+                    host.paint_cache.invalidate_inner_scroll();
+                }
+                if let Some(node) = resolve(port) {
+                    if !changed.contains(&(node, port.is_none())) {
+                        changed.push((node, port.is_none()));
+                    }
+                    if progress >= 1. && !ended.contains(&(node, port.is_none())) {
+                        ended.push((node, port.is_none()));
+                    }
+                }
             }
             progress < 1.
         });
         let nav = self.nav_id;
         for (node, bubbles) in changed {
             if self.nav_id != nav { break; }
-            self.fire(Some(node), "scroll", "Event", bubbles, false, Default::default(), events);
+            if self.host.events.has_any_listener(&self.host.page.dom, node, "scroll") {
+                self.fire(Some(node), "scroll", "Event", bubbles, false, Default::default(), events);
+            }
+        }
+        for (node, bubbles) in ended {
+            if self.nav_id != nav { break; }
+            if self.host.events.has_any_listener(&self.host.page.dom, node, "scrollend") {
+                self.fire(Some(node), "scrollend", "Event", bubbles, false, Default::default(), events);
+            }
         }
     }
 }

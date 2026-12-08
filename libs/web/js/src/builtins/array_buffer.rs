@@ -30,16 +30,25 @@ pub(super) fn require_buffer(cx: &mut JsContext, v: JsValue) -> JsResult<(ObjId,
     }
     Err(cx.vm.type_error("Expected an attached ArrayBuffer"))
 }
+pub(super) fn require_unshared_buffer(cx: &mut JsContext, v: JsValue) -> JsResult<(ObjId, usize)> {
+    let (b, n) = require_buffer(cx, v)?;
+    if cx.vm.heap.is_shared(b) {
+        return Err(cx.vm.type_error("Expected an ArrayBuffer, not a SharedArrayBuffer"));
+    }
+    Ok((b, n))
+}
 fn buffer_length(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     if let Some(o) = t.as_obj() {
-        if let ObjectKind::ArrayBuffer { data, detached } = &cx.vm.heap.obj(o).kind {
-            return Ok(JsValue::number(if *detached { 0. } else { data.len() as f64 }));
+        if !cx.vm.heap.is_shared(o) {
+            if let ObjectKind::ArrayBuffer { data, detached } = &cx.vm.heap.obj(o).kind {
+                return Ok(JsValue::number(if *detached { 0. } else { data.len() as f64 }));
+            }
         }
     }
     Err(cx.vm.type_error("Expected an ArrayBuffer"))
 }
 fn buffer_slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (b, n) = require_buffer(cx, t)?;
+    let (b, n) = require_unshared_buffer(cx, t)?;
     let first = relative_index(cx, arg(a, 0), n, 0)?;
     let last = relative_index(cx, arg(a, 1), n, n)?;
     let len = last.saturating_sub(first);
@@ -63,7 +72,7 @@ fn buffer_slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
     } else {
         let made = cx.construct(species, &[JsValue::number(len as f64)], species)?;
         cx.root(made);
-        let (out, made_len) = require_buffer(cx, made)?;
+        let (out, made_len) = require_unshared_buffer(cx, made)?;
         if out == b {
             return Err(cx.vm.type_error("The species constructor returned the same ArrayBuffer"));
         }
@@ -74,7 +83,7 @@ fn buffer_slice(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
         out
     };
     // The constructor ran script, which may have detached or shrunk `this`.
-    let (_, now) = require_buffer(cx, t)?;
+    let (_, now) = require_unshared_buffer(cx, t)?;
     let len = len.min(now.saturating_sub(first));
     if len == 0 {
         return Ok(JsValue::from_obj(out));
@@ -177,10 +186,10 @@ fn view_access<const K: usize, const SET: bool>(cx: &mut JsContext, t: JsValue, 
         return Err(cx.vm.range_error("DataView offset out of bounds"));
     }
     if SET {
-        kind.store(bits, &mut cx.vm.bytes_mut(b)[base + i..], little);
+        cx.vm.store_buffer_elem(b, base + i, kind, bits, little);
         Ok(JsValue::UNDEFINED)
     } else {
-        let bits = kind.load(&cx.vm.bytes(b)[base + i..], little);
+        let bits = cx.vm.load_buffer_elem(b, base + i, kind, little);
         Ok(cx.vm.typed_value(kind, bits))
     }
 }
@@ -190,43 +199,42 @@ fn view_access<const K: usize, const SET: bool>(cx: &mut JsContext, t: JsValue, 
 /// resizable buffer's `maxByteLength` on as well. An immutable `this` stays
 /// as it is: a TypeError, after `newLength` was read.
 fn transfer<const MODE: u8>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let old_len = match t.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
+    let old_len = match t.as_obj().filter(|b| !cx.vm.heap.is_shared(*b)).map(|o| &cx.vm.heap.obj(o).kind) {
         Some(ObjectKind::ArrayBuffer { data, .. }) => data.len(),
         _ => return Err(cx.vm.type_error("Expected an ArrayBuffer")),
     };
     let new_len = if arg(a, 0).is_undefined() { old_len } else { index(cx, arg(a, 0))? };
-    let (b, old_len) = require_buffer(cx, t)?;
+    let (b, old_len) = require_unshared_buffer(cx, t)?;
     immutable::require_mutable(cx, b)?;
+    if cx.vm.heap.has_detach_key(b) {
+        return Err(cx.vm.type_error("Cannot transfer an ArrayBuffer with a detach key"));
+    }
     let max = cx.vm.heap.max_byte_length(b).filter(|_| MODE == 0);
     if max.is_some_and(|max| new_len > max) {
         return Err(cx.vm.range_error("The new length is beyond the buffer's maxByteLength"));
     }
     let growth = new_len.saturating_sub(old_len);
     cx.vm.check_alloc(growth.saturating_add(crate::gc::OBJECT_BYTES))?;
-    let ObjectKind::ArrayBuffer { data, detached } = &mut cx.vm.heap.obj_mut(b).kind else { unreachable!() };
-    let mut bytes = std::mem::take(data);
-    *detached = true;
+    let Some(mut bytes) = cx.vm.take_transferable_array_buffer(b) else { unreachable!() };
     bytes.resize(new_len, 0);
     // The moved bytes are already counted; only the growth is new.
     cx.vm.heap.note_alloc(growth);
-    // A detached buffer still answers `resizable`; its views are gone with it.
-    if let Some(state) = cx.vm.heap.resizable.get_mut(&b.0) {
-        state.views = Vec::new();
-    }
     let proto = cx.vm.realm.buffer_proto;
     let moved = cx.vm.alloc_object(Some(proto), ObjectKind::ArrayBuffer { data: bytes, detached: false });
     if let Some(max) = max {
         cx.vm.heap.make_resizable(moved, max);
     }
     if MODE == 2 {
-        cx.vm.heap.immutable.insert(moved.0);
+        cx.vm.heap.make_immutable(moved);
     }
     Ok(JsValue::from_obj(moved))
 }
 fn detached(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     if let Some(o) = t.as_obj() {
-        if let ObjectKind::ArrayBuffer { detached, .. } = &cx.vm.heap.obj(o).kind {
-            return Ok(JsValue::from_bool(*detached));
+        if !cx.vm.heap.is_shared(o) {
+            if let ObjectKind::ArrayBuffer { detached, .. } = &cx.vm.heap.obj(o).kind {
+                return Ok(JsValue::from_bool(*detached));
+            }
         }
     }
     Err(cx.vm.type_error("Expected an ArrayBuffer"))

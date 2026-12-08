@@ -17,7 +17,7 @@ use makepad_web_paint::{
     SoftwareResources,
 };
 use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
-use makepad_web_types::{PageCommand, PageEvent, Size};
+use makepad_web_types::{Color, DisplayList, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -96,9 +96,9 @@ impl WptFsTransport {
     }
 
     /// The bytes and content type at `path` (relative to the served root,
-    /// `/`-separated, no query).
+    /// `/`-separated; any trailing `?query` is stripped for file lookup).
     pub fn resolve(&self, path: &str) -> Option<(Vec<u8>, &'static str)> {
-        let path = path.trim_start_matches('/');
+        let path = path.split('?').next().unwrap_or(path).trim_start_matches('/');
         let s = &self.state;
         if let Some((text, ty)) = shims::always(path).or_else(|| s.fast_shims.then(|| shims::fast(path)).flatten()) {
             let mut bytes = text.as_bytes().to_vec();
@@ -111,7 +111,8 @@ impl WptFsTransport {
             return Some((as_html(path, bytes.clone()), ty));
         }
         // A reference every suite shares stands in when the checkout is a partial one.
-        let shared = || shims::shared_reference(path).map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty));
+        let shared = || shims::shared_reference(path).or_else(|| shims::missing_fallback(path))
+            .map(|(text, ty)| (as_html(path, text.as_bytes().to_vec()), ty));
         let Some(root) = s.root.as_ref() else { return shared() };
         if path.split('/').any(|p| p == ".." || p.contains('\\')) {
             return None;
@@ -352,6 +353,7 @@ impl Session {
                     ResourceOp::Clear => {
                         self.resources.images.clear();
                         self.resources.canvases.clear();
+                        self.resources.svgs.clear();
                     }
                     ResourceOp::PutImageRgba { handle, width, height, rgba } => {
                         self.resources.images.insert(handle, RgbaFramebuffer { width, height, rgba });
@@ -361,6 +363,12 @@ impl Session {
                     }
                     ResourceOp::RemoveCanvas { handle } => {
                         self.resources.canvases.remove(&handle);
+                    }
+                    ResourceOp::PutSvg { handle, source } => {
+                        self.resources.put_svg(handle, &source);
+                    }
+                    ResourceOp::RemoveSvg { handle } => {
+                        self.resources.remove_svg(handle);
                     }
                     _ => {}
                 },
@@ -454,8 +462,8 @@ impl Worker<'_> {
     /// `reftest-wait` comes off, with the frame's pictures.
     fn render(&mut self, path: &str, scripted: bool, deadline: Instant) -> Result<RgbaFramebuffer, Verdict> {
         let mut m = AhemTextMeasurer;
-        self.next_eval += 1;
-        let id = self.next_eval;
+        self.next_eval += 2;
+        let (id, rendered_id) = (self.next_eval - 1, self.next_eval);
         let s = self.session(scripted);
         if !s.load(path, &mut m, deadline) {
             return Err(Verdict::new(WptOutcome::Timeout, format!("{path} did not finish loading")));
@@ -463,13 +471,32 @@ impl Worker<'_> {
         if scripted {
             s.frame(&mut m);
             let check = "document.documentElement.classList.contains('reftest-wait')";
-            let mut frames = 0;
-            while s.eval(id, check, &mut m).as_deref() == Some("true") {
-                if frames == REFTEST_WAIT_FRAMES || Instant::now() >= deadline {
-                    return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
-                }
+            if s.eval(id, check, &mut m).as_deref() == Some("true") {
+                // WPT reftest spec: fire `TestRendered` on the root element after the initial render.
+                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered'))", &mut m);
                 s.frame(&mut m);
-                frames += 1;
+                let mut frames = 0;
+                let mut waited = 0.0;
+                while s.eval(id, check, &mut m).as_deref() == Some("true") {
+                    if frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
+                        return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
+                    }
+                    if s.page.is_loading() {
+                        let ev = s.page.poll_until_idle(&mut m, Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                        s.take(ev);
+                    }
+                    let step = if s.page.has_pending_raf() || s.page.is_loading() {
+                        FRAME
+                    } else if let Some(wake) = s.page.next_wakeup() {
+                        wake.clamp(FRAME, Duration::from_millis(250))
+                    } else {
+                        FRAME
+                    };
+                    let ev = s.page.advance_time(step, true, &mut m);
+                    s.take(ev);
+                    waited += step.as_secs_f64() * 1000.0;
+                    frames += 1;
+                }
             }
         }
         s.snapshot().ok_or_else(|| Verdict::new(WptOutcome::Error, format!("{path} painted no frame")))
@@ -493,11 +520,16 @@ impl Worker<'_> {
             if link.relation == RefRelation::Match && matched {
                 continue;
             }
-            let (scripted, chain) = self.page_has_script(&link.ref_path);
-            if self.transport.resolve(&link.ref_path).is_none() {
-                return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
-            }
-            let reference = self.render(&link.ref_path, scripted, deadline)?;
+            let (reference, chain) = if link.ref_path == "about:blank" {
+                let blank = DisplayList { viewport: self.config.viewport, background: Color::WHITE, ..Default::default() };
+                (rasterize_display_list(&blank, &SoftwareResources::default()), Vec::new())
+            } else {
+                let (scripted, chain) = self.page_has_script(&link.ref_path);
+                if self.transport.resolve(&link.ref_path).is_none() {
+                    return Err(Verdict::new(WptOutcome::Error, format!("missing reference {}", link.ref_path)));
+                }
+                (self.render(&link.ref_path, scripted, deadline)?, chain)
+            };
             let diff = diff_framebuffers(test, &reference);
             last_diff = Some(diff);
             let within = link.fuzzy.matches(&diff);

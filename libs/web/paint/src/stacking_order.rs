@@ -1,0 +1,219 @@
+//! Stacking predicates and document paint order (CSS 2.1 Appendix E, Flexbox 1 §5.4):
+//! which boxes form stacking contexts or are hoisted into one, their z-order keys, and
+//! the `order`-modified document order that breaks z-index ties.
+
+use makepad_web_css::{forms_stacking_context, Display, Position};
+use makepad_web_layout::{PaintContent, PaintableTree};
+use makepad_web_types::Rect;
+
+/// Indices are into `PaintableTree::nodes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Op {
+    /// Everything but fixed boxes moves with the viewport's scroll offset.
+    PushRootScroll,
+    /// A fixed box: the viewport's scroll offset is undone.
+    PushFixed,
+    PushSticky(usize),
+    /// Box `i`'s transform, or its plane in a 3D rendering context.
+    PushTransform(usize),
+    /// A 3D rendering context: the planes up to the matching `Pop` are depth-sorted together.
+    PushScene3D,
+    /// Clip to the padding box of a box that clips its overflow.
+    PushClip(usize),
+    /// Block-end-only content-edge clip for floats inside a `line-clamp` container (CSS Overflow 4 §5).
+    PushLineClampFloatClip(usize),
+    /// Move by the scroll offset of a box.
+    PushScroll(usize),
+    PushOpacity(usize),
+    PushFilter(usize),
+    /// Filter for an inline box, using the union of its fragments as filter bounds.
+    PushInlineFilter { node: usize, bounds: Rect },
+    PushClipPath(usize),
+    /// Clip path for an inline box, resolved against `rect`.
+    PushInlineClipPath { node: usize, rect: Rect },
+    /// The mask of a box: its content up to the matching `Pop` is the masked group.
+    PushMask(usize),
+    /// A sliced mask for one fragment of a multi-line inline box (`box-decoration-break: slice`).
+    PushInlineMask { node: usize, origin_box: Rect, clip_box: Rect },
+    /// The compositing group of a box that blends with what is under it.
+    PushBlend(usize),
+    /// The isolated group of a stacking context that holds a blending box or backdrop root.
+    PushIsolate,
+    /// Marks the enclosing backdrop layer before a box with `backdrop-filter` opens its own effect layers.
+    PushBackdropHost,
+    /// Ends the innermost open `Push*`.
+    Pop,
+    /// Background, shadows and borders of a box.
+    Decor(usize),
+    TableEdges(usize),
+    Outline { node: usize, rect: Rect },
+    /// Background and borders of one line fragment of an inline box.
+    InlineDecor { block: usize, line: usize, item: usize },
+    Text { block: usize, line: usize, item: usize },
+    Marker(usize),
+    /// The content of a replaced box or form control.
+    Content(usize),
+}
+
+/// Filter Effects 1 §2: `filter` on the document root element does not establish
+/// a containing block for `position: fixed` descendants.
+pub(crate) fn is_viewport_fixed(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    if n.style.box_style.position != Position::Fixed {
+        return false;
+    }
+    match n.parent {
+        None => true,
+        Some(0) => {
+            let root = &tree.nodes[0].style.box_style;
+            !(root.has_transform() || !root.backdrop_filter.is_empty() || root.will_change(true))
+        }
+        Some(p) => !tree.nodes[p].style.box_style.establishes_abs_cb(),
+    }
+}
+
+pub(crate) fn is_flex_or_grid(d: Display) -> bool {
+    matches!(d, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+}
+
+/// True when an inline box (`<span>`) carries graphical effects that require wrapping its fragments.
+pub(crate) fn has_inline_effects(bs: &makepad_web_css::BoxStyle) -> bool {
+    bs.opacity < 1.0
+        || bs.mask().is_some()
+        || bs.mix_blend_mode != makepad_web_types::BlendMode::Normal
+        || bs.clip_path != makepad_web_css::ClipPath::None
+        || bs.legacy_clip().is_some()
+        || !bs.filter.is_empty()
+        || crate::software::svg_defs_bridge::forms_context(bs)
+}
+
+/// Filter Effects 2 §3.1: properties that establish a Backdrop Root.
+pub(crate) fn creates_backdrop_root(bs: &makepad_web_css::BoxStyle) -> bool {
+    bs.opacity < 1.0
+        || !bs.filter.is_empty()
+        || !bs.backdrop_filter.is_empty()
+        || bs.mix_blend_mode != makepad_web_types::BlendMode::Normal
+        || crate::software::svg_defs_bridge::has_clip(bs)
+        || crate::software::svg_defs_bridge::svg_filter(bs).is_some()
+        || bs.mask().is_some()
+        || bs.will_change.iter().any(|name| {
+            let n = name.strip_prefix("-webkit-").unwrap_or(name);
+            matches!(n, "opacity" | "filter" | "backdrop-filter" | "mix-blend-mode" | "clip-path" | "mask" | "mask-image")
+        })
+}
+
+pub(crate) fn is_context(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    let flex_or_grid = n.parent.is_some_and(|p| is_flex_or_grid(tree.nodes[p].style.box_style.display));
+    let inline = n.content == PaintContent::Inline;
+    i == 0 || forms_stacking_context(&n.style, inline, flex_or_grid) || (!inline && crate::software::svg_defs_bridge::forms_context(&n.style.box_style))
+        || (!inline && (n.style.box_style.has_paint_containment() || crate::software::transform_3d::forms_context(tree, i)))
+}
+
+pub(crate) fn is_hoisted_inline(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    n.content == PaintContent::Inline && n.style.box_style.position == Position::Sticky
+}
+
+pub(crate) fn is_hoisted(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    if n.content == PaintContent::Inline {
+        return n.style.box_style.position == Position::Sticky;
+    }
+    n.style.box_style.position != Position::Static || is_context(tree, i)
+}
+
+pub(crate) fn z_of(tree: &PaintableTree, i: usize) -> i32 {
+    let n = &tree.nodes[i];
+    if is_hoisted_inline(tree, i) {
+        return n.style.box_style.z_index.unwrap_or(0);
+    }
+    let z_applies = n.style.box_style.position != Position::Static
+        || n.parent.is_some_and(|p| is_flex_or_grid(tree.nodes[p].style.box_style.display));
+    if z_applies && is_context(tree, i) {
+        n.style.box_style.z_index.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+pub(crate) fn is_float(tree: &PaintableTree, i: usize) -> bool {
+    let n = &tree.nodes[i];
+    n.style.box_style.float != makepad_web_css::Float::None && !n.style.is_out_of_flow()
+        && n.parent.is_some_and(|p| !is_flex_or_grid(tree.nodes[p].style.box_style.display))
+}
+
+pub(crate) fn line_clamp_float_owner(tree: &PaintableTree, i: usize) -> Option<usize> {
+    if !is_float(tree, i) {
+        return None;
+    }
+    let mut cur = tree.nodes[i].parent;
+    while let Some(a) = cur {
+        let n = &tree.nodes[a];
+        let bs = &n.style.box_style;
+        if bs.standard_clamp().is_some() {
+            return Some(a);
+        }
+        let continues_bfc = bs.float == makepad_web_css::Float::None
+            && !n.style.is_out_of_flow()
+            && matches!(bs.display, Display::Block | Display::ListItem)
+            && !bs.is_scroll_container()
+            && !bs.is_query_container()
+            && bs.clamp_lines().is_none();
+        if !continues_bfc {
+            return None;
+        }
+        cur = n.parent;
+    }
+    None
+}
+
+fn collect_subtree(tree: &PaintableTree, i: usize, out: &mut Vec<usize>) {
+    out.push(i);
+    for &c in &tree.nodes[i].children {
+        collect_subtree(tree, c, out);
+    }
+}
+
+/// Computes `order`-modified document paint order for every node while preserving exact
+/// `tree_order` everywhere outside reordered flex/grid item subtrees.
+pub(crate) fn compute_paint_order(tree: &PaintableTree) -> Vec<u32> {
+    let mut order: Vec<u32> = tree.nodes.iter().map(|n| n.tree_order).collect();
+    // Bottom-up (children follow parents in `tree.nodes`) so nested flex/grid containers
+    // reorder their inner item slots before an outer container permutes the whole item.
+    for i in (0..tree.nodes.len()).rev() {
+        if !is_flex_or_grid(tree.nodes[i].style.box_style.display) {
+            continue;
+        }
+        let mut items: Vec<usize> = tree.nodes[i]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| tree.nodes[c].content != PaintContent::Inline && !tree.nodes[c].style.is_out_of_flow())
+            .collect();
+        if items.len() < 2 || items.iter().all(|&c| tree.nodes[c].style.box_style.order == 0) {
+            continue;
+        }
+        let mut groups: Vec<(usize, Vec<usize>)> = items
+            .drain(..)
+            .map(|c| {
+                let mut sub = Vec::new();
+                collect_subtree(tree, c, &mut sub);
+                sub.sort_by_key(|&n| order[n]);
+                (c, sub)
+            })
+            .collect();
+        let mut slots: Vec<u32> = groups.iter().flat_map(|(_, sub)| sub.iter().map(|&n| order[n])).collect();
+        slots.sort_unstable();
+        groups.sort_by_key(|&(c, _)| (tree.nodes[c].style.box_style.order, order[c]));
+        let mut s = slots.into_iter();
+        for (_, sub) in groups {
+            for n in sub {
+                if let Some(slot) = s.next() {
+                    order[n] = slot;
+                }
+            }
+        }
+    }
+    order
+}

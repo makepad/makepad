@@ -13,7 +13,8 @@ pub enum Op {
     InitUpvalue(u16),
     ImportMeta,
     /// `import(spec)`; true: `import(spec, options)`, the options on top.
-    DynamicImport(bool),
+    /// Bit 0: has options argument; bit 1: deferred phase (`import.defer()`).
+    DynamicImport(u8),
     // Stack and constants.
     /// Pushes constant pool entry `n`.
     PushConst(u32),
@@ -53,6 +54,14 @@ pub enum Op {
     CloseUpvalue(u16),
     GetGlobal(Atom),
     SetGlobal(Atom),
+    GetGlobalIC(u16),
+    SetGlobalIC(u16),
+    /// `[] -> [bool]`: checks whether a strict-mode global assignment target is
+    /// currently resolvable, before the right-hand side executes.
+    ResolveGlobal(Atom),
+    /// `[bool value] -> [value]`: writes a pre-resolved strict global target,
+    /// throwing `ReferenceError` if the target was unresolvable before RHS.
+    SetGlobalResolved(Atom),
     DeleteGlobal(Atom),
     TypeofGlobal(Atom),
     /// Declares a script-level `let`/`const`/`class` binding, uninitialised.
@@ -76,8 +85,14 @@ pub enum Op {
     NewArray(u32),
     /// `[obj] -> [value]`
     GetProp(Atom),
+    /// `[obj] -> [value]` (inline-cached)
+    GetPropIC(u16),
+    /// `[obj] -> [callee obj]` (inline-cached method load)
+    GetMethodIC(u16),
     /// `[obj value] -> [value]`
     SetProp(Atom),
+    /// `[obj value] -> [value]` (inline-cached)
+    SetPropIC(u16),
     DeleteProp(Atom),
     /// `[obj key] -> [value]`
     GetElem,
@@ -86,6 +101,8 @@ pub enum Op {
     DeleteElem,
     /// `[obj value] -> [obj]`: an own data property with the given flags.
     DefineProp(Atom, u8),
+    /// `[obj value] -> [obj]` (inline-cached own data property definition).
+    DefinePropIC(u16, u8),
     /// `[obj fn] -> [obj]`
     DefineGetter(Atom),
     DefineSetter(Atom),
@@ -97,6 +114,10 @@ pub enum Op {
     GetSuperProp(Atom),
     /// `[superclass? ctor] -> [ctor prototype]`
     MakeClass(Atom, bool),
+    /// `[target_val decorator name init_arr] -> [new_target_val]`
+    ApplyDecorator(u8),
+    /// `[this init_arr] -> []`: calls each initializer function with `this`.
+    RunDecorInitializers,
 
     // Operators.
     Add,
@@ -145,6 +166,7 @@ pub enum Op {
     PushFinally(u32),
     PopTry,
     Throw,
+    ThrowInvalidLhs,
     /// Throws the TypeError of an assignment to a constant.
     ThrowConstAssign(Atom),
 
@@ -152,6 +174,7 @@ pub enum Op {
     MakeClosure(FuncId),
     /// `[callee this a0 .. an-1] -> [result]`
     Call(u16),
+    TailCall(u16),
     /// `[callee <unused> a0 .. an-1] -> [object]`
     Construct(u16),
     /// `[a0 .. an-1] -> [this]`: calls the parent constructor and binds `this`.
@@ -161,7 +184,7 @@ pub enum Op {
     GetPrivate,
     SetPrivate,
     HasPrivate,
-    DefineField,
+    DefineField(bool),
     SetHome,
     AttachFieldInit,
     GetSuperCtor,
@@ -177,8 +200,11 @@ pub enum Op {
     ForInInit,
     DirectEval(u16, u16),
     DirectEvalSpread(u16),
+    TailDirectEval(u16, u16),
+    TailDirectEvalSpread(u16),
     InitEvalEnv(u16),
     DeclareEvalVar(Atom),
+    StoreAnnexBEvalVar(Atom),
     DeclareEvalGlobalVar(Atom, bool),
     GetDynamic(u16),
     SetDynamic(u16),
@@ -190,6 +216,7 @@ pub enum Op {
     JumpIfNotUndefined(u32),
     RestArgs(u16),
     CallSpread,
+    TailCallSpread,
     SuperCallSpread,
     ConstructSpread,
     CopyDataProps(u16),
@@ -201,8 +228,12 @@ pub enum Op {
     ToPropertyKey,
     DefineComputedProp(u8),
     DefineComputedMethod(u8),
-    GetSuperElem,
+    /// `[] -> [proto|null]`: evaluates `GetSuperBase()` before `ToPropertyKey`.
+    GetSuperBase,
+    /// `[this key base] -> [value]` (or `[this key' base value]` when `keep`).
+    GetSuperElem(bool),
     SetSuperProp(Atom),
+    /// `[this key base value] -> [value]`
     SetSuperElem,
     DeleteSuper,
     SuspendStart,
@@ -250,19 +281,57 @@ pub enum Op {
     /// Fuel and garbage collection safepoint: on every loop back-edge and in
     /// every function prologue.
     CheckFuel,
+
+    // Superinstructions (Slice 4): fused hot bytecode sequences (`size_of::<Op>() <= 8`).
+    /// `[v] -> []`: `SetLocal(s); Pop`
+    SetLocalPop(u16),
+    /// `[] -> []`: `local[s] = ToNumeric(local[s]) + 1` (in-place, stack untouched)
+    IncLocal(u16),
+    /// `[] -> []`: `local[s] = ToNumeric(local[s]) - 1` (in-place, stack untouched)
+    DecLocal(u16),
+    /// `[] -> [local[a] local[b]]`: `GetLocal(a); GetLocal(b)`
+    GetLocal2(u16, u16),
+    /// `[a] -> [a + k]`: `PushI32(k); Add`
+    AddI32(i32),
+    /// `[a] -> [a - k]`: `PushI32(k); Sub`
+    SubI32(i32),
+    /// `[a] -> [a + local[s]]`: `GetLocal(s); Add`
+    AddLocal(u16),
+    /// `[a] -> [a - local[s]]`: `GetLocal(s); Sub`
+    SubLocal(u16),
+    /// `[old_lhs rhs] -> []`: `local[s] = old_lhs + rhs` (`Add; SetLocal(s); Pop`)
+    AddLocalPop(u16),
+    /// `[] -> [local[s].prop]`: `GetLocal(s); GetPropIC(ic)`
+    GetLocalPropIC(u16, u16),
+    /// `[] -> [local[arr][local[idx]]]`: `GetLocal(arr); GetLocal(idx); GetElem`
+    GetLocalElem(u16, u16),
+    /// `[a b] -> []`: `Lt; JumpIfFalse(target)`
+    LtJumpIfFalse(u32),
+    /// `[a b] -> []`: `Le; JumpIfFalse(target)`
+    LeJumpIfFalse(u32),
+    /// `[a b] -> []`: `Gt; JumpIfFalse(target)`
+    GtJumpIfFalse(u32),
+    /// `[a b] -> []`: `Ge; JumpIfFalse(target)`
+    GeJumpIfFalse(u32),
+    /// `[a b] -> []`: `StrictEq; JumpIfFalse(target)`
+    StrictEqJumpIfFalse(u32),
+    /// `[a b] -> []`: `StrictNeq; JumpIfFalse(target)`
+    StrictNeqJumpIfFalse(u32),
+    /// Backward loop jump with inline fuel decrement & GC safepoint check.
+    JumpBack(u32),
 }
 
 impl Op {
     /// Property or binding name that must survive with the bytecode.
     pub const fn atom(self) -> Option<Atom> {
         match self {
-            Self::NewPrivateKey(a) | Self::PushKey(a) | Self::SetSuperProp(a) | Self::DeclareEvalVar(a) | Self::DeclareEvalGlobalVar(a, _) | Self::GetGlobal(a) | Self::SetGlobal(a) | Self::DeleteGlobal(a) | Self::TypeofGlobal(a)
+            Self::NewPrivateKey(a) | Self::PushKey(a) | Self::SetSuperProp(a) | Self::DeclareEvalVar(a) | Self::StoreAnnexBEvalVar(a) | Self::DeclareEvalGlobalVar(a, _) | Self::GetGlobal(a) | Self::SetGlobal(a) | Self::ResolveGlobal(a) | Self::SetGlobalResolved(a) | Self::DeleteGlobal(a) | Self::TypeofGlobal(a)
             | Self::DeclareGlobal(a, _) | Self::DeclareGlobalVar(a, _) | Self::DeclareGlobalAnnexB(a) | Self::StoreAnnexBGlobal(a) | Self::InitGlobal(a) | Self::GetProp(a)
             | Self::SetProp(a) | Self::DeleteProp(a) | Self::DefineProp(a, _) | Self::DefineGetter(a)
             | Self::DefineSetter(a) | Self::DefineMethod(a, _) | Self::GetSuperProp(a) | Self::MakeClass(a, _)
             | Self::ThrowConstAssign(a) => Some(a),
             Self::InitUpvalue(_) | Self::ImportMeta | Self::DynamicImport(_) | Self::CheckDefined | Self::IteratorRest | Self::JumpIfNotUndefined(_) | Self::RestArgs(_) | Self::CallSpread | Self::ConstructSpread | Self::SuperCallSpread | Self::CopyDataProps(_)
-            | Self::ArrayPush | Self::ArrayPushHole | Self::ArraySpread | Self::TaggedTemplate(_) | Self::ToString | Self::ToPropertyKey | Self::DefineComputedProp(_) | Self::DefineComputedMethod(_) | Self::GetSuperElem
+            | Self::ArrayPush | Self::ArrayPushHole | Self::ArraySpread | Self::TaggedTemplate(_) | Self::ToString | Self::ToPropertyKey | Self::DefineComputedProp(_) | Self::DefineComputedMethod(_) | Self::GetSuperBase | Self::GetSuperElem(_)
             | Self::SetSuperElem | Self::DeleteSuper | Self::DirectEval(_, _) | Self::DirectEvalSpread(_) | Self::InitEvalEnv(_) | Self::GetDynamic(_)
             | Self::SetDynamic(_) | Self::TypeofDynamic(_) | Self::DeleteDynamic(_) | Self::NewRegExp(_) | Self::PushConst(_) | Self::BigIntFromStr | Self::PushI32(_) | Self::PushUndefined | Self::PushNull | Self::PushTrue
             | Self::PushFalse | Self::PushHole | Self::PushThis | Self::PushThisRaw | Self::CheckThis
@@ -276,15 +345,30 @@ impl Op {
             | Self::UShr | Self::Eq | Self::StrictEq | Self::Neq | Self::StrictNeq | Self::Lt | Self::Le
             | Self::Gt | Self::Ge | Self::Typeof | Self::Instanceof | Self::In | Self::Jump(_)
             | Self::JumpIfNullish(_) | Self::JumpIfNotNullish(_) | Self::JumpIfFalse(_) | Self::JumpIfTrue(_) | Self::PushCatch(_) | Self::PushFinally(_)
-            | Self::PopTry | Self::Throw | Self::MakeClosure(_) | Self::Call(_) | Self::Construct(_)
-            | Self::DefinePrivate | Self::DefinePrivateAccessor(_) | Self::GetPrivate | Self::SetPrivate | Self::HasPrivate | Self::DefineField | Self::SetHome | Self::AttachFieldInit | Self::GetSuperCtor | Self::BindThisLocal(_) | Self::BindThisUpvalue(_) | Self::InitInstanceFields | Self::SuperCall(_) | Self::SuperCallForward | Self::Return | Self::ForInInit | Self::ForInNext(_)
+            | Self::PopTry | Self::Throw | Self::ThrowInvalidLhs | Self::MakeClosure(_) | Self::Call(_) | Self::Construct(_)
+            | Self::DefinePrivate | Self::DefinePrivateAccessor(_) | Self::GetPrivate | Self::SetPrivate | Self::HasPrivate | Self::DefineField(_) | Self::SetHome | Self::AttachFieldInit | Self::GetSuperCtor | Self::BindThisLocal(_) | Self::BindThisUpvalue(_) | Self::InitInstanceFields | Self::SuperCall(_) | Self::SuperCallForward | Self::Return | Self::ForInInit | Self::ForInNext(_)
             | Self::CheckFuel | Self::SuspendStart | Self::Yield | Self::YieldDelegate | Self::Await | Self::GetAsyncIterator | Self::CheckIteratorObject | Self::MissingDelegateThrow | Self::GetIterator | Self::IteratorNext | Self::IteratorClose(_)
             | Self::ToElemKey | Self::ToObject | Self::GetDynamicCall(_) | Self::ResolveWith(_) | Self::GetResolved(_)
             | Self::SetResolved(_) | Self::UsingInit(_) | Self::UsingAdd(..) | Self::DisposeNext(_)
-            | Self::DisposeMerge(..) => None,
+            | Self::DisposeMerge(..)
+            | Self::ApplyDecorator(_)
+            | Self::RunDecorInitializers
+            | Self::TailCall(_) | Self::TailCallSpread | Self::TailDirectEval(_, _) | Self::TailDirectEvalSpread(_)
+            | Self::GetPropIC(_) | Self::SetPropIC(_) | Self::GetMethodIC(_)
+            | Self::GetGlobalIC(_) | Self::SetGlobalIC(_) | Self::DefinePropIC(_, _)
+            | Self::SetLocalPop(_) | Self::IncLocal(_) | Self::DecLocal(_)
+            | Self::GetLocal2(_, _) | Self::AddI32(_) | Self::SubI32(_)
+            | Self::AddLocal(_) | Self::SubLocal(_) | Self::AddLocalPop(_)
+            | Self::GetLocalPropIC(_, _) | Self::GetLocalElem(_, _)
+            | Self::LtJumpIfFalse(_) | Self::LeJumpIfFalse(_)
+            | Self::GtJumpIfFalse(_) | Self::GeJumpIfFalse(_)
+            | Self::StrictEqJumpIfFalse(_) | Self::StrictNeqJumpIfFalse(_)
+            | Self::JumpBack(_) => None,
         }
     }
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 8);
 
 #[derive(Clone, Debug)]
 pub enum ConstEntry {
@@ -351,6 +435,9 @@ pub struct EvalBinding {
     pub is_local: bool,
     pub index: u16,
     pub env_depth: u16,
+    /// Bound by a simple `catch (e)` clause with no enclosing lexical conflict
+    /// in the same variable scope (Annex B §B.3.4).
+    pub is_simple_catch: bool,
 }
 
 /// An object environment a dynamic name lookup visits: a sloppy function's
@@ -410,6 +497,11 @@ pub struct FunctionBytecode {
     /// implicit derived constructor).
     pub uses_arguments: bool,
     pub ops: Vec<Op>,
+    /// Property/global names indexed by `*IC(u16)` instructions.
+    pub ic_atoms: Box<[Atom]>,
+    /// Precomputed deduplicated dynamic atoms referenced by this function
+    /// (excluding predefined & inline-index atoms), for O(unique atoms) GC marking.
+    pub gc_atoms: Box<[Atom]>,
     pub consts: Vec<ConstEntry>,
     pub upvalue_descs: Vec<UpvalueDesc>,
     /// Functions this one instantiates with `MakeClosure`.
@@ -423,6 +515,11 @@ pub struct FunctionBytecode {
     pub source: Option<FnSourceRef>,
     /// Parameter indices a sloppy mapped `arguments` object aliases.
     pub mapped_params: Vec<u16>,
+    /// Bytecode PC ranges `[lo, hi)` that execute in strict mode inside a
+    /// sloppy enclosing function (e.g. class heritage and computed keys).
+    pub strict_ranges: Vec<(u32, u32)>,
+    /// True for scripts compiled by direct or indirect `eval`.
+    pub is_eval: bool,
     /// The upvalue holding the variable environment `DeclareEvalVar` fills.
     pub eval_var_env_upvalue: u16,
 }

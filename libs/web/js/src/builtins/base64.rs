@@ -209,7 +209,8 @@ fn to_base64(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsVal
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
     cx.vm.check_string_len(len.div_ceil(3).saturating_mul(4))?;
     let mut out = String::with_capacity(len.div_ceil(3) * 4);
-    for chunk in cx.vm.bytes(buffer)[start..start + len].chunks(3) {
+    let data = cx.vm.read_buffer_range(buffer, start, len);
+    for chunk in data.chunks(3) {
         let bits = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
         for i in 0..4 {
             if i <= chunk.len() {
@@ -228,7 +229,7 @@ fn to_hex(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue>
     cx.vm.charge_fuel(len as u64 / 64 + 1)?;
     cx.vm.check_string_len(len.saturating_mul(2))?;
     let mut out = String::with_capacity(len * 2);
-    for &b in &cx.vm.bytes(buffer)[start..start + len] {
+    for b in cx.vm.read_buffer_range(buffer, start, len) {
         out.push(char::from_digit(b as u32 >> 4, 16).unwrap_or('0'));
         out.push(char::from_digit(b as u32 & 15, 16).unwrap_or('0'));
     }
@@ -266,7 +267,7 @@ fn finish_new(cx: &mut JsContext, decoded: Decoded) -> JsResult<JsValue> {
 /// returns `{ read, written }`.
 fn finish_set(cx: &mut JsContext, target: (ObjId, usize), decoded: Decoded) -> JsResult<JsValue> {
     let (buffer, start) = target;
-    cx.vm.bytes_mut(buffer)[start..start + decoded.bytes.len()].copy_from_slice(&decoded.bytes);
+    cx.vm.write_buffer_range(buffer, start, &decoded.bytes);
     if let Some(message) = decoded.error {
         return Err(syntax_error(cx, message));
     }

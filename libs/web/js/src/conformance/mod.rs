@@ -14,6 +14,7 @@ mod corpus_w4_modern;
 mod corpus_w4_runtime;
 mod corpus_w5_data;
 mod corpus_w5_lang;
+pub(crate) mod agent;
 pub mod frontmatter;
 pub mod harness;
 pub mod loader;

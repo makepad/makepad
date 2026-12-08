@@ -100,17 +100,29 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     out
 }
 
+fn matching_close(t: &Token) -> Option<Token> {
+    match t {
+        Token::Function(_) | Token::LeftParen => Some(Token::RightParen),
+        Token::LeftBracket => Some(Token::RightBracket),
+        Token::LeftBrace => Some(Token::RightBrace),
+        _ => None,
+    }
+}
+
 /// Index of the token that closes the block or function opened at `open`,
 /// or `tokens.len()` when it is never closed.
 pub fn block_end(tokens: &[Token], open: usize) -> usize {
-    let mut depth = 0usize;
-    let mut i = open;
+    let Some(want) = tokens.get(open).and_then(matching_close) else {
+        return open;
+    };
+    let mut stack = vec![want];
+    let mut i = open + 1;
     while i < tokens.len() {
-        if tokens[i].is_open() {
-            depth += 1;
-        } else if tokens[i].is_close() {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
+        if let Some(close) = matching_close(&tokens[i]) {
+            stack.push(close);
+        } else if stack.last() == Some(&tokens[i]) {
+            stack.pop();
+            if stack.is_empty() {
                 return i;
             }
         }
@@ -119,10 +131,63 @@ pub fn block_end(tokens: &[Token], open: usize) -> usize {
     tokens.len()
 }
 
+fn needs_comment_sep(prev: &Token, next: &Token) -> bool {
+    let starts_plus = matches!(
+        next,
+        Token::Number { has_sign: true, value, .. } | Token::Dimension { has_sign: true, value, .. } if *value >= 0.0
+    );
+    let starts_minus = matches!(
+        next,
+        Token::Number { value, .. } | Token::Dimension { value, .. } if *value < 0.0
+    );
+    match prev {
+        Token::Ident(_) => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Delim('-') | Token::Percentage(_) | Token::Cdc | Token::LeftParen => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus,
+            _ => false,
+        },
+        Token::AtKeyword(_) | Token::Hash { .. } | Token::Dimension { .. } => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Delim('-') | Token::Cdc => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus && !starts_minus,
+            _ => false,
+        },
+        Token::Number { .. } => match next {
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+            | Token::Percentage(_) | Token::Delim('%') => true,
+            Token::Number { .. } | Token::Dimension { .. } => !starts_plus && !starts_minus,
+            _ => false,
+        },
+        Token::Delim('#') | Token::Delim('-') => matches!(
+            next,
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl
+                | Token::Delim('-') | Token::Number { .. } | Token::Percentage(_) | Token::Dimension { .. }
+        ) && !starts_plus,
+        Token::Delim('@') => matches!(
+            next,
+            Token::Ident(_) | Token::Function(_) | Token::Url(_) | Token::BadUrl | Token::Delim('-')
+        ),
+        Token::Delim('.') | Token::Delim('+') => {
+            matches!(next, Token::Number { .. } | Token::Percentage(_) | Token::Dimension { .. })
+                && !starts_plus && !starts_minus
+        }
+        Token::Delim('/') => matches!(next, Token::Delim('*')),
+        _ => false,
+    }
+}
+
 /// Writes tokens back as CSS text.
 pub fn serialize(tokens: &[Token]) -> String {
     let mut s = String::new();
+    let mut prev: Option<&Token> = None;
     for t in tokens {
+        if let Some(p) = prev {
+            if needs_comment_sep(p, t) {
+                s.push_str("/**/");
+            }
+        }
+        prev = Some(t);
         match t {
             Token::Ident(v) => s.push_str(v),
             Token::Function(v) => {
@@ -150,7 +215,18 @@ pub fn serialize(tokens: &[Token]) -> String {
             Token::BadString => s.push_str("\"\""),
             Token::Url(v) => {
                 s.push_str("url(");
-                s.push_str(v);
+                for c in v.chars() {
+                    let code = c as u32;
+                    if matches!(c, ' ' | '\t' | '\n' | '"' | '\'' | '(' | ')' | '\\') {
+                        s.push('\\');
+                        s.push(c);
+                    } else if code <= 0x1F || code == 0x7F {
+                        use std::fmt::Write;
+                        let _ = write!(s, "\\{code:x} ");
+                    } else {
+                        s.push(c);
+                    }
+                }
                 s.push(')');
             }
             Token::BadUrl => s.push_str("url()"),

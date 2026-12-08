@@ -25,6 +25,8 @@
 pub mod ce;
 pub mod cmd;
 pub mod disp;
+pub mod disp_aux;
+pub mod disp_multi;
 pub mod eng3d;
 pub mod gfx_bin;
 pub mod gsp_boot;
@@ -36,8 +38,12 @@ pub mod mock_3d;
 #[cfg(any(test, feature = "mock-hw"))]
 pub mod mock_disp;
 #[cfg(any(test, feature = "mock-hw"))]
+pub mod mock_disp_aux;
+#[cfg(any(test, feature = "mock-hw"))]
 pub mod mock_hw;
 pub mod mmu;
+pub mod nvdec;
+pub mod nvenc;
 pub mod pushbuf;
 pub mod qmd;
 pub mod regs;
@@ -77,6 +83,9 @@ pub enum NvError {
     SassCompile(String),
     /// The firmware's ABI is not one this driver may boot (`gsp_boot::resolve_abi_profile`).
     FirmwareAbiMismatch { detected: String, detail: &'static str },
+    /// A display's DDC/CI or E-DDC over its AUX channel, and its EDID (`disp_aux`).
+    Ddc(makepad_os_core::ddc_ci::DdcError),
+    Edid(makepad_os_core::edid::EdidError),
 }
 
 impl core::fmt::Display for NvError {
@@ -94,6 +103,8 @@ impl core::fmt::Display for NvError {
             NvError::InvalidArg(s) => write!(f, "invalid argument: {s}"),
             NvError::SassCompile(s) => write!(f, "SASS compile: {s}"),
             NvError::FirmwareAbiMismatch { detected, detail } => write!(f, "GSP firmware ABI mismatch ({detected}): {detail}"),
+            NvError::Ddc(e) => write!(f, "display DDC: {e:?}"),
+            NvError::Edid(e) => write!(f, "display EDID: {e:?}"),
         }
     }
 }
@@ -149,6 +160,8 @@ pub struct GpuInfo {
     /// The best 3D class the GPU lists (`regs::THREED_CLASSES`). None: no 3D object can be
     /// made (`ensure_3d` is refused); compute and copies work all the same.
     pub threed_class: Option<u32>,
+    /// The newest NVENC hardware video encoder class the GPU lists (`regs::NVENC_CLASSES`).
+    pub nvenc_class: Option<u32>,
     /// The newest display class set the GPU lists whose window scans a surface by address
     /// (`disp::DISP_CLASS_SETS`), or why there is none: then `ensure_scanout` is refused and
     /// frames are copied to the firmware's framebuffer.
@@ -302,6 +315,8 @@ pub const H_COPY: u32 = 0xC1D0_0008;
 pub const H_USERMODE: u32 = 0xC1D0_0009;
 /// Channel 0's 3D object (`ensure_3d`).
 pub const H_3D: u32 = 0xC1D0_000A;
+/// Channel 0's NVENC hardware video encoder object (`ensure_nvenc`).
+pub const H_NVENC: u32 = 0xC1D0_000B;
 
 /// The GPU virtual address space: system-memory buffers low, the VRAM heap high.
 pub const GPU_VA_BASE: u64 = 0x1_0000_0000;
@@ -451,10 +466,14 @@ pub struct NvDevice<'a, T: NvTransport> {
     pub(crate) next_rm_handle: u32,
     /// Channel 0's 3D object and ring, once `ensure_3d` made them.
     pub(crate) threed: Option<Chan3d<'a, T>>,
+    /// Channel 0's NVENC hardware encoder object, once `ensure_nvenc` allocated it.
+    pub(crate) nvenc: Option<nvenc::ChanNvenc>,
     /// Calls that entered a fence wait (`fence_waits`).
     pub(crate) fence_waits: u64,
     /// The display's window channel and its fence (`ensure_scanout`).
     pub(crate) scanout: disp::Scanout<'a, T>,
+    /// Heads 1.., the shared display roots and the sinks (`disp_multi`).
+    pub(crate) multi: disp_multi::MultiScanout<'a, T>,
 }
 
 /// Every DMA-backed resource `rm_setup` builds, held while it builds them. Declared before the
@@ -584,7 +603,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         // From here on every RM object is recorded, so a failure frees what exists.
         let mut objects = Vec::new();
         let r = Self::rm_setup(tx, &mut rpc, &mut objects, &cfg, stat, &mut partial);
-        let (classes, threed_class, disp_set, heap, token, chid) = match r {
+        let (classes, threed_class, nvenc_class, disp_set, heap, token, chid) = match r {
             Ok(v) => v,
             Err(e) => {
                 for &(parent, h) in objects.iter().rev() {
@@ -624,6 +643,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
             gpfifo_class: classes[2],
             usermode_class: classes[3],
             threed_class,
+            nvenc_class,
             disp: disp_set,
             usermode_offset: stat.usermode_offset,
             chid,
@@ -662,8 +682,10 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
             next_domain: 1,
             next_rm_handle: H_DOMAIN_BASE,
             threed: None,
+            nvenc: None,
             fence_waits: 0,
             scanout: disp::Scanout::new(),
+            multi: disp_multi::MultiScanout::new(),
         };
         if let Err(e) = dev.bind_subchannels() {
             let _ = dev.shutdown();
@@ -682,7 +704,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         cfg: &NvConfig,
         stat: GspStaticInfo,
         partial: &mut RmSetupPartial<'a, T>,
-    ) -> Result<([u32; 4], Option<u32>, Result<DispClassSet, ScanoutRefusal>, VramHeap, u32, u32), NvError> {
+    ) -> Result<([u32; 4], Option<u32>, Option<u32>, Result<DispClassSet, ScanoutRefusal>, VramHeap, u32, u32), NvError> {
         rpc.rm_alloc_root(H_CLIENT)?;
         objects.push((0, H_CLIENT));
         let mut alloc = |rpc: &mut GspRpcChannel<'a, T>, parent: u32, h: u32, class: u32, params: &[u8]| -> Result<Vec<u8>, NvError> {
@@ -710,6 +732,8 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         }
         // A GPU without a 3D class this driver knows still computes.
         let threed_class = pick_class(&listed, &THREED_CLASSES);
+        // A GPU without an NVENC class this driver knows still uses the software fallback.
+        let nvenc_class = pick_class(&listed, &NVENC_CLASSES);
         // And one without a display class this driver flips still shows frames, by copy.
         let disp_set = disp::pick_disp_class_set(&listed);
 
@@ -753,7 +777,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         // Find the GOP before any part of the heap is handed to a renderer or a domain.
         let firmware = if listed.contains(&NV04_DISPLAY_COMMON) && rpc.abi().display_confirmed() {
             rpc.rm_alloc(H_CLIENT, H_DEVICE, disp::H_DISP_COMMON, NV04_DISPLAY_COMMON, &[])?;
-            let scanout = disp::firmware_scanout(rpc);
+            let scanout = disp::firmware_scanout_head(rpc, 0);
             rpc.rm_free(H_CLIENT, H_DEVICE, disp::H_DISP_COMMON)?;
             Some(scanout?)
         } else {
@@ -790,7 +814,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
         alloc(rpc, H_CHANNEL, H_COPY, classes[1], &[])?;
         alloc(rpc, H_DEVICE, H_USERMODE, classes[3], &[])?;
         invalidate_tlb(tx, partial.vas.as_ref().map_or(0, |v| v.pdb_dma()));
-        Ok((classes, threed_class, disp_set, heap, token, chid))
+        Ok((classes, threed_class, nvenc_class, disp_set, heap, token, chid))
     }
 
     pub fn info(&self) -> &GpuInfo {
@@ -1091,12 +1115,14 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
     /// flipped to, so the caller keeps that VRAM out of use, and there is no new takeover on
     /// this device. `shutdown` calls it.
     pub fn release_scanout(&mut self) -> Result<bool, NvError> {
-        self.scanout.release(self.tx, &mut self.rpc)
+        let r = self.scanout.release(self.tx, &mut self.rpc);
+        self.gc_disp_roots().and(r)
     }
 
     /// Advance release once. None asks a lifecycle caller to wait outside its device lock.
     pub fn poll_release_scanout(&mut self) -> Result<Option<bool>, NvError> {
-        self.scanout.poll_release(self.tx, &mut self.rpc)
+        let r = self.scanout.poll_release(self.tx, &mut self.rpc);
+        self.gc_disp_roots().and(r)
     }
 
     /// Sends `words` down the window channel as they are, behind what it was sent before:
@@ -2131,7 +2157,7 @@ impl<'a, T: NvTransport> NvDevice<'a, T> {
             keep(self.free_vram(e.kernel.program_va));
         }
         // The screen goes back to the firmware's surface before the heap it may read from goes.
-        keep(self.release_scanout().map(|_| ()));
+        keep(self.release_all_scanouts().map(|_| ()));
         let objects = std::mem::take(&mut self.objects);
         for &(parent, h) in objects.iter().rev() {
             keep(self.rpc.rm_free(H_CLIENT, parent, h));

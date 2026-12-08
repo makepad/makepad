@@ -14,6 +14,11 @@ pub const PARAMS1_PAGE_SHIFT_SHIFT: u32 = 24;
 pub const PARAMS2: u32 = 0x04;
 /// PARAMS2 bit 0: streams may be put in bypass.
 pub const PARAMS2_BYPASS_SUPPORT: u32 = 1 << 0;
+/// PARAMS3 (T8110): bits 29:24 the physical-address width, bits 21:16 the IOVA width.
+pub const PARAMS3: u32 = 0x08;
+pub const PARAMS3_PA_WIDTH_SHIFT: u32 = 24;
+pub const PARAMS3_VA_WIDTH_SHIFT: u32 = 16;
+pub const PARAMS3_WIDTH_MASK: u32 = 0x3f;
 
 /// T8020 / T6000 register map.
 pub mod t8020 {
@@ -52,6 +57,9 @@ pub mod t8020 {
 pub mod t8110 {
     pub const PARAMS4: u32 = 0x0c;
     pub const PARAMS4_NUM_SIDS_MASK: u32 = 0x1ff;
+    /// CONFIG bit 0: iBoot locked the configuration; TCR/TTBR writes are ignored.
+    pub const CONFIG: u32 = 0x200;
+    pub const CONFIG_LOCK: u32 = 1 << 0;
     pub const TLB_CMD: u32 = 0x80;
     pub const TLB_CMD_BUSY: u32 = 1 << 31;
     pub const TLB_CMD_OP_SHIFT: u32 = 8;
@@ -67,6 +75,8 @@ pub mod t8110 {
     pub const TCR_TRANSLATE_ENABLE: u32 = 1 << 0;
     pub const TCR_BYPASS_DART: u32 = 1 << 1;
     pub const TCR_BYPASS_DAPF: u32 = 1 << 2;
+    /// The walk starts one level higher: three in-memory tables for a 37..=47-bit IOVA space.
+    pub const TCR_3LEVEL: u32 = 1 << 3;
     pub const TTBR_BASE: u32 = 0x1400;
     pub const TTBR_VALID: u32 = 1 << 0;
     /// The TTBR holds (table PA >> 14) in bits 29:2.
@@ -106,6 +116,9 @@ const V2_PADDR_MASK: u64 = 0x0000_003f_ffff_fc00;
 const V2_PADDR_SHIFT: u32 = 4;
 const V2_NO_WRITE: u64 = 1 << 2;
 const V2_NO_READ: u64 = 1 << 3;
+/// V2 leaves carry the same sub-page window as V1: without the end bits only the first four
+/// bytes of each 16 KiB page are reachable.
+pub const V2_SUBPAGE_FULL_END: u64 = 0xfff << 40;
 
 impl PteFormat {
     /// The largest physical address (exclusive) an entry can name.
@@ -136,6 +149,7 @@ impl PteFormat {
                 }
             }
             PteFormat::V2 => {
+                pte |= V2_SUBPAGE_FULL_END;
                 if !write {
                     pte |= V2_NO_WRITE;
                 }
@@ -170,13 +184,20 @@ impl PteFormat {
         }
     }
 
-    /// V1 leaves carry a sub-page window; (start, end) in 4-byte units.
+    /// A leaf's sub-page window, (start, end) in 4-byte units; both formats place it in bits 63:40.
     pub const fn subpage(self, pte: u64) -> Option<(u16, u16)> {
-        match self {
-            PteFormat::V1 => Some(((pte >> V1_SUBPAGE_START_SHIFT) as u16 & 0xfff, (pte >> V1_SUBPAGE_END_SHIFT) as u16 & 0xfff)),
-            PteFormat::V2 => None,
-        }
+        Some(((pte >> V1_SUBPAGE_START_SHIFT) as u16 & 0xfff, (pte >> V1_SUBPAGE_END_SHIFT) as u16 & 0xfff))
     }
+}
+
+/// The bit shift of the table index at `level` (0 = the root) in a `levels`-deep tree.
+pub const fn table_level_shift(levels: u32, level: u32) -> u32 {
+    DART_PAGE_SHIFT + LEVEL_BITS * (levels - 1 - level)
+}
+
+/// The table index of `iova` at `level` in a `levels`-deep tree.
+pub const fn table_index(levels: u32, iova: u64, level: u32) -> usize {
+    ((iova >> table_level_shift(levels, level)) as usize) & (PTES_PER_TABLE - 1)
 }
 
 /// A DART register generation.
@@ -197,7 +218,7 @@ impl DartGen {
         match compatible {
             "apple,t8020-dart" | "apple,t8103-dart" => Some(DartGen::T8020),
             "apple,t6000-dart" => Some(DartGen::T6000),
-            "apple,t8110-dart" | "apple,t8112-dart" | "apple,t8122-dart" | "apple,t6020-dart" | "apple,t6030-dart" => Some(DartGen::T8110),
+            "apple,t8110-dart" | "apple,t8112-dart" | "apple,t8122-dart" | "apple,t8132-dart" | "apple,t6020-dart" | "apple,t6030-dart" | "apple,t6040-dart" | "apple,t6050-dart" | "apple,t6051-dart" => Some(DartGen::T8110),
             _ => None,
         }
     }
@@ -210,7 +231,8 @@ impl DartGen {
         }
     }
 
-    /// Translation-table levels this driver builds for the generation.
+    /// Translation-table levels this driver builds for the generation when the block does not
+    /// report its IOVA width (T8110 with PARAMS3 == 0); see [`DartGen::table_shape`].
     pub const fn levels(self) -> u32 {
         match self {
             DartGen::T8020 => 2,
@@ -238,11 +260,24 @@ impl DartGen {
 
     /// The bit shift of the table index at `level` (0 = the root) for an IOVA.
     pub const fn level_shift(self, level: u32) -> u32 {
-        DART_PAGE_SHIFT + LEVEL_BITS * (self.levels() - 1 - level)
+        table_level_shift(self.levels(), level)
     }
 
     pub const fn index(self, iova: u64, level: u32) -> usize {
-        ((iova >> self.level_shift(level)) as usize) & (PTES_PER_TABLE - 1)
+        table_index(self.levels(), iova, level)
+    }
+
+    /// The tree an instance builds: (levels, IOVA bits, TCR translate value). T8110 reports
+    /// its IOVA width in PARAMS3 (`va_bits`): up to 36 bits walk two in-memory tables with
+    /// plain TRANSLATE_ENABLE, 37..=47 bits three tables with `TCR_3LEVEL` as well. A width of 0
+    /// (a block that does not report it) keeps the generation's default tree. None: unsupported.
+    pub const fn table_shape(self, va_bits: u32) -> Option<(u32, u32, u32)> {
+        match (self, va_bits) {
+            (DartGen::T8110, 1..=36) => Some((2, va_bits, t8110::TCR_TRANSLATE_ENABLE)),
+            (DartGen::T8110, 37..=47) => Some((3, va_bits, t8110::TCR_TRANSLATE_ENABLE | t8110::TCR_3LEVEL)),
+            (DartGen::T8110, 0) | (DartGen::T8020 | DartGen::T6000, _) => Some((self.levels(), self.ias_bits(), self.tcr_translate())),
+            _ => None,
+        }
     }
 
     pub const fn tcr(self, sid: u16) -> u32 {

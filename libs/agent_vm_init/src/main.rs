@@ -13,6 +13,8 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!("usage: agent-init (--tcp <addr:port> | --unix <socket>) [--proxy-port <n>] [--cwd <dir>]");
+    #[cfg(unix)]
+    eprintln!("       agent-init --mcp-browser");
     ExitCode::from(2)
 }
 
@@ -106,6 +108,18 @@ fn serve_as_pid1() -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args.first().is_some_and(|arg| arg == "--mcp-browser") {
+        use makepad_agent_vm_init::remote_proxy::{run_mcp_browser, unix_connector, BROWSER_SOCKET};
+        use std::io::{stdin, stdout};
+        return match run_mcp_browser(&unix_connector(BROWSER_SOCKET.into()), stdin().lock(), stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("agent-init: browser MCP: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(target_os = "linux")]
     if std::process::id() == 1 && args.is_empty() {
         return serve_as_pid1();

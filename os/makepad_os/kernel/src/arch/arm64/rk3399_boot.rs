@@ -11,13 +11,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 use makepad_os_core::abi::{VA_HHDM_BASE, VA_MMIO_BASE};
-use makepad_os_core::arm64::{redact_bootargs, BootNetwork, KEXEC_MAX_BYTES, KEXEC_SLOTS, PteFlags, TIMER_PPI_INTID};
+use makepad_os_core::arm64::{heap_ram_store_bytes, initrd_is_store, ram_store_bytes, redact_bootargs, BootNetwork, HEAP_RAM_STORE_MAX, KEXEC_MAX_BYTES, KEXEC_SLOTS, PteFlags, TIMER_PPI_INTID};
 use makepad_os_core::dtb::{DtbMemRegion, DtbView};
 use makepad_os_core::hal::{CoreRole, HalError, IrqController};
 use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
 use makepad_os_core::sync::TicketSpinLock;
 use makepad_os_rk3399_soc::dwmmc::{dho900_card, DwMmc, ParmTable, SdBlockDevice, SDMMC_BASE, SECTOR};
 use makepad_os_rk3399_soc::mmio::MmioSpace;
+use makepad_os_rk3399_soc::{i2c::{rk808, I2c, I2C0_BASE}, rk808_rtc};
+use makepad_os_rk3399_soc::opp::{bring_up_dho924s, OppTarget};
 use makepad_os_rk3399_soc::tsadc_pwm_wdt::{ShutdownMode, Tsadc, Watchdog, CHAN_CPU, CHAN_GPU, SHUTDOWN_MC};
 
 pub const RK3399_COMPATIBLE: &str = "rockchip,rk3399";
@@ -133,6 +135,34 @@ pub fn soc_mmio() -> PhysMmio {
     unsafe { PhysMmio::new(VA_MMIO_BASE, timer::freq_hz()) }
 }
 
+/// Serializes every read-modify-write of `PMU_PWRDN_CON` and `PMU_BUS_IDLE_REQ` (plain registers,
+/// not hiword-masked), whichever core or driver makes it.
+pub(super) static PMU_LOCK: TicketSpinLock<()> = TicketSpinLock::new(());
+
+/// Serialized RK3399 PMU power-domain power-up and bus-idle exit (20 ms bounded polls each).
+/// True iff `PMU_PWRDN_ST & pd == 0` and `(PMU_BUS_IDLE_ST | PMU_BUS_IDLE_ACK) & idle == 0`.
+pub(super) fn pmu_power_up_and_unidle(pd: u32, idle: u32) -> bool {
+    // Never preempted while holding the lock, so a waiter on the same core cannot spin forever.
+    let _kernel = super::sched_arm64::critical_section();
+    makepad_os_rk3399_soc::pmu::power_up_and_unidle(&soc_mmio(), &PMU_LOCK, pd, idle)
+}
+
+// A heap-backed RAM store is one allocation: it must fit the heap's largest buddy order.
+const _: () = assert!(HEAP_RAM_STORE_MAX.is_power_of_two() && (HEAP_RAM_STORE_MAX >> 12).trailing_zeros() as usize <= mm_heap::MAX_ORDER);
+
+/// Whether the initrd at `s..e` holds a store superblock. Read through the direct map, which
+/// covers it only inside a RAM bank and outside TrustZone; anything else is no store.
+fn initrd_holds_store(banks: &[DtbMemRegion], s: u64, e: u64) -> bool {
+    let head = 2 * STORE_BLOCK_SIZE as u64;
+    let Some(end) = s.checked_add(head).filter(|&end| end <= e) else { return false };
+    let mapped = banks.iter().any(|b| b.base.next_multiple_of(4096) <= s && end <= (b.base + b.size) & !0xFFF);
+    if !mapped || (s < TRUSTZONE.base + TRUSTZONE.size && TRUSTZONE.base < end) {
+        return false;
+    }
+    // SAFETY: inside a bank the direct map covers (checked above), read-only.
+    initrd_is_store(unsafe { core::slice::from_raw_parts((VA_HHDM_BASE + s) as *const u8, head as usize) })
+}
+
 /// Short ~2 kHz audible chirp on the DHO900 piezo beeper (`GPIO4_A3`), leaving the pin low.
 pub(super) fn chirp(ms: u64) {
     use makepad_os_rk3399_soc::gpio::{dho900::BEEPER, Gpio};
@@ -171,13 +201,17 @@ fn arm_watchdog() -> (Watchdog<PhysMmio>, u64) {
 
 pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
     mmu::init_kernel_layout(kernel_pa);
+    // First, so a hang anywhere after this leaves its console where the stock OS can show it.
+    super::pstore_console::linux_console_init();
+    kprintln!("[boot] entered: kernel at {:#x}, device tree at {:#x}", kernel_pa, dtb_pa);
     timer::init();
-    let Some(dtb_size) = dtb_len(dtb_pa) else { halt() };
+    let Some(dtb_size) = dtb_len(dtb_pa) else { kprintln!("[boot] no device tree at {:#x}", dtb_pa); halt() };
     // SAFETY: identity-mapped read-only by the entry code, checked above.
     let blob: &'static [u8] = unsafe { core::slice::from_raw_parts(dtb_pa as *const u8, dtb_size) };
-    let Ok(dtb) = DtbView::parse(blob) else { halt() };
+    let Ok(dtb) = DtbView::parse(blob) else { kprintln!("[boot] the device tree does not parse"); halt() };
     if !dtb.machine_is(RK3399_COMPATIBLE) {
-        // No known device window: nothing here can even print.
+        // No known device window: nothing here can reach the UART.
+        kprintln!("[boot] not an RK3399 device tree");
         halt();
     }
 
@@ -235,11 +269,25 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
             }
         }
     }
+    for b in banks.as_slice() {
+        let base = b.base.next_multiple_of(4096);
+        let end = (b.base + b.size) & !0xFFF;
+        // TrustZone is never in the direct map, even if a bank claims it.
+        for part in split_out(DtbMemRegion { base, size: end.saturating_sub(base) }, TRUSTZONE) {
+            if part.size != 0 && mmu::map_range(VA_HHDM_BASE + part.base, part.base, part.size, PteFlags::KernelRw).is_err() {
+                uart8250::fatal(|w| {
+                    let _ = writeln!(w, "[mm] cannot map RAM {:#x}+{:#x} into the direct map", part.base, part.size);
+                });
+            }
+        }
+    }
     // Keep the entire RAM store outside every possible kexec destination, even
     // when the current kernel occupies part of one. The next boot derives the same
     // address from the DTB before its frame allocator can write anything there.
-    if initrd.is_none() {
-        let size = if banks.total_bytes() >= 512 << 20 { 64 << 20 } else { STORE_MIN_BLOCKS * STORE_BLOCK_SIZE as u64 };
+    // Only a store image in the initrd replaces it: a stock device tree may still name
+    // a Linux initramfs, which must not leave the RAM store without its carve-out.
+    if !initrd.is_some_and(|(s, e)| initrd_holds_store(banks.as_slice(), s, e)) {
+        let size = ram_store_bytes(banks.total_bytes());
         let mut excluded = cuts;
         for (r, base) in excluded[7..10].iter_mut().zip(KEXEC_SLOTS) {
             *r = DtbMemRegion { base, size: KEXEC_MAX_BYTES as u64 };
@@ -253,18 +301,6 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
         }
     }
     let usable = dtb.usable_memory(&cuts);
-    for b in banks.as_slice() {
-        let base = b.base.next_multiple_of(4096);
-        let end = (b.base + b.size) & !0xFFF;
-        // TrustZone is never in the direct map, even if a bank claims it.
-        for part in split_out(DtbMemRegion { base, size: end.saturating_sub(base) }, TRUSTZONE) {
-            if part.size != 0 && mmu::map_range(VA_HHDM_BASE + part.base, part.base, part.size, PteFlags::KernelRw).is_err() {
-                uart8250::fatal(|w| {
-                    let _ = writeln!(w, "[mm] cannot map RAM {:#x}+{:#x} into the direct map", part.base, part.size);
-                });
-            }
-        }
-    }
     // A loader may list ramoops only under reserved-memory, outside its usable banks.
     for pa in (RAMOOPS.base..RAMOOPS.base + RAMOOPS.size).step_by(4096) {
         let va = mmu::phys_to_virt(pa);
@@ -335,6 +371,60 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
         Err(e) => kprintln!("[safety] TSADC shutdown NOT armed: {:?}", e),
     }
 
+    // Factory-DTB OPP bring-up (A53 1416 MHz, A72 1800 MHz, Mali 600 MHz) before SMP bring-up.
+    let opp_ok = {
+        let (r, opp_err) = match bring_up_dho924s(soc_mmio(), OppTarget::DHO924S) {
+            Ok(r) => (r, None),
+            Err((r, e)) => (r, Some(e)),
+        };
+        let t = &r.telemetry;
+        if opp_err.is_none() {
+            kprintln!(
+                "[opp] A53 {}MHz@{}mV A72 {}MHz@{}mV Mali {}MHz@{}mV (CPLL={}MHz)",
+                r.cpu_l_hz / 1_000_000, r.cpu_l_uv_after / 1000,
+                r.cpu_b_hz / 1_000_000, r.cpu_b_uv_after / 1000,
+                r.gpu_hz / 1_000_000, r.gpu_uv_after / 1000,
+                t.cpll_hz / 1_000_000,
+            );
+        } else {
+            kprintln!(
+                "[opp] st={:?} RK808={:02x}{:02x} SYR827={:02x}{:02x} SYR828={:02x}{:02x} | A53 {}->{}mV {}MHz{} | A72 {}->{}mV {}MHz{} | Mali {}->{}mV {}MHz ({:?}) | CPLL={}MHz | con3={:#x}/{:#x}/{:#x}/{:#x} npll={:#x},{:#x},{:#x} | cs0..3={:#x},{:#x},{:#x},{:#x} cs4/5/6/12/13={:#x}/{:#x}/{:#x}/{:#x}/{:#x}->{:#x} cs15..22={:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x} cs47/48={:#x}/{:#x} | cg0/1/3/6/13/30={:#x}/{:#x}/{:#x}/{:#x}/{:#x}/{:#x}",
+                opp_err,
+                r.rk808_id.0, r.rk808_id.1,
+                r.syr827_id.0, r.syr827_id.1,
+                r.syr828_id.0, r.syr828_id.1,
+                r.cpu_l_uv_before / 1000, r.cpu_l_uv_after / 1000, r.cpu_l_hz / 1_000_000,
+                if r.cpu_l_skipped { "(skip)" } else { "" },
+                r.cpu_b_uv_before / 1000, r.cpu_b_uv_after / 1000, r.cpu_b_hz / 1_000_000,
+                if r.cpu_b_skipped { "(skip)" } else { "" },
+                r.gpu_uv_before / 1000, r.gpu_uv_after / 1000, r.gpu_hz / 1_000_000,
+                r.gpu_plan,
+                t.cpll_hz / 1_000_000,
+                t.aplll_con3, t.apllb_con3, t.gpll_con3, t.npll_con[3],
+                t.npll_con[0], t.npll_con[1], t.npll_con[2],
+                t.clksel_0_3[0], t.clksel_0_3[1], t.clksel_0_3[2], t.clksel_0_3[3],
+                t.clksel_4, t.clksel_5, t.clksel_6, t.clksel_12, t.clksel_13_before, t.clksel_13_after,
+                t.clksel_15_22[0], t.clksel_15_22[1], t.clksel_15_22[2], t.clksel_15_22[3],
+                t.clksel_15_22[4], t.clksel_15_22[5], t.clksel_15_22[6], t.clksel_15_22[7],
+                t.clksel_47, t.clksel_48,
+                t.clkgate_0, t.clkgate_1, t.clkgate_3, t.clkgate_6, t.clkgate_13, t.clkgate_30,
+            );
+        }
+        opp_err.is_none()
+    };
+
+    // A completed OPP bring-up clocked I2C0 in the PMUCRU and set its pinmux and divider. One
+    // that stopped early may have left it gated, and an access would stall the bus.
+    if opp_ok {
+        let mut i2c = I2c::new(soc_mmio(), I2C0_BASE);
+        if rk808::verify_live(&mut i2c).is_ok() {
+            let secs = rk808_rtc::read_utc_secs(&mut i2c).ok();
+            pal_arm64::init_rtc(i2c, secs);
+        }
+    } else {
+        kprintln!("[rtc] skipped: the OPP bring-up stopped before I2C0 was known clocked");
+    }
+
     // The other cores.
     let (major, minor) = psci::version();
     let mut started: [Option<BringUp>; MAX_CPUS] = [None; MAX_CPUS];
@@ -363,13 +453,20 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
             BootNetwork::DEFAULT
         }
     };
+    if !args.split_ascii_whitespace().any(|w| w.starts_with("mkp_ip=")) {
+        // `kexec -s` (kexec_file_load) ignores `--dtb`: the next kernel gets the old kernel's own
+        // tree with its bootargs removed. `kexec -c --dtb=<tree>` hands over the given tree.
+        kprintln!("[net] no mkp_ip in the device tree's bootargs (loaded by `kexec -s`, which drops --dtb?): OTA unreachable until the no-peer reset");
+    }
     // The boot store.
     match mount_store(&dtb, initrd) {
         Ok(what) => kprintln!("[store] {}", what),
         Err(why) => {
-            let size = if banks.total_bytes() >= 512 << 20 { 64 << 20 } else { STORE_MIN_BLOCKS as usize * STORE_BLOCK_SIZE };
+            // Without a carve-out the heap backs it, capped to one allocation it can make.
+            let size = heap_ram_store_bytes(banks.total_bytes()) as usize;
+            let kib = if cuts[10].size != 0 { cuts[10].size >> 10 } else { size as u64 >> 10 };
             match mount_fallback(cuts[10], size, epoch, kernel_pa, network.ota_key.as_ref()) {
-                Ok(()) => kprintln!("[store] {}. Using a {} KiB RAM store", why, size >> 10),
+                Ok(()) => kprintln!("[store] {}. Using a {} KiB RAM store", why, kib),
                 Err(e) => kprintln!("[store] {}. Could not create RAM store: {:?}", why, e),
             }
         }
@@ -383,13 +480,11 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
         mm_heap::heap_bytes() >> 10,
         uart8250::dropped()
     );
-    super::dho900_display::init(epoch, boot_ms, cpu_mc);
-    super::dho900_hw::init();
-    super::dho900_display::refresh_chrome();
+    // The USB host controllers come up only once Ethernet serves (`ota_safe::start_usb_after_net`).
     pal_arm64::init(banks.total_bytes(), epoch);
     BOOT_ALIASES_READY.store(started.iter().flatten().all(|b| b.result.is_err() || b.online), core::sync::atomic::Ordering::Release);
     let args = Box::new(OtaBoot { network, epoch, slots: [cuts[7], cuts[8], cuts[9]],
-        dtb: DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog });
+        dtb: DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog, boot_ms, cpu_mc });
     let args = Box::into_raw(args).cast::<u8>();
     if super::sched_arm64::spawn_kernel_thread(serve_ota, args, Some(0)).is_none() {
         // Keep the original maintenance path alive under memory pressure.
@@ -400,13 +495,13 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
 
 
 struct OtaBoot {
-    network: BootNetwork, epoch: u64, slots: [DtbMemRegion; 3], dtb: DtbMemRegion, watchdog: Watchdog<PhysMmio>,
+    network: BootNetwork, epoch: u64, slots: [DtbMemRegion; 3], dtb: DtbMemRegion, watchdog: Watchdog<PhysMmio>, boot_ms: u64, cpu_mc: Option<i32>,
 }
 extern "C" fn serve_ota(arg: *mut u8) {
     let _kernel = super::sched_arm64::critical_section();
     let args = unsafe { Box::from_raw(arg.cast::<OtaBoot>()) };
-    let OtaBoot { network, epoch, slots, dtb, watchdog } = *args;
-    ota_safe::serve(network, epoch, &slots, dtb, watchdog);
+    let OtaBoot { network, epoch, slots, dtb, watchdog, boot_ms, cpu_mc } = *args;
+    ota_safe::serve(network, epoch, &slots, dtb, watchdog, boot_ms, cpu_mc);
 }
 
 /// `r` without `cut`: up to two pieces.
@@ -532,8 +627,8 @@ fn mount_fallback(reserved: DtbMemRegion, size: usize, epoch: u64, kernel_pa: u6
 }
 
 /// A store in the initrd first (a `makepad-store` image the loader put in RAM), else the SD
-/// card's `makepad` partition. The card is only read here: its stock partitions are checked
-/// against the DHO900 layout and are never writable.
+/// card's `makepad` partition. Stock partitions are verified against the DHO900 layout first and
+/// are never writable; only the verified `makepad` partition is opened writable.
 fn mount_store(dtb: &DtbView, initrd: Option<(u64, u64)>) -> Result<alloc::string::String, &'static str> {
     use alloc::format;
     if let Some((s, e)) = initrd {
@@ -563,9 +658,11 @@ fn mount_store(dtb: &DtbView, initrd: Option<(u64, u64)>) -> Result<alloc::strin
     if table.find(dho900_card::MAKEPAD_PARTITION).is_none() {
         return Err("the card has no `makepad` partition (stock layout verified; nothing written)");
     }
-    let dev = SdBlockDevice::open(host, &table, dho900_card::MAKEPAD_PARTITION, false).map_err(|_| "the makepad partition is out of range")?;
+    let dev = SdBlockDevice::open(host, &table, dho900_card::MAKEPAD_PARTITION, true).map_err(|_| "the makepad partition is out of range")?;
+    let (lba_start, lba_end) = dev.lba_range();
+    kprintln!("[store] SD makepad partition writable (LBA range {lba_start}..{lba_end})");
     let store = mount_on(StoreDev::Sd(dev)).map_err(|_| "the makepad partition holds no store")?;
-    let msg = format!("SD card ({} MiB): makepad partition, generation {}, {} keys", card.sectors >> 11, store.superblock().generation, store.kv_count());
+    let msg = format!("SD card ({} MiB): makepad partition writable, generation {}, {} keys", card.sectors >> 11, store.superblock().generation, store.kv_count());
     *STORE.lock() = Some(store);
     Ok(msg)
 }

@@ -5,10 +5,12 @@ use std::rc::Rc;
 mod class_set;
 mod emoji;
 pub mod exec;
+pub(crate) mod scan;
 pub use class_set::ClassSetOp;
-pub const MAX_REGEX_PATTERN_LEN: usize = 65_536;
+pub use scan::StartHint;
+pub const MAX_REGEX_PATTERN_LEN: usize = 32 << 20;
 pub const MAX_REGEX_CAPTURES: u16 = 256;
-pub const MAX_REGEX_NESTING: u16 = 64;
+pub const MAX_REGEX_NESTING: u16 = 256;
 pub const MAX_REGEX_OPS: usize = 65_536;
 pub const MAX_REGEX_BACKTRACK_STACK: usize = 131_072;
 pub const MAX_REGEX_REGISTERS: u16 = 256;
@@ -96,14 +98,18 @@ pub enum ReOp {
 #[derive(Clone, Debug)]
 pub struct CompiledRegExp {
     pub pattern: Rc<str>, pub escaped_source: Rc<str>, pub flags: RegExpFlags, pub flags_str: Rc<str>,
+    pub(crate) pattern_utf16: Option<Rc<[u16]>>, pub(crate) escaped_source_utf16: Option<Rc<[u16]>>,
     pub capture_count: u16, pub named_groups: Vec<(Rc<str>, Vec<u16>)>,
     pub register_count: u16, pub ops: Vec<ReOp>, pub classes: Vec<CharClass>,
+    pub(crate) class_ascii: Vec<([u64; 2], [u64; 2])>,
+    pub start_hint: StartHint,
 }
 impl CompiledRegExp {
     pub fn approx_bytes(&self) -> usize {
         use std::mem::size_of;
         size_of::<Self>() + self.pattern.len() + self.escaped_source.len() + self.flags_str.len()
             + self.ops.capacity() * size_of::<ReOp>() + self.classes.capacity() * size_of::<CharClass>()
+            + self.class_ascii.capacity() * size_of::<([u64; 2], [u64; 2])>() + self.start_hint.approx_bytes()
             + self.classes.iter().map(|c| c.ranges.capacity() * 8 + c.builtins.capacity()
                 + c.props.capacity() * size_of::<(UnicodeProp,bool)>() + c.nested.capacity() * 4
                 + c.strings.iter().map(|s| size_of::<Vec<u32>>() + s.capacity() * 4).sum::<usize>()
@@ -629,13 +635,50 @@ fn escaped_source(pattern: &str) -> Rc<str> {
     out.into()
 }
 
+fn escaped_source_utf16(pattern: &[u16]) -> Rc<[u16]> {
+    if pattern.is_empty() { return Rc::from([b'(' as u16, b'?' as u16, b':' as u16, b')' as u16]); }
+    let mut out = Vec::with_capacity(pattern.len());
+    let (mut class, mut escaped) = (false, false);
+    for &u in pattern {
+        let line: Option<&str> = match u { 0x0A => Some("n"), 0x0D => Some("r"), 0x2028 => Some("u2028"), 0x2029 => Some("u2029"), _ => None };
+        if let Some(s) = line {
+            if !escaped { out.push(b'\\' as u16); }
+            out.extend(s.bytes().map(u16::from));
+        } else {
+            if !escaped {
+                if u == b'/' as u16 && !class { out.push(b'\\' as u16); }
+                if u == b'[' as u16 { class = true; } else if u == b']' as u16 { class = false; }
+            }
+            out.push(u);
+        }
+        escaped = !escaped && u == b'\\' as u16;
+    }
+    Rc::from(out)
+}
+
 pub fn compile(pattern: &str, flags: &str) -> Result<Rc<CompiledRegExp>> {
     compile_with_flags(pattern, RegExpFlags::parse(flags)?)
+}
+pub(crate) fn compile_js(pattern: crate::wtf16::JsStr<'_>, flags: &str) -> Result<Rc<CompiledRegExp>> {
+    match pattern {
+        crate::wtf16::JsStr::Utf8(s) => compile(s, flags),
+        crate::wtf16::JsStr::Utf16(u) => {
+            let flags = RegExpFlags::parse(flags)?;
+            if u.len() > MAX_REGEX_PATTERN_LEN { return Err(error("Regular expression pattern too long")); }
+            let input = if flags.unicode_mode() { pattern.code_points() } else { u.iter().copied().map(u32::from).collect() };
+            let lossy = String::from_utf16_lossy(u);
+            compile_input(&lossy, Some(Rc::from(u)), input, flags)
+        }
+    }
 }
 pub fn compile_with_flags(pattern: &str, flags: RegExpFlags) -> Result<Rc<CompiledRegExp>> {
     if pattern.len() > MAX_REGEX_PATTERN_LEN { return Err(error("Regular expression pattern too long")); }
     let unicode = flags.unicode_mode();
     let input = if unicode { pattern.chars().map(u32::from).collect() } else { pattern.encode_utf16().map(u32::from).collect() };
+    compile_input(pattern, None, input, flags)
+}
+fn compile_input(pattern: &str, pattern_utf16: Option<Rc<[u16]>>, input: Vec<u32>, flags: RegExpFlags) -> Result<Rc<CompiledRegExp>> {
+    let unicode = flags.unicode_mode();
     let sets = flags.has(RegExpFlags::UNICODE_SETS);
     let mut p = Parser { input, at:0, unicode, sets, total:0, seen:0, names:Vec::new(), classes:Vec::new() };
     p.count_groups()?;
@@ -644,7 +687,11 @@ pub fn compile_with_flags(pattern: &str, flags: RegExpFlags) -> Result<Rc<Compil
     let mut e = Emitter { ops:Vec::new(), flags, used:0, peak:0 };
     e.node(&tree,false)?;
     e.emit(ReOp::Match)?;
+    let escaped_source_utf16 = pattern_utf16.as_deref().map(escaped_source_utf16);
+    let class_ascii = scan::compute_class_ascii(&p.classes, unicode);
+    let start_hint = scan::compute_start_hint(&e.ops, &class_ascii, unicode);
     Ok(Rc::new(CompiledRegExp { pattern:pattern.into(), escaped_source:escaped_source(pattern), flags,
-        flags_str:flags.to_canonical_string().into(), capture_count:p.total, named_groups:p.names,
-        register_count:e.peak, ops:e.ops, classes:p.classes }))
+        flags_str:flags.to_canonical_string().into(), pattern_utf16, escaped_source_utf16,
+        capture_count:p.total, named_groups:p.names, register_count:e.peak, ops:e.ops, classes:p.classes,
+        class_ascii, start_hint }))
 }

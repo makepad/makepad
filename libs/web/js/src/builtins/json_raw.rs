@@ -112,7 +112,7 @@ pub(super) fn raw_json(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> 
     let key = cx.vm.atoms.intern("rawJSON");
     let value = cx.vm.new_string(&text);
     cx.vm.define_value(raw, key, value, PropFlags(PropFlags::ENUMERABLE));
-    cx.vm.heap.obj_mut(raw).extensible = false;
+    cx.vm.heap.obj_mut(raw).set_extensible(false);
     Ok(JsValue::from_obj(raw))
 }
 

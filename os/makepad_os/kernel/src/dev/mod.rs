@@ -1,6 +1,7 @@
 //! The devices the micro-HAL drives itself: the serial line, the console, the boot framebuffer, the VirtIO
-//! block, network and input devices, the NVMe SSD, the 2.5 GbE NIC, the xHCI controllers and,
-//! for self-test builds, the hypervisor's exit port. PCI Express functions are found and routed
+//! block, network and input devices, the NVMe SSD, the 2.5 GbE NIC, the xHCI controllers with
+//! the USB class devices on them (`makepad_os_usb_class`) and, for self-test builds, the
+//! hypervisor's exit port. PCI Express functions are found and routed
 //! here; the other ones are driven from the JIT image (`pci`).
 //!
 //! The rest of the kernel names no network or input driver: it calls `net` and `input`, which
@@ -10,6 +11,7 @@ pub mod console;
 pub mod font8x16;
 pub mod gop;
 pub mod input;
+pub mod intel_nic;
 pub mod mmio;
 pub mod net;
 pub mod nvme;
@@ -18,6 +20,7 @@ pub mod pci;
 pub mod qemu_exit;
 pub mod r8125;
 pub mod serial;
+pub(crate) mod tpm2;
 pub mod virtio_blk;
 pub mod virtio_input;
 pub mod virtio_net;
@@ -81,6 +84,11 @@ fn print_mac(name: &str, mac: [u8; 6]) {
 /// from here on (`net`).
 pub fn init(bi: &BootInfo) {
     crate::arch::x86_64::iommu::init(bi);
+    match tpm2::init(bi) {
+        Ok(()) => kprintln!("[tpm2] CRB ready"),
+        Err(HalError::NotFound | HalError::Unsupported) => {}
+        Err(e) => kprintln!("[tpm2] not started: {:?}", e),
+    }
     pci::init(bi);
     if !crate::mm::dma::usable() {
         // Every driver below gives its device physical addresses to read and write. With an
@@ -123,7 +131,18 @@ pub fn init(bi: &BootInfo) {
             Err(e) => kprintln!("[r8125] not started: {:?}", e),
         }
     }
-    net::select(net_device);
+    if net_device == net::NONE {
+        match intel_nic::init() {
+            Ok(mac) => {
+                print_mac("intel-nic", mac);
+                net_device = net::INTEL;
+            }
+            Err(HalError::NotFound) => {}
+            Err(e) => kprintln!("[intel-nic] not started: {:?}", e),
+        }
+    }
+    // Without a NIC the network goes to a USB Ethernet adapter, whenever one is plugged in.
+    net::select(if net_device == net::NONE { net::USB_ETH } else { net_device });
     match xhci::init() {
         Ok(controllers) => kprintln!("[xhci] {} controllers started", controllers),
         Err(HalError::NotFound) => {}
@@ -137,6 +156,7 @@ pub fn init(bi: &BootInfo) {
 /// devices are reset, and last every claimed PCIe function loses bus mastering.
 pub fn quiesce() {
     xhci::quiesce();
+    intel_nic::quiesce();
     r8125::quiesce();
     nvme::quiesce();
     virtio_input::quiesce();

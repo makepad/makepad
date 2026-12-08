@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::dirty::{attr_flags, DomDirtyFlags, InDocCache};
 use crate::events::{EventState, MutationKind, MutationRecord};
 use crate::node::{
     is_form_associated, Attr, AttrNamespace, DoctypeData, DomError, ElementData, FormControlState,
@@ -21,10 +22,18 @@ pub struct Dom {
     free: Vec<NodeId>,
     /// Counts tree, attribute and character data mutations.
     pub(crate) generation: u64,
+    /// What the mutations since the last `take_dirty_flags` may have changed.
+    pub(crate) dirty_flags: DomDirtyFlags,
+    /// Which slots are in one document's host-including tree, rebuilt lazily.
+    pub(crate) in_doc: InDocCache,
     /// Elements by their `id` attribute, connected or not. A lookup keeps the
     /// ones under the asked root, so connecting and disconnecting a subtree
     /// costs the index nothing.
     pub(crate) id_index: HashMap<String, Vec<NodeId>>,
+    /// Manual slot assignments (`slot` -> manually assigned slottables in order).
+    pub(crate) manual_slots: HashMap<NodeId, Vec<NodeId>>,
+    /// Reverse index for manual slot assignments (`slottable` -> `slot`).
+    pub(crate) manual_slot_of: HashMap<NodeId, NodeId>,
     pub(crate) events: EventState,
 }
 
@@ -35,7 +44,11 @@ impl Dom {
             nodes: vec![None],
             free: Vec::new(),
             generation: 0,
+            dirty_flags: DomDirtyFlags::ALL,
+            in_doc: InDocCache::default(),
             id_index: HashMap::new(),
+            manual_slots: HashMap::new(),
+            manual_slot_of: HashMap::new(),
             events: EventState::default(),
         };
         let doc = dom.create_document();
@@ -45,6 +58,7 @@ impl Dom {
     pub(crate) fn alloc(&mut self, data: NodeData) -> NodeId {
         let node = Node::new(data);
         if let Some(id) = self.free.pop() {
+            self.in_doc.forget_slot(id.index());
             self.nodes[id.index()] = Some(node);
             return id;
         }
@@ -225,6 +239,11 @@ impl Dom {
         self.generation
     }
 
+    /// The number of arena slots, live or free (slot 0 included).
+    pub fn slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// The number of live nodes in the arena.
     pub fn node_count(&self) -> usize {
         self.nodes.len() - 1 - self.free.len()
@@ -321,7 +340,7 @@ impl Dom {
             reference = self.next_sibling(child);
         }
         let observed = self.events.has_observers();
-        let moved: Vec<NodeId> = if self.node(child).is_some_and(Node::is_fragment) {
+        let moved: Vec<NodeId> = if self.node(child).is_some_and(Node::is_fragment_like) {
             let nodes: Vec<NodeId> = self.children(child).collect();
             for &n in &nodes {
                 self.unlink(n);
@@ -346,7 +365,7 @@ impl Dom {
         for &n in &moved {
             self.link(parent, n, reference);
         }
-        self.generation += 1;
+        self.bump(DomDirtyFlags::TREE);
         if observed && !moved.is_empty() {
             self.queue_mutation(MutationRecord {
                 added_nodes: moved,
@@ -369,6 +388,42 @@ impl Dom {
         Ok(())
     }
 
+    /// Like [`Self::remove_child`], additionally attaching transient mutation
+    /// observers to `child` per WHATWG DOM §4.3.2.
+    pub fn remove_child_with_transient(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        if self.node(parent).is_none() || self.node(child).is_none() {
+            return Err(DomError::InvalidNode);
+        }
+        if self.parent(child) != Some(parent) {
+            return Err(DomError::NotFound);
+        }
+        self.detach_with_transient(child);
+        Ok(())
+    }
+
+    /// Takes a node out of its parent, if it has one, and attaches transient
+    /// mutation observers (WHATWG DOM §4.3.2). Callers must invoke
+    /// [`Self::clear_transient_observers`] after delivering records.
+    pub fn detach_with_transient(&mut self, child: NodeId) {
+        let Some(parent) = self.parent(child) else {
+            return;
+        };
+        let record = self.events.has_observers().then(|| {
+            self.attach_transient_observers(child, parent);
+            MutationRecord {
+                removed_nodes: vec![child],
+                previous_sibling: self.prev_sibling(child),
+                next_sibling: self.next_sibling(child),
+                ..MutationRecord::new(MutationKind::ChildList, parent)
+            }
+        });
+        self.unlink(child);
+        self.bump(DomDirtyFlags::TREE);
+        if let Some(record) = record {
+            self.queue_mutation(record);
+        }
+    }
+
     /// Takes a node out of its parent, if it has one.
     pub fn detach(&mut self, child: NodeId) {
         let Some(parent) = self.parent(child) else {
@@ -381,14 +436,14 @@ impl Dom {
             ..MutationRecord::new(MutationKind::ChildList, parent)
         });
         self.unlink(child);
-        self.generation += 1;
+        self.bump(DomDirtyFlags::TREE);
         if let Some(record) = record {
             self.queue_mutation(record);
         }
     }
 
     /// The DOM standard's "ensure pre-insertion validity".
-    fn ensure_insert_valid(
+    pub(crate) fn ensure_insert_valid(
         &self,
         parent: NodeId,
         child: NodeId,
@@ -403,18 +458,8 @@ impl Dom {
         };
         // A node never goes under itself, its descendants, the content of a
         // template it contains, or the shadow tree of a host it contains.
-        let mut n = Some(parent);
-        while let Some(id) = n {
-            if id == child {
-                return Err(DomError::HierarchyRequest);
-            }
-            let node = self.node(id).ok_or(DomError::InvalidNode)?;
-            n = match (node.parent, &node.data) {
-                (Some(p), _) => Some(p),
-                (None, NodeData::Fragment { host }) => *host,
-                (None, NodeData::ShadowRoot { host, .. }) => Some(*host),
-                _ => None,
-            };
+        if self.is_host_including_inclusive_ancestor(child, parent) {
+            return Err(DomError::HierarchyRequest);
         }
         if let Some(r) = reference {
             if self.node(r).is_none() {
@@ -425,7 +470,7 @@ impl Dom {
             }
         }
         match &child_node.data {
-            NodeData::Document { .. } | NodeData::ShadowRoot { .. } => return Err(DomError::HierarchyRequest),
+            NodeData::Document { .. } => return Err(DomError::HierarchyRequest),
             NodeData::Doctype(_) if !parent_is_doc => return Err(DomError::HierarchyRequest),
             NodeData::Text(_) if parent_is_doc => return Err(DomError::HierarchyRequest),
             _ => {}
@@ -459,7 +504,7 @@ impl Dom {
         let parent_has_element = self.children(parent).any(is_el);
         let element_child_ok = || !parent_has_element && !doctype_from(reference);
         match &child_node.data {
-            NodeData::Fragment { .. } => {
+            NodeData::Fragment { .. } | NodeData::ShadowRoot { .. } => {
                 let elements = self.children(child).filter(|&c| is_el(c)).count();
                 let has_text = self.children(child).any(|c| self.node(c).is_some_and(Node::is_text));
                 if has_text || elements > 1 || (elements == 1 && !element_child_ok()) {
@@ -487,6 +532,7 @@ impl Dom {
 
     /// Sets the links of a parentless `child` under `parent`, before `before`.
     pub(crate) fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        self.note_tree_change(parent, child);
         let prev = match before {
             Some(b) => self.prev_sibling(b),
             None => self.last_child(parent),
@@ -523,7 +569,7 @@ impl Dom {
     }
 
     /// Clears the links between a node and its parent and siblings.
-    fn unlink(&mut self, child: NodeId) {
+    pub(crate) fn unlink(&mut self, child: NodeId) {
         let Some(node) = self.node_mut(child) else {
             return;
         };
@@ -531,6 +577,7 @@ impl Dom {
         let Some(parent) = parent else {
             return;
         };
+        self.note_tree_change(parent, child);
         match prev {
             Some(p) => {
                 if let Some(p) = self.node_mut(p) {
@@ -591,11 +638,12 @@ impl Dom {
             if let Some(old_id) = old_id {
                 self.unindex_id(&old_id, id);
             }
+            self.forget_manual_slot_node(id);
             self.events.forget_node(id);
             self.nodes[id.index()] = None;
             self.free.push(id);
         }
-        self.generation += 1;
+        self.bump(DomDirtyFlags::TREE);
     }
 
     // ----- character data -----
@@ -615,12 +663,13 @@ impl Dom {
 
     fn edit_character_data(&mut self, node: NodeId, edit: impl FnOnce(&mut String)) {
         let observed = self.events.has_observers();
+        let flags = self.text_change_flags(node);
         let Some(NodeData::Text(s) | NodeData::Comment(s)) = self.node_mut(node).map(|n| &mut n.data) else {
             return;
         };
         let old = observed.then(|| s.clone());
         edit(s);
-        self.generation += 1;
+        self.bump(flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 old_value: old,
@@ -648,20 +697,23 @@ impl Dom {
     /// same qualified name keeps its position and takes the value.
     pub fn set_attr_ns(&mut self, el: NodeId, ns: AttrNamespace, name: &str, value: &str) {
         let observed = self.events.has_observers();
+        let Some(flags) = self.element_data(el).map(|e| attr_flags(e, ns, name)) else {
+            return;
+        };
         let Some(data) = self.element_mut(el) else {
             return;
         };
-        let old = match data.attrs.iter_mut().find(|a| a.name == name) {
+        let old = match data.attrs.iter_mut().find(|a| a.ns == ns && a.name == name) {
             Some(attr) => Some(std::mem::replace(&mut attr.value, value.to_string())),
             None => {
                 data.attrs.push(Attr { ns, name: name.to_string(), value: value.to_string() });
                 None
             }
         };
-        if name == "class" {
+        if ns == AttrNamespace::None && name == "class" {
             data.classes = split_classes(value);
         }
-        if name == "id" {
+        if ns == AttrNamespace::None && name == "id" {
             if let Some(old) = &old {
                 self.unindex_id(old, el);
             }
@@ -669,10 +721,11 @@ impl Dom {
                 self.id_index.entry(value.to_string()).or_default().push(el);
             }
         }
-        self.generation += 1;
+        self.bump(flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
+                attribute_namespace: (ns != AttrNamespace::None).then_some(ns),
                 old_value: old,
                 ..MutationRecord::new(MutationKind::Attributes, el)
             });
@@ -687,17 +740,49 @@ impl Dom {
         let Some(pos) = data.attrs.iter().position(|a| a.name == name) else {
             return;
         };
-        let old = data.attrs.remove(pos).value;
-        if name == "class" {
+        let removed = data.attrs.remove(pos);
+        let flags = attr_flags(data, removed.ns, name);
+        let old = removed.value;
+        if removed.ns == AttrNamespace::None && name == "class" {
             data.classes.clear();
         }
-        if name == "id" {
+        if removed.ns == AttrNamespace::None && name == "id" {
             self.unindex_id(&old, el);
         }
-        self.generation += 1;
+        self.bump(flags);
         if observed {
             self.queue_mutation(MutationRecord {
                 attribute_name: Some(name.to_string()),
+                attribute_namespace: (removed.ns != AttrNamespace::None).then_some(removed.ns),
+                old_value: Some(old),
+                ..MutationRecord::new(MutationKind::Attributes, el)
+            });
+        }
+    }
+
+    /// Removes the attribute matching exact `(ns, name)` pair.
+    pub fn remove_attr_ns(&mut self, el: NodeId, ns: AttrNamespace, name: &str) {
+        let observed = self.events.has_observers();
+        let Some(data) = self.element_mut(el) else {
+            return;
+        };
+        let Some(pos) = data.attrs.iter().position(|a| a.ns == ns && a.name == name) else {
+            return;
+        };
+        let removed = data.attrs.remove(pos);
+        let flags = attr_flags(data, ns, name);
+        let old = removed.value;
+        if ns == AttrNamespace::None && name == "class" {
+            data.classes.clear();
+        }
+        if ns == AttrNamespace::None && name == "id" {
+            self.unindex_id(&old, el);
+        }
+        self.bump(flags);
+        if observed {
+            self.queue_mutation(MutationRecord {
+                attribute_name: Some(name.to_string()),
+                attribute_namespace: (ns != AttrNamespace::None).then_some(ns),
                 old_value: Some(old),
                 ..MutationRecord::new(MutationKind::Attributes, el)
             });
@@ -741,7 +826,7 @@ impl Dom {
             let before = data.pseudo;
             data.pseudo.set(state, on);
             if data.pseudo != before {
-                self.generation += 1;
+                self.bump(DomDirtyFlags::ATTR);
             }
         }
     }
@@ -749,7 +834,7 @@ impl Dom {
     /// The form control state of a form-associated element, for the runtime
     /// to edit. Counts as a mutation.
     pub fn form_state_mut(&mut self, el: NodeId) -> Option<&mut FormControlState> {
-        self.generation += 1;
+        self.bump(DomDirtyFlags::ATTR);
         self.element_mut(el)?.form.as_mut()
     }
 

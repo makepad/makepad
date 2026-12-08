@@ -16,7 +16,7 @@ pub(super) struct Space {
 }
 
 /// The bounding rectangle of `r` under `m`.
-fn map_rect(m: [f32; 6], r: Rect) -> Rect {
+pub(super) fn map_rect(m: [f32; 6], r: Rect) -> Rect {
     let pts = [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())]
         .map(|(x, y)| map_point(m, Point::new(x, y)));
     let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
@@ -25,11 +25,38 @@ fn map_rect(m: [f32; 6], r: Rect) -> Rect {
 }
 
 impl Space {
-    pub(super) fn new(m: [f32; 6]) -> Option<Self> {
+    pub(super) fn new(mut m: [f32; 6]) -> Option<Self> {
+        let max_lin = m[..4].iter().fold(0.0f32, |n, v| n.max(v.abs()));
+        // A turn of 90, 180, 270 or 360 degrees leaves a sine/cosine residue of ~1e-7 behind,
+        // which also leaks ~1e-5 into the origin translation and can flip half-pixel rounding.
+        let zero_pair = |a: f32, b: f32| a.abs().max(b.abs()) <= 1e-6 * max_lin;
+        let (axis, trig_noise) = if zero_pair(m[1], m[2]) {
+            let noise = m[1].abs().max(m[2].abs());
+            if noise > 0.0 {
+                m[1] = 0.0;
+                m[2] = 0.0;
+            }
+            (true, noise)
+        } else if zero_pair(m[0], m[3]) {
+            let noise = m[0].abs().max(m[3].abs());
+            if noise > 0.0 {
+                m[0] = 0.0;
+                m[3] = 0.0;
+            }
+            (true, noise)
+        } else {
+            (false, 0.0)
+        };
+        if trig_noise > 0.0 {
+            let tol = (trig_noise * 1e4).min(1e-3);
+            for t in &mut m[4..6] {
+                let q = (*t * 64.0).round() / 64.0;
+                if (*t - q).abs() <= tol {
+                    *t = q;
+                }
+            }
+        }
         let inv = invert_affine(m)?;
-        // A turn of 180 or 360 degrees leaves a sine of about 1e-7 behind.
-        let none = |a: f32, b: f32| a.abs().max(b.abs()) <= 1e-6 * m[..4].iter().fold(0.0, |n: f32, v| n.max(v.abs()));
-        let axis = none(m[1], m[2]) || none(m[0], m[3]);
         Some(Self { m, inv, scale: (m[0] * m[3] - m[1] * m[2]).abs().sqrt(), axis })
     }
 

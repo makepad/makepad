@@ -121,7 +121,13 @@ unary! {
     tanh => f64::tanh,
     asinh => f64::asinh,
     acosh => f64::acosh,
-    atanh => f64::atanh,
+    atanh => |x| {
+        let a = x.abs();
+        if x.is_nan() || a > 1.0 { return f64::NAN; }
+        if a == 1.0 { return f64::INFINITY.copysign(x); }
+        if a == 0.0 { return x; }
+        (0.5 * (2.0 * a / (1.0 - a)).ln_1p()).copysign(x)
+    },
     fround => |x| x as f32 as f64,
     f16round => |x| super::array_buffer::f16_bits_to_f64(super::array_buffer::f64_to_f16_bits(x)),
 }

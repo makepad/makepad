@@ -32,10 +32,11 @@ pub const PA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 pub const VA_BITS: u32 = 48;
 pub const MAX_GPU_VA: u64 = 1u64 << VA_BITS;
 
-/// Valid L0..L2 table descriptor tag bits (`[1:0] = 0b11`).
+/// Valid L0..L2 table descriptor tag bits (`ENTRY_IS_PTE = 0b11`).
 pub const PTE_TYPE_TABLE: u64 = 0x3;
-/// Valid L3 page descriptor tag bits (`[1:0] = 0b11`).
-pub const PTE_TYPE_PAGE: u64 = 0x3;
+/// Valid L3 leaf ATE descriptor tag bits (`ENTRY_IS_ATE = 0b01` on ARM Mali Midgard LPAE;
+/// unlike CPU Stage-1 where L3 is `0b11`, putting `0b11` at L3 triggers `0xC3` L3 translation fault).
+pub const PTE_TYPE_PAGE: u64 = 0x1;
 /// Mali LPAE Read permission bit (`bit 6`).
 pub const PTE_AP_READ: u64 = 1 << 6;
 /// Mali LPAE Write permission bit (`bit 7`).
@@ -84,16 +85,26 @@ impl MapFlags {
         shareability: Shareability::Inner,
     };
 
-    /// Read + Execute, Normal-NC (`AS_MEMATTR[0] = 0x48`), for uploaded Midgard shader binaries.
+    /// Read + Execute, GPU-cached WB (`AS_MEMATTR[1] = 0x88`), for uploaded Midgard shader binaries.
     pub const SHADER_RX: Self = Self {
         read: true,
         write: false,
         exec: true,
-        attr_idx: 0,
+        attr_idx: 1,
         shareability: Shareability::Inner,
     };
 
-    /// Read/Write, Execute-Never, GPU-cached WB (`AS_MEMATTR[1] = 0x88`) for tiler heap / varyings.
+    /// Read-Only, Execute-Never, GPU-cached WB (`AS_MEMATTR[1] = 0x88`) for UBOs, VBs, IBs, and read-only textures.
+    pub const GPU_CACHED_RO: Self = Self {
+        read: true,
+        write: false,
+        exec: false,
+        attr_idx: 1,
+        shareability: Shareability::Inner,
+    };
+
+    /// Read/Write, Execute-Never, GPU-cached WB (`AS_MEMATTR[1] = 0x88`) for tiler heap, varyings,
+    /// descriptors, render targets, and scanout framebuffer (flushed by JS `CFG_END_FLUSH_CLEAN_INVALIDATE`).
     pub const GPU_CACHED_RW: Self = Self {
         read: true,
         write: true,
@@ -147,8 +158,13 @@ pub fn encode_lockaddr(va: u64, size: u64) -> u64 {
     if size == 0 || size >= MAX_GPU_VA {
         return 47;
     }
-    let aligned_size = size.max(PAGE_SIZE as u64).next_power_of_two();
-    let width = (aligned_size.trailing_zeros().saturating_sub(1)).clamp(11, 47) as u64;
+    let end = va.saturating_add(size.max(PAGE_SIZE as u64)).saturating_sub(1);
+    let diff = va ^ end;
+    let width = if diff == 0 {
+        11u64
+    } else {
+        (63 - diff.leading_zeros()).clamp(11, 47) as u64
+    };
     let mask = !((1u64 << (width + 1)) - 1);
     (va & mask) | width
 }

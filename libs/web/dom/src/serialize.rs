@@ -1,7 +1,31 @@
 //! HTML serialization, after the standard's "serializing HTML fragments".
 
-use crate::node::{ElementData, Namespace, NodeData, NodeId};
+use crate::node::{
+    AttrNamespace, ElementData, Namespace, NodeData, NodeId, ShadowMode, SlotAssignmentMode,
+};
 use crate::tree::Dom;
+
+/// Options for HTML fragment serialization (WHATWG HTML §13.3 / `Element.getHTML`).
+#[derive(Clone, Copy, Debug)]
+pub struct HtmlSerializeOptions<'a> {
+    /// Whether scripting is enabled (`<noscript>` text stays unescaped when `true`).
+    pub scripting: bool,
+    /// Emit declarative `<template shadowrootmode=...>` wrappers for shadow roots
+    /// marked `serializable: true`.
+    pub serializable_shadow_roots: bool,
+    /// Additional shadow roots to serialize regardless of their `serializable` flag.
+    pub shadow_roots: &'a [NodeId],
+}
+
+impl Default for HtmlSerializeOptions<'static> {
+    fn default() -> Self {
+        Self {
+            scripting: true,
+            serializable_shadow_roots: false,
+            shadow_roots: &[],
+        }
+    }
+}
 
 /// HTML elements that have no end tag.
 fn is_void(tag: &str) -> bool {
@@ -13,14 +37,13 @@ fn is_void(tag: &str) -> bool {
 }
 
 /// HTML elements whose text children are written without escaping.
-/// `noscript` is one of them because the parser, with scripting on, reads its
-/// content as text.
-fn is_raw_text(e: &ElementData) -> bool {
+/// `noscript` is raw text only when scripting is enabled.
+fn is_raw_text(e: &ElementData, scripting: bool) -> bool {
     e.ns == Namespace::Html
-        && matches!(
+        && (matches!(
             e.tag.as_str(),
-            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" | "noscript"
-        )
+            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+        ) || (scripting && e.tag == "noscript"))
 }
 
 fn escape(text: &str, attribute: bool, out: &mut String) {
@@ -39,24 +62,46 @@ fn escape(text: &str, attribute: bool, out: &mut String) {
 enum Item {
     Open(NodeId),
     Close(NodeId),
+    OpenShadowTemplate(NodeId),
+    CloseShadowTemplate,
 }
 
 impl Dom {
     /// The markup of a node: the node itself with everything below it, or
     /// just the children of a document or a fragment.
     pub fn serialize_html(&self, node: NodeId) -> String {
+        self.serialize_html_with_options(node, HtmlSerializeOptions::default())
+    }
+
+    /// The markup of a node with explicit HTML serialization options.
+    pub fn serialize_html_with_options(
+        &self,
+        node: NodeId,
+        options: HtmlSerializeOptions<'_>,
+    ) -> String {
         let mut out = String::new();
-        self.serialize(vec![Item::Open(node)], &mut out);
+        self.serialize(vec![Item::Open(node)], options, &mut out);
         out
     }
 
     /// The markup of a node's children (`innerHTML`); for a `template`, of
     /// its content.
     pub fn serialize_children(&self, node: NodeId) -> String {
+        self.serialize_children_with_options(node, HtmlSerializeOptions::default())
+    }
+
+    /// The markup of a node's children with explicit HTML serialization options
+    /// (`Element.getHTML({ serializableShadowRoots, shadowRoots })`).
+    pub fn serialize_children_with_options(
+        &self,
+        node: NodeId,
+        options: HtmlSerializeOptions<'_>,
+    ) -> String {
         let mut out = String::new();
         let mut stack = Vec::new();
         self.push_children(self.template_content(node).unwrap_or(node), &mut stack);
-        self.serialize(stack, &mut out);
+        self.push_serializable_shadow(node, options, &mut stack);
+        self.serialize(stack, options, &mut out);
         out
     }
 
@@ -66,8 +111,32 @@ impl Dom {
         stack[start..].reverse();
     }
 
+    fn push_serializable_shadow(
+        &self,
+        host: NodeId,
+        options: HtmlSerializeOptions<'_>,
+        stack: &mut Vec<Item>,
+    ) {
+        let Some(shadow) = self.shadow_root(host) else {
+            return;
+        };
+        let include = (options.serializable_shadow_roots && self.shadow_serializable(shadow))
+            || options.shadow_roots.contains(&shadow);
+        if !include {
+            return;
+        }
+        stack.push(Item::CloseShadowTemplate);
+        self.push_children(shadow, stack);
+        stack.push(Item::OpenShadowTemplate(shadow));
+    }
+
     /// Walks with an explicit stack, so depth costs heap, not call stack.
-    fn serialize(&self, mut stack: Vec<Item>, out: &mut String) {
+    fn serialize(
+        &self,
+        mut stack: Vec<Item>,
+        options: HtmlSerializeOptions<'_>,
+        out: &mut String,
+    ) {
         while let Some(item) = stack.pop() {
             let id = match item {
                 Item::Open(id) => id,
@@ -77,6 +146,42 @@ impl Dom {
                         out.push_str(&e.tag);
                         out.push('>');
                     }
+                    continue;
+                }
+                Item::OpenShadowTemplate(shadow_id) => {
+                    if let Some(NodeData::ShadowRoot {
+                        mode,
+                        delegates_focus,
+                        slot_assignment,
+                        clonable,
+                        serializable,
+                        ..
+                    }) = self.node(shadow_id).map(|n| &n.data)
+                    {
+                        out.push_str("<template shadowrootmode=\"");
+                        out.push_str(match mode {
+                            ShadowMode::Open => "open",
+                            ShadowMode::Closed => "closed",
+                        });
+                        out.push('"');
+                        if *delegates_focus {
+                            out.push_str(" shadowrootdelegatesfocus=\"\"");
+                        }
+                        if *serializable {
+                            out.push_str(" shadowrootserializable=\"\"");
+                        }
+                        if *clonable {
+                            out.push_str(" shadowrootclonable=\"\"");
+                        }
+                        if *slot_assignment == SlotAssignmentMode::Manual {
+                            out.push_str(" shadowrootslotassignment=\"manual\"");
+                        }
+                        out.push('>');
+                    }
+                    continue;
+                }
+                Item::CloseShadowTemplate => {
+                    out.push_str("</template>");
                     continue;
                 }
             };
@@ -89,7 +194,27 @@ impl Dom {
                     out.push_str(&e.tag);
                     for attr in &e.attrs {
                         out.push(' ');
-                        out.push_str(&attr.name);
+                        match attr.ns {
+                            AttrNamespace::None => out.push_str(&attr.name),
+                            AttrNamespace::Xml => {
+                                if !attr.name.starts_with("xml:") {
+                                    out.push_str("xml:");
+                                }
+                                out.push_str(&attr.name);
+                            }
+                            AttrNamespace::Xmlns => {
+                                if attr.name != "xmlns" && !attr.name.starts_with("xmlns:") {
+                                    out.push_str("xmlns:");
+                                }
+                                out.push_str(&attr.name);
+                            }
+                            AttrNamespace::XLink => {
+                                if !attr.name.starts_with("xlink:") {
+                                    out.push_str("xlink:");
+                                }
+                                out.push_str(&attr.name);
+                            }
+                        }
                         out.push_str("=\"");
                         escape(&attr.value, true, out);
                         out.push('"');
@@ -100,9 +225,13 @@ impl Dom {
                     }
                     stack.push(Item::Close(id));
                     self.push_children(e.template_content.unwrap_or(id), &mut stack);
+                    self.push_serializable_shadow(id, options, &mut stack);
                 }
                 NodeData::Text(text) => {
-                    let raw = node.parent.and_then(|p| self.element_data(p)).is_some_and(is_raw_text);
+                    let raw = node
+                        .parent
+                        .and_then(|p| self.element_data(p))
+                        .is_some_and(|e| is_raw_text(e, options.scripting));
                     if raw {
                         out.push_str(text);
                     } else {

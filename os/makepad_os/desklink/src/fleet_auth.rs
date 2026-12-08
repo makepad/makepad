@@ -78,8 +78,23 @@ impl<'a> Credential<'a> {
     }
 }
 
+/// Extracts the node/device name from an `mkid1.<name>.<role>...` credential string
+/// without verifying the signature (used to choose the TLS certificate CN before loading).
+pub fn credential_name(cred_text: &str) -> Option<&str> {
+    let mut parts = cred_text.trim().split('.');
+    if parts.next()? != "mkid1" {
+        return None;
+    }
+    let name = parts.next()?;
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    Some(name)
+}
+
 pub struct FleetServerAuth {
     root: [u8; 65],
+    node_name: String,
     config: TlsServerConfig,
     fingerprint: String,
     nat_gateway: Option<[u8; 4]>,
@@ -108,6 +123,7 @@ impl FleetServerAuth {
         let fingerprint = hex(&crypto::sha256(&cert_der));
         Ok(Self {
             root,
+            node_name: credential.name.to_string(),
             config: TlsServerConfig { cert_der, key_x963: key },
             fingerprint,
             nat_gateway,
@@ -115,6 +131,10 @@ impl FleetServerAuth {
             revoked: BTreeSet::new(),
             replay: BTreeSet::new(),
         })
+    }
+
+    pub fn node_name(&self) -> &str {
+        &self.node_name
     }
 
     pub fn set_revoked(&mut self, text: &str) {

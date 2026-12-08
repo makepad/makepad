@@ -212,3 +212,24 @@ fn resize_sensitive_fields_and_list_limits_preserve_connection_context() {
     ));
     assert_eq!(decoder.table.size, 0);
 }
+
+#[test]
+fn hpack_decoder_accepts_64k_table_resize_when_advertised() {
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::with_max_capacity(MAX_TABLE_SIZE);
+    assert_eq!(decoder.table.capacity, INITIAL_TABLE_SIZE);
+    encoder.set_max_size(MAX_TABLE_SIZE);
+    let fields = vec![(b"large".to_vec(), vec![b'x'; 5000])];
+    let first = encoder.encode(&fields);
+    let mut input = first.as_slice();
+    assert_eq!(input[0] & 0xe0, 0x20);
+    assert_eq!(read_int(&mut input, 5).unwrap(), MAX_TABLE_SIZE);
+    assert!(matches!(Decoder::default().decode(&first, 6000, 1), Err(NetError::InvalidHttp(_))));
+    assert_eq!(decoder.decode(&first, 6000, 1).unwrap(), fields);
+    let indexed = encoder.encode(&fields);
+    assert_eq!(indexed, [0xbe]);
+    assert_eq!(decoder.decode(&indexed, 6000, 1).unwrap(), fields);
+    let mut too_large = Vec::new();
+    write_int(&mut too_large, 0x20, 5, MAX_TABLE_SIZE + 1);
+    assert!(matches!(decoder.decode(&too_large, 6000, 1), Err(NetError::InvalidHttp(_))));
+}

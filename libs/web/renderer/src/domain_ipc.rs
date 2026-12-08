@@ -15,13 +15,13 @@
 //! Cost: one pass over the value in each direction.
 
 use crate::ipc_items::{get_display_list, put_display_list};
-use crate::wt::{BorderRadii, Color, CursorKind, EdgeSizes, FontSpec, PageCommand, PageEvent, Point, Rect, Size, WebInputEvent};
+use crate::wt::{BorderRadii, Color, CursorKind, EdgeSizes, FontSpec, PageCommand, PageEvent, PermissionScope, Point, Rect, Size, Web3dApi, WebInputEvent};
 use std::fmt;
 
 /// First byte of every frame.
 pub const MAGIC: u8 = 0xD7;
 /// Wire version. A change to the frozen `makepad-web-types` contract bumps it.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 const KIND_COMMAND: u8 = 0;
 const KIND_EVENT: u8 = 1;
@@ -227,6 +227,29 @@ fn put_input(out: &mut Vec<u8>, input: &WebInputEvent) {
             put_str(out, text);
         }
         WebInputEvent::MouseLeave => put_u8(out, 8),
+        WebInputEvent::Copy => put_u8(out, 9),
+        WebInputEvent::Cut => put_u8(out, 10),
+        WebInputEvent::Paste { text, html, png } => {
+            put_u8(out, 11);
+            for s in [text, html] {
+                put_bool(out, s.is_some());
+                if let Some(s) = s { put_str(out, s); }
+            }
+            put_bool(out, png.is_some());
+            if let Some(png) = png {
+                put_len(out, png.len());
+                out.extend_from_slice(png);
+            }
+        }
+        WebInputEvent::CompositionStart => put_u8(out, 12),
+        WebInputEvent::CompositionUpdate { text } => {
+            put_u8(out, 13);
+            put_str(out, text);
+        }
+        WebInputEvent::CompositionEnd { text } => {
+            put_u8(out, 14);
+            put_str(out, text);
+        }
         WebInputEvent::Resize { width, height, dpi } => {
             put_u8(out, 7);
             put_f32(out, *width);
@@ -272,7 +295,40 @@ fn put_command(out: &mut Vec<u8>, cmd: &PageCommand) {
             put_u8(out, 8);
             put_bool(out, *dark);
         }
+        PageCommand::SetMuted(muted) => {
+            put_u8(out, 9);
+            put_bool(out, *muted);
+        }
+        PageCommand::MediaPermissionDecision { request_id, audio, video } => {
+            put_u8(out, 10);
+            put_u64(out, *request_id);
+            put_u8(out, permission_scope_tag(*audio));
+            put_u8(out, permission_scope_tag(*video));
+        }
+        PageCommand::RevokeMediaCapture { camera, mic } => {
+            put_u8(out, 11);
+            put_bool(out, *camera);
+            put_bool(out, *mic);
+        }
+        PageCommand::MediaDevicesChanged => put_u8(out, 12),
     }
+}
+
+fn permission_scope_tag(scope: PermissionScope) -> u8 {
+    match scope {
+        PermissionScope::Denied => 0,
+        PermissionScope::AllowOnce => 1,
+        PermissionScope::AllowOrigin => 2,
+    }
+}
+
+fn get_permission_scope(r: &mut Reader) -> Result<PermissionScope, IpcError> {
+    Ok(match r.u8()? {
+        0 => PermissionScope::Denied,
+        1 => PermissionScope::AllowOnce,
+        2 => PermissionScope::AllowOrigin,
+        tag => return Err(IpcError::InvalidTag { what: "PermissionScope", tag }),
+    })
 }
 
 fn put_event(out: &mut Vec<u8>, evt: &PageEvent) {
@@ -321,6 +377,11 @@ fn put_event(out: &mut Vec<u8>, evt: &PageEvent) {
         PageEvent::Crashed(reason) => {
             put_u8(out, 7);
             put_str(out, reason);
+        }
+        PageEvent::Web3dBlocked { origin, api } | PageEvent::Web3dActive { origin, api } => {
+            put_u8(out, if matches!(evt, PageEvent::Web3dBlocked { .. }) { 8 } else { 9 });
+            put_str(out, origin);
+            put_u8(out, match api { Web3dApi::WebGl1 => 0, Web3dApi::WebGl2 => 1, Web3dApi::WebGpu => 2 });
         }
     }
 }
@@ -453,6 +514,11 @@ impl<'a> Reader<'a> {
         Ok(FontSpec { families, size_px: self.f32()?, weight: self.u16()?, italic: self.bool()?, letter_spacing: self.f32()?, word_spacing: self.f32()? })
     }
 
+    fn bytes(&mut self) -> Result<Vec<u8>, IpcError> {
+        let len = self.count("bytes", 1)?;
+        Ok(self.take(len)?.to_vec())
+    }
+
     pub(crate) fn string(&mut self) -> Result<String, IpcError> {
         let len = self.count("string", 1)?;
         let bytes = self.take(len)?;
@@ -481,6 +547,17 @@ fn get_input(r: &mut Reader) -> Result<WebInputEvent, IpcError> {
         6 => WebInputEvent::TextInput { text: r.string()? },
         7 => WebInputEvent::Resize { width: r.f32()?, height: r.f32()?, dpi: r.f32()? },
         8 => WebInputEvent::MouseLeave,
+        9 => WebInputEvent::Copy,
+        10 => WebInputEvent::Cut,
+        11 => {
+            let text = if r.bool()? { Some(r.string()?) } else { None };
+            let html = if r.bool()? { Some(r.string()?) } else { None };
+            let png = if r.bool()? { Some(r.bytes()?) } else { None };
+            WebInputEvent::Paste { text, html, png }
+        }
+        12 => WebInputEvent::CompositionStart,
+        13 => WebInputEvent::CompositionUpdate { text: r.string()? },
+        14 => WebInputEvent::CompositionEnd { text: r.string()? },
         tag => return Err(IpcError::InvalidTag { what: "WebInputEvent", tag }),
     })
 }
@@ -496,6 +573,14 @@ fn get_command(r: &mut Reader) -> Result<PageCommand, IpcError> {
         6 => PageCommand::Input(get_input(r)?),
         7 => PageCommand::EvalJs { id: r.u64()?, source: r.string()? },
         8 => PageCommand::SetDarkMode(r.bool()?),
+        9 => PageCommand::SetMuted(r.bool()?),
+        10 => PageCommand::MediaPermissionDecision {
+            request_id: r.u64()?,
+            audio: get_permission_scope(r)?,
+            video: get_permission_scope(r)?,
+        },
+        11 => PageCommand::RevokeMediaCapture { camera: r.bool()?, mic: r.bool()? },
+        12 => PageCommand::MediaDevicesChanged,
         tag => return Err(IpcError::InvalidTag { what: "PageCommand", tag }),
     })
 }
@@ -518,6 +603,16 @@ fn get_event(r: &mut Reader) -> Result<PageEvent, IpcError> {
         5 => PageEvent::EvalResult { id: r.u64()?, ok: r.bool()?, value: r.string()? },
         6 => PageEvent::Frame(get_display_list(r)?),
         7 => PageEvent::Crashed(r.string()?),
+        tag @ (8 | 9) => {
+            let origin = r.string()?;
+            let api = match r.u8()? {
+                0 => Web3dApi::WebGl1,
+                1 => Web3dApi::WebGl2,
+                2 => Web3dApi::WebGpu,
+                tag => return Err(IpcError::InvalidTag { what: "Web3dApi", tag }),
+            };
+            if tag == 8 { PageEvent::Web3dBlocked { origin, api } } else { PageEvent::Web3dActive { origin, api } }
+        }
         tag => return Err(IpcError::InvalidTag { what: "PageEvent", tag }),
     })
 }
@@ -590,15 +685,17 @@ mod tests {
 
     #[test]
     fn font_spec_round_trips_v5() {
-        assert_eq!(VERSION, 5, "wave 5 changed the display list once: spacing, masks, groups and form faces");
+        assert_eq!(VERSION, 6, "wire version 6 adds DisplayItem::DrawVideo (tag 28)");
         let font = FontSpec { families: vec!["Serif One".into(), "serif".into()], size_px: 13.5, weight: 650, italic: true,
             letter_spacing: -0.75, word_spacing: 4.25 };
         let mut bytes = Vec::new();
         put_font(&mut bytes, &font);
         assert_eq!(Reader { bytes: &bytes, at: 0 }.font(), Ok(font.clone()));
         assert_eq!(Reader { bytes: &bytes[..bytes.len() - 1], at: 0 }.font(), Err(IpcError::Truncated), "a v4 font is two fields short");
-        let event = PageEvent::Frame(DisplayList { items: vec![DisplayItem::TextRun { pos: Point::ZERO, max_width: 0.0,
-            text: "a b".into(), font, color: Color::BLACK, decoration: Default::default() }], ..Default::default() });
+        let event = PageEvent::Frame(DisplayList { items: vec![
+            DisplayItem::TextRun { pos: Point::ZERO, max_width: 0.0, text: "a b".into(), font, color: Color::BLACK, decoration: Default::default() },
+            DisplayItem::DrawVideo { rect: Rect::new(10.0, 20.0, 640.0, 360.0), video: crate::wt::VideoHandle(99) },
+        ], ..Default::default() });
         let mut frame = Vec::new();
         encode_event(&event, &mut frame);
         assert_eq!(decode_event(&frame), Ok(event));

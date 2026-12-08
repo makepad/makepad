@@ -58,6 +58,11 @@ pub extern "C" fn inotify_add_watch(_fd: c_int, _path: *const c_char, _mask: u32
     fail(EBADF)
 }
 
+#[no_mangle]
+pub extern "C" fn inotify_rm_watch(_fd: c_int, _wd: c_int) -> c_int {
+    fail(EBADF)
+}
+
 // --- other processes ---
 
 #[no_mangle]

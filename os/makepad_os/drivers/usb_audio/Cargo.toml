@@ -1,0 +1,24 @@
+[package]
+name = "makepad-os-driver-usb-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: class-compliant USB Audio (UAC 1.0 and 2.0) playback and capture"
+publish = false
+
+[lib]
+name = "usb_audio"
+path = "src/lib.rs"
+
+[features]
+# `f32` <-> S16LE / S24_3LE / S32LE converters for hosts with an FPU (std shim, jit_host). The
+# kernel builds without it: its streaming path is integer-only.
+float-pcm = []
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../core" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../core", features = ["alloc"] }

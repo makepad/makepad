@@ -130,14 +130,16 @@ impl Vm {
     pub fn capture_stack(&self) -> String {
         let mut out = String::new();
         for frame in self.frames.iter().rev().take(STACK_TRACE_LIMIT) {
-            let name = self.atoms.to_rc(frame.code.name);
-            let name = if name.is_empty() { "<anonymous>" } else { &*name };
-            let file = self.heap.str(frame.code.source_name);
-            let line = frame.code.line_at(frame.pc.saturating_sub(1));
+            let code = self.heap.func(frame.func);
+            let name = self.atoms.to_rc(code.name);
+            let name = if !name.is_empty() { &*name } else if self.safari_compat { "global code" } else { "<anonymous>" };
+            let file = self.heap.str(code.source_name);
+            let line = code.line_at(frame.pc.saturating_sub(1) as usize);
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("    at {name} ({file}:{line})"));
+            if self.safari_compat { out.push_str(&format!("{name}@{file}:{line}:1")); }
+            else { out.push_str(&format!("    at {name} ({file}:{line})")); }
         }
         out
     }
@@ -161,7 +163,7 @@ impl Vm {
     /// A new error object with an own `message` and its stack trace.
     pub fn new_error_with_proto(&mut self, proto: ObjId, name: &str, message: &str) -> ObjId {
         let trace = self.capture_stack();
-        let stack = if message.is_empty() {
+        let stack = if self.safari_compat { trace } else if message.is_empty() {
             format!("{name}\n{trace}")
         } else {
             format!("{name}: {message}\n{trace}")
@@ -190,8 +192,9 @@ impl Vm {
     /// `file:line` of the instruction the innermost script frame is running.
     pub fn script_location(&self) -> Option<String> {
         let frame = self.frames.last()?;
-        let file = self.heap.str(frame.code.source_name);
-        Some(format!("{file}:{}", frame.code.line_at(frame.pc.saturating_sub(1))))
+        let code = self.heap.func(frame.func);
+        let file = self.heap.str(code.source_name);
+        Some(format!("{file}:{}", code.line_at(frame.pc.saturating_sub(1) as usize)))
     }
 
     /// A TypeError whose message ends with where script was running:
@@ -199,6 +202,7 @@ impl Vm {
     /// non-function, a property of `null` or `undefined`), where the
     /// message is all a console line shows.
     pub fn located_type_error(&mut self, message: &str) -> JsException {
+        if self.safari_compat { return self.type_error(message); }
         match self.script_location() {
             Some(at) => self.type_error(&format!("{message} [{at}]")),
             None => self.type_error(message),

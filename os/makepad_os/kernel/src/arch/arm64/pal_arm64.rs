@@ -17,10 +17,14 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use makepad_os_core::abi::*;
+use makepad_os_core::wall_clock::*;
+use makepad_os_rk3399_soc::{i2c::I2c, rk808_rtc};
 use makepad_os_core::ota::OtaPatchMeta;
 use makepad_os_core::arm64::PteFlags;
 use makepad_os_core::hal::HalError;
-use makepad_os_core::sync::TicketSpinLock;
+use makepad_os_core::sync::{IrqSpinLock, TicketSpinLock};
+use makepad_os_usb_class::raw as usb_raw;
+use super::dwc3_usb::Arm64UsbPlatform as UsbPlatform;
 
 const PAGE: u64 = 4096;
 const BLOCK_2M: u64 = 2 << 20;
@@ -123,11 +127,7 @@ fn split_at(regions: &mut Vec<Region>, at: u64) {
 
 /// Unmaps every page of `[base, base + len)` and frees the frames the mappings own.
 fn release_pages(base: u64, len: u64) {
-    for va in (base..base + len).step_by(PAGE as usize) {
-        if let Ok((pa, true)) = mmu::unmap_page(va) {
-            mm_heap::free_frames(pa, 0);
-        }
-    }
+    mmu::unmap_range_batched(base, len, |pa| mm_heap::free_frames(pa, 0));
 }
 
 /// Demand paging: maps a zeroed frame at the page of `va` if a region holds it. `false` if no
@@ -298,19 +298,8 @@ extern "C" fn wx_protect_rx(rx_addr: u64, len: usize, prot: u8) -> i32 {
     for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) {
         r.kind = Kind::Code(prot);
     }
-    for va in (base..base + len).step_by(PAGE as usize) {
-        if mmu::translate(va).is_none() {
-            continue;
-        }
-        let r = match code_flags(prot) {
-            Some(f) => mmu::protect_page(va, f),
-            None => mmu::unmap_page(va).map(|_| ()),
-        };
-        if let Err(e) = r {
-            return -errno(e);
-        }
-    }
-    0
+    mmu::protect_range_batched(base, len, code_flags(prot), |pa| mm_heap::free_frames(pa, 0))
+        .map_or_else(|e| -errno(e), |()| 0)
 }
 
 extern "C" fn wx_retire_unit(rx_base: u64, code_len: usize, rest_len: usize) {
@@ -343,19 +332,28 @@ extern "C" fn icache_sync(rx_addr: u64, len: usize) {
 extern "C" fn vm_map_anon(hint: u64, len: usize, prot: u32, flags: u32) -> u64 {
     let Some((_, len)) = page_span(0, len) else { return 0 };
     if prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) == (PAL_PROT_WRITE | PAL_PROT_EXEC) { return 0; }
-    let base = if flags & (PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE) != 0 {
+    let fixed = flags & (PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE) != 0;
+    let mut regions = REGIONS.lock();
+    let base = if fixed {
         if hint % PAGE != 0 {
             return 0;
         }
         hint
     } else {
         let Some(stride) = len.checked_next_multiple_of(BLOCK_2M) else { return 0 };
-        let Ok(b) = NEXT_MMAP.try_update(Ordering::AcqRel, Ordering::Acquire, |b| {
-            b.checked_add(stride).filter(|end| *end <= VA_MMAP_END)
-        }) else { return 0 };
-        b
+        let mut candidate = NEXT_MMAP.load(Ordering::Acquire);
+        loop {
+            let Some(end) = candidate.checked_add(stride) else { return 0 };
+            if end > VA_MMAP_END { return 0; }
+            if let Some(hit) = regions.iter().find(|r| r.base < candidate + len && candidate < r.base + r.len) {
+                let Some(skip) = (hit.base + hit.len).checked_next_multiple_of(BLOCK_2M) else { return 0 };
+                candidate = skip.max(end);
+                continue;
+            }
+            NEXT_MMAP.fetch_max(end, Ordering::AcqRel);
+            break candidate;
+        }
     };
-    let mut regions = REGIONS.lock();
     if !mutable_window(base, len) { return 0; }
     if flags & PAL_MAP_DECOMMIT != 0 {
         if flags & PAL_MAP_FIXED == 0 { return 0; }
@@ -372,6 +370,11 @@ extern "C" fn vm_map_anon(hint: u64, len: usize, prot: u32, flags: u32) -> u64 {
         split_at(&mut regions, base + len);
         regions.retain(|r| !(r.base >= base && r.base < base + len));
         release_pages(base, len);
+    }
+    if fixed && base >= VA_MMAP_BASE && base < VA_MMAP_END {
+        if let Some(advance) = (base + len).checked_next_multiple_of(BLOCK_2M) {
+            NEXT_MMAP.fetch_max(advance.min(VA_MMAP_END), Ordering::AcqRel);
+        }
     }
     regions.push(Region { base, len, kind: Kind::Anon(prot) });
     base
@@ -406,23 +409,8 @@ extern "C" fn vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
     split_at(&mut regions, base);
     split_at(&mut regions, base + len);
     for r in regions.iter_mut().filter(|r| r.base >= base && r.base < base + len) { r.kind = Kind::Anon(prot); }
-    for va in (base..base + len).step_by(PAGE as usize) {
-        if mmu::translate(va).is_none() {
-            continue;
-        }
-        let r = match anon_flags(prot) {
-            Some(f) => mmu::protect_page(va, f),
-            None => mmu::unmap_page(va).map(|(pa, owned)| {
-                if owned {
-                    mm_heap::free_frames(pa, 0)
-                }
-            }),
-        };
-        if let Err(e) = r {
-            return -errno(e);
-        }
-    }
-    0
+    mmu::protect_range_batched(base, len, anon_flags(prot), |pa| mm_heap::free_frames(pa, 0))
+        .map_or_else(|e| -errno(e), |()| 0)
 }
 
 extern "C" fn vm_reserve_arena_4g() -> u64 {
@@ -503,7 +491,8 @@ extern "C" fn heap_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size
 
 static IMAGE_TLS: TicketSpinLock<ElfTlsInfo> = TicketSpinLock::new(ElfTlsInfo::NONE);
 use sched_arm64::{futex_wait, futex_wake, rt_kick_watchdog, rt_thread_destroy, rt_thread_join, rt_thread_stop,
-    thread_current, thread_detach, thread_get_name, thread_is_rt, thread_join, thread_kick, thread_set_name, yield_now as thread_yield};
+    thread_cpu_ns, thread_current, thread_current_cpu, thread_detach, thread_get_name, thread_is_rt, thread_join, thread_kick,
+    thread_set_name, thread_set_sched, yield_now as thread_yield};
 
 extern "C" fn thread_spawn(entry: extern "C" fn(*mut u8), arg: *mut u8, stack: usize, detached: u32) -> u64 {
     let tls = *IMAGE_TLS.lock();
@@ -548,14 +537,13 @@ extern "C" fn console_write(ptr: *const u8, len: usize) {
     }
 }
 
-/// 0 powers the board off; any other code resets it (a failed run starts over).
+/// Log the resident image exit and park its thread while keeping core 0's Ethernet OTA,
+/// console, and kernel hotload responder alive on physical hardware.
 extern "C" fn kernel_exit(code: i32) -> ! {
-    kprintln!("[pal] the image exited with {}", code);
-    timer::stop();
-    if code == 0 {
-        psci::system_off()
-    } else {
-        psci::system_reset()
+    static PARKED: AtomicU32 = AtomicU32::new(0);
+    kprintln!("[pal] the image exited with {} (keeping MakepadOS OTA + hotload live)", code);
+    loop {
+        sched_arm64::futex_wait(PARKED.as_ptr(), 0, -1);
     }
 }
 
@@ -758,8 +746,103 @@ extern "C" fn input_poll_events(out: *mut VirtioInputEvent, cap: usize, _timeout
     let slice = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     super::dho900_hw::poll_input_events(slice) as i64
 }
-extern "C" fn wall_clock_secs() -> u64 {
-    WALL_CLOCK_FALLBACK_SECS + timer::monotonic_ns() / 1_000_000_000
+static WALL_CLOCK: AtomicWallClock = AtomicWallClock::new_fallback();
+static CLOCK_WRITER: IrqSpinLock<(), super::Arm64> = IrqSpinLock::new(());
+// Only boot and ordinary PAL threads use I2C0. Keep interrupts enabled during bus transactions.
+static RTC: TicketSpinLock<Option<I2c<super::rk3399_boot::PhysMmio>>> = TicketSpinLock::new(None);
+
+pub(super) fn init_rtc(bus: I2c<super::rk3399_boot::PhysMmio>, secs: Option<u64>) {
+    let _writer = CLOCK_WRITER.lock();
+    let now = timer::monotonic_ns();
+    if let Some(s) = secs.filter(|s| (WALL_CLOCK_MIN_VALID_SECS..=WALL_CLOCK_MAX_VALID_SECS).contains(s)) {
+        WALL_CLOCK.seed(s * NS_PER_SEC, now, WallClockSource::Rk808Rtc, true);
+    } else {
+        WALL_CLOCK.seed(WALL_CLOCK_FALLBACK_SECS * NS_PER_SEC, 0, WallClockSource::Fallback, true);
+    }
+    *RTC.lock() = Some(bus);
+}
+
+extern "C" fn wall_clock_secs() -> u64 { wall_clock_ns() / NS_PER_SEC }
+extern "C" fn wall_clock_ns() -> u64 { WALL_CLOCK.now_ns(timer::monotonic_ns()) }
+
+extern "C" fn wall_clock_info(out: *mut WallClockInfo) -> i32 {
+    if out.is_null() || !out.is_aligned() { return -EINVAL; }
+    unsafe { out.write(WALL_CLOCK.snapshot(timer::monotonic_ns())) };
+    0
+}
+
+extern "C" fn wall_clock_adjust(offset: i64, threshold: u64, flags: u32) -> i32 {
+    if thread_is_rt() != 0 { return -1; } // EPERM
+    let stepped = {
+        let _writer = CLOCK_WRITER.lock();
+        match WALL_CLOCK.adjust(timer::monotonic_ns(), offset, threshold, flags) {
+            Ok(stepped) => stepped,
+            Err(e) => return -errno(e),
+        }
+    };
+    if stepped && flags & WALL_ADJ_FLAG_SYNC_RTC != 0 {
+        // Sample under the bus lock so concurrent writebacks persist in order.
+        let result = RTC.lock().as_mut().map(|bus| rk808_rtc::write_utc_secs(bus, wall_clock_secs()));
+        if let Some(Err(e)) = result {
+            kprintln!("[time] RK808 RTC writeback failed: {:?}", e);
+        }
+    }
+    0
+}
+
+extern "C" fn tpm_transceive(_: *const u8, _: usize, _: *mut u8, _: usize) -> i32 { -ENODEV }
+
+// --- Version 8: USB class devices (`makepad_os_usb_class`, on the DWC3 threads) -------------------
+
+/// Each entry hands its pointers to `makepad_os_usb_class::raw`, which refuses null or
+/// misaligned ones; the image owns the memory it passes, as for every other entry.
+macro_rules! usb_pal {
+    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty => $f:ident;)*) => {$(
+        extern "C" fn $name($($arg: $t),*) -> $r {
+            // SAFETY: the PAL contract, the image passes memory it owns for the counts it gives.
+            unsafe { usb_raw::$f::<UsbPlatform>($($arg),*) }
+        }
+    )*};
+}
+
+macro_rules! usb_pal_list {
+    ($($name:ident: $t:ty => $f:ident;)*) => {$(
+        extern "C" fn $name(out: *mut $t, cap: usize) -> usize {
+            // SAFETY: the PAL contract, `out` holds `cap` records.
+            unsafe { usb_raw::$f(out, cap) }
+        }
+    )*};
+}
+
+usb_pal_list! {
+    usb_audio_list: UsbAudioDeviceInfo => audio_list;
+    usb_midi_list: UsbMidiPortInfo => midi_list;
+    usb_video_list: UsbVideoDeviceInfo => video_list;
+    usb_blk_list: UsbBlkDeviceInfo => blk_list;
+    usb_serial_list: UsbSerialPortInfo => serial_list;
+    usb_device_list: UsbDeviceSummary => device_list;
+}
+
+usb_pal! {
+    usb_audio_open(dev_id: u32, cfg: *const UsbAudioStreamCfg) -> i32 => audio_open;
+    usb_audio_io(handle: u32, buf: *mut f32, frames: usize, timeout_ns: i64) -> i64 => audio_io;
+    usb_midi_recv(out: *mut UsbMidiEvent, cap: usize, timeout_ns: i64) -> i64 => midi_recv;
+    usb_midi_send(port_id: u32, packets: *const [u8; 4], count: usize) -> i64 => midi_send;
+    usb_video_open(dev_id: u32, cfg: *const UsbVideoStreamCfg) -> i32 => video_open;
+    usb_video_read_frame(handle: u32, meta: *mut UsbVideoFrameMeta, dst: *mut u8, cap: usize, timeout_ns: i64) -> i64 => video_read_frame;
+    usb_blk_read(dev_id: u32, start_block: u64, dst: *mut u8, bytes: usize) -> i32 => blk_read;
+    usb_blk_write(dev_id: u32, start_block: u64, src: *const u8, bytes: usize, flags: u32) -> i32 => blk_write;
+    usb_serial_config(port_id: u32, cfg: *const UsbSerialConfig) -> i32 => serial_config;
+    usb_serial_io(port_id: u32, buf: *mut u8, len: usize, flags: u32, timeout_ns: i64) -> i64 => serial_io;
+    usb_device_xfer(dev_id: u32, req: *mut UsbXferReq) -> i32 => device_xfer;
+}
+
+extern "C" fn usb_audio_close(handle: u32) -> i32 {
+    usb_raw::audio_close::<UsbPlatform>(handle)
+}
+
+extern "C" fn usb_video_close(handle: u32) -> i32 {
+    usb_raw::video_close::<UsbPlatform>(handle)
 }
 extern "C" fn pci_device_count() -> u32 {
     super::dho900_hw::pci_device_count()
@@ -903,6 +986,67 @@ extern "C" fn cpu_topology(out: *mut CpuTopoEntry, cap: usize) -> usize {
     n
 }
 
+// --- version 6: hardware hypervisor (-ENOSYS until EL2) & writable store extents -----------------
+
+extern "C" fn vm_create(_flags: u32, _out_vm_id: *mut u32) -> i32 {
+    -ENOSYS
+}
+extern "C" fn vm_map_mem(_vm_id: u32, _gpa: u64, _len: u64, _flags: u32, _out_host_va: *mut u64) -> i32 {
+    -ENOSYS
+}
+extern "C" fn vm_vcpu_ctl(_vm_id: u32, _vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len: usize) -> i32 {
+    use makepad_os_core::hv::{HvBackendKind, HvCaps, HV_ABI_VERSION, VCPU_CTL_QUERY_CAPS};
+    if op == VCPU_CTL_QUERY_CAPS {
+        if arg_ptr.is_null() || arg_len < core::mem::size_of::<HvCaps>() {
+            return -EINVAL;
+        }
+        let caps = HvCaps {
+            abi_version: HV_ABI_VERSION,
+            backend: HvBackendKind::None as u32,
+            max_vcpus: 0,
+            max_asid_or_vpid: 0,
+            features: 0,
+            phys_addr_bits: 40,
+            _pad: 0,
+        };
+        // SAFETY: caller's output pointer verified non-null and sized for HvCaps.
+        unsafe { (arg_ptr as *mut HvCaps).write_unaligned(caps) };
+        return 0;
+    }
+    -ENOSYS
+}
+extern "C" fn vm_vcpu_run(_vm_id: u32, _vcpu_id: u32, _run: *mut VcpuRunState) -> i32 {
+    -ENOSYS
+}
+extern "C" fn vm_inject_irq(_vm_id: u32, _vcpu_id: u32, _irq: *const IrqInject) -> i32 {
+    -ENOSYS
+}
+extern "C" fn vm_destroy(_vm_id: u32) -> i32 {
+    -ENOSYS
+}
+extern "C" fn store_write_ext(start_lba: u64, src: *const u8, len: usize, flush: u32) -> i32 {
+    if len % (PAGE as usize) != 0 || (len != 0 && src.is_null()) {
+        return -EINVAL;
+    }
+    let data = bytes(src, len);
+    status(with_store(|s| {
+        if !data.is_empty() {
+            let mut found = None;
+            s.for_each_extent(|e| {
+                if start_lba >= e.start_block && start_lba < e.start_block + e.block_count {
+                    found = Some(*e);
+                }
+            })?;
+            let e = found.ok_or(HalError::NotFound)?;
+            s.write_extent(&e, start_lba - e.start_block, data)?;
+        }
+        if flush != 0 {
+            s.flush()?;
+        }
+        Ok(())
+    }))
+}
+
 // --- the table --------------------------------------------------------------------------------------------
 
 
@@ -964,8 +1108,18 @@ pal_table!(
     pci_device_count, pci_device_info, pci_config_read32, pci_config_write32, pci_map_bar,
     pci_enable_irq, pci_irq_wait, dma_alloc, dma_free, rt_thread_spawn,
     rt_thread_spawn_pair, rt_thread_stop, rt_thread_join, rt_thread_destroy, rt_kick_watchdog,
-    cpu_topology,
+    cpu_topology, vm_create, vm_map_mem, vm_vcpu_ctl, vm_vcpu_run, vm_inject_irq, vm_destroy,
+    store_write_ext, wall_clock_ns, wall_clock_adjust, wall_clock_info, tpm_transceive,
+    usb_audio_list, usb_audio_open, usb_audio_io, usb_audio_close,
+    usb_midi_list, usb_midi_recv, usb_midi_send,
+    usb_video_list, usb_video_open, usb_video_read_frame, usb_video_close,
+    usb_blk_list, usb_blk_read, usb_blk_write,
+    usb_serial_list, usb_serial_config, usb_serial_io,
+    usb_device_list, usb_device_xfer,
+    kernel_self_update_stage, kernel_self_update_kexec, kernel_self_update_commit, kernel_self_update_status,
+    thread_set_sched, thread_current_cpu, thread_cpu_ns,
 );
+use ota_safe::{kernel_self_update_commit, kernel_self_update_kexec, kernel_self_update_stage, kernel_self_update_status};
 
 static BOOT_SLOT: AtomicU32 = AtomicU32::new(0);
 static BOOT_FLAGS: AtomicU32 = AtomicU32::new(0);
@@ -977,6 +1131,10 @@ pub(super) fn set_boot_identity(slot: u32, flags: u32) {
 
 static BOOT_RAM: AtomicU64 = AtomicU64::new(0);
 static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn boot_epoch() -> u64 {
+    BOOT_EPOCH.load(Ordering::Acquire)
+}
 static HOST_TID: TicketSpinLock<Option<u64>> = TicketSpinLock::new(None);
 
 pub fn init(ram: u64, epoch: u64) {
@@ -1092,10 +1250,15 @@ pub fn start_jit_host_from_bytes(elf: &[u8], source: &str) -> Result<u64, &'stat
     table.jit_phdrs_va = headers.as_ptr() as u64;
     table.jit_phdrs_count = count as u32;
     table.jit_phdrs_entsize = entsize as u32;
+    // Wait for parallel touch + PCIe BAR0/BAR1 discovery (if still running) right before launching
+    // the app entry thread so `dho900_bridge` immediately sees Xilinx XDMA + Zynq FPGA BARs.
+    super::dho900_hw::wait_ready();
+
     let entry = unsafe { core::mem::transmute::<usize, extern "C" fn(*mut u8)>(parsed.entry_va as usize) };
     let tid = sched_arm64::spawn_jit_before_publish(entry, ptr::from_mut(&mut *table).cast(), JIT_STACK_MAX, true, &parsed.tls, || {
         *IMAGE_TLS.lock() = parsed.tls;
         super::dho900_display::release_to_userspace();
+        super::dho900_hw::release_to_userspace();
     }).ok_or("cannot create first JIT thread")?;
     // The table, its aligned PHDRs and image pages belong to this resident until kexec.
     core::mem::forget(table);

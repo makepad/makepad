@@ -9,6 +9,7 @@
 //! PCI device, one without `mmio` gets no MMIO BAR, one without `dma` gets no DMA memory, and
 //! one without `usb` gets no USB transfers. A refused call answers -1 and is counted and logged.
 
+use fs_common::{BlockReader, FsError};
 use makepad_os_core::abi::KernelPalTable;
 use makepad_os_core::driver::DriverCap;
 use makepad_os_core::drv::{UsbDeviceCap, UsbError};
@@ -16,8 +17,8 @@ use makepad_os_core::pci::PciDeviceDesc;
 use makepad_os_core::usb::SetupPacket;
 use makepad_os_std_shim as shim;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static PAL: AtomicPtr<KernelPalTable> = AtomicPtr::new(std::ptr::null_mut());
 /// The value the last entry reported (`mkd_report`).
@@ -46,9 +47,16 @@ struct BoundUsbDevice {
     dev: Box<dyn UsbDeviceCap + Send>,
 }
 
+/// A host-managed block device handle exposed read-only to FS drivers via `mkd_blk_read`.
+struct BoundBlockDevice {
+    detached: AtomicBool,
+    dev: Mutex<Option<Box<dyn BlockReader + Send>>>,
+}
+
 static BAR_HANDLES: Mutex<Vec<Option<MappedBar>>> = Mutex::new(Vec::new());
 static DMA_HANDLES: Mutex<Vec<Option<MappedDma>>> = Mutex::new(Vec::new());
 static USB_HANDLES: Mutex<Vec<Option<BoundUsbDevice>>> = Mutex::new(Vec::new());
+static BLOCK_HANDLES: Mutex<Vec<Option<Arc<BoundBlockDevice>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The driver running on this thread: its name and capabilities.
@@ -105,11 +113,50 @@ pub fn bind_usb_device(owner: &str, dev: Box<dyn UsbDeviceCap + Send>) -> u32 {
     idx
 }
 
+/// Give a driver a handle to an unclaimed device from the kernel's inventory.
+pub fn bind_pal_usb_device(owner: &str, dev_id: u32) -> Result<u32, i32> {
+    let dev = crate::usb_bridge::PalUsbCap::open(dev_id)?;
+    Ok(bind_usb_device(owner, Box::new(dev)))
+}
+
 /// Unregisters a previously bound USB device capability handle.
 pub fn unbind_usb_device(handle: u32) {
     let mut table = USB_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = table.get_mut(handle as usize) {
         *slot = None;
+    }
+}
+
+/// Registers a read-only block device handle for JIT filesystem drivers (`mkd_blk_read`).
+#[allow(dead_code)]
+pub fn bind_block_device(dev: Box<dyn BlockReader + Send>) -> u32 {
+    let entry = Arc::new(BoundBlockDevice {
+        detached: AtomicBool::new(false),
+        dev: Mutex::new(Some(dev)),
+    });
+    let mut table = BLOCK_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((idx, slot)) = table.iter_mut().enumerate().find(|(_, s)| s.is_none()) {
+        *slot = Some(entry);
+        return idx as u32;
+    }
+    let idx = table.len() as u32;
+    table.push(Some(entry));
+    idx
+}
+
+/// Detaches a bound block device handle immediately (sudden USB hot-unplug or clean unmount):
+/// flips `detached = true` and drops the underlying device so all subsequent `mkd_blk_read`
+/// calls fail fast with `-ENODEV` (`-19`).
+#[allow(dead_code)]
+pub fn unbind_block_device(handle: u32) {
+    let entry = {
+        let mut table = BLOCK_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        table.get_mut(handle as usize).and_then(|s| s.take())
+    };
+    if let Some(bound) = entry {
+        bound.detached.store(true, Ordering::SeqCst);
+        let mut guard = bound.dev.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 }
 
@@ -563,6 +610,64 @@ extern "C" fn mkd_usb_reset_endpoint(handle: u32, ep: u8) -> i32 {
     }
 }
 
+extern "C" fn mkd_blk_read(handle: u32, start_lba: u64, dst: *mut u8, len: usize) -> i32 {
+    if !allowed(DriverCap::Storage, "blk_read") {
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if dst.is_null() {
+        return -22; // -EINVAL
+    }
+    let bound = {
+        let table = BLOCK_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        table.get(handle as usize).and_then(|s| s.clone())
+    };
+    let Some(bound) = bound else {
+        return -19; // -ENODEV
+    };
+    if bound.detached.load(Ordering::SeqCst) {
+        return -19; // -ENODEV
+    }
+    let mut guard = bound.dev.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dev) = guard.as_mut() else {
+        return -19; // -ENODEV
+    };
+    let ss = dev.sector_size() as usize;
+    if ss == 0 || len % ss != 0 {
+        return -22; // -EINVAL
+    }
+    let n_sectors = (len / ss) as u64;
+    if start_lba.checked_add(n_sectors).is_none_or(|end| end > dev.sector_count()) {
+        return -22; // -EINVAL
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    match dev.read_sectors(start_lba, slice) {
+        Ok(()) => 0,
+        Err(FsError::DeviceGone) => -19,
+        Err(FsError::InvalidArg) => -22,
+        Err(_) => -5, // -EIO
+    }
+}
+
+extern "C" fn mkd_fs_register_kind(fs_kind_tag: u32) -> i32 {
+    if !allowed(DriverCap::Storage, "fs_register_kind") {
+        return -1;
+    }
+    let Some(owner) = current_driver_name() else {
+        return -1;
+    };
+    crate::fs_bridge::on_driver_register_kind(fs_kind_tag, &owner)
+}
+
+extern "C" fn mkd_fs_unregister_kind(fs_kind_tag: u32) -> i32 {
+    if !allowed(DriverCap::Storage, "fs_unregister_kind") {
+        return -1;
+    }
+    crate::fs_bridge::on_driver_unregister_kind(fs_kind_tag)
+}
+
 extern "C" fn mkd_report(value: u64) -> u64 {
     LAST_REPORT.store(value, Ordering::SeqCst);
     REPORTS.fetch_add(1, Ordering::SeqCst);
@@ -574,7 +679,7 @@ pub fn last_report() -> (u64, u64) {
     (REPORTS.load(Ordering::SeqCst), LAST_REPORT.load(Ordering::SeqCst))
 }
 
-fn host_symbols() -> [(&'static str, usize); 24] {
+fn host_symbols() -> [(&'static str, usize); 27] {
     [
         ("mkd_log", mkd_log as *const () as usize),
         ("mkd_monotonic_ns", mkd_monotonic_ns as *const () as usize),
@@ -599,6 +704,9 @@ fn host_symbols() -> [(&'static str, usize); 24] {
         ("mkd_usb_bulk_out", mkd_usb_bulk_out as *const () as usize),
         ("mkd_usb_interrupt_in", mkd_usb_interrupt_in as *const () as usize),
         ("mkd_usb_reset_endpoint", mkd_usb_reset_endpoint as *const () as usize),
+        ("mkd_blk_read", mkd_blk_read as *const () as usize),
+        ("mkd_fs_register_kind", mkd_fs_register_kind as *const () as usize),
+        ("mkd_fs_unregister_kind", mkd_fs_unregister_kind as *const () as usize),
         ("mkd_report", mkd_report as *const () as usize),
     ]
 }

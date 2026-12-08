@@ -5,14 +5,20 @@
 #[cfg(any(target_feature = "sse", target_feature = "sse2", target_feature = "avx"))]
 compile_error!("MakepadOS x86_64 kernel MUST compile integer-only (-mmx,-sse,-sse2,+soft-float) so IRQ handlers never corrupt SIMD/FPU state");
 
+pub mod acpi_power;
 pub mod apic;
 pub mod context;
+pub mod cpu_power;
 pub mod gdt;
 pub mod idt;
 pub mod iommu;
 pub mod percpu;
+pub mod rtc;
 pub mod smp;
+pub mod svm;
 pub mod time;
+pub mod vmm;
+pub mod vmx;
 pub mod watchdog;
 
 use core::arch::asm;
@@ -23,19 +29,53 @@ use makepad_os_core::hal::{Arch, PageFlags, VirtAddr};
 use makepad_os_core::paging::IA32_PAT_MAKEPADOS;
 
 pub const MSR_APIC_BASE: u32 = 0x1B;
+pub const MSR_IA32_FEATURE_CONTROL: u32 = 0x3A;
+pub const MSR_IA32_SYSENTER_CS: u32 = 0x174;
+pub const MSR_IA32_SYSENTER_ESP: u32 = 0x175;
+pub const MSR_IA32_SYSENTER_EIP: u32 = 0x176;
+pub const MSR_IA32_MISC_ENABLE: u32 = 0x1A0;
 pub const MSR_PAT: u32 = 0x277;
+pub const MSR_IA32_VMX_BASIC: u32 = 0x480;
+pub const MSR_IA32_VMX_PINBASED_CTLS: u32 = 0x481;
+pub const MSR_IA32_VMX_PROCBASED_CTLS: u32 = 0x482;
+pub const MSR_IA32_VMX_EXIT_CTLS: u32 = 0x483;
+pub const MSR_IA32_VMX_ENTRY_CTLS: u32 = 0x484;
+pub const MSR_IA32_VMX_CR0_FIXED0: u32 = 0x486;
+pub const MSR_IA32_VMX_CR0_FIXED1: u32 = 0x487;
+pub const MSR_IA32_VMX_CR4_FIXED0: u32 = 0x488;
+pub const MSR_IA32_VMX_CR4_FIXED1: u32 = 0x489;
+pub const MSR_IA32_VMX_PROCBASED_CTLS2: u32 = 0x48B;
+pub const MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x48C;
+pub const MSR_IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48D;
+pub const MSR_IA32_VMX_TRUE_PROCBASED_CTLS: u32 = 0x48E;
+pub const MSR_IA32_VMX_TRUE_EXIT_CTLS: u32 = 0x48F;
+pub const MSR_IA32_VMX_TRUE_ENTRY_CTLS: u32 = 0x490;
 pub const MSR_EFER: u32 = 0xC000_0080;
+pub const MSR_STAR: u32 = 0xC000_0081;
+pub const MSR_LSTAR: u32 = 0xC000_0082;
+pub const MSR_CSTAR: u32 = 0xC000_0083;
+pub const MSR_FMASK: u32 = 0xC000_0084;
 pub const MSR_FS_BASE: u32 = 0xC000_0100;
 pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_VM_CR: u32 = 0xC001_0114;
+pub const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
+pub const EFER_LME: u64 = 1 << 8;
+pub const EFER_LMA: u64 = 1 << 10;
 pub const EFER_NXE: u64 = 1 << 11;
+pub const EFER_SVME: u64 = 1 << 12;
+pub const CR0_PE: u64 = 1 << 0;
 pub const CR0_MP: u64 = 1 << 1;
 pub const CR0_EM: u64 = 1 << 2;
 pub const CR0_TS: u64 = 1 << 3;
 pub const CR0_NE: u64 = 1 << 5;
 pub const CR0_WP: u64 = 1 << 16;
+pub const CR0_PG: u64 = 1 << 31;
+pub const CR4_PAE: u64 = 1 << 5;
 pub const CR4_PGE: u64 = 1 << 7;
 pub const CR4_OSFXSR: u64 = 1 << 9;
 pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
+pub const CR4_VMXE: u64 = 1 << 13;
 pub const RFLAGS_IF: u64 = 1 << 9;
 
 /// The kernel's interrupt-safe lock.

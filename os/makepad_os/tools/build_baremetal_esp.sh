@@ -2,15 +2,18 @@
 # Builds a bootable MakepadOS disk image for a UEFI x86_64 machine: one new file, nothing else.
 #
 #   build_baremetal_esp.sh <out.img> [--size-mb N] [--net <file>] [--selftest]
+#       [--desklink --fleet-dir <dir>] [--subdir] [--watchdog-secs N]
 #
 # The image is a GPT disk with one EFI system partition (FAT32) holding
-#   \EFI\BOOT\BOOTX64.EFI   the UEFI loader
-#   \makepados.elf          the production kernel (the self-test kernel with --selftest)
-#   \makepad-jit            the resident JIT image
-#   \store.img              a store with Relax's std and /apps/hello_live, mounted from RAM
-#   \makepados.net          the machine's network identity, with --net <file>
-#                           (one line: `ip=192.0.2.10/24 gw=192.0.2.1`)
-# --size-mb is the size of the whole image (256 by default).
+#   \EFI\BOOT\BOOTX64.EFI     the UEFI loader (or \EFI\makepados\BOOTX64.EFI with --subdir)
+#   \makepados.elf.lz4        the LZ4-compressed kernel (or \makepados.elf with MAKEPADOS_UNCOMPRESSED=1)
+#   \makepad-jit.lz4          the LZ4-compressed resident JIT image
+#   \store.img.lz4            a store with Relax's std and /apps/hello_live (or full Desk Link
+#                             compositor + network + TLS server with --desklink)
+#   \makepados.net            the machine's network identity, with --net <file>
+#                             (one line: `ip=192.0.2.10/24 gw=192.0.2.1 [watchdog_secs=120]`)
+# --size-mb is the size of the whole image (48 MiB floor by default, auto-grown to fit larger
+# compressed payloads; 256 MiB by default when MAKEPADOS_UNCOMPRESSED=1).
 #
 # What this script never does: it opens no device, attaches or mounts no file system, asks for
 # no privilege and overwrites nothing. The output path is refused when it exists, when it is a
@@ -25,25 +28,39 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 OS="$ROOT/os/makepad_os"
 fail() { echo "build_baremetal_esp: $*" >&2; exit 1; }
 usage() {
-  echo "usage: build_baremetal_esp.sh <out.img> [--size-mb N] [--net <file>] [--selftest]" >&2
+  echo "usage: build_baremetal_esp.sh <out.img> [--size-mb N] [--net <file>] [--selftest] [--desklink --fleet-dir <dir>] [--subdir] [--watchdog-secs N]" >&2
   exit 2
 }
 
 OUT=""
-SIZE_MB=256
+SIZE_MB=""
 NET=""
 SELFTEST=0
+DESKLINK=0
+FLEET_DIR=""
+SUBDIR=0
+WATCHDOG_SECS=""
+UNCOMPRESSED="${MAKEPADOS_UNCOMPRESSED:-0}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --size-mb) [ "$#" -ge 2 ] || usage; SIZE_MB="$2"; shift 2 ;;
     --net) [ "$#" -ge 2 ] || usage; NET="$2"; shift 2 ;;
     --selftest) SELFTEST=1; shift ;;
+    --desklink) DESKLINK=1; shift ;;
+    --fleet-dir) [ "$#" -ge 2 ] || usage; FLEET_DIR="$2"; shift 2 ;;
+    --subdir) SUBDIR=1; shift ;;
+    --watchdog-secs) [ "$#" -ge 2 ] || usage; WATCHDOG_SECS="$2"; shift 2 ;;
     -*) usage ;;
     *) [ -z "$OUT" ] || usage; OUT="$1"; shift ;;
   esac
 done
 [ -n "$OUT" ] || usage
-case "$SIZE_MB" in ''|*[!0-9]*) fail "--size-mb $SIZE_MB: not a number of megabytes" ;; esac
+if [ -n "$SIZE_MB" ]; then
+  case "$SIZE_MB" in ''|*[!0-9]*) fail "--size-mb $SIZE_MB: not a number of megabytes" ;; esac
+fi
+if [ -n "$WATCHDOG_SECS" ]; then
+  case "$WATCHDOG_SECS" in ''|*[!0-9]*) fail "--watchdog-secs $WATCHDOG_SECS: not a number of seconds" ;; esac
+fi
 
 # --- the output path: refused before anything is built -------------------------------------------
 if [ -e "$OUT" ] || [ -L "$OUT" ]; then
@@ -61,6 +78,12 @@ esac
 OUT="$OUT_DIR/$(basename "$OUT")"
 if [ -n "$NET" ]; then
   [ -f "$NET" ] || fail "--net $NET: no such file"
+fi
+if [ "$DESKLINK" = 1 ]; then
+  [ -n "$FLEET_DIR" ] || fail "--desklink requires --fleet-dir <dir> with root.pub, id.key and id.cred"
+  for f in root.pub id.key id.cred; do
+    [ -f "$FLEET_DIR/$f" ] || fail "--fleet-dir $FLEET_DIR missing $f"
+  done
 fi
 SHA=()
 if command -v sha256sum > /dev/null; then
@@ -101,7 +124,41 @@ finish() {
 }
 trap finish EXIT
 
-cat > "$TMP/hello_live.rs" <<'EOF'
+STORE="$TMP/store.img"
+if [ "$DESKLINK" = 1 ]; then
+  "$VMM" disk create "$STORE" 64
+  "$VMM" disk format "$STORE" > /dev/null
+  "$VMM" disk pack-std "$STORE" "$ROOT/libs/relax/compiler/std"
+  "$VMM" disk put "$STORE" /apps/host_api/src/lib.rs "$OS/wm/domain/host_api.rs"
+  for f in surface input font8x16; do
+    "$VMM" disk put "$STORE" "/apps/host_api/src/$f.rs" "$OS/wm/src/$f.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/makepad_wm/src/main.rs "$OS/wm/domain/main.rs"
+  for f in font8x16 surface input compositor; do
+    "$VMM" disk put "$STORE" "/apps/makepad_wm/src/$f.rs" "$OS/wm/src/$f.rs"
+  done
+  for app in demo_live demo_input; do
+    "$VMM" disk put "$STORE" "/apps/$app/src/main.rs" "$OS/wm/domain/$app.rs"
+  done
+  for module in tcp crypto tls13; do
+    "$VMM" disk put "$STORE" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
+  for module in encoder h264_ipcm wire fleet_auth server; do
+    "$VMM" disk put "$STORE" "/apps/desklink_srv/src/$module.rs" "$OS/desklink/src/$module.rs"
+  done
+  "$VMM" disk put "$STORE" /apps/desklink_srv/src/main.rs "$OS/desklink/domain/main.rs"
+  for f in root.pub id.key id.cred; do
+    "$VMM" disk put "$STORE" "/etc/fleet/$f" "$FLEET_DIR/$f"
+  done
+  if [ -f "$FLEET_DIR/revoked" ]; then
+    "$VMM" disk put "$STORE" /etc/fleet/revoked "$FLEET_DIR/revoked"
+  fi
+  "$VMM" disk show "$STORE" > "$TMP/store.txt"
+  grep -Eq "^extent: id=0x4d4b505354443031 .* kind=5$" "$TMP/store.txt" || fail "the store image has no standard-library bundle extent"
+  grep -Eq "^key: name=/apps/desklink_srv/src/main.rs " "$TMP/store.txt" || fail "the store image has no /apps/desklink_srv"
+else
+  cat > "$TMP/hello_live.rs" <<'EOF'
 // hello_live: the first program compiled on the device. Its answer comes out of a heap
 // allocation and an iterator chain, so the standard library is really there.
 fn main() {
@@ -110,30 +167,89 @@ fn main() {
     println!("hello_live v1: {}", sum);
 }
 EOF
-STORE="$TMP/store.img"
-"$VMM" disk create "$STORE" 32
-"$VMM" disk format "$STORE" > /dev/null
-"$VMM" disk pack-std "$STORE" "$ROOT/libs/relax/compiler/std"
-"$VMM" disk put "$STORE" /apps/hello_live/src/main.rs "$TMP/hello_live.rs"
-"$VMM" disk show "$STORE" > "$TMP/store.txt"
-grep -Eq "^extent: id=0x4d4b505354443031 .* kind=5$" "$TMP/store.txt" || fail "the store image has no standard-library bundle extent"
-grep -Eq "^key: name=/apps/hello_live/src/main.rs " "$TMP/store.txt" || fail "the store image has no /apps/hello_live"
+  "$VMM" disk create "$STORE" 32
+  "$VMM" disk format "$STORE" > /dev/null
+  "$VMM" disk pack-std "$STORE" "$ROOT/libs/relax/compiler/std"
+  "$VMM" disk put "$STORE" /apps/hello_live/src/main.rs "$TMP/hello_live.rs"
+  "$VMM" disk show "$STORE" > "$TMP/store.txt"
+  grep -Eq "^extent: id=0x4d4b505354443031 .* kind=5$" "$TMP/store.txt" || fail "the store image has no standard-library bundle extent"
+  grep -Eq "^key: name=/apps/hello_live/src/main.rs " "$TMP/store.txt" || fail "the store image has no /apps/hello_live"
+fi
 
-ESP_ARGS=(--size-mb "$SIZE_MB" --efi "$EFI" --kernel "$KERNEL" --jit "$JIT" --store "$STORE")
-if [ -n "$NET" ]; then ESP_ARGS+=(--net "$NET"); fi
+NET_EFFECTIVE="$NET"
+if [ -n "$WATCHDOG_SECS" ]; then
+  [ -n "$NET" ] || fail "--watchdog-secs requires --net <file>"
+  NET_EFFECTIVE="$TMP/makepados.net"
+  if grep -q "watchdog_secs=" "$NET"; then
+    cp "$NET" "$NET_EFFECTIVE"
+  else
+    printf '%s watchdog_secs=%s\n' "$(tr '\n' ' ' < "$NET" | sed 's/[[:space:]]*$//')" "$WATCHDOG_SECS" > "$NET_EFFECTIVE"
+  fi
+fi
+
+KERNEL_STAGE="$KERNEL"
+JIT_STAGE="$JIT"
+STORE_STAGE="$STORE"
+if [ "$UNCOMPRESSED" = 1 ]; then
+  if [ -z "$SIZE_MB" ]; then SIZE_MB=256; fi
+  ESP_ARGS=(--size-mb "$SIZE_MB" --efi "$EFI" --kernel "$KERNEL_STAGE" --jit "$JIT_STAGE" --store "$STORE_STAGE" --no-compress-lz4)
+else
+  KERNEL_STAGE="$TMP/makepados.elf.lz4"
+  JIT_STAGE="$TMP/makepad-jit.lz4"
+  STORE_STAGE="$TMP/store.img.lz4"
+  "$VMM" disk lz4-pack "$KERNEL" "$KERNEL_STAGE"
+  "$VMM" disk lz4-pack "$JIT" "$JIT_STAGE"
+  "$VMM" disk lz4-pack "$STORE" "$STORE_STAGE"
+  if [ -z "$SIZE_MB" ]; then
+    # Default 48 MiB image floor; auto-grow in 16 MiB steps if a debug/full makepad-jit payload needs more room.
+    TOTAL_BYTES=$(( $(wc -c < "$EFI") * 2 + $(wc -c < "$KERNEL_STAGE") + $(wc -c < "$JIT_STAGE") + $(wc -c < "$STORE_STAGE") ))
+    NEED_MB=$(( (TOTAL_BYTES / 1048576) + 12 ))
+    if [ "$NEED_MB" -le 48 ]; then
+      SIZE_MB=48
+    else
+      SIZE_MB=$(( ((NEED_MB + 15) / 16) * 16 ))
+    fi
+  fi
+  ESP_ARGS=(--size-mb "$SIZE_MB" --efi "$EFI" --kernel "$KERNEL_STAGE" --jit "$JIT_STAGE" --store "$STORE_STAGE" --compress-lz4)
+fi
+if [ -n "$NET_EFFECTIVE" ]; then ESP_ARGS+=(--net "$NET_EFFECTIVE"); fi
+if [ "$SUBDIR" = 1 ]; then ESP_ARGS+=(--subdir); fi
 # The command creates the file only if the path is still free: an image never replaces one.
 "$VMM" disk esp create "$OUT" "${ESP_ARGS[@]}"
 
 # Read back what was written: both partition tables, the volume and every file's size.
 "$VMM" disk esp show "$OUT" > "$TMP/esp.txt"
 listed() { grep -Eq -- "^$1  $(wc -c < "$2" | tr -d ' ') bytes  crc32 [0-9a-f]{8}$" "$TMP/esp.txt" || fail "the image does not hold $1 with the size of $2"; }
-listed '\\EFI\\BOOT\\BOOTX64\.EFI' "$EFI"
-listed '\\makepados\.elf' "$KERNEL"
-listed '\\makepad-jit' "$JIT"
-listed '\\store\.img' "$STORE"
-if [ -n "$NET" ]; then listed '\\makepados\.net' "$NET"; fi
+if [ "$SUBDIR" = 1 ]; then
+  listed '\\EFI\\makepados\\BOOTX64\.EFI' "$EFI"
+  if [ "$UNCOMPRESSED" = 1 ]; then
+    listed '\\EFI\\makepados\\makepados\.elf' "$KERNEL_STAGE"
+    listed '\\EFI\\makepados\\makepad-jit' "$JIT_STAGE"
+    listed '\\EFI\\makepados\\store\.img' "$STORE_STAGE"
+  else
+    listed '\\EFI\\makepados\\makepados\.elf\.lz4' "$KERNEL_STAGE"
+    listed '\\EFI\\makepados\\makepad-jit\.lz4' "$JIT_STAGE"
+    listed '\\EFI\\makepados\\store\.img\.lz4' "$STORE_STAGE"
+  fi
+  if [ -n "$NET_EFFECTIVE" ]; then listed '\\EFI\\makepados\\makepados\.net' "$NET_EFFECTIVE"; fi
+else
+  listed '\\EFI\\BOOT\\BOOTX64\.EFI' "$EFI"
+  if [ "$UNCOMPRESSED" = 1 ]; then
+    listed '\\makepados\.elf' "$KERNEL_STAGE"
+    listed '\\makepad-jit' "$JIT_STAGE"
+    listed '\\store\.img' "$STORE_STAGE"
+  else
+    listed '\\makepados\.elf\.lz4' "$KERNEL_STAGE"
+    listed '\\makepad-jit\.lz4' "$JIT_STAGE"
+    listed '\\store\.img\.lz4' "$STORE_STAGE"
+  fi
+  if [ -n "$NET_EFFECTIVE" ]; then listed '\\makepados\.net' "$NET_EFFECTIVE"; fi
+fi
 
 echo "kernel: $([ "$SELFTEST" = 1 ] && echo self-test || echo production)"
+echo "payload: $([ "$DESKLINK" = 1 ] && echo desklink || echo hello_live)"
+echo "compression: $([ "$UNCOMPRESSED" = 1 ] && echo uncompressed || echo 'lz4 (MKPLZ401)')"
+echo "layout: $([ "$SUBDIR" = 1 ] && echo '\EFI\makepados\' || echo 'ESP root')"
 echo "image: $OUT"
 echo "sha256: $("${SHA[@]}" "$OUT" | cut -d ' ' -f 1)"
 echo "This script wrote that one file and no device. Copying it to a USB stick is your own step:"

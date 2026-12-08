@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod backend;
 pub mod cow_workspace;
 pub mod hv_virtio;
+pub mod makepados_vm;
 pub mod proxy;
 pub mod supervisor;
 pub mod terminal;
@@ -16,3 +17,4 @@ mod tests;
 
 pub use makepad_agent_vm_init as init;
 pub use makepad_agent_vm_proto as proto;
+pub use makepad_os_vmm as vmm;

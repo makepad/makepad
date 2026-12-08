@@ -30,6 +30,9 @@ const VA_LOW_END: u64 = 0x0000_8000_0000_0000;
 pub const VA_SAFE_STREAM_BASE: u64 = VA_HEAP_BASE + (40 << 40);
 pub const VA_PATCH_RING_BASE: u64 = VA_HEAP_BASE + (41 << 40);
 pub const VA_NET_RX_RING_BASE: u64 = VA_HEAP_BASE + (42 << 40);
+/// Dedicated 4 TiB window below `VA_MMAP_BASE` for hypervisor guest RAM host views.
+pub const VA_GUEST_RAM_BASE: u64 = VA_HEAP_BASE + (44 << 40);
+const VA_GUEST_RAM_END: u64 = VA_HEAP_BASE + (48 << 40);
 
 pub const MAX_VMAS: usize = 4096;
 
@@ -46,6 +49,9 @@ pub enum VmaKind {
     Guard,
     /// Was in use, is unmapped, and its addresses are never handed out again.
     Retired,
+    /// Host RW-NX view of guest VM physical RAM; owned solely by the hypervisor (`vm_destroy`),
+    /// refused by `vma_unmap`, `vma_protect`, and `vma_decommit_range` to prevent UAF.
+    GuestRam { vm_id: u32 },
 }
 
 /// One reservation of virtual address space.
@@ -150,6 +156,31 @@ impl VmaTable {
             }
         }
     }
+
+    fn find_gap_aligned(&self, from: u64, hi: u64, len: u64, align: u64) -> Option<u64> {
+        let mut at = from.checked_next_multiple_of(align)?;
+        let mut i = self.lower_bound(at);
+        loop {
+            let end = at.checked_add(len).filter(|&end| end <= hi)?;
+            if i < self.count && self.vmas[i].base < end {
+                at = (self.vmas[i].base + self.vmas[i].len).checked_next_multiple_of(align)?;
+                i = self.lower_bound(at);
+            } else {
+                return Some(at);
+            }
+        }
+    }
+
+    fn overlaps_guest_ram(&self, va: u64, end: u64) -> bool {
+        let mut i = self.lower_bound(va);
+        while i < self.count && self.vmas[i].base < end {
+            if matches!(self.vmas[i].kind, VmaKind::GuestRam { .. }) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
 }
 
 struct Vmm {
@@ -162,6 +193,7 @@ struct Vmm {
     /// Coherent DMA slots (`mm::dma`): every slot is reused by its pool, never unmapped whole.
     dma_cursor: u64,
     mmap_cursor: u64, // only moves up, and starts over at the window's base when it reaches the end
+    guest_ram_cursor: u64,
     sfi_cursor: u64,
     vmas: VmaTable,
 }
@@ -214,6 +246,7 @@ pub fn init(bi: &BootInfo) {
         wc_cursor: VA_WC_BASE + fb_reserve.max(64 << 20),
         dma_cursor: VA_DMA_BASE,
         mmap_cursor: VA_MMAP_BASE,
+        guest_ram_cursor: VA_GUEST_RAM_BASE,
         sfi_cursor: VA_SFI_BASE,
         vmas: VmaTable::new(),
     });
@@ -559,6 +592,9 @@ pub fn vma_reserve(base: u64, len: u64, kind: VmaKind, prot: PageFlags) -> Resul
     if len == 0 || !page_aligned(base) || !page_aligned(len) || base < VA_NULL_GUARD_END || end > VA_LOW_END {
         return Err(HalError::InvalidArg);
     }
+    if matches!(kind, VmaKind::GuestRam { .. }) {
+        return Err(HalError::InvalidArg);
+    }
     if matches!(kind, VmaKind::JitCode { .. }) && !(base >= VA_JIT_RX_BASE && end <= VA_RT_CODE_RX_BASE) {
         return Err(HalError::InvalidArg);
     }
@@ -601,6 +637,9 @@ pub fn vma_set_len(base: u64, len: u64) -> Result<(), HalError> {
     }
     with_vmm(|v| {
         let i = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base).ok_or(HalError::NotMapped)?;
+        if matches!(v.vmas.vmas[i].kind, VmaKind::GuestRam { .. }) {
+            return Err(HalError::InvalidArg);
+        }
         if i + 1 < v.vmas.count && v.vmas.vmas[i + 1].base < base + len {
             return Err(HalError::AlreadyMapped);
         }
@@ -623,6 +662,9 @@ pub fn vma_decommit(va: u64, len: u64) -> Result<u64, HalError> {
         return Err(HalError::InvalidArg);
     }
     let vma = vma_lookup(va).filter(|vma| end <= vma.base + vma.len).ok_or(HalError::NotMapped)?;
+    if matches!(vma.kind, VmaKind::GuestRam { .. }) {
+        return Err(HalError::InvalidArg);
+    }
     Ok(decommit(matches!(vma.kind, VmaKind::JitCode { .. }), va, end))
 }
 
@@ -685,6 +727,9 @@ fn take_vma(base: u64, retire: bool) -> Result<(), HalError> {
     let vma = with_vmm(|v| {
         let i = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base).ok_or(HalError::NotMapped)?;
         let vma = v.vmas.vmas[i];
+        if matches!(vma.kind, VmaKind::GuestRam { .. }) {
+            return Err(HalError::InvalidArg);
+        }
         v.vmas.vmas[i].kind = VmaKind::Retired;
         Ok(vma)
     })?;
@@ -794,7 +839,17 @@ fn take_range(va: u64, len: u64, retire: bool) -> Result<(), HalError> {
     if len == 0 || !page_aligned(va) || !page_aligned(len) {
         return Err(HalError::InvalidArg);
     }
-    with_vmm(|v| v.vmas.split_at(va).and_then(|()| v.vmas.split_at(end))).inspect_err(|_| table_full(va, len))?;
+    with_vmm(|v| {
+        if v.vmas.overlaps_guest_ram(va, end) {
+            return Err(HalError::InvalidArg);
+        }
+        v.vmas.split_at(va).and_then(|()| v.vmas.split_at(end))
+    })
+    .inspect_err(|&e| {
+        if e == HalError::OutOfMemory {
+            table_full(va, len);
+        }
+    })?;
     let mut from = va;
     loop {
         // The next piece that is still in use.
@@ -854,6 +909,9 @@ pub fn vma_decommit_range(va: u64, len: u64) -> Result<u64, HalError> {
     if !page_aligned(va) || !page_aligned(len) {
         return Err(HalError::InvalidArg);
     }
+    if with_vmm(|v| v.vmas.overlaps_guest_ram(va, end)) {
+        return Err(HalError::InvalidArg);
+    }
     let (mut freed, mut from) = (0, va);
     while from < end {
         let piece = with_vmm(|v| {
@@ -884,6 +942,9 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
         return Err(HalError::InvalidArg);
     }
     let changed = with_vmm(|v| {
+        if v.vmas.overlaps_guest_ram(va, end) {
+            return Err(HalError::InvalidArg);
+        }
         // Reserved from end to end, anonymous throughout?
         let mut at = va;
         let mut i = v.vmas.lower_bound(va);
@@ -1126,6 +1187,114 @@ pub fn free_demand_stack(top: u64, size: usize) {
     let _ = take_vma(top - size - STACK_GUARD, false);
 }
 
+/// Maps `frames` (`(phys_addr, is_huge_2m)`) of guest VM `vm_id` read-write, non-executable into
+/// the dedicated `[VA_GUEST_RAM_BASE, VA_GUEST_RAM_END)` window with 2 MiB phase alignment
+/// matching `gpa`. Returns the host virtual base address.
+///
+/// The resulting `VmaKind::GuestRam { vm_id }` VMA is refused by `vma_unmap`, `vma_protect`, and
+/// `vma_decommit_range`; only `vma_unmap_guest_ram` tears it down.
+pub fn vma_map_guest_ram(vm_id: u32, gpa: u64, frames: &[(PhysAddr, bool)]) -> Result<u64, HalError> {
+    if vm_id == 0 || frames.is_empty() || !page_aligned(gpa) {
+        return Err(HalError::InvalidArg);
+    }
+    let mut len = 0u64;
+    for &(pa, is_huge) in frames {
+        let step = if is_huge { HUGE_SIZE } else { PAGE_SIZE };
+        if pa.0 % step != 0 || (is_huge && (gpa + len) % HUGE_SIZE != 0) {
+            return Err(HalError::UnalignedAddress);
+        }
+        len = len.checked_add(step).ok_or(HalError::InvalidArg)?;
+    }
+    let phase = gpa & (HUGE_SIZE - 1);
+    let span = phase.checked_add(len).and_then(|n| n.checked_next_multiple_of(HUGE_SIZE)).ok_or(HalError::InvalidArg)?;
+    let rw = PageFlags::READ.union(PageFlags::WRITE);
+    let result = with_vmm(|v| {
+        let slot = v
+            .vmas
+            .find_gap_aligned(v.guest_ram_cursor, VA_GUEST_RAM_END, span, HUGE_SIZE)
+            .or_else(|| v.vmas.find_gap_aligned(VA_GUEST_RAM_BASE, VA_GUEST_RAM_END, span, HUGE_SIZE))
+            .ok_or(HalError::OutOfMemory)?;
+        let base = slot + phase;
+        let next_cursor = slot.saturating_add(span);
+        v.guest_ram_cursor = if next_cursor >= VA_GUEST_RAM_END { VA_GUEST_RAM_BASE } else { next_cursor };
+        v.vmas.insert(Vma { base, len, kind: VmaKind::GuestRam { vm_id }, prot: rw })?;
+
+        let mut off = 0u64;
+        for &(pa, is_huge) in frames {
+            let (flags, step) = if is_huge { (rw.union(PageFlags::HUGE_2M), HUGE_SIZE) } else { (rw, PAGE_SIZE) };
+            if let Err(e) = unsafe { v.pt.map_page(&mut KernelPtMem, VirtAddr(base + off), pa, flags) } {
+                let mut back = 0u64;
+                while back < off {
+                    let was_huge = matches!(unsafe { v.pt.unmap_page(&mut KernelPtMem, VirtAddr(base + back)) }, Ok((_, true)));
+                    back += if was_huge { HUGE_SIZE } else { PAGE_SIZE };
+                }
+                unsafe {
+                    v.pt.prune_empty_tables(&mut KernelPtMem, VirtAddr(base), VirtAddr(base + len), |pt_pa| {
+                        let _ = free_order(pt_pa, 0);
+                    });
+                }
+                if let Some(i) = v.vmas.find(base).filter(|&i| v.vmas.vmas[i].base == base) {
+                    v.vmas.remove(i);
+                }
+                return Err(e);
+            }
+            off += step;
+        }
+        Ok(base)
+    });
+    if result == Err(HalError::OutOfMemory) {
+        table_full(VA_GUEST_RAM_BASE, len);
+    }
+    result
+}
+
+/// Tears down a `VmaKind::GuestRam { vm_id }` host mapping created by `vma_map_guest_ram`,
+/// flushes TLBs on OsJit cores only (never Hard-RT), and reclaims every empty host page-table
+/// frame. Does NOT free the backing physical RAM frames (owned and freed by the VM's NPT/EPT).
+pub fn vma_unmap_guest_ram(vm_id: u32, base: u64, len: u64) -> Result<(), HalError> {
+    let end = base.checked_add(len).ok_or(HalError::InvalidArg)?;
+    if len == 0 || !page_aligned(base) || !page_aligned(len) {
+        return Err(HalError::InvalidArg);
+    }
+    with_vmm(|v| {
+        let i = v
+            .vmas
+            .find(base)
+            .filter(|&i| v.vmas.vmas[i].base == base && v.vmas.vmas[i].len == len && v.vmas.vmas[i].kind == VmaKind::GuestRam { vm_id })
+            .ok_or(HalError::NotMapped)?;
+        v.vmas.vmas[i].kind = VmaKind::Retired;
+        Ok::<(), HalError>(())
+    })?;
+    let mut cursor = base;
+    while cursor < end {
+        with_vmm(|v| {
+            let mut count = 0usize;
+            while count < 256 && cursor < end {
+                let Some((at, size)) = (unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(cursor), VirtAddr(end)) }) else {
+                    cursor = end;
+                    break;
+                };
+                let leaf = at.0 & !(size - 1);
+                cursor = leaf + size;
+                let _ = unsafe { v.pt.unmap_page(&mut KernelPtMem, VirtAddr(leaf)) };
+                count += 1;
+            }
+        });
+    }
+    flush_tlb_range_non_rt(base, len);
+    prune_and_free_tables(base, end, false);
+    with_vmm(|v| {
+        if let Some(i) = v
+            .vmas
+            .find(base)
+            .filter(|&i| v.vmas.vmas[i].base == base && v.vmas.vmas[i].len == len && v.vmas.vmas[i].kind == VmaKind::Retired)
+        {
+            v.vmas.remove(i);
+        }
+    });
+    Ok(())
+}
+
 /// What the page-fault handler learns about a not-present fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemandFault {
@@ -1174,8 +1343,8 @@ pub fn demand_fault(cr2: u64, error_code: u64) -> DemandFault {
         if matches!(vma.kind, VmaKind::Guard) {
             return DemandFault::Guard;
         }
-        // Retired, or an anonymous range nobody may read: the fault is its owner's matter.
-        if matches!(vma.kind, VmaKind::Retired) || (vma.kind == VmaKind::AnonRw && !vma.prot.contains(PageFlags::READ)) {
+        // Retired, GuestRam, or an anonymous range nobody may read: the fault is its owner's matter.
+        if matches!(vma.kind, VmaKind::Retired | VmaKind::GuestRam { .. }) || (vma.kind == VmaKind::AnonRw && !vma.prot.contains(PageFlags::READ)) {
             return DemandFault::NotDemand;
         }
         // Something is at this address already: present means another core won the race for

@@ -72,7 +72,21 @@ extern "C" {
     fn mkp_wm_surface_commit_gpu(surface_id: u32, gpu_handle: u32, src_pitch: u32, dirty_x: u32, dirty_y: u32, dirty_w: u32, dirty_h: u32) -> i32;
     fn mkp_wm_gpu_present_scene(desc: *const WmGpuFrameDesc, ops: *const WmGpuOp, op_count: usize, chrome: *const u32, chrome_len: usize) -> i32;
     fn mkp_wm_gpu_stats(out: *mut WmGpuStats) -> i32;
+    fn mkp_nvenc_available() -> i32;
+    fn mkp_nvenc_encode_frame(
+        rgbx: *const u32,
+        w: u32,
+        h: u32,
+        force_key: u32,
+        out: *mut u8,
+        out_cap: usize,
+        out_is_key: *mut u32,
+    ) -> i64;
     fn mkp_input_poll_events(out: *mut EvdevEvent, cap: usize, timeout_ns: i64) -> i64;
+    fn mkp_wm_take_event_bytes(surface_id: u32, payload_id: u32, dst: *mut u8, cap: usize) -> i64;
+    fn mkp_wm_clipboard_set(slot: u32, data: *const u8, len: usize) -> i32;
+    fn mkp_wm_clipboard_read(slot: u32, surface_id: u32, dst: *mut u8, cap: usize) -> i64;
+    fn mkp_wm_set_keyboard_layout(layout_id: u32) -> i32;
 }
 
 /// Whether the domain was asked to return from its loop.
@@ -384,6 +398,47 @@ pub fn wm_gpu_stats() -> Option<WmGpuStats> {
     Some(stats)
 }
 
+/// Whether the image's NVIDIA hardware NVENC H.264 encoder is ready.
+pub fn nvenc_available() -> bool {
+    unsafe { mkp_nvenc_available() == 1 }
+}
+
+/// Encodes one `w x h` RGBX frame (`0x00RRGGBB`) via the hardware NVENC engine into `out`
+/// as an Annex-B H.264 access unit. Returns `Ok((is_key, bytes_written))` or `Err(errno)`.
+pub fn nvenc_encode_frame(
+    rgbx: &[u32],
+    w: u32,
+    h: u32,
+    force_key: bool,
+    out: &mut Vec<u8>,
+) -> Result<(bool, usize), i32> {
+    let need = (w as usize).checked_mul(h as usize).ok_or(-22)?;
+    if need == 0 || rgbx.len() < need {
+        return Err(-22);
+    }
+    let cap = need.saturating_mul(3).max(256 << 10);
+    out.resize(cap, 0);
+    let mut is_key = 0u32;
+    let r = unsafe {
+        mkp_nvenc_encode_frame(
+            rgbx.as_ptr(),
+            w,
+            h,
+            u32::from(force_key),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut is_key,
+        )
+    };
+    if r < 0 {
+        out.clear();
+        return Err(r as i32);
+    }
+    let n = r as usize;
+    out.truncate(n);
+    Ok((is_key != 0, n))
+}
+
 // ---------------------------------------------------------------------------------------------
 // The window manager's side
 // ---------------------------------------------------------------------------------------------
@@ -481,4 +536,26 @@ pub fn input_inject(ev: &WmInputEvent) -> i32 {
 /// How many; a negative error number without an input device.
 pub fn input_poll_events(out: &mut [EvdevEvent], timeout_ns: i64) -> i64 {
     unsafe { mkp_input_poll_events(out.as_mut_ptr(), out.len(), timeout_ns) }
+}
+
+/// Fetch and consume an event payload (UTF-8 text, IME preedit/commit, or clipboard bytes).
+pub fn wm_take_event_bytes(surface_id: u32, payload_id: u32, dst: &mut [u8]) -> Result<usize, i32> {
+    let r = unsafe { mkp_wm_take_event_bytes(surface_id, payload_id, dst.as_mut_ptr(), dst.len()) };
+    if r < 0 { Err(r as i32) } else { Ok(r as usize) }
+}
+
+/// Write packed clipboard payload bytes into `slot` (`0` = Clipboard, `1` = PrimarySelection).
+pub fn wm_clipboard_set(slot: u32, data: &[u8]) -> i32 {
+    unsafe { mkp_wm_clipboard_set(slot, data.as_ptr(), data.len()) }
+}
+
+/// Focus-gated read of packed clipboard bytes for `surface_id` into `dst`.
+pub fn wm_clipboard_read(slot: u32, surface_id: u32, dst: &mut [u8]) -> Result<usize, i32> {
+    let r = unsafe { mkp_wm_clipboard_read(slot, surface_id, dst.as_mut_ptr(), dst.len()) };
+    if r < 0 { Err(r as i32) } else { Ok(r as usize) }
+}
+
+/// Switch active international keyboard layout (`0`=US, `1`=UK, `2`=DE, `3`=FR, `4`=NL-US-Intl).
+pub fn wm_set_keyboard_layout(layout_id: u32) -> i32 {
+    unsafe { mkp_wm_set_keyboard_layout(layout_id) }
 }

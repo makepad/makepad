@@ -130,18 +130,21 @@ impl<T, const N: usize> Drop for IpcChannel<T, N> {
 /// (the window manager's work counter), so one sleep covers several sources.
 ///
 /// Cost: one uncontended lock and one wake per push, no allocation.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct MpscChannel<T: Copy, const N: usize> {
     ring: std::sync::Mutex<MpscRing<T, N>>,
     /// Counts pushes; `pop_wait` sleeps on it.
     seq: AtomicU32,
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct MpscRing<T: Copy, const N: usize> {
     slots: [Option<T>; N],
     head: usize,
     len: usize,
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 impl<T: Copy, const N: usize> MpscChannel<T, N> {
     pub const fn new() -> Self {
         assert!(N > 0, "an MpscChannel holds at least one value");

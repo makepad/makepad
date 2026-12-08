@@ -24,31 +24,49 @@
 //!   the screen (`wm_bridge`), input from the virtio-input device reaches the app it is meant
 //!   for, a crashing app's window goes and its memory with it, and an app patched live shows
 //!   its new colour on the screen;
+//! - `/vm/verify`: a Linux guest VM's host side on the hypervisor (`vm_bridge`);
 //! - `/s4a/verify`: the window manager composing on the GPU (`gpu_wm_main`); `/s4b/verify`:
 //!   every GPU app on a hardware channel and in a GPU address space of its own, a hostile GPU
 //!   domain contained by the GPU's page tables (`gpu_iso_main`);
 //! - source drivers (`/drivers`): the ones that match the machine's hardware compiled ahead of
 //!   time at O3 and kept compiled in the store across boots, one loaded at run time for a
 //!   device that appears, and the signing policy's refusal (`driver_mgr`).
+//! - none of these: the app the store's sources hold, compiled on the device and cached across
+//!   boots (`app_boot`): `makepad-dso` from the commercial pack on ARM64, `makepad-app-wm` on
+//!   x86_64.
 #![no_main]
 
+#[cfg(target_arch = "x86_64")]
+mod audio_bridge;
+#[cfg(target_arch = "x86_64")]
 mod cx_guest;
-mod dho900_bridge;
+mod app_boot;
 mod domains;
 mod driver_mgr;
 mod driver_pal;
 mod dso_host;
+mod fs_bridge;
 mod hal_amd;
 mod hal_intel;
-mod hal_mali;
+#[cfg(target_arch = "x86_64")]
 mod hal_nv;
 mod ipc;
+#[cfg(target_arch = "x86_64")]
 mod net_bridge;
+#[cfg(target_arch = "x86_64")]
 mod nv_bridge;
 mod patch_srv;
+mod provided_host;
+mod self_update;
+pub mod usb_bridge;
+#[cfg(target_arch = "x86_64")]
+mod vm_bridge;
+#[cfg(target_arch = "x86_64")]
 mod wm_bridge;
 
-use makepad_os_core::abi::{KernelPalTable, PciDeviceDesc, BOOT_FLAG_KVM, DMA_FLAG_CACHE_WC, VA_JIT_RX_BASE, VA_RT_CODE_RX_BASE};
+use makepad_os_core::abi::{KernelPalTable, VA_JIT_RX_BASE, VA_RT_CODE_RX_BASE};
+#[cfg(target_arch = "x86_64")]
+use makepad_os_core::abi::{PciDeviceDesc, BOOT_FLAG_KVM, DMA_FLAG_CACHE_WC};
 use makepad_os_std_shim as shim;
 use relax_compiler::jit::{FnKey, Unit};
 use relax_compiler::owner;
@@ -90,32 +108,45 @@ pub unsafe extern "C" fn _start(pal: *const KernelPalTable) -> ! {
 
 /// On the disk of the Slice 3B gate: run the NVIDIA driver against `makepad-kvm --mock-nv`
 /// (`nv_bridge::HW_VERIFY` instead: against a real GPU).
+#[cfg(target_arch = "x86_64")]
 const NV_VERIFY: &str = "/s3b/verify";
 
 /// On the disk of the Slice 3F gate: MKPSASS1 kernels in the store, command buffers and graphs,
 /// a framebuffer shader and the GPU as a domain resource, against `makepad-kvm --mock-nv`.
+#[cfg(target_arch = "x86_64")]
 const S3F_VERIFY: &str = "/s3f/verify";
 
 /// On the RAM-disk store of the Slice 3D gate: the image was booted by the UEFI loader on a
 /// q35 machine (OVMF), with the store in RAM rather than on a VirtIO disk.
+#[cfg(target_arch = "x86_64")]
 const UEFI_VERIFY: &str = "/s3d/uefi_verify";
 
 /// On the disk of the Slice 4A gate: the window manager composing on the GPU of
 /// `makepad-kvm --mock-nv`, with CPU and GPU apps.
+#[cfg(target_arch = "x86_64")]
 const S4A_VERIFY: &str = "/s4a/verify";
+
+/// On the disk of the hypervisor gate: a Linux VM's host side brought up and down
+/// (`vm_bridge::probe`).
+#[cfg(target_arch = "x86_64")]
+const VM_VERIFY: &str = "/vm/verify";
 
 /// On the disk of the Slice 4B gate: each GPU app on a channel and in a GPU address space of
 /// its own, a hostile GPU domain, and a live patch with no hold on the GPU.
+#[cfg(target_arch = "x86_64")]
 const S4B_VERIFY: &str = "/s4b/verify";
 
 /// On the disk of the Slice 6A gate: the 3D engine's objects, scissored clears and a swap
 /// chain read while it is drawn, against `makepad-kvm --mock-nv`.
+#[cfg(target_arch = "x86_64")]
 const S6A_VERIFY: &str = "/s6a/verify";
 /// On the disk of the Slice 6B gate: draw shaders from their containers (`/s6b/*.gfx`), drawn
 /// against `makepad-kvm --mock-nv` and compared with the frames a CPU worked out.
+#[cfg(target_arch = "x86_64")]
 const S6B_VERIFY: &str = "/s6b/verify";
 /// On the disk of the Slice 6C gate: makepad-hal inside the image, and its channel backend
 /// drawing a UI scene and a mesh for three sessions against `makepad-kvm --mock-nv`.
+#[cfg(target_arch = "x86_64")]
 const S6C_VERIFY: &str = "/s6c/verify";
 /// On the disk of an AMD Embedded / discrete Radeon bring-up image: runs live AMD hardware
 /// bring-up (PCIe BARs, IP Discovery, VM_CONTEXT0, SDMA0 + GFX fences, DCN probe, and HAL frame).
@@ -302,7 +333,34 @@ fn amd_verify_main(pal: &'static KernelPalTable) -> bool {
     ok
 }
 
+/// Keep verification stores on their own framebuffer paths during the std checks.
+fn app_boot_target_hint() -> Option<app_boot::AppTarget> {
+    let markers = [
+        AMD_VERIFY, INTEL_VERIFY, dso_host::MALI_VERIFY, driver_mgr::DRIVERS_ROOT,
+        domains::COUNTER_ROOT, APP_SOURCE,
+    ];
+    if markers.iter().any(|p| Path::new(p).exists()) {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let markers = [
+            UEFI_VERIFY, VM_VERIFY, "/s6e/verify", "/s6d/verify", S6C_VERIFY, S6B_VERIFY,
+            S6A_VERIFY, S4B_VERIFY, S4A_VERIFY, S3F_VERIFY, NV_VERIFY, nv_bridge::HW_VERIFY,
+            domains::DESKLINK_ROOT, domains::WM_ROOT, domains::NET_ROOT, dso_host::DSO_APP_DIR,
+        ];
+        if markers.iter().any(|p| Path::new(p).exists()) {
+            return None;
+        }
+    }
+    app_boot::AppTarget::for_store()
+}
+
 fn jit_main(pal: &'static KernelPalTable) -> bool {
+    if let Err(why) = usb_bridge::init(pal) {
+        println!("[FAIL] the host functions cannot be registered: {why}");
+        return false;
+    }
     println!(
         "makepad-jit: resident JIT image at {:#x}, {} KiB; {} cores, {} MiB of RAM",
         pal.jit_image_base,
@@ -310,8 +368,18 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
         pal.cpu_count,
         pal.total_ram_bytes >> 20
     );
+    // A trial boot of a self-updated kernel starts its health gate; else a pending update runs.
+    self_update::on_startup(pal);
+    let app_target = app_boot_target_hint();
+    if app_target.is_some() {
+        app_boot::splash_init(pal, 180, "Checking standard library...");
+    }
     let std_ok = step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
     let digest_ok = step("jit_verify_std_from_store_ok", verify_std_from_store);
+    if app_target.is_some() && !(std_ok && digest_ok) {
+        let error = if !std_ok { "Runtime TLS/unwind self-check failed" } else { "Standard library digest check failed" };
+        app_boot::splash_fail(pal, error);
+    }
     if Path::new(AMD_VERIFY).exists() {
         return std_ok && digest_ok && amd_verify_main(pal);
     }
@@ -320,56 +388,73 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     }
     let _ = register_amd_if_present(pal);
     let _ = register_intel_if_present(pal);
+    #[cfg(target_arch = "x86_64")]
+    audio_bridge::init(pal);
     if Path::new(dso_host::MALI_VERIFY).exists() {
-        return std_ok && digest_ok && dso_host::mali_verify_main(pal);
+        let mali_ok = dso_host::mali_verify_main(pal);
+        return std_ok && digest_ok && mali_ok;
     }
     if Path::new(dso_host::DSO_APP_DIR).exists() {
         return std_ok && digest_ok && dso_host::dso_app_main(pal);
     }
-    if Path::new(UEFI_VERIFY).exists() {
-        return std_ok && digest_ok && uefi_verify_main(pal);
-    }
-    if Path::new("/s6e/verify").exists() {
-        return std_ok && digest_ok && cx_guest::run(pal);
-    }
-    if Path::new("/s6d/verify").exists() {
-        return std_ok && digest_ok && nv_bridge::s6d_main(pal);
-    }
-    if Path::new(S6C_VERIFY).exists() {
-        return std_ok && digest_ok && s6c_main(pal);
-    }
-    if Path::new(S6B_VERIFY).exists() {
-        return std_ok && digest_ok && nv_bridge::s6b_main(pal);
-    }
-    if Path::new(S6A_VERIFY).exists() {
-        return std_ok && digest_ok && nv_bridge::s6a_main(pal);
-    }
-    if Path::new(S4B_VERIFY).exists() {
-        return std_ok && digest_ok && gpu_iso_main(pal);
-    }
-    if Path::new(S4A_VERIFY).exists() {
-        return std_ok && digest_ok && gpu_wm_main(pal);
-    }
-    if Path::new(S3F_VERIFY).exists() {
-        return std_ok && digest_ok && nv_bridge::s3f_main(pal);
-    }
-    if Path::new(NV_VERIFY).exists() || Path::new(nv_bridge::HW_VERIFY).exists() {
-        return std_ok && digest_ok && nv_bridge::nv_main(pal, Path::new(nv_bridge::HW_VERIFY).exists());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if Path::new(UEFI_VERIFY).exists() {
+            return std_ok && digest_ok && uefi_verify_main(pal);
+        }
+        if Path::new(VM_VERIFY).exists() {
+            return std_ok && digest_ok && step("vm_bridge_host_side", move || vm_bridge::probe(pal));
+        }
+        if Path::new("/s6e/verify").exists() {
+            return std_ok && digest_ok && cx_guest::run(pal);
+        }
+        if Path::new("/s6d/verify").exists() {
+            return std_ok && digest_ok && nv_bridge::s6d_main(pal);
+        }
+        if Path::new(S6C_VERIFY).exists() {
+            return std_ok && digest_ok && s6c_main(pal);
+        }
+        if Path::new(S6B_VERIFY).exists() {
+            return std_ok && digest_ok && nv_bridge::s6b_main(pal);
+        }
+        if Path::new(S6A_VERIFY).exists() {
+            return std_ok && digest_ok && nv_bridge::s6a_main(pal);
+        }
+        if Path::new(S4B_VERIFY).exists() {
+            return std_ok && digest_ok && gpu_iso_main(pal);
+        }
+        if Path::new(S4A_VERIFY).exists() {
+            return std_ok && digest_ok && gpu_wm_main(pal);
+        }
+        if Path::new(S3F_VERIFY).exists() {
+            return std_ok && digest_ok && nv_bridge::s3f_main(pal);
+        }
+        if Path::new(NV_VERIFY).exists() || Path::new(nv_bridge::HW_VERIFY).exists() {
+            return std_ok && digest_ok && nv_bridge::nv_main(pal, Path::new(nv_bridge::HW_VERIFY).exists());
+        }
     }
     if Path::new(driver_mgr::DRIVERS_ROOT).exists() {
         return std_ok && digest_ok && driver_mgr::gate_main(pal);
     }
-    if Path::new(domains::DESKLINK_ROOT).exists() {
-        return std_ok && digest_ok && desklink_main(pal);
-    }
-    if Path::new(domains::WM_ROOT).exists() {
-        return std_ok && digest_ok && wm_main(pal);
-    }
-    if Path::new(domains::NET_ROOT).exists() {
-        return std_ok && digest_ok && net_main(pal);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if Path::new(domains::DESKLINK_ROOT).exists() {
+            return std_ok && digest_ok && desklink_main(pal);
+        }
+        if Path::new(domains::WM_ROOT).exists() {
+            return std_ok && digest_ok && wm_main(pal);
+        }
+        if Path::new(domains::NET_ROOT).exists() {
+            return std_ok && digest_ok && net_main(pal);
+        }
     }
     if Path::new(domains::COUNTER_ROOT).exists() {
         return std_ok && digest_ok && services_main(pal);
+    }
+    // no test marker: the app the store's sources hold (the DSO from the commercial pack on
+    // ARM64, the WM on x86_64), through the cached JIT boot
+    if let Some(target) = app_target {
+        return std_ok && digest_ok && app_boot::boot_cached_jit_app(pal, target);
     }
     #[cfg(target_arch = "aarch64")]
     if !Path::new(APP_SOURCE).exists() {
@@ -421,6 +506,10 @@ fn ensure(holds: bool, what: impl FnOnce() -> String) -> Result<(), String> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod x86_s6c {
+use super::*;
+
 /// makepad-hal's core inside the image, with no desktop under it: a Hal of the step's own opens
 /// a session on the headless backend, takes a batch with a window and a frame, and its pump
 /// answers the frame.
@@ -468,22 +557,22 @@ const S6C_DIR: &str = "/s6c";
 /// checksum, so the refusal is the checks', not the checksum's.
 const S6C_HOSTILE: [&str; 6] = ["bad_block", "bad_header", "bad_stg", "bad_register", "bad_exit", "bad_branch"];
 /// A container the loader takes whose vertex program never ends.
-const S6C_RUNAWAY: &str = "loop";
+pub(crate) const S6C_RUNAWAY: &str = "loop";
 /// How long a session of the gate waits for an answer.
 const S6C_ANSWER_MS: u64 = 60_000;
-const S6C_NO_BUFFER: u32 = u32::MAX;
+pub(crate) const S6C_NO_BUFFER: u32 = u32::MAX;
 /// Frames the two healthy sessions draw after the third one's channel stopped.
 const S6C_FRAMES_AFTER_FAULT: usize = 8;
 
 #[derive(Clone)]
-struct S6cDraw {
+pub(crate) struct S6cDraw {
     pipeline: u32,
     vb: u32,
-    ib: u32,
-    index: [u32; 2],
+    pub(crate) ib: u32,
+    pub(crate) index: [u32; 2],
     /// The instance buffer (`S6C_NO_BUFFER`: none), its first row and its rows.
-    inst: [u32; 3],
-    ranges: Vec<[u32; 2]>,
+    pub(crate) inst: [u32; 3],
+    pub(crate) ranges: Vec<[u32; 2]>,
     flags: u32,
     scissor: Option<[u32; 4]>,
     textures: Vec<u32>,
@@ -491,22 +580,22 @@ struct S6cDraw {
     blocks: [Vec<u8>; 4],
 }
 
-struct S6cFrame {
+pub(crate) struct S6cFrame {
     pass_block: Vec<u8>,
-    draws: Vec<S6cDraw>,
+    pub(crate) draws: Vec<S6cDraw>,
     /// What the frame must be: tight RGBA rows.
     want: Vec<u8>,
 }
 
-struct S6cScene {
+pub(crate) struct S6cScene {
     w: u32,
     h: u32,
     depth: Option<f32>,
     clear: [f32; 4],
-    pipelines: Vec<Vec<u8>>,
+    pub(crate) pipelines: Vec<Vec<u8>>,
     textures: Vec<(u32, u32, Vec<u8>)>,
     buffers: Vec<(u32, Vec<u8>)>,
-    frames: Vec<S6cFrame>,
+    pub(crate) frames: Vec<S6cFrame>,
 }
 
 struct S6cReader<'a>(&'a [u8]);
@@ -582,12 +671,12 @@ fn s6c_parse(bytes: &[u8]) -> Result<S6cScene, String> {
     Ok(scene)
 }
 
-fn s6c_read(name: &str, ext: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn s6c_read(name: &str, ext: &str) -> Result<Vec<u8>, String> {
     let path = format!("{S6C_DIR}/{name}.{ext}");
     std::fs::read(&path).map_err(|err| format!("{path}: {err}"))
 }
 
-fn s6c_scene(name: &str) -> Result<S6cScene, String> {
+pub(crate) fn s6c_scene(name: &str) -> Result<S6cScene, String> {
     s6c_parse(&s6c_read(name, "scene")?).map_err(|err| format!("{name}.scene: {err}"))
 }
 
@@ -598,26 +687,26 @@ fn s6c_differ(got: &[u8], want: &[u8], w: u32) -> Vec<(u32, u32)> {
 }
 
 /// An id of a session of the gate: the scene's index, first generation.
-fn s6c_id(index: u32) -> makepad_hal::types::Id {
+pub(crate) fn s6c_id(index: u32) -> makepad_hal::types::Id {
     makepad_hal::types::Id::new(index, 1)
 }
 
 /// A session of the gate: an app's side of the HAL (commands in, events out), on the channel
 /// backend, drawing one scene.
-struct S6cApp {
-    sid: u32,
+pub(crate) struct S6cApp {
+    pub(crate) sid: u32,
     name: &'static str,
-    store: makepad_hal::buffers::EventStore,
+    pub(crate) store: makepad_hal::buffers::EventStore,
     /// Frames submitted, and the `FrameDone` events that answered them.
     frame: u64,
-    frames_done: u64,
-    ready: Vec<makepad_hal::types::Id>,
-    failed: Vec<makepad_hal::types::Id>,
+    pub(crate) frames_done: u64,
+    pub(crate) ready: Vec<makepad_hal::types::Id>,
+    pub(crate) failed: Vec<makepad_hal::types::Id>,
     atlas_alias: Option<makepad_hal::types::Id>,
 }
 
 impl S6cApp {
-    fn window_flood(&mut self, hal: &makepad_hal::Hal) -> Result<(), String> {
+    pub(crate) fn window_flood(&mut self, hal: &makepad_hal::Hal) -> Result<(), String> {
         use makepad_hal::buffers::CmdWriter;
         use makepad_hal::types::{format, pass_kind, pass_load, target, usage, Attr, FrameMeta, Pass};
         let before = hal_nv::session_info(self.sid).ok_or("missing frame counters")?;
@@ -646,7 +735,7 @@ impl S6cApp {
             format!("a mixed frame and the last pure window frame should be shown: {before:?} -> {after:?}"))
     }
 
-    fn refuse_containers(&mut self, hal: &makepad_hal::Hal, ui: &S6cScene) -> Result<String, String> {
+    pub(crate) fn refuse_containers(&mut self, hal: &makepad_hal::Hal, ui: &S6cScene) -> Result<String, String> {
         use makepad_hal::buffers::CmdWriter;
         use makepad_hal::types::{dialect, Attr, PipelineDesc};
         for (k, name) in S6C_HOSTILE.iter().enumerate() {
@@ -666,7 +755,7 @@ impl S6cApp {
 
     /// Opens a session and gives it the scene: a window, the depth target, textures, buffers
     /// and pipelines (every one from `pipeline` when that is given).
-    fn open(hal: &makepad_hal::Hal, scene: &S6cScene, name: &'static str, key: u64, pipeline: Option<&[u8]>) -> Result<S6cApp, String> {
+    pub(crate) fn open(hal: &makepad_hal::Hal, scene: &S6cScene, name: &'static str, key: u64, pipeline: Option<&[u8]>) -> Result<S6cApp, String> {
         use makepad_hal::buffers::{CmdWriter, EventStore};
         use makepad_hal::types::{backend_id, dialect, format, usage, window_kind, Attr, Id, OpenReq, PipelineDesc};
         let info = hal.open(&OpenReq { backend: backend_id::NVCHANNEL, app_key: key, flags: 0, dpi_hint: 1.0, parent: 0 });
@@ -695,7 +784,7 @@ impl S6cApp {
     }
 
     /// Pumps the session's events until `until` holds.
-    fn pump(&mut self, hal: &makepad_hal::Hal, what: &str, until: impl Fn(&S6cApp) -> bool) -> Result<(), String> {
+    pub(crate) fn pump(&mut self, hal: &makepad_hal::Hal, what: &str, until: impl Fn(&S6cApp) -> bool) -> Result<(), String> {
         use makepad_hal::events::HalEvent;
         let started = Instant::now();
         while !until(self) {
@@ -724,7 +813,7 @@ impl S6cApp {
         self.pump(hal, "FrameDone", |app| app.frames_done >= want)
     }
 
-    fn submit_frame(&mut self, hal: &makepad_hal::Hal, scene: &S6cScene, k: usize) {
+    pub(crate) fn submit_frame(&mut self, hal: &makepad_hal::Hal, scene: &S6cScene, k: usize) {
         use makepad_hal::buffers::CmdWriter;
         use makepad_hal::types::{pass_kind, pass_load, target, Draw, FrameMeta, Id, Inst, Pass, Range};
         let f = &scene.frames[k];
@@ -794,7 +883,7 @@ impl S6cApp {
     }
 
     /// Draws frame `k` and compares what the window shows with the CPU's frame, byte for byte.
-    fn exact(&mut self, hal: &makepad_hal::Hal, scene: &S6cScene, k: usize) -> Result<(), String> {
+    pub(crate) fn exact(&mut self, hal: &makepad_hal::Hal, scene: &S6cScene, k: usize) -> Result<(), String> {
         self.draw(hal, scene, k)?;
         let (got, want) = (self.pixels(hal, scene)?, &scene.frames[k].want);
         let differ = s6c_differ(&got, want, scene.w);
@@ -1040,7 +1129,7 @@ impl S6cGate {
 }
 
 /// Waits until the backend's worker has answered every job it was sent.
-fn s6c_jobs_settled() -> Result<(), String> {
+pub(crate) fn s6c_jobs_settled() -> Result<(), String> {
     let started = Instant::now();
     loop {
         let s = hal_nv::stats();
@@ -1055,7 +1144,7 @@ fn s6c_jobs_settled() -> Result<(), String> {
 }
 
 /// The Slice 6C gate, against `makepad-kvm --mock-nv`.
-fn s6c_main(pal: &'static KernelPalTable) -> bool {
+pub(super) fn s6c_main(pal: &'static KernelPalTable) -> bool {
     use std::panic::AssertUnwindSafe;
     let mut g = S6cGate::default();
     let headless_ok = step("s6c_hal_headless_session_ok", s6c_hal_headless_session);
@@ -1084,6 +1173,14 @@ fn s6c_main(pal: &'static KernelPalTable) -> bool {
     }
     passed
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+use x86_s6c::s6c_main;
+// The Slice 6C gate's scenes and sessions, which the Slice 6E guest (`cx_guest`) and the NV
+// backend's gates (`hal_nv`) drive too.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_s6c::{s6c_id, s6c_jobs_settled, s6c_read, s6c_scene, S6cApp, S6C_NO_BUFFER, S6C_RUNAWAY};
 
 /// The thread pointer: `fs:[0]` on x86-64 Linux, `tpidr_el0` on AArch64 Linux.
 fn thread_pointer() -> u64 {
@@ -1348,11 +1445,15 @@ fn compile_and_run_first_app(pal: &KernelPalTable) -> Result<String, String> {
 // The UEFI boot: q35 ECAM, the RAM-disk store, the JIT, write-combining DMA
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
+mod x86_uefi {
+use super::*;
+
 const ENOENT: i64 = 2;
 
 /// The Slice 3D gate's checks, after the UEFI loader brought up the kernel, this image and the
 /// store in RAM on a q35 machine under OVMF (not `makepad-kvm`).
-fn uefi_verify_main(pal: &'static KernelPalTable) -> bool {
+pub(super) fn uefi_verify_main(pal: &'static KernelPalTable) -> bool {
     let not_kvm = step("s3d_uefi_not_makepad_kvm_ok", || {
         ensure(pal.boot_flags & BOOT_FLAG_KVM == 0, || format!("boot_flags {:#x} carry BOOT_FLAG_KVM: this is no UEFI boot", pal.boot_flags))?;
         Ok(format!("boot_flags {:#x}", pal.boot_flags))
@@ -1457,6 +1558,10 @@ fn uefi_dma_wc_roundtrip(pal: &KernelPalTable) -> Result<String, String> {
     ensure(freed == 0, || format!("dma_free {va:#x} failed: {freed}"))?;
     Ok(format!("4 KiB at dma {dma:#x}, zeroed, written and read back"))
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+use x86_uefi::uefi_verify_main;
 
 // ---------------------------------------------------------------------------------------------
 // The services: three domains, a live patch, a kernel hot-swap
@@ -1679,8 +1784,11 @@ fn boot_after_hot_swap(pal: &'static KernelPalTable) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Slice 2A: the network domain
+// Slice 2A..4B: x86-64 network, window manager, GPU compositor, and multi-VAS gates
 // ---------------------------------------------------------------------------------------------
+#[cfg(target_arch = "x86_64")]
+mod x86_desktop {
+use super::*;
 
 /// What the test program's functions write their account into: byte 0 the verdict (`+` passed,
 /// `-` failed), then text, NUL-terminated.
@@ -1713,7 +1821,7 @@ fn run_s2a_fn(rt: &mut domains::NetRuntime, base: u64, name: &str) -> Result<Str
 /// The network domain's boot: the leak check first, on a quiet machine; then the stack's domain,
 /// std's sockets over it, TLS against OpenSSL on the host, a live patch of the stack, and the
 /// realtime core untouched through all of it.
-fn net_main(pal: &'static KernelPalTable) -> bool {
+    pub(super) fn net_main(pal: &'static KernelPalTable) -> bool {
     if let Err(why) = ipc::init(pal).and_then(|()| net_bridge::init(pal)) {
         println!("[FAIL] the host functions cannot be registered: {why}");
         return false;
@@ -1844,9 +1952,9 @@ fn net_main(pal: &'static KernelPalTable) -> bool {
 // What the checks expect of the window manager's frame on the 640x480 screen: the values of
 // `os/makepad_os/wm/src/compositor.rs` and of the demo apps.
 const LIVE_V1_RGB: u32 = 0x0022_CC88;
-const LIVE_V2_RGB: u32 = 0x00E0_5522;
+pub(super) const LIVE_V2_RGB: u32 = 0x00E0_5522;
 /// Inside demo_live's content (left tile), below its header: plain `fill_color()`.
-const LIVE_PROBE: (u32, u32) = (80, 120);
+pub(super) const LIVE_PROBE: (u32, u32) = (80, 120);
 /// The right tile's left border: the focused colour once demo_input has the focus.
 const RIGHT_BORDER_PROBE: (u32, u32) = (320, 300);
 /// demo_input's focus ring, just inside its content's left edge.
@@ -1866,7 +1974,7 @@ const DEMO_INPUT_LINE: &str = "[demo_input] focused=true click=(160,216) text=\"
 /// Waits, frame by frame, until `done()` holds, for up to `timeout_ms`; returns the
 /// milliseconds it took. Each frame the window manager presents wakes the check (and 200 ms at
 /// the latest do).
-fn wait_until_frame(timeout_ms: u64, what: &str, done: impl Fn() -> bool) -> Result<u64, String> {
+pub(super) fn wait_until_frame(timeout_ms: u64, what: &str, done: impl Fn() -> bool) -> Result<u64, String> {
     let started = Instant::now();
     loop {
         let seq = wm_bridge::frame_seq();
@@ -1882,8 +1990,8 @@ fn wait_until_frame(timeout_ms: u64, what: &str, done: impl Fn() -> bool) -> Res
 }
 
 /// The window manager's domain and the apps' while they run.
-struct WmDomains {
-    threads: Vec<(&'static str, u64, std::thread::JoinHandle<Result<(), String>>)>,
+pub(super) struct WmDomains {
+    pub(super) threads: Vec<(&'static str, u64, std::thread::JoinHandle<Result<(), String>>)>,
 }
 
 impl WmDomains {
@@ -1917,12 +2025,12 @@ impl WmDomains {
         Ok(())
     }
 
-    fn alive(&self) -> bool {
+    pub(super) fn alive(&self) -> bool {
         self.threads.iter().all(|t| !t.2.is_finished())
     }
 
     /// Asks every program to return, wakes every wait and joins the threads.
-    fn stop(self) -> Result<(), String> {
+    pub(super) fn stop(self) -> Result<(), String> {
         ipc::stop_domains();
         wm_bridge::wake_all();
         let mut ended = Vec::new();
@@ -1946,7 +2054,7 @@ impl WmDomains {
 
 /// Both apps' surfaces are back at their size in a tile of two, both drew at that size, and the
 /// window manager presented a frame after that.
-fn wm_settled_two_tiles(timeout_ms: u64) -> Result<u64, String> {
+pub(super) fn wm_settled_two_tiles(timeout_ms: u64) -> Result<u64, String> {
     let settled = || {
         let mut infos = [wm_bridge::SurfaceInfo::EMPTY; wm_bridge::MAX_SURFACES];
         let n = wm_bridge::snapshot_surfaces(&mut infos);
@@ -1956,6 +2064,21 @@ fn wm_settled_two_tiles(timeout_ms: u64) -> Result<u64, String> {
     let seq = wm_bridge::frame_seq();
     let next = wm_bridge::wait_frame_after(seq, 2000);
     ensure(next != seq, || "no frame came after the apps settled".to_string())?;
+    Ok(ms)
+}
+
+/// Resolution-independent version of `wm_settled_two_tiles` for real bare-metal monitors:
+/// waits until both tiles have non-zero committed surfaces and the compositor presents a frame.
+pub(super) fn wm_settled_any_two_tiles(timeout_ms: u64) -> Result<u64, String> {
+    let settled = || {
+        let mut infos = [wm_bridge::SurfaceInfo::EMPTY; wm_bridge::MAX_SURFACES];
+        let n = wm_bridge::snapshot_surfaces(&mut infos);
+        n == 2 && infos[..n].iter().all(|s| s.width > 0 && s.height > 0 && s.fresh)
+    };
+    let ms = wait_until_frame(timeout_ms, "the two desktop tiles", settled)?;
+    let seq = wm_bridge::frame_seq();
+    let next = wm_bridge::wait_frame_after(seq, 2000);
+    ensure(next != seq, || "no frame came after the desktop settled".to_string())?;
     Ok(ms)
 }
 
@@ -1991,7 +2114,7 @@ fn wait_quiet(pal: &KernelPalTable, timeout_ms: u64) -> String {
 /// virtio-input device reach the app under the pointer; a crashing app's window goes and the
 /// free memory ends where it began; an app patched live shows its new colour; the realtime core
 /// untouched through all of it.
-fn wm_main(pal: &'static KernelPalTable) -> bool {
+pub(super) fn wm_main(pal: &'static KernelPalTable) -> bool {
     if let Err(why) = ipc::init(pal).and_then(|()| wm_bridge::init(pal)) {
         println!("[FAIL] the host functions cannot be registered: {why}");
         return false;
@@ -2253,7 +2376,7 @@ fn screen_parity() -> Result<u64, String> {
 /// GPU app that probes the domain boundary and crashes, reclaimed to the last VRAM block and
 /// free frame; demo_live patched live on the replayed graph; everything given back at the end
 /// with the realtime core untouched.
-fn gpu_wm_main(pal: &'static KernelPalTable) -> bool {
+pub(super) fn gpu_wm_main(pal: &'static KernelPalTable) -> bool {
     if let Err(why) = ipc::init(pal).and_then(|()| wm_bridge::init(pal)) {
         println!("[FAIL] the host functions cannot be registered: {why}");
         return false;
@@ -2571,7 +2694,7 @@ fn hostile_line(printed: &str) -> Result<HostileLine, String> {
 /// read-only code faults the same way (GPU W^X); demo_live patched live while the GPU apps keep
 /// ringing doorbells, with no hold on the GPU; everything given back at the end with the
 /// realtime core untouched.
-fn gpu_iso_main(pal: &'static KernelPalTable) -> bool {
+pub(super) fn gpu_iso_main(pal: &'static KernelPalTable) -> bool {
     if let Err(why) = ipc::init(pal).and_then(|()| wm_bridge::init(pal)) {
         println!("[FAIL] the host functions cannot be registered: {why}");
         return false;
@@ -2919,6 +3042,10 @@ fn mpsc_multi_producer_order(pal: &'static KernelPalTable) -> Result<String, Str
     ensure(counted == PRODUCERS * EACH, || format!("the extra word counted {counted} pushes of {}", PRODUCERS * EACH))?;
     Ok(format!("{} values from {PRODUCERS} threads in each one's order through 64 slots ({full} times full)", PRODUCERS * EACH))
 }
+}
+
+#[cfg(target_arch = "x86_64")]
+use x86_desktop::{gpu_iso_main, gpu_wm_main, net_main, wait_until_frame, wm_main, wm_settled_any_two_tiles, wm_settled_two_tiles, WmDomains, LIVE_PROBE, LIVE_V2_RGB};
 
 /// A thread held to a folder names nothing outside it, by any spelling, and neither do the
 /// threads it starts; a thread that is not held names everything.
@@ -3091,6 +3218,7 @@ fn write_faults(addr: u64) -> bool {
 }
 
 /// Remote desktop boot. Only the gate image carries the host-verification marker.
+#[cfg(target_arch = "x86_64")]
 fn desklink_main(pal: &'static KernelPalTable) -> bool {
     match run_desklink(pal) {
         Ok(patch_us) => {
@@ -3101,6 +3229,7 @@ fn desklink_main(pal: &'static KernelPalTable) -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn run_desklink(pal: &'static KernelPalTable) -> Result<u32, String> {
     use std::io::Read;
     use std::net::TcpListener;
@@ -3134,7 +3263,11 @@ fn run_desklink(pal: &'static KernelPalTable) -> Result<u32, String> {
                 wait_until_frame(30_000, "left tile", || wm_bridge::surface_count() == 1)?;
             }
         }
-        wm_settled_two_tiles(30_000)?;
+        if verify {
+            wm_settled_two_tiles(30_000)?;
+        } else {
+            wm_settled_any_two_tiles(30_000)?;
+        }
         let unit = domains::UnitPtr(&mut *rt.unit);
         let (reports, received) = std::sync::mpsc::channel();
         let mut seq = (pal.ota_patch_wait)(0, 0);

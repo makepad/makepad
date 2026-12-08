@@ -702,7 +702,7 @@ fn string_builtins() {
 fn number_and_math_builtins() {
     check(&[
         ("(255).toString(16) + (255).toString(2) + (0.5).toString(2) + (-255).toString(36)", "ff111111110.1-73"),
-        ("(1.005).toFixed(2) + ' ' + (2.5).toFixed(0) + ' ' + (1.45).toFixed(1) + ' ' + (0).toFixed(2) + ' ' + (-1.5).toFixed(0) + ' ' + (1234.5678).toFixed(1) + ' ' + (0.125).toFixed(2) + ' ' + (-0.0001).toFixed(2)", "1.00 3 1.4 0.00 -2 1234.6 0.13 0.00"),
+        ("(1.005).toFixed(2) + ' ' + (2.5).toFixed(0) + ' ' + (1.45).toFixed(1) + ' ' + (0).toFixed(2) + ' ' + (-1.5).toFixed(0) + ' ' + (1234.5678).toFixed(1) + ' ' + (0.125).toFixed(2) + ' ' + (-0.0001).toFixed(2)", "1.00 3 1.4 0.00 -2 1234.6 0.13 -0.00"),
         ("(25).toString() + (1e21).toString() + (123.456).toPrecision(4) + (0.00001).toPrecision(1) + (1234.5).toPrecision(2)", "251e+21123.50.000011.2e+3"),
         ("(1).toFixed(101)", "Uncaught RangeError: toFixed() digits argument must be between 0 and 100"),
         ("(1).toString(1)", "Uncaught RangeError: toString() radix must be between 2 and 36"),
@@ -905,7 +905,7 @@ fn hostile_scripts_stay_within_the_budget() {
         "new Array(4294967295).fill(0)",
         "new Array(4294967295).concat([1])",
         "Array.prototype.map.call({ length: 4294967295 }, function (x) { return x; })",
-        "Array.from({ length: 1e15 })",
+        "Array.from({ length: 4294967295 })",
         "Math.max.apply(null, { length: 1e15 })",
         "JSON.stringify(new Array(4294967295))",
         "JSON.stringify({ length: 1e15 }, function (k, v) { return v; }) + JSON.parse('[[1], [2]]', function (k, v) { if (k === '0' && Array.isArray(this[1])) this[1].length = 4294967295; return v; })",

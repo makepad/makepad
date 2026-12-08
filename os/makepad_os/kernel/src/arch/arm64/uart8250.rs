@@ -109,7 +109,10 @@ pub fn fatal(write: impl FnOnce(&mut dyn Write)) -> ! {
     write(&mut Raw { fatal: true });
     pstore_console::finish_fault();
     loop {
-        // SAFETY: waiting for an event that never comes.
+        if super::psci::kexec_park_requested() {
+            super::psci::park_if_requested();
+        }
+        // SAFETY: waiting for an event (including a kexec park SEV from core 0).
         unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
     }
 }

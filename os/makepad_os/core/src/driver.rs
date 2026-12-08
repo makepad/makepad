@@ -58,6 +58,8 @@ pub enum HardwareMatch {
     DtbCompatible(String),
     /// Virtual or system hardware presence (e.g. "framebuffer", "net", "always").
     PlatformRole(String),
+    /// On-demand filesystem kind (e.g. "fat12", "fat16", "fat32", "exfat", "ext4", "ntfs", "iso9660").
+    FsKind(String),
 }
 
 /// `HardwareMatch::PciId::device` for any device of a vendor (`pci = "10ee:*"`).
@@ -156,6 +158,7 @@ impl HardwareInventory {
             HardwareMatch::UsbClass { class, subclass, protocol } => self.usb.iter().any(|d| usb_class_matches((*class, *subclass, *protocol), (d.class, d.subclass, d.protocol))),
             HardwareMatch::DtbCompatible(c) => self.dtb_compatibles.iter().any(|have| have == c),
             HardwareMatch::PlatformRole(r) => r == "always" || self.roles.iter().any(|have| have == r),
+            HardwareMatch::FsKind(_) => false,
         }
     }
 }
@@ -187,6 +190,13 @@ impl DriverManifest {
     /// the `usb` capability). USB drivers are ALWAYS strictly sandboxed in safe Rust.
     pub fn is_usb_driver(&self) -> bool {
         self.has_cap(DriverCap::Usb) || self.matches.iter().any(|m| matches!(m, HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. }))
+    }
+
+    /// Whether this manifest declares an on-demand filesystem driver (`fs = [...]`).
+    /// Filesystem drivers parse untrusted removable media and are ALWAYS strictly sandboxed
+    /// in 100% safe Rust.
+    pub fn is_fs_driver(&self) -> bool {
+        self.matches.iter().any(|m| matches!(m, HardwareMatch::FsKind(_)))
     }
 }
 
@@ -446,6 +456,14 @@ pub fn parse_driver_manifest(text: &str, dir: &str) -> Result<DriverManifest, Ma
                     matches.push(HardwareMatch::PlatformRole(s));
                 }
             }
+            "fs" => {
+                for s in strings(value)? {
+                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+                        return Err(err(line, alloc::format!("fs `{s}` must be a non-empty lowercase ASCII identifier")));
+                    }
+                    matches.push(HardwareMatch::FsKind(s));
+                }
+            }
             "allow_unsafe" => match value {
                 Value::Bool(b) => allow_unsafe = b,
                 _ => return Err(err(line, "`allow_unsafe` takes true or false")),
@@ -488,7 +506,7 @@ pub fn parse_driver_manifest(text: &str, dir: &str) -> Result<DriverManifest, Ma
         }
     }
     if matches.is_empty() {
-        return Err(err(0, "no match rule (pci, pci_class, dtb or role)"));
+        return Err(err(0, "no match rule (pci, pci_class, usb, usb_class, dtb, role or fs)"));
     }
     if caps.contains(&DriverCap::UnsafeCode) && !allow_unsafe {
         return Err(err(0, "capability `unsafe` without `allow_unsafe = true`"));
@@ -659,6 +677,8 @@ pub enum DriverExecutionMode {
 pub enum SourceSafetyError {
     /// A USB driver tried to claim `allow_unsafe = true` or capability `unsafe`.
     UsbUnsafeForbidden,
+    /// A filesystem driver tried to claim `allow_unsafe = true` or capability `unsafe`.
+    FsUnsafeForbidden,
     /// A driver manifest requested `allow_unsafe = true` without privileged test opt-out.
     UnsafeManifestNotPermitted,
     /// A `.rs` source file was not valid UTF-8.
@@ -672,6 +692,9 @@ impl core::fmt::Display for SourceSafetyError {
         match self {
             SourceSafetyError::UsbUnsafeForbidden => {
                 write!(f, "USB drivers must be 100% safe Rust: `allow_unsafe` / `unsafe` capability is forbidden")
+            }
+            SourceSafetyError::FsUnsafeForbidden => {
+                write!(f, "filesystem drivers must be 100% safe Rust: `allow_unsafe` / `unsafe` capability is forbidden")
             }
             SourceSafetyError::UnsafeManifestNotPermitted => {
                 write!(f, "driver manifest asks for `allow_unsafe = true`, refused under safe-sandbox policy")
@@ -1050,6 +1073,17 @@ pub fn verify_driver_safety(
         return Ok(DriverExecutionMode::SandboxedSafe);
     }
 
+    // Filesystem drivers can NEVER opt out of safe Rust sandboxing.
+    if manifest.is_fs_driver() {
+        if manifest.allow_unsafe || manifest.has_cap(DriverCap::UnsafeCode) {
+            return Err(SourceSafetyError::FsUnsafeForbidden);
+        }
+        for (path, text) in &rs_sources {
+            scan_safe_rust_source(path, text)?;
+        }
+        return Ok(DriverExecutionMode::SandboxedSafe);
+    }
+
     // Non-USB drivers: check whether privileged test opt-out applies.
     match policy {
         SandboxPolicy::EnforceSafe => {
@@ -1384,5 +1418,77 @@ pub fn driver_probe() -> u64 {
             ),
             Ok(DriverExecutionMode::PrivilegedUnsafeOptOut)
         );
+    }
+
+    #[test]
+    fn fs_manifest_matching_and_unconditional_sandbox_ok() {
+        let fs_manifest = parse_driver_manifest(
+            r#"
+[driver]
+name = "fs_fat"
+version = "0.1.0"
+root = "src/driver_entry.rs"
+probe = "driver_probe"
+remove = "driver_remove"
+deps = ["makepados_driver_api", "fs_common", "makepados_fs_api"]
+fs = ["fat12", "fat16", "fat32"]
+allow_unsafe = false
+caps = ["storage"]
+stage = "hotplug"
+"#,
+            "/drivers/fs_fat",
+        )
+        .unwrap();
+        assert!(fs_manifest.is_fs_driver());
+        assert!(!fs_manifest.is_usb_driver());
+        assert!(fs_manifest.load_stage.on_hotplug() && !fs_manifest.load_stage.at_boot());
+        assert!(fs_manifest.matches_device(&HardwareMatch::FsKind("fat12".into())));
+        assert!(fs_manifest.matches_device(&HardwareMatch::FsKind("fat16".into())));
+        assert!(fs_manifest.matches_device(&HardwareMatch::FsKind("fat32".into())));
+        assert!(!fs_manifest.matches_device(&HardwareMatch::FsKind("ntfs".into())));
+        assert!(!fs_manifest.matches_inventory(&HardwareInventory::default()));
+
+        // Invalid `fs` values are rejected cleanly.
+        assert!(parse_driver_manifest("name = \"f\"\nroot = \"l.rs\"\nprobe = \"p\"\nfs = \"\"\n", "/drivers/f").is_err());
+        assert!(parse_driver_manifest("name = \"f\"\nroot = \"l.rs\"\nprobe = \"p\"\nfs = \"FAT32\"\n", "/drivers/f").is_err());
+
+        // Safe FS driver source passes.
+        let safe_src = b"#![forbid(unsafe_code)]\nextern crate alloc;\npub fn driver_probe() -> u64 { 1 }\n";
+        assert_eq!(
+            verify_driver_safety(SandboxPolicy::EnforceSafe, &fs_manifest, &[("src/driver_entry.rs", safe_src)]),
+            Ok(DriverExecutionMode::SandboxedSafe)
+        );
+
+        // FS driver declaring `allow_unsafe = true` is ALWAYS rejected with FsUnsafeForbidden,
+        // even under AllowPrivilegedTestOptOut with the privileged test marker!
+        let fs_unsafe = parse_driver_manifest(
+            "name = \"fs_bad\"\nroot = \"src/driver_entry.rs\"\nprobe = \"p\"\nfs = \"ext4\"\nallow_unsafe = true\ncaps = [\"unsafe\", \"storage\"]\n",
+            "/drivers/fs_bad",
+        )
+        .unwrap();
+        let marked_unsafe = format!("// {PRIVILEGED_UNSAFE_TEST_MARKER}\npub fn p() -> u64 {{ unsafe {{ 1 }} }}\n");
+        assert_eq!(
+            verify_driver_safety(
+                SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: false },
+                &fs_unsafe,
+                &[("src/driver_entry.rs", marked_unsafe.as_bytes())],
+            ),
+            Err(SourceSafetyError::FsUnsafeForbidden)
+        );
+        assert_eq!(
+            verify_driver_safety(
+                SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: true },
+                &fs_unsafe,
+                &[("src/driver_entry.rs", marked_unsafe.as_bytes())],
+            ),
+            Err(SourceSafetyError::FsUnsafeForbidden)
+        );
+
+        // FS driver with `allow_unsafe = false` but sneaking `unsafe` in source is rejected.
+        let sneaky = b"pub fn driver_probe() -> u64 { unsafe { 1 } }\n";
+        assert!(matches!(
+            verify_driver_safety(SandboxPolicy::EnforceSafe, &fs_manifest, &[("src/driver_entry.rs", sneaky)]),
+            Err(SourceSafetyError::ForbiddenSyntax { .. })
+        ));
     }
 }

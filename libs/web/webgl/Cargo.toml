@@ -1,0 +1,10 @@
+[package]
+name = "makepad-web-webgl"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WebGL 1 and WebGL 2 state machine and makepad-js bindings over GpuBackend/GpuDevice"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-js = { path = "../js" }

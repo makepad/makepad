@@ -2,7 +2,7 @@
 //! (the futex above all), and the process's fixed identity.
 
 use crate::pthread::{futex_wait, futex_wake, sleep_ns};
-use crate::{fail, pal, set_errno, EAGAIN, EFAULT, EINVAL, ENOSYS, EPERM, ESRCH, ETIMEDOUT};
+use crate::{fail, pal, set_errno, EAGAIN, EFAULT, EINVAL, ENOSYS, ESRCH, ETIMEDOUT};
 use core::ffi::{c_char, c_int, c_long, c_void};
 
 /// The one process there is.
@@ -22,20 +22,11 @@ pub struct Timespec {
 
 fn now_ns(clock: c_int) -> u64 {
     let pal = pal();
+    if clock == CLOCK_THREAD_CPUTIME_ID { return (pal.thread_cpu_ns)(); }
     if clock != CLOCK_REALTIME && clock != CLOCK_REALTIME_COARSE {
         return (pal.monotonic_ns)();
     }
-    // The kernel's wall clock is whole seconds: the UTC second the machine started in plus
-    // the monotonic clock's seconds. So the monotonic clock's fraction is the wall clock's
-    // too, as long as both are read inside one second; a second that ticks in between is
-    // read again (once is enough: the next tick is a second away).
-    loop {
-        let secs = (pal.wall_clock_secs)();
-        let monotonic = (pal.monotonic_ns)();
-        if (pal.wall_clock_secs)() == secs {
-            return secs * NS + monotonic % NS;
-        }
-    }
+    (pal.wall_clock_ns)()
 }
 
 /// Nanoseconds of a `timespec`; `None` for one that is no time.
@@ -55,6 +46,17 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_in
     let now = now_ns(clock);
     out.write(Timespec { sec: (now / NS) as i64, nsec: (now % NS) as i64 });
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn clock_settime(clock: c_int, tp: *const Timespec) -> c_int {
+    if clock != CLOCK_REALTIME { return fail(EINVAL); }
+    let Some(tp) = tp.as_ref() else { return fail(EFAULT) };
+    if tp.sec < 0 || !(0..NS as i64).contains(&tp.nsec) { return fail(EINVAL); }
+    let now = (pal().wall_clock_ns)();
+    let target = i128::from(tp.sec) * i128::from(NS) + i128::from(tp.nsec);
+    let Ok(offset) = i64::try_from(target - i128::from(now)) else { return fail(EINVAL) };
+    crate::status((pal().wall_clock_adjust)(offset, 0, makepad_os_core::wall_clock::WALL_ADJ_FLAG_SYNC_RTC))
 }
 
 /// Returns its error instead of setting `errno`, as POSIX has it.
@@ -88,25 +90,56 @@ pub unsafe extern "C" fn sched_getaffinity(_pid: c_int, len: usize, mask: *mut u
     0
 }
 
-#[no_mangle]
-pub extern "C" fn sched_getscheduler(_pid: c_int) -> c_int {
-    0 // SCHED_OTHER
+fn map_linux_sched(nice: c_int, policy: c_int) -> (u32, u32) {
+    use makepad_os_core::abi::*;
+    match (policy, nice) {
+        (5, _) => (SCHED_CLASS_IDLE, CORE_PREF_LITTLE_ONLY),
+        (3, _) | (_, 8..) => (SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY),
+        (_, ..=0) => (SCHED_CLASS_UI, CORE_PREF_PREFER_BIG),
+        (_, 1) => (SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG),
+        _ => (SCHED_CLASS_NORMAL, CORE_PREF_LITTLE_ONLY),
+    }
 }
 
-/// A thread's class is the kernel's choice of core for it.
-#[no_mangle]
-pub extern "C" fn sched_setscheduler(_pid: c_int, _policy: c_int, _param: *const c_void) -> c_int {
-    fail(EPERM)
+fn current_target(pid: c_int) -> bool {
+    pid == 0 || pid == PID || pid as u64 == (pal().thread_current)()
 }
 
 #[no_mangle]
-pub extern "C" fn getpriority(_which: c_int, _who: c_int) -> c_int {
-    set_errno(0);
+pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
+    if !current_target(pid) { return fail(ESRCH); }
+    crate::pthread::current_sched_policy()
+}
+
+#[no_mangle]
+pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const c_void) -> c_int {
+    if param.is_null() || !matches!(policy, 0 | 3 | 5) { return fail(EINVAL); }
+    if !current_target(pid) { return fail(ESRCH); }
+    let (class, pref) = map_linux_sched(crate::pthread::current_sched_nice(), policy);
+    let rc = (pal().thread_set_sched)(class, pref);
+    if rc != 0 { return fail(-rc); }
+    crate::pthread::set_current_sched_policy(policy);
     0
 }
 
 #[no_mangle]
-pub extern "C" fn setpriority(_which: c_int, _who: c_int, _priority: c_int) -> c_int {
+pub extern "C" fn getpriority(which: c_int, who: c_int) -> c_int {
+    if which != 0 { return fail(EINVAL); }
+    if !current_target(who) { return fail(ESRCH); }
+    set_errno(0);
+    // The process baseline is independent of the thread whose tid equals PID.
+    if who == PID { 0 } else { crate::pthread::current_sched_nice() }
+}
+
+#[no_mangle]
+pub extern "C" fn setpriority(which: c_int, who: c_int, priority: c_int) -> c_int {
+    if which != 0 { return fail(EINVAL); }
+    if !current_target(who) { return fail(ESRCH); }
+    let nice = priority.clamp(-20, 19);
+    let (class, pref) = map_linux_sched(nice, crate::pthread::current_sched_policy());
+    let rc = (pal().thread_set_sched)(class, pref);
+    if rc != 0 { return fail(-rc); }
+    crate::pthread::set_current_sched_nice(nice);
     0
 }
 
@@ -215,6 +248,11 @@ pub extern "C" fn getuid() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn geteuid() -> u32 {
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn getpgid(_pid: c_int) -> c_int {
     PID
 }
@@ -300,6 +338,7 @@ pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize
         39 => c_long::from(PID),
         186 => c_long::from(gettid()),
         202 => futex(a1 as *const u32, a2 as c_int, a3 as u32, a4 as *const Timespec),
+        227 => c_long::from(clock_settime(a1 as c_int, a2 as *const Timespec)),
         228 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
         318 => getrandom(a1 as *mut c_void, a2, a3 as u32) as c_long,
         _ => c_long::from(fail(ENOSYS)),
@@ -307,6 +346,7 @@ pub unsafe extern "C" fn syscall(number: c_long, a1: usize, a2: usize, a3: usize
     #[cfg(target_arch = "aarch64")]
     match number {
         98 => futex(a1 as *const u32, a2 as c_int, a3 as u32, a4 as *const Timespec),
+        112 => c_long::from(clock_settime(a1 as c_int, a2 as *const Timespec)),
         113 => c_long::from(clock_gettime(a1 as c_int, a2 as *mut Timespec)),
         124 => c_long::from(sched_yield()),
         // LLVM libunwind probes readable code pages via SYS_rt_sigprocmask(-1, addr, NULL, 8)

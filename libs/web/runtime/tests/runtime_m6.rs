@@ -156,14 +156,17 @@ fn module_script_inline_external_and_nomodule() {
     site.js("/ext.js", "log.push(this===undefined && document.currentScript===null ? 'external' : 'wrong')");
     site.route("/missing.js", 404, &[], b"");
     site.js("/broken.js", "export const =");
-    let mut t = site.page(r#"<script>var log=[], loads=[], errors=[];</script>
+    // WHATWG HTML §4.12.1.1: inline module scripts never fire `load`; parse/link/eval
+    // errors report an ErrorEvent to `window` rather than firing `<script onerror>`.
+    let mut t = site.page(r#"<script>var log=[], loads=[], errors=[], winErrors=[];
+        window.addEventListener('error', e => winErrors.push(e.error && e.error.name));</script>
         <script nomodule src="/unwanted.js"></script><script nomodule>log.push('unwanted')</script>
         <script type="module" nomodule onload="loads.push('inline')">log.push(this===undefined && document.currentScript===null ? 'inline' : 'wrong')</script>
         <script type="module" onload="loads.push('external')" src="/ext.js"></script>
         <script type="module" onerror="errors.push('missing')" src="/missing.js"></script>
         <script type="module" onerror="errors.push('broken')" src="/broken.js"></script>"#);
     t.idle();
-    assert_eq!(t.eval("[log.join(),loads.join(),errors.join()].join('|')"), "inline,external|inline,external|missing,broken");
+    assert_eq!(t.eval("[log.join(),loads.join(),errors.join(),winErrors.join()].join('|')"), "inline,external|external|missing|SyntaxError");
     assert!(!t.mock.requests().iter().any(|r| r.url.path() == "/unwanted.js"));
     // The parser's document.write path must also dispatch modules and ignore classic nomodule.
     t.load(BASE, r#"<script>var marks=[];
@@ -376,13 +379,16 @@ fn module_syntax_link_and_eval_error_reporting() {
     site.js("/empty.js", "export const present=1");
     site.js("/link.js", "import {missing} from './empty.js';globalThis.wrong=missing");
     site.js("/throw.js", "throw new RangeError('evaluation failed')");
-    let mut t = site.page(r#"<script>var events=[],reasons=[];
+    // WHATWG HTML §4.12.1.1: module syntax, link, and evaluation errors report to
+    // `window` via ErrorEvent (never `<script onerror>`).
+    let mut t = site.page(r#"<script>var events=[],scriptErrors=[],reasons=[];
+        window.addEventListener('error', e => events.push(e.error ? e.error.name : 'unknown'));
         document.addEventListener('DOMContentLoaded',()=>events.push('DCL'));window.onload=()=>events.push('load')</script>
-        <script type="module" src="/syntax.js" onerror="events.push('syntax')"></script>
-        <script type="module" src="/link.js" onerror="events.push('link')"></script>
-        <script type="module" src="/throw.js" onerror="events.push('throw')"></script>"#);
+        <script type="module" src="/syntax.js" onerror="scriptErrors.push('syntax')"></script>
+        <script type="module" src="/link.js" onerror="scriptErrors.push('link')"></script>
+        <script type="module" src="/throw.js" onerror="scriptErrors.push('throw')"></script>"#);
     t.idle();
-    assert_eq!(t.eval("events.join()"), "syntax,link,throw,DCL,load");
+    assert_eq!(t.eval("[events.join(),scriptErrors.join()].join('|')"), "SyntaxError,SyntaxError,RangeError,DCL,load|");
     assert!(t.page.stats().js_errors >= 3, "missing script errors {:?}", t.console);
     assert!(t.console.iter().filter(|(l,_)| *l>=3).count() >= 3, "console {:?}", t.console);
     t.eval(r#"(async()=>{for(const path of ['./syntax.js','./link.js','./throw.js']){
@@ -539,16 +545,18 @@ fn empty_and_non_javascript_external_scripts_signal_element_errors() {
     let mut tab = site.page(r#"<script>var ran=[], errors=[];
         document.addEventListener('error', e => errors.push(e.target.id), true);</script>
         <script id=empty src="" async defer>ran.push('inline fallback')</script>
-        <script id=module type=module src="  "></script>
+        <script id=module type=module src=""></script>
+        <script id=ws src="  "></script>
         <script id=html src=/html></script><script id=xml defer src=/xml></script>
         <script id=css async src=/css></script><script id=image src=/image></script>
         <script id=missing defer src=/missing></script><script id=nosniff src=/nosniff></script><script src=/good></script>
-        <script>let s=document.createElement('script'); s.src=' '; s.id='dynamic';
+        <script>let s=document.createElement('script'); s.src=''; s.id='dynamic';
         document.head.appendChild(s); s.onerror=() => ran.push('dynamic error');</script>"#);
     tab.idle();
     assert_eq!(tab.eval("ran.sort().join()"), "dynamic error,good");
-    assert_eq!(tab.eval("errors.sort().join()"), "css,dynamic,empty,html,image,missing,module,nosniff,xml");
-    assert!(!tab.mock.requests().iter().any(|r| r.url.path() == "/"), "an empty source fetched the document");
+    assert_eq!(tab.eval("errors.sort().join()"), "css,dynamic,empty,html,image,missing,module,nosniff,ws,xml");
+    // HTML §4.12.1.1: empty src="" never fetches, while whitespace src="  " resolves against base ("/") and errors on text/html MIME.
+    assert_eq!(tab.mock.requests().iter().filter(|r| r.url.path() == "/").count(), 1, "only whitespace src fetches base");
     assert!(!tab.console.iter().any(|(_, msg)| msg.contains("SyntaxError")), "console {:?}", tab.console);
 }
 

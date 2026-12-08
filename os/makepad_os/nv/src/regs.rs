@@ -103,6 +103,33 @@ pub const ADA_A: u32 = 0xC997;
 pub const BLACKWELL_A: u32 = 0xCD97;
 pub const BLACKWELL_B: u32 = 0xCE97;
 
+/// Hardware NVENC video encoder classes across Turing, Ampere, Ada, and Blackwell (`nvenc`).
+pub const NV_C4B7_VIDEO_ENCODER: u32 = 0xC4B7;
+pub const NV_C7B7_VIDEO_ENCODER: u32 = 0xC7B7;
+pub const NV_C9B7_VIDEO_ENCODER: u32 = 0xC9B7;
+pub const NV_CBB7_VIDEO_ENCODER: u32 = 0xCBB7;
+/// NVENC0 engine selector for GSP-RM channel allocation (`NV2080_ENGINE_TYPE_NVENC0`).
+pub const NV_ENGINE_NVENC: u32 = 0x0011;
+
+/// Hardware NVDEC video decoder classes across Turing, Ampere, Ada, and Blackwell (`nvdec`).
+pub const NV_C4B0_VIDEO_DECODER: u32 = 0xC4B0;
+pub const NV_C7B0_VIDEO_DECODER: u32 = 0xC7B0;
+pub const NV_C9B0_VIDEO_DECODER: u32 = 0xC9B0;
+pub const NV_CBB0_VIDEO_DECODER: u32 = 0xCBB0;
+pub const NV_CDB0_VIDEO_DECODER: u32 = 0xCDB0;
+/// NVDEC0 engine selector for GSP-RM channel allocation (`NV2080_ENGINE_TYPE_NVDEC0`).
+pub const NV_ENGINE_NVDEC0: u32 = 0x0010;
+/// Subchannel used for NVDEC video decoder method submission on dedicated video channels.
+pub const SUBCH_NVDEC: u32 = 5;
+/// Preference-ordered NVDEC hardware video decoder classes (Blackwell GB20x first).
+pub const NVDEC_CLASSES: &[u32] = &[
+    NV_CDB0_VIDEO_DECODER,
+    NV_CBB0_VIDEO_DECODER,
+    NV_C9B0_VIDEO_DECODER,
+    NV_C7B0_VIDEO_DECODER,
+    NV_C4B0_VIDEO_DECODER,
+];
+
 /// The display engine (Slice 6D). `NV04_DISPLAY_COMMON` and `NV01_EVENT` are the same on every
 /// GPU; the root, capabilities, core and window channel classes come as one generation's set
 /// (`disp::DISP_CLASS_SETS`). The driver allocates a root and a window channel and never a
@@ -139,6 +166,13 @@ pub const GPFIFO_CLASSES: [u32; 3] = [BLACKWELL_CHANNEL_GPFIFO_A, HOPPER_CHANNEL
 pub const USERMODE_CLASSES: [u32; 3] = [BLACKWELL_USERMODE_A, HOPPER_USERMODE_A, VOLTA_USERMODE_A];
 /// The 3D classes, best first. A GPU that lists none still computes (`GpuInfo::threed_class`).
 pub const THREED_CLASSES: [u32; 3] = [BLACKWELL_B, BLACKWELL_A, ADA_A];
+/// The NVENC hardware video encoder classes, newest generation first (`GpuInfo::nvenc_class`).
+pub const NVENC_CLASSES: [u32; 4] = [
+    NV_CBB7_VIDEO_ENCODER,
+    NV_C9B7_VIDEO_ENCODER,
+    NV_C7B7_VIDEO_ENCODER,
+    NV_C4B7_VIDEO_ENCODER,
+];
 /// The QMD generation a compute class takes.
 pub const fn qmd_major_version(compute_class: u32) -> u32 {
     if compute_class >= BLACKWELL_COMPUTE_A {
@@ -195,6 +229,14 @@ pub const NV_ERR_INVALID_DATA: u32 = 0x25;
 // `GspAbiProfile`, and Layer B locks each against the firmware's own headers. ---
 /// The `NV04_DISPLAY_COMMON` control that reports what the firmware scans out on a head.
 pub const MOCK_DISP_CTRL_FW_SCANOUT: u32 = 0x0073_0101;
+/// The `NV04_DISPLAY_COMMON` controls of the multi-head display (Slice 2B-NV): connector state,
+/// hot-plug latches, the sink's EDID and I2C-over-AUX. Their parameter layouts are the ones
+/// `disp_aux` documents. [W] Layer B confirms command ID + param layout against
+/// ctrl0073{system,specific,dp}.h.
+pub const NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE: u32 = 0x0073_0102; // [W]
+pub const NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE: u32 = 0x0073_0104; // [W]
+pub const NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2: u32 = 0x0073_0245; // [W]
+pub const NV0073_CTRL_CMD_DP_AUXCH_CTRL: u32 = 0x0073_1341; // [W]
 /// The revision of the window channel's allocation parameters (`disp::window_alloc_params`).
 pub const MOCK_DISP_WINDOW_ALLOC_REV: u32 = 1;
 /// BAR0 offset of the display channels' user areas (`PUT` at 0, `GET` at 4 of each) and the
@@ -292,12 +334,23 @@ pub struct GspAbiProfile {
     pub disp_user_base: u32,
     pub disp_user_stride: u32,
     pub disp_ev_win_sem: u32,
+    /// The `0x0073` connector, EDID and DP AUX controls (Slice 2B-NV) and the core channel's
+    /// modeset each need their own lock: until Layer B sets them no silicon gets those RPCs.
+    pub disp_aux_locked: bool,
+    pub disp_core_locked: bool,
+    pub disp_ctrl_hotplug_state: u32,
+    pub disp_ctrl_connect_state: u32,
+    pub disp_ctrl_get_edid_v2: u32,
+    pub disp_ctrl_dp_auxch: u32,
     pub silicon_headers_locked: bool,
 }
 
 impl GspAbiProfile {
     pub fn display_confirmed(&self) -> bool {
         self.kind == FirmwareAbiKind::MockBlackwell || self.disp_layout_locked
+    }
+    pub fn display_aux_confirmed(&self) -> bool {
+        self.kind == FirmwareAbiKind::MockBlackwell || self.disp_aux_locked
     }
 }
 
@@ -326,6 +379,12 @@ pub const ABI_PROFILE_MOCK: GspAbiProfile = GspAbiProfile {
     disp_user_base: MOCK_DISP_USER_BASE,
     disp_user_stride: MOCK_DISP_USER_STRIDE,
     disp_ev_win_sem: NV_VGPU_MSG_EVENT_DISP_WIN_SEM,
+    disp_aux_locked: false,
+    disp_core_locked: false,
+    disp_ctrl_hotplug_state: NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE,
+    disp_ctrl_connect_state: NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+    disp_ctrl_get_edid_v2: NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2,
+    disp_ctrl_dp_auxch: NV0073_CTRL_CMD_DP_AUXCH_CTRL,
     silicon_headers_locked: false,
 };
 

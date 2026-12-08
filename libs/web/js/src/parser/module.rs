@@ -1,6 +1,6 @@
 //! The Module parse goal. Only the outer ModuleItemList admits declarations.
 use super::*;
-use crate::module::ModuleType;
+use crate::module::{ImportPhase, ModuleType};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -8,7 +8,9 @@ use std::rc::Rc;
 struct ModuleItems {
     requests: Vec<Rc<str>>,
     request_types: Vec<ModuleType>,
-    request_indices: HashMap<(Rc<str>, ModuleType), u32>,
+    request_attributes: Vec<Vec<(Rc<str>, Rc<str>)>>,
+    request_phases: Vec<ImportPhase>,
+    request_indices: HashMap<(Rc<str>, Vec<(Rc<str>, Rc<str>)>, ImportPhase), u32>,
     imports: Vec<ImportSpec>,
     exports: Vec<ExportSpec>,
 }
@@ -23,6 +25,17 @@ pub fn parse_module(src: &str, atoms: &mut AtomTable) -> PResult<ParsedModule> {
         if p.is_kw(Kw::Import) && !matches!(p.peek()?.tok, Tok::Punct(P::Dot | P::LParen)) {
             p.advance()?;
             p.import_declaration(&mut items)?;
+        } else if p.is_p(P::At) {
+            let start = p.tok.start;
+            let decs = p.parse_decorators()?;
+            if p.eat_kw(Kw::Export)? {
+                if let Some(stmt) = p.export_decorated_class(&mut items, start, decs)? { body.push(stmt); }
+            } else {
+                p.expect_kw(Kw::Class)?;
+                let line = p.tok.line;
+                let c = p.class_decorated(true, start, decs)?;
+                body.push(p.ast.add_stmt(Stmt::ClassDecl(c), line));
+            }
         } else if p.eat_kw(Kw::Export)? {
             if let Some(stmt) = p.export_declaration(&mut items)? { body.push(stmt); }
         } else {
@@ -36,31 +49,51 @@ pub fn parse_module(src: &str, atoms: &mut AtomTable) -> PResult<ParsedModule> {
         uses_arguments: false, param_has_direct_eval: false, body_has_direct_eval: ctx.has_direct_eval,
         captures_receiver: ctx.captures_receiver, implicit_super: false, line: 1,
     });
-    Ok(ParsedModule { ast: p.ast, root, requests: items.requests, request_types: items.request_types, imports: items.imports, exports: items.exports })
+    Ok(ParsedModule {
+        ast: p.ast,
+        root,
+        requests: items.requests,
+        request_types: items.request_types,
+        request_attributes: items.request_attributes,
+        request_phases: items.request_phases,
+        imports: items.imports,
+        exports: items.exports,
+    })
 }
 
 impl Parser<'_> {
     pub(super) fn import_expression(&mut self) -> PResult<ExprId> {
         let line = self.advance()?.line;
-        let expr = if self.eat_p(P::Dot)? {
-            if !self.in_module || !self.is_contextual(Atom::META) { return self.err("Invalid import.meta"); }
-            self.advance()?;
-            Expr::ImportMeta
+        let phase = if self.eat_p(P::Dot)? {
+            if self.is_contextual(Atom::META) {
+                if !self.in_module { return self.err("Invalid import.meta"); }
+                self.advance()?;
+                return Ok(self.ast.add_expr(Expr::ImportMeta, line));
+            }
+            if matches!(self.tok.tok, Tok::Ident(a) if !self.tok.escaped && &*self.atoms.to_rc(a) == "defer") {
+                self.advance()?;
+                ImportPhase::Defer
+            } else if self.is_contextual(Atom::SOURCE) {
+                self.advance()?;
+                ImportPhase::Source
+            } else {
+                return self.err("Invalid import.meta");
+            }
         } else {
-            self.expect_p(P::LParen)?;
-            // The arguments are `+In`, also inside a `for` head.
-            let saved_no_in = std::mem::replace(&mut self.no_in, false);
-            let spec = self.assign()?;
-            let options = if self.eat_p(P::Comma)? && !self.is_p(P::RParen) {
-                let value = self.assign()?;
-                self.eat_p(P::Comma)?;
-                Some(value)
-            } else { None };
-            self.no_in = saved_no_in;
-            self.expect_p(P::RParen)?;
-            Expr::DynamicImport(spec, options)
+            ImportPhase::Evaluation
         };
-        Ok(self.ast.add_expr(expr, line))
+        self.expect_p(P::LParen)?;
+        // The arguments are `+In`, also inside a `for` head.
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let spec = self.assign()?;
+        let options = if self.eat_p(P::Comma)? && !self.is_p(P::RParen) {
+            let value = self.assign()?;
+            self.eat_p(P::Comma)?;
+            Some(value)
+        } else { None };
+        self.no_in = saved_no_in;
+        self.expect_p(P::RParen)?;
+        Ok(self.ast.add_expr(Expr::DynamicImport(spec, options, phase), line))
     }
 
     fn expect_word(&mut self, word: Atom) -> PResult<()> {
@@ -70,12 +103,15 @@ impl Parser<'_> {
     }
 
     fn module_export_name(&mut self) -> PResult<(Atom, bool)> {
+        if matches!(self.tok.tok, Tok::StrUtf16(_)) {
+            return self.err("Module export name must not contain an unpaired surrogate");
+        }
         let ident = matches!(self.tok.tok, Tok::Ident(_));
         if !matches!(self.tok.tok, Tok::Ident(_) | Tok::Keyword(..) | Tok::Str(_)) { return self.unexpected(); }
         Ok((self.property_name()?, ident))
     }
 
-    fn module_request(&mut self, items: &mut ModuleItems) -> PResult<u32> {
+    fn module_request(&mut self, items: &mut ModuleItems, phase: ImportPhase) -> PResult<u32> {
         let Tok::Str(spec) = self.advance()?.tok else { return self.err("Expected a module specifier string"); };
         // `with` may start a line; the older `assert` may not.
         let attributes = match self.tok.tok {
@@ -84,6 +120,7 @@ impl Parser<'_> {
             _ => false,
         };
         let mut kind = ModuleType::JavaScript;
+        let mut attrs: Vec<(Rc<str>, Rc<str>)> = Vec::new();
         if attributes && self.peek()?.tok == Tok::Punct(P::LBrace) {
             self.advance()?;
             self.advance()?;
@@ -93,24 +130,59 @@ impl Parser<'_> {
                 if !keys.insert(key) { return self.err("Duplicate import attribute"); }
                 self.expect_p(P::Colon)?;
                 let Tok::Str(value) = self.advance()?.tok else { return self.err("Expected a string import attribute"); };
-                if &*self.atoms.to_rc(key) == "type" {
+                let key_str = self.atoms.to_rc(key);
+                if &*key_str == "type" {
                     kind = ModuleType::of_attribute(&value).unwrap_or(kind);
                 }
+                attrs.push((key_str, value));
                 if !self.eat_p(P::Comma)? { self.expect_p(P::RBrace)?; break; }
             }
+            attrs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
         }
         self.consume_semi()?;
-        // One request per specifier and type: each names its own module.
-        Ok(*items.request_indices.entry((spec.clone(), kind)).or_insert_with(|| {
+        // One request per specifier, sorted attribute list and phase (TC39 import-defer).
+        Ok(*items.request_indices.entry((spec.clone(), attrs.clone(), phase)).or_insert_with(|| {
             items.requests.push(spec);
             items.request_types.push(kind);
+            items.request_attributes.push(attrs);
+            items.request_phases.push(phase);
             (items.requests.len() - 1) as u32
         }))
     }
 
     fn import_declaration(&mut self, items: &mut ModuleItems) -> PResult<()> {
         if matches!(self.tok.tok, Tok::Str(_)) {
-            self.module_request(items)?;
+            self.module_request(items, ImportPhase::Evaluation)?;
+            return Ok(());
+        }
+        if matches!(self.tok.tok, Tok::Ident(a) if !self.tok.escaped && &*self.atoms.to_rc(a) == "defer")
+            && !self.peek()?.nl_before
+            && self.peek()?.tok == Tok::Punct(P::Star)
+        {
+            self.advance()?;
+            self.advance()?;
+            self.expect_word(Atom::AS)?;
+            let local = self.ident()?;
+            self.expect_word(Atom::FROM)?;
+            let request = self.module_request(items, ImportPhase::Defer)?;
+            items.imports.push(ImportSpec { request, name: ModuleImportKind::DeferredNamespace, local });
+            return Ok(());
+        }
+        if self.is_contextual(Atom::SOURCE) && matches!(self.peek()?.tok, Tok::Ident(_)) {
+            let source_tok_line = self.tok.line;
+            self.advance()?;
+            if self.is_contextual(Atom::FROM) && matches!(self.peek()?.tok, Tok::Str(_)) {
+                // `import source from "spec"` -> default import named `source`.
+                self.advance()?;
+                let request = self.module_request(items, ImportPhase::Evaluation)?;
+                items.imports.push(ImportSpec { request, name: ModuleImportKind::Default, local: Atom::SOURCE });
+                return Ok(());
+            }
+            let _ = source_tok_line;
+            let local = self.ident()?;
+            self.expect_word(Atom::FROM)?;
+            let request = self.module_request(items, ImportPhase::Source)?;
+            items.imports.push(ImportSpec { request, name: ModuleImportKind::Source, local });
             return Ok(());
         }
         let mut bindings = Vec::new();
@@ -134,7 +206,7 @@ impl Parser<'_> {
             }
         }
         self.expect_word(Atom::FROM)?;
-        let request = self.module_request(items)?;
+        let request = self.module_request(items, ImportPhase::Evaluation)?;
         items.imports.extend(bindings.into_iter().map(|(name, local)| ImportSpec { request, name, local }));
         Ok(())
     }
@@ -151,8 +223,15 @@ impl Parser<'_> {
                 let name = if self.is_p(P::LParen) { None } else { Some(self.ident()?) };
                 let f = self.function_flags(name, FuncKind::Normal, false, is_async, star, line, start)?;
                 (Stmt::FuncDecl(f), name.unwrap_or(Atom::STAR_DEFAULT))
-            } else if self.eat_kw(Kw::Class)? {
-                let c = self.class(false, start)?;
+            } else if self.eat_kw(Kw::Class)? || self.is_p(P::At) {
+                let decs = if self.is_p(P::At) {
+                    let d = self.parse_decorators()?;
+                    self.expect_kw(Kw::Class)?;
+                    d
+                } else {
+                    Vec::new()
+                };
+                let c = self.class_decorated(false, start, decs)?;
                 match self.ast.class(c).name {
                     Some(name) => (Stmt::ClassDecl(c), name),
                     None => (Stmt::ExportDefault(self.ast.add_expr(Expr::Class(c), line)), Atom::STAR_DEFAULT),
@@ -171,7 +250,7 @@ impl Parser<'_> {
                 Some(self.module_export_name()?.0)
             } else { None };
             self.expect_word(Atom::FROM)?;
-            let request = self.module_request(items)?;
+            let request = self.module_request(items, ImportPhase::Evaluation)?;
             items.exports.push(match alias {
                 Some(name) => ExportSpec::Indirect { request, name, import: ModuleImportKind::Namespace },
                 None => ExportSpec::Star(request),
@@ -191,7 +270,7 @@ impl Parser<'_> {
             }
             if self.is_contextual(Atom::FROM) {
                 self.advance()?;
-                let request = self.module_request(items)?;
+                let request = self.module_request(items, ImportPhase::Evaluation)?;
                 for (local, _, name) in names {
                     items.exports.push(ExportSpec::Indirect { request, name, import: ModuleImportKind::Named(local) });
                 }
@@ -204,7 +283,7 @@ impl Parser<'_> {
             }
             return Ok(None);
         }
-        if !(matches!(self.tok.tok, Tok::Keyword(Kw::Var | Kw::Const | Kw::Class | Kw::Function, _))
+        if !(matches!(self.tok.tok, Tok::Keyword(Kw::Var | Kw::Const | Kw::Class | Kw::Function, _) | Tok::Punct(P::At))
             || self.is_contextual(Atom::LET)
             || self.async_function_start()?) { return self.unexpected(); }
         let stmt = self.statement_list_item()?;
@@ -217,6 +296,27 @@ impl Parser<'_> {
         }
         items.exports.extend(names.into_iter().map(|name| ExportSpec::Local { local: name, name }));
         Ok(Some(stmt))
+    }
+
+    fn export_decorated_class(&mut self, items: &mut ModuleItems, start: usize, decs: Vec<ExprId>) -> PResult<Option<StmtId>> {
+        let line = self.tok.line;
+        if self.eat_kw(Kw::Default)? {
+            self.expect_kw(Kw::Class)?;
+            let c = self.class_decorated(false, start, decs)?;
+            let (stmt, local) = match self.ast.class(c).name {
+                Some(name) => (Stmt::ClassDecl(c), name),
+                None => (Stmt::ExportDefault(self.ast.add_expr(Expr::Class(c), line)), Atom::STAR_DEFAULT),
+            };
+            items.exports.push(ExportSpec::Local { local, name: Atom::DEFAULT });
+            Ok(Some(self.ast.add_stmt(stmt, line)))
+        } else {
+            self.expect_kw(Kw::Class)?;
+            let c = self.class_decorated(true, start, decs)?;
+            if let Some(name) = self.ast.class(c).name {
+                items.exports.push(ExportSpec::Local { local: name, name });
+            }
+            Ok(Some(self.ast.add_stmt(Stmt::ClassDecl(c), line)))
+        }
     }
 
     fn async_function_start(&mut self) -> PResult<bool> {

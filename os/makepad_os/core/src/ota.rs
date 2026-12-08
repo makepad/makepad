@@ -368,7 +368,7 @@ pub fn split_patch_payload(payload: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 pub const DEFAULT_JIT_KEY: &str = "/sys/makepad-jit.elf";
-pub const STORE_PUT_MAX_BYTES: usize = 32 << 20;
+pub const STORE_PUT_MAX_BYTES: usize = 128 << 20;
 
 pub fn store_key(bytes: &[u8]) -> Option<&str> {
     if bytes.is_empty() || bytes.len() > crate::store::STORE_MAX_KEY_LEN {

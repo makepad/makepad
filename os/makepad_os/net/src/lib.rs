@@ -13,8 +13,24 @@
 //! sockets; on a host they are this library, tested here.
 #![forbid(unsafe_code)]
 
+pub mod aead_ext;
 pub mod crypto;
+pub mod dhcp;
+pub mod dns;
+pub mod hash_ext;
+pub mod p384;
+pub mod roots;
+pub mod roots_bin;
+pub mod rsa;
+pub mod sntp;
 pub mod tcp;
 pub mod tls13;
+pub mod tls13_verify;
+pub mod wifi_ccmp;
+pub mod wifi_mac;
+pub mod wifi_sae;
+pub mod wifi_wpa;
+pub mod wireguard;
+pub mod x509;
 
 pub use tcp::{NetConfig, NetStack};

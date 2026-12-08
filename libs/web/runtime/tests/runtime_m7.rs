@@ -383,7 +383,7 @@ fn shadow_dom_scoped_styles_host_slotted_and_adopted_stylesheets() {
     t.until("ne.length===3");
     assert_eq!(t.eval("ne[2]"), "async:NotAllowedError", "replace on a <style> sheet rejects");
     assert_eq!(t.eval("var im=new CSSStyleSheet();im.replaceSync('@import url(x.css); .a{color:red}');[im.cssRules.length,im.cssRules[0].cssText].join('|')"),
-        "1|.a{color:red}", "a constructed sheet drops @import from cssRules too");
+        "1|.a { color: rgb(255, 0, 0); }", "a constructed sheet drops @import from cssRules too");
     assert_eq!(t.eval("var held=own.cssRules,n=held.length;own.insertRule('.z{}',n);var grown=[held===own.cssRules,held.length===n+1,held[n].cssText];\
         own.deleteRule(n);grown.concat(held.length===n,held[n]).join('|')"), "true|true|.z { }|true|", "a held cssRules follows insertRule and deleteRule");
     assert_eq!(t.eval("var h4=document.body.appendChild(document.createElement('div')),r4=h4.attachShadow({mode:'open'});\
@@ -495,7 +495,7 @@ fn adversarial_shadow_ce_dos_caps_and_stress_gc() {
     // Sheets a generator makes on the fly stay alive while it runs on to the next.
     assert_eq!(t.eval("function* fresh(){for(let i=0;i<2;i++){yield new CSSStyleSheet();for(let j=0;j<64;j++)[{j}]}}\
         sr.adoptedStyleSheets=fresh();var got=sr.adoptedStyleSheets;got.forEach((s,i)=>s.replaceSync('.g'+i+'{}'));\
-        [got.length,got[0]!==got[1],got.every(s=>s instanceof CSSStyleSheet),got.map(s=>s.cssRules[0].cssText).join(' ')].join('|')"), "2|true|true|.g0{} .g1{}");
+        [got.length,got[0]!==got[1],got.every(s=>s instanceof CSSStyleSheet),got.map(s=>s.cssRules[0].cssText).join(' ')].join('|')"), "2|true|true|.g0 { } .g1 { }");
     assert_eq!(t.eval("var big=document.createElement('div');for(let i=0;i<100;i++)big.appendChild(document.createElement('i'));var clones=[],kerr;\
         try{for(let i=0;i<40;i++)clones.push(big.cloneNode(true))}catch(e){kerr=e.name}[clones.length<40,kerr].join()"), "true,RangeError");
     t.eval("big=clones=null;0");

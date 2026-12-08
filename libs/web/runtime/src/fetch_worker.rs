@@ -1,15 +1,19 @@
 //! Concurrent navigation and subresource fetching. Only workers perform I/O or image decoding.
+#![forbid(unsafe_code)]
+use crate::data_url::parse_data_url_whatwg;
 use crate::{charset, RuntimeConfig};
 use makepad_image_decode::{decode_with, Limits};
-use makepad_svg::parse_svg;
+use makepad_svg::{parse_svg_with, SvgParseOptions};
 use makepad_web_net::{
-    ClientProfile, CredentialsMode, FetchMetadata, FetchRequest, NetError, NetLimits, NetTransport, Origin,
-    ReferrerPolicy, RequestDestination, RequestMode, SharedCookieJar, SharedFetchClient, SocketTransport, Url,
+    CredentialsMode, FetchMetadata, FetchRequest, NetError, NetLimits, NetTransport, Origin,
+    RedirectMode, ReferrerPolicy, RequestDestination, RequestMode, SharedCookieJar, SharedFetchClient, ProfiledSocketTransport, Url,
 };
 use std::collections::{HashSet, VecDeque};
 use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use crate::devtools_net::FetchTelemetry;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -31,8 +35,13 @@ pub enum ResourceKind {
     Image { key: u64 },
     Script { script_id: u64 },
     Module { url_id: u64, blocks_load: bool },
+    FrameDoc { iframe_id: u64, load_id: u64 },
+    FrameScript { iframe_id: u64, load_id: u64, script_id: u64 },
+    /// A style sheet (or `@import`) of an iframe's document, for sheet `slot` of that frame.
+    FrameStylesheet { iframe_id: u64, load_id: u64, slot: usize, depth: u8 },
     JsFetch { fetch_id: FetchId },
     Xhr { id: u64, upload_listeners: bool },
+    Media { media_id: u64 },
 }
 
 pub struct FetchJob {
@@ -47,6 +56,7 @@ pub struct FetchJob {
     pub body: Vec<u8>,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
+    pub redirect: RedirectMode,
 }
 
 /// A document load: what the page or the user asked for, and who referred it.
@@ -106,11 +116,13 @@ const MAX_QUEUED_BEACONS: usize = 64;
 fn destination(kind: ResourceKind) -> RequestDestination {
     match kind {
         ResourceKind::Document => RequestDestination::Document,
-        ResourceKind::Stylesheet { .. } => RequestDestination::Style,
+        // A child browsing context's document: `Sec-Fetch-Dest: iframe`, never a top-level load.
+        ResourceKind::FrameDoc { .. } => RequestDestination::Iframe,
+        ResourceKind::Stylesheet { .. } | ResourceKind::FrameStylesheet { .. } => RequestDestination::Style,
         ResourceKind::Font { .. } => RequestDestination::Font,
         ResourceKind::Image { .. } => RequestDestination::Image,
-        ResourceKind::Script { .. } | ResourceKind::Module { .. } => RequestDestination::Script,
-        ResourceKind::JsFetch { .. } | ResourceKind::Xhr { .. } => RequestDestination::Empty,
+        ResourceKind::Script { .. } | ResourceKind::Module { .. } | ResourceKind::FrameScript { .. } => RequestDestination::Script,
+        ResourceKind::JsFetch { .. } | ResourceKind::Xhr { .. } | ResourceKind::Media { .. } => RequestDestination::Empty,
     }
 }
 
@@ -118,10 +130,10 @@ pub enum DecodedPayload {
     Font { sfnt_bytes: Vec<u8> },
     Bytes {
         bytes: Vec<u8>, headers: Vec<(String, String)>, content_type: Option<String>,
-        final_url: Url, status: u16, redirected: bool,
+        final_url: Url, status: u16, redirected: bool, manual_redirect: bool, same_origin_chain: bool,
     },
     ImageRgba { width: u32, height: u32, rgba: Vec<u8> },
-    Svg { width: f32, height: f32, source: String },
+    Svg { width: f32, height: f32, intrinsic: crate::svg_embed::SvgIntrinsic, source: String },
 }
 
 pub struct FetchCompleted {
@@ -130,10 +142,16 @@ pub struct FetchCompleted {
     pub kind: ResourceKind,
     pub requested_url: Url,
     pub result: Result<DecodedPayload, String>,
+    /// What the worker saw on the wire, for the DevTools network log.
+    pub telemetry: Option<Box<FetchTelemetry>>,
 }
 
+/// What a worker notes about a request for DevTools: `keep_source` keeps a script's whole text.
+struct Seen<'a> { telemetry: &'a mut FetchTelemetry, keep_source: bool }
+
 trait FetchExecutor: Send + Sync {
-    fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>) -> Result<DecodedPayload, String>;
+    fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>,
+        seen: Option<Seen<'_>>) -> Result<DecodedPayload, String>;
     fn cookie_header_for_ws(&self, url: &Url, origin: &Origin) -> String;
     fn set_cookie_from_ws(&self, url: &Url, origin: &Origin, field: &str) -> bool;
     fn register_blob(&self, origin: &Origin, mime: &str, data: Vec<u8>) -> Result<Url, NetError>;
@@ -156,9 +174,12 @@ fn blob_range(value:&str,size:usize)->Option<std::ops::Range<usize>> {
 }
 
 impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
-    fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>) -> Result<DecodedPayload, String> {
+    fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>,
+        mut seen: Option<Seen<'_>>) -> Result<DecodedPayload, String> {
         let kind = job.kind;
-        let (bytes, headers, content_type, final_url, status, redirected) = if job.url.scheme() == "file" {
+        let orig_fragment = job.url.fragment().map(str::to_owned);
+        let mut local = true;
+        let (bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain) = if job.url.scheme() == "file" {
             if !(config.allow_file_urls && job.allow_file) {
                 return Err("access to local files is not allowed".into());
             }
@@ -167,25 +188,46 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
             } else { self.limits.max_body_bytes };
             let (bytes, mime) = read_file(&job.url, limit)?;
             let headers = mime.iter().map(|m| ("Content-Type".into(), m.clone())).collect();
-            (bytes, headers, mime, job.url, 200, false)
+            (bytes, headers, mime, job.url, 200, false, false, true)
+        } else if job.url.scheme() == "data" {
+            let (mut bytes, mime) = parse_data_url_whatwg(&job.url.as_str(), self.limits.max_body_bytes)?;
+            if job.method == "HEAD" { bytes.clear(); }
+            let headers = vec![("Content-Type".into(), mime.clone())];
+            (bytes, headers, Some(mime), job.url, 200, false, false, true)
+        } else if let Some(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain })
+            = crate::sw_registry::intercept_job(&job, &meta, config)? {
+            (bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain)
         } else {
             let range = if job.url.scheme()=="blob" && job.method=="GET" {
                 job.headers.iter().find(|(k,_)|k.eq_ignore_ascii_case("range")).map(|(_,v)|v.clone())
             } else {None};
-            let request = FetchRequest {
-                url: job.url, method: job.method, body: job.body, origin: job.origin,
-                mode: job.mode, credentials: job.credentials, headers: job.headers,
+            let request = match (kind, job.origin) {
+                // An iframe navigation is its parent document's: never browser-initiated.
+                (ResourceKind::FrameDoc { .. }, Some(parent)) => FetchRequest {
+                    method: job.method, body: job.body, headers: job.headers, redirect: job.redirect,
+                    ..FetchRequest::iframe_navigate(job.url, parent)
+                },
+                (_, origin) => FetchRequest {
+                    url: job.url, method: job.method, body: job.body, origin,
+                    mode: job.mode, credentials: job.credentials, headers: job.headers, redirect: job.redirect,
+                },
             };
             // Only replay the original same-origin request on a Basic challenge.
             // Redirect responses and author-supplied Authorization are left alone.
             let retry = basic_auth.filter(|_| request.origin.as_ref().is_some_and(|o| o.same_origin(&request.url.origin()))
                 && !request.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("authorization")))
                 .map(|auth| (request.clone(), meta.clone(), auth));
-            let fetch = |request: FetchRequest, meta| {
+            local = false;
+            // The wire's side of the last attempt: timing, the headers sent and those received.
+            let mut wire = None;
+            let mut fetch = |request: FetchRequest, meta| {
                 if matches!(kind, ResourceKind::Xhr { upload_listeners: true, .. }) && matches!(request.url.scheme(), "http" | "https") {
                     crate::xhr_js::upload::fetch(self, request, meta)
                 } else {
-                    self.fetch_with_meta(request, meta)
+                    self.fetch_with_meta_detailed(request, meta).map(|detail| {
+                        wire = Some((detail.timing, detail.request_headers, detail.raw_response_headers, detail.redirect_count));
+                        detail.response
+                    })
                 }.map_err(|e| e.to_string())
             };
             let mut response = fetch(request, meta)?;
@@ -206,10 +248,21 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
                 response.body.truncate(range.len());
                 response.status=206;
             }
+            if let (Some(seen), Some((timing, sent, received, redirects))) = (seen.as_mut(), wire) {
+                let t = &mut *seen.telemetry;
+                (t.timing, t.request_headers, t.response_headers, t.redirect_count) = (timing, sent, received, redirects);
+            }
             let mime = response.content_type().map(str::to_owned);
-            (response.body, response.headers, mime, response.url, response.status, response.redirected)
+            let same_origin_chain = response.is_same_origin_chain();
+            (response.body, response.headers, mime, response.url, response.status, response.redirected, response.manual_redirect, same_origin_chain)
         };
-        if !matches!(kind, ResourceKind::Document | ResourceKind::JsFetch { .. } | ResourceKind::Xhr { .. }) && !(200..300).contains(&status) {
+        if let Some(seen) = seen.as_mut() {
+            let script = matches!(kind, ResourceKind::Script { .. } | ResourceKind::Module { .. } | ResourceKind::FrameScript { .. });
+            seen.telemetry.answer(status, &headers, content_type.as_deref(), &bytes, local, seen.keep_source && script);
+        }
+        // A document (top-level or an iframe's) shows its error body too, as browsers do.
+        if !matches!(kind, ResourceKind::Document | ResourceKind::FrameDoc { .. } | ResourceKind::JsFetch { .. } | ResourceKind::Xhr { .. })
+            && !(200..300).contains(&status) {
             return Err(format!("HTTP status {status}"));
         }
         if matches!(kind, ResourceKind::Font { .. }) {
@@ -218,9 +271,10 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
             makepad_web_net::decode_webfont(&bytes,&limits).map(|sfnt_bytes| DecodedPayload::Font { sfnt_bytes })
                 .map_err(|e| e.to_string())
         } else if matches!(kind, ResourceKind::Image { .. }) {
-            decode_picture(bytes, content_type.as_deref())
+            let frag = final_url.fragment().or(orig_fragment.as_deref());
+            decode_picture(bytes, content_type.as_deref(), frag)
         } else {
-            Ok(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, redirected })
+            Ok(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain })
         }
     }
 
@@ -274,6 +328,8 @@ struct PoolState {
     config: RuntimeConfig,
     done: Sender<FetchCompleted>,
     doc_ctx: Mutex<DocumentFetchContext>,
+    /// The Sources panel was opened: workers keep the whole text of the scripts they fetch.
+    keep_sources: AtomicBool,
 }
 
 impl PoolState {
@@ -285,10 +341,14 @@ impl PoolState {
             None
         } else {
             let requested_url = url.clone();
+            let mut telemetry = Box::new(FetchTelemetry::begin(&job.method));
+            let seen = Seen { telemetry: &mut telemetry, keep_source: self.keep_sources.load(Ordering::Relaxed) };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.client.execute(job, meta, &self.config, basic_auth)
+                self.client.execute(job, meta, &self.config, basic_auth, Some(seen))
             })).unwrap_or_else(|_| Err("the resource could not be read".into()));
-            Some(FetchCompleted { nav_id, fetch_id, kind, requested_url, result })
+            if let Ok(payload) = &result { telemetry.decoded(payload); }
+            telemetry.finished = std::time::Instant::now();
+            Some(FetchCompleted { nav_id, fetch_id, kind, requested_url, result, telemetry: Some(telemetry) })
         };
 
         let mut q = self.queue.lock().unwrap();
@@ -311,10 +371,10 @@ impl PoolState {
         let job = FetchJob {
             nav_id: NavId(0), fetch_id: FetchId(0), kind: ResourceKind::JsFetch { fetch_id: FetchId(0) },
             url, origin: Some(origin), allow_file: false, method: "POST".into(), headers, body, mode,
-            credentials: CredentialsMode::Include,
+            credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
         let meta = FetchMetadata { destination: RequestDestination::Empty, referrer, referrer_policy, user_activated: false };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None)));
         let mut q = self.queue.lock().unwrap();
         q.busy_pool_workers -= 1;
         self.ready.notify_one();
@@ -353,21 +413,21 @@ pub type FetchWorkerHandle = FetchPool;
 
 impl FetchPool {
     pub fn spawn_socket(config: &RuntimeConfig, limits: NetLimits) -> Self {
-        Self::spawn_with_transport(SocketTransport, config, limits)
+        Self::spawn_with_transport(ProfiledSocketTransport(config.wire_profile.h2_profile()), config, limits)
     }
 
     pub fn spawn_with_transport<T: NetTransport + 'static>(transport: T, config: &RuntimeConfig, limits: NetLimits) -> Self {
-        let (done, rx) = channel();
         let cookies = config.shared_cookies.clone().unwrap_or_else(|| Arc::new(SharedCookieJar::in_memory()));
-        let profile = ClientProfile {
-            user_agent: config.user_agent.clone(),
-            accept_language: config.accept_language.clone(),
-            send_fetch_metadata: true,
-        };
+        let profile = config.client_profile();
         let client = Arc::new(SharedFetchClient::with_cookies_and_profile(transport, limits, cookies, profile));
+        Self::spawn_with_client(client, config)
+    }
+
+    fn spawn_with_client(client: Arc<dyn FetchExecutor>, config: &RuntimeConfig) -> Self {
+        let (done, rx) = channel();
         let state = Arc::new(PoolState {
             queue: Mutex::default(), ready: Condvar::new(), config: config.clone(), done, client,
-            doc_ctx: Mutex::default(),
+            doc_ctx: Mutex::default(), keep_sources: AtomicBool::new(false),
         });
         let mut pool_size = 0;
         for i in 0..config.fetch_workers.clamp(1, 8) {
@@ -377,6 +437,16 @@ impl FetchPool {
             }
         }
         Self { state, rx, pool_size, next_handle: Cell::new(0) }
+    }
+
+    /// What a worker thread of this document fetches through: the same client and configuration.
+    pub(crate) fn worker_client(&self) -> WorkerFetchClient {
+        WorkerFetchClient { client: self.state.client.clone(), config: self.state.config.clone() }
+    }
+
+    /// From now on the workers keep the whole text of every script they fetch.
+    pub(crate) fn keep_script_sources(&self) {
+        self.state.keep_sources.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn handle(&self) -> u64 {
@@ -401,19 +471,32 @@ impl FetchPool {
             user_activated: !initiated,
         };
         drop(ctx);
+        self.submit_with_meta(job, meta, reply, basic_auth)
+    }
+
+    pub(crate) fn submit_with_meta(&self, job: FetchJob, meta: FetchMetadata, reply: Option<Sender<FetchCompleted>>,
+        basic_auth: Option<String>) -> Result<(), String> {
         self.submit_queued(QueuedJob { job, meta, reply, basic_auth })
     }
 
     /// Queues a document load with the referrer and activation it was asked with.
     pub fn submit_navigation(&self, nav: NavFetchJob) -> Result<(), String> {
+        self.submit_document_nav(nav, ResourceKind::Document)
+    }
+
+    pub(crate) fn submit_frame_nav(&self, nav: NavFetchJob, iframe_id: u64, load_id: u64) -> Result<(), String> {
+        self.submit_document_nav(nav, ResourceKind::FrameDoc { iframe_id, load_id })
+    }
+
+    fn submit_document_nav(&self, nav: NavFetchJob, kind: ResourceKind) -> Result<(), String> {
         let meta = FetchMetadata {
-            destination: RequestDestination::Document, referrer: nav.referrer,
+            destination: destination(kind), referrer: nav.referrer,
             referrer_policy: nav.referrer_policy, user_activated: nav.user_activated,
         };
         let job = FetchJob {
-            nav_id: nav.nav_id, fetch_id: nav.fetch_id, kind: ResourceKind::Document, url: nav.url,
+            nav_id: nav.nav_id, fetch_id: nav.fetch_id, kind, url: nav.url,
             origin: nav.origin, allow_file: nav.allow_file, method: nav.method, headers: nav.headers,
-            body: nav.body, mode: RequestMode::Navigate, credentials: CredentialsMode::Include,
+            body: nav.body, mode: RequestMode::Navigate, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
         self.submit_queued(QueuedJob { job, meta, reply: None, basic_auth: None })
     }
@@ -503,6 +586,36 @@ impl FetchPool {
     pub fn set_cookie_from_js(&self, url: &Url, field: &str) -> bool { self.state.client.set_cookie_from_js(url, field) }
 }
 
+/// A document's fetch client (cookies, blob URLs, transport, limits), shared by its workers' own pools.
+#[derive(Clone)]
+pub(crate) struct WorkerFetchClient {
+    client: Arc<dyn FetchExecutor>,
+    config: RuntimeConfig,
+}
+
+impl WorkerFetchClient {
+    pub(crate) fn spawn_pool(&self, wake: Option<crate::WakeFn>) -> FetchPool {
+        let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), ..self.config.clone() };
+        FetchPool::spawn_with_client(self.client.clone(), &config)
+    }
+    /// A service worker's own pool: what it fetches never goes through a service worker again.
+    pub(crate) fn spawn_pool_no_sw(&self, wake: Option<crate::WakeFn>) -> FetchPool {
+        let config = RuntimeConfig { wake, fetch_workers: self.config.fetch_workers.min(2), skip_service_worker: true, ..self.config.clone() };
+        FetchPool::spawn_with_client(self.client.clone(), &config)
+    }
+    /// One fetch on the caller's thread around every service worker (a worker script's load).
+    pub(crate) fn fetch_bypass_sw(&self, job: FetchJob, destination: RequestDestination) -> Result<DecodedPayload, String> {
+        let meta = FetchMetadata { destination, referrer: None, referrer_policy: ReferrerPolicy::default(), user_activated: false };
+        self.client.execute(job, meta, &RuntimeConfig { skip_service_worker: true, ..self.config.clone() }, None, None)
+    }
+    /// This client as the service worker registry keeps it: no registry of its own (no cycle), no wake.
+    pub(crate) fn for_service_worker(&self) -> Self {
+        let config = RuntimeConfig { wake: None, skip_service_worker: true, shared_sw_registry: Arc::default(), ..self.config.clone() };
+        Self { client: self.client.clone(), config }
+    }
+    pub(crate) fn config(&self) -> &RuntimeConfig { &self.config }
+}
+
 impl Drop for FetchPool {
     fn drop(&mut self) {
         let mut q = self.state.queue.lock().unwrap();
@@ -525,11 +638,14 @@ fn is_svg(bytes: &[u8], content_type: Option<&str>) -> bool {
         && head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
 }
 
-fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>) -> Result<DecodedPayload, String> {
+fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragment: Option<&str>) -> Result<DecodedPayload, String> {
     if is_svg(&bytes, content_type) {
-        let source = charset::decode_text(&bytes, content_type);
-        let (width, height) = measure_svg(&source)?;
-        return Ok(DecodedPayload::Svg { width, height, source });
+        let mut source = charset::decode_text(&bytes, content_type);
+        if let Some(patched) = crate::svg_embed_props::apply_svg_view_fragment(&source, fragment) {
+            source = patched;
+        }
+        let (width, height, intrinsic) = measure_svg_with_intrinsic(&source)?;
+        return Ok(DecodedPayload::Svg { width, height, intrinsic, source });
     }
     let decoded = decode_with(Path::new(""), &bytes, &IMAGE_LIMITS).map_err(|err| err.to_string())?;
     let (width, height) = (decoded.width, decoded.height);
@@ -545,18 +661,46 @@ fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>) -> Result<DecodedP
 
 /// The natural size of an SVG document, or why it is not one.
 pub(crate) fn measure_svg(source: &str) -> Result<(f32, f32), String> {
+    measure_svg_with_intrinsic(source).map(|(w, h, _)| (w, h))
+}
+
+pub(crate) fn measure_svg_with_intrinsic(source: &str) -> Result<(f32, f32, crate::svg_embed::SvgIntrinsic), String> {
     if !source.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg")) {
         return Err("not an SVG document".to_string());
     }
-    let doc = parse_svg(source);
-    if doc.root.is_empty() && doc.viewbox.is_none() && doc.width.is_none() {
+    let doc = parse_svg_with(source, &SvgParseOptions::web()).map_err(|_| "not an SVG document".to_string())?;
+    let intr = crate::svg_embed_props::svg_intrinsic_from_doc(&doc);
+    if doc.nodes.is_empty()
+        && doc.root.is_empty()
+        && doc.viewbox.is_none()
+        && doc.width_len.is_none()
+        && doc.height_len.is_none()
+        && intr.abs_w.is_none()
+        && intr.abs_h.is_none()
+        && !intr.has_viewbox
+    {
         return Err("the SVG document is empty".to_string());
     }
-    let (width, height) = doc.logical_size();
+    let vb = doc.viewbox.as_ref().filter(|v| v.width > 0.0 && v.height > 0.0);
+    let (width, height) = match (intr.abs_w, intr.abs_h) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+        (Some(w), Some(h)) if w > 0.0 && h == 0.0 => match vb {
+            Some(v) => (w, w * v.height / v.width),
+            None => (w, 0.0),
+        },
+        (Some(w), Some(h)) if w == 0.0 && h > 0.0 => match vb {
+            Some(v) => (h * v.width / v.height, h),
+            None => (0.0, h),
+        },
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, vb.map_or(150.0, |v| w * v.height / v.width)),
+        (None, Some(h)) => (vb.map_or(300.0, |v| h * v.width / v.height), h),
+        (None, None) => vb.map_or_else(|| doc.logical_size(), |v| (v.width, v.height)),
+    };
     if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
         return Err("the SVG document has no usable size".to_string());
     }
-    Ok((width, height))
+    Ok((width, height, intr))
 }
 
 /// Percent-escapes as bytes; `None` when the result is not a file name.

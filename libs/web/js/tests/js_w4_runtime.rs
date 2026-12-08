@@ -249,7 +249,7 @@ fn w4_intl_number_format_matrix() {
            Intl.NumberFormat().format(1e3), Intl.NumberFormat.length, Object.prototype.toString.call(nf), nf instanceof Intl.NumberFormat].join('|')",
          "true|1||1,234.5 0.5|function|1,000|0|[object Intl.NumberFormat]|true"),
         ("JSON.stringify(new Intl.NumberFormat('de', { style: 'currency', currency: 'jpy', notation: 'compact' }).resolvedOptions())",
-         "{\"locale\":\"en-US\",\"numberingSystem\":\"latn\",\"style\":\"currency\",\"currency\":\"JPY\",\"currencyDisplay\":\"symbol\",\"currencySign\":\"standard\",\"minimumIntegerDigits\":1,\"minimumFractionDigits\":0,\"maximumFractionDigits\":0,\"useGrouping\":\"min2\",\"notation\":\"compact\",\"compactDisplay\":\"short\",\"signDisplay\":\"auto\",\"roundingMode\":\"halfExpand\"}"),
+         "{\"locale\":\"de\",\"numberingSystem\":\"latn\",\"style\":\"currency\",\"currency\":\"JPY\",\"currencyDisplay\":\"symbol\",\"currencySign\":\"standard\",\"minimumIntegerDigits\":1,\"minimumFractionDigits\":0,\"maximumFractionDigits\":0,\"useGrouping\":\"min2\",\"notation\":\"compact\",\"compactDisplay\":\"short\",\"signDisplay\":\"auto\",\"roundingIncrement\":1,\"roundingMode\":\"halfExpand\",\"roundingPriority\":\"auto\",\"trailingZeroDisplay\":\"auto\"}"),
         ("var r = new Intl.NumberFormat('en', { maximumSignificantDigits: 3, useGrouping: false }).resolvedOptions(); var d = new Intl.NumberFormat().resolvedOptions();
           [r.minimumSignificantDigits, r.maximumSignificantDigits, 'maximumFractionDigits' in r, r.useGrouping, d.minimumFractionDigits, d.maximumFractionDigits, d.useGrouping, d.style, 'currency' in d,
            new Intl.NumberFormat('en', usd()).resolvedOptions().minimumFractionDigits, new Intl.NumberFormat('en', { style: 'percent' }).resolvedOptions().maximumFractionDigits,
@@ -278,7 +278,7 @@ fn w4_intl_plural_relative_list_collator() {
          "one,two,few,other,other,two,one,other,other,other,few,other,other,one|other,one,other,other,one,one,other,other,one|other|one|one"),
         ("var r = new Intl.PluralRules('fr', { type: 'ordinal', minimumFractionDigits: 2 }).resolvedOptions(); var c = new Intl.PluralRules().resolvedOptions();
           [r.locale, r.type, r.minimumFractionDigits, r.maximumFractionDigits, r.pluralCategories.join('/'), c.type, c.pluralCategories.join('/'), Object.keys(c).join(), Object.prototype.toString.call(new Intl.PluralRules()), Intl.PluralRules.prototype.select.length].join('|')",
-         "en-US|ordinal|2|3|one/two/few/other|cardinal|one/other|locale,type,minimumIntegerDigits,minimumFractionDigits,maximumFractionDigits,pluralCategories|[object Intl.PluralRules]|1"),
+         "fr|ordinal|2|3|one/other|cardinal|one/other|locale,type,notation,minimumIntegerDigits,minimumFractionDigits,maximumFractionDigits,pluralCategories,roundingIncrement,roundingMode,roundingPriority,trailingZeroDisplay|[object Intl.PluralRules]|1"),
         ("[names(function (o) { new Intl.PluralRules('en', o); }, { type: 'x' }, null, { maximumFractionDigits: -1 }), names(function () { Intl.PluralRules(); }, 0), names(function (t) { Intl.PluralRules.prototype.select.call(t, 1); }, {}, new Intl.NumberFormat())].join('|')",
          "RangeError,TypeError,RangeError|TypeError|TypeError,TypeError"),
         // RelativeTimeFormat.
@@ -304,7 +304,7 @@ fn w4_intl_plural_relative_list_collator() {
          "A, B, and C|A and B|A, B, & C|A & B|A, B, C|A, B|A, B, or C|A or B|A, B, or C|A, B, C|A, B, C|A B C|A B|A|||a and b|x, y, z, and w"),
         ("var lf = new Intl.ListFormat('en-US'); function* gen() { yield 'x'; yield 'y'; }
           [JSON.stringify(lf.formatToParts(['A', 'B', 'C'])), JSON.stringify(lf.formatToParts(gen())), JSON.stringify(lf.resolvedOptions()), JSON.stringify(new Intl.ListFormat('en', { type: 'unit', style: 'narrow' }).resolvedOptions())].join(' ')",
-         "[{\"type\":\"element\",\"value\":\"A\"},{\"type\":\"literal\",\"value\":\", \"},{\"type\":\"element\",\"value\":\"B\"},{\"type\":\"literal\",\"value\":\", and \"},{\"type\":\"element\",\"value\":\"C\"}] [{\"type\":\"element\",\"value\":\"x\"},{\"type\":\"literal\",\"value\":\" and \"},{\"type\":\"element\",\"value\":\"y\"}] {\"locale\":\"en-US\",\"type\":\"conjunction\",\"style\":\"long\"} {\"locale\":\"en-US\",\"type\":\"unit\",\"style\":\"narrow\"}"),
+         "[{\"type\":\"element\",\"value\":\"A\"},{\"type\":\"literal\",\"value\":\", \"},{\"type\":\"element\",\"value\":\"B\"},{\"type\":\"literal\",\"value\":\", and \"},{\"type\":\"element\",\"value\":\"C\"}] [{\"type\":\"element\",\"value\":\"x\"},{\"type\":\"literal\",\"value\":\" and \"},{\"type\":\"element\",\"value\":\"y\"}] {\"locale\":\"en-US\",\"type\":\"conjunction\",\"style\":\"long\"} {\"locale\":\"en\",\"type\":\"unit\",\"style\":\"narrow\"}"),
         ("var closed = 0; var it = { [Symbol.iterator]: function () { var i = 0; return { next: function () { return { done: false, value: i++ ? 5 : 'a' }; }, return: function () { closed++; return {}; } }; } };
           [names(function (v) { list({}, v); }, ['a', 1], [null], 1, {}, it), closed, names(function (o) { new Intl.ListFormat('en', o); }, { type: 'x' }, { style: 'x' }, null, 'str'), names(function () { Intl.ListFormat(); }, 0)].join('|')",
          "TypeError,TypeError,TypeError,TypeError,TypeError|1|RangeError,RangeError,TypeError,TypeError|TypeError"),
@@ -322,10 +322,10 @@ fn w4_intl_plural_relative_list_collator() {
          "true|2||{\"locale\":\"en-US\",\"usage\":\"sort\",\"sensitivity\":\"variant\",\"ignorePunctuation\":false,\"collation\":\"default\",\"numeric\":false,\"caseFirst\":\"false\"}|true,upper,base,search,true|-1|[object Intl.Collator]|RangeError,RangeError,RangeError,TypeError|TypeError,TypeError"),
         // The namespace and locale tags.
         ("[Object.prototype.toString.call(Intl), typeof Intl, Object.keys(Intl).length, Object.getOwnPropertyNames(Intl).sort().join(), Intl.getCanonicalLocales.length, Intl.NumberFormat.supportedLocalesOf.length].join('|')",
-         "[object Intl]|object|0|Collator,ListFormat,NumberFormat,PluralRules,RelativeTimeFormat,getCanonicalLocales|1|1"),
+         "[object Intl]|object|0|Collator,DateTimeFormat,DisplayNames,DurationFormat,ListFormat,Locale,NumberFormat,PluralRules,RelativeTimeFormat,Segmenter,getCanonicalLocales,supportedValuesOf|1|1"),
         ("[Intl.getCanonicalLocales('EN-us').join(), Intl.getCanonicalLocales(['en-latn-us', 'DE-de', 'en-Latn-US']).join(), Intl.getCanonicalLocales().length, Intl.getCanonicalLocales('zh-hant-tw-u-nu-latn-x-priv').join(), Intl.getCanonicalLocales('sl-ROZAJ-1994').join(),
            Intl.getCanonicalLocales('es-419').join(), Intl.NumberFormat.supportedLocalesOf(['en-GB', 'EN-us', 'zz']).join(), Intl.Collator.supportedLocalesOf('fr').length, Intl.ListFormat.supportedLocalesOf('en', { localeMatcher: 'lookup' }).join()].join('|')",
-         "en-US|en-Latn-US,de-DE|0|zh-Hant-TW-u-nu-latn-x-priv|sl-1994-rozaj|es-419|en-GB,en-US|0|en"),
+         "en-US|en-Latn-US,de-DE|0|zh-Hant-TW-u-nu-latn-x-priv|sl-1994-rozaj|es-419|en-GB,en-US|1|en"),
         ("[names(function (t) { Intl.getCanonicalLocales(t); }, 'en_US', 'e', '', 'en-', 'en--US', 'en-u', 'en-rozaj-rozaj', 'en-a-bb-a-cc', 'toolonglanguage', 'en-US-US', 'en-x', 'i-klingon'), names(function (t) { Intl.getCanonicalLocales(t); }, null, [1], [null], [true]),
            names(function (t) { new Intl.PluralRules(t); }, 'x-bad', ['en', '!']), names(function (o) { Intl.NumberFormat.supportedLocalesOf('en', o); }, { localeMatcher: 'x' }, null)].join('|')",
          "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError|TypeError,TypeError,TypeError,TypeError|RangeError,RangeError|RangeError,TypeError"),
@@ -339,10 +339,10 @@ fn w4_intl_plural_relative_list_collator() {
 #[test]
 fn w4_locale_wiring_number_bigint_string() {
     check(&[
-        ("typeof Intl.DateTimeFormat + '|' + ('DateTimeFormat' in Intl)", "undefined|false"),
+        ("typeof Intl.DateTimeFormat + '|' + ('DateTimeFormat' in Intl)", "function|true"),
         ("[(1234.5).toLocaleString('en-US'), (1234.5).toLocaleString(), (0.256).toLocaleString('en', { style: 'percent' }), (1234.5).toLocaleString(['de', 'en'], { style: 'currency', currency: 'EUR' }), (1e21).toLocaleString(),
            (-0).toLocaleString(), NaN.toLocaleString(), new Number(1e6).toLocaleString(undefined, { notation: 'compact' }), Number.prototype.toLocaleString.length, [1234.5, 1e6].toLocaleString()].join('|')",
-         "1,234.5|1,234.5|26%|€1,234.50|1,000,000,000,000,000,000,000|-0|NaN|1M|0|1,234.5,1,000,000"),
+         "1,234.5|1,234.5|26%|1.234,50\u{a0}€|1,000,000,000,000,000,000,000|-0|NaN|1M|0|1,234.5,1,000,000"),
         ("[(12345678901234567890n).toLocaleString(), (-1234n).toLocaleString('en-US', { style: 'currency', currency: 'USD' }), Object(5n).toLocaleString('en', { minimumFractionDigits: 2 }), 10n.toLocaleString(), BigInt.prototype.toLocaleString.length].join('|')",
          "12,345,678,901,234,567,890|-$1,234.00|5.00|10|0"),
         ("var out = []; for (var call of [function () { (1).toLocaleString('x-bad!'); }, function () { (1).toLocaleString('en', { style: 'currency' }); }, function () { (1n).toLocaleString('en', { style: 'nope' }); },

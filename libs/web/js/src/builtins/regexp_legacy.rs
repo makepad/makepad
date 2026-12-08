@@ -1,11 +1,11 @@
 //! `RegExp.escape`, the legacy static properties of `%RegExp%` and
 //! `RegExp.prototype.compile` (ECMA-262 Annex B.2.4 and the legacy RegExp
 //! features proposal).
-use super::regexp::{compiled, num, pattern_string, set_last};
+use super::regexp::{compiled, num, pattern_string, set_last, OwnedInput};
 use super::{arg, getter, methods};
 use crate::error::{ErrorKind, JsResult};
 use crate::object::{ObjectKind, PropFlags};
-use crate::regexp::{compile, exec::Input};
+use crate::regexp::compile;
 use crate::value::{is_js_whitespace, JsValue};
 use crate::vm::{JsContext, LegacyMatch, NativeCallback, Vm};
 use std::fmt::Write;
@@ -37,11 +37,15 @@ pub(super) fn install(vm: &mut Vm) {
 /// meaning of a pattern escaped, so it matches itself anywhere in one.
 fn escape(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let Some(id) = arg(a, 0).as_str_id() else { return Err(cx.vm.type_error("RegExp.escape requires a string")) };
-    let text = cx.vm.str_of(id).clone();
-    cx.vm.charge_fuel(text.len() as u64 / 64 + 1)?;
-    cx.vm.check_string_len(text.len())?;
-    let mut out = String::with_capacity(text.len());
-    for (i, c) in text.chars().enumerate() {
+    let cps = cx.vm.js_str(id).code_points();
+    cx.vm.charge_fuel(cps.len() as u64 / 64 + 1)?;
+    cx.vm.check_string_len(cps.len())?;
+    let mut out = String::with_capacity(cps.len());
+    for (i, cp) in cps.into_iter().enumerate() {
+        let Some(c) = char::from_u32(cp) else {
+            write!(out, "\\u{:04x}", cp).unwrap_or(());
+            continue;
+        };
         match c {
             // A leading letter or digit could extend an escape before it (`\0`, `\c`).
             _ if i == 0 && c.is_ascii_alphanumeric() => write!(out, "\\x{:02x}", c as u32).unwrap_or(()),
@@ -71,7 +75,7 @@ fn escape(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 /// invalidates them instead (the proposal flags the object at construction
 /// by `new.target`). Cost: at most 11 span writes into a reused `Vec`.
 pub(super) fn record(vm: &mut Vm, regexp: JsValue, string: JsValue, captures: &[Option<(usize, usize)>]) {
-    let own = regexp.as_obj().is_some_and(|o| vm.heap.obj(o).proto == Some(vm.realm.regexp_proto));
+    let own = regexp.as_obj().is_some_and(|o| vm.heap.obj(o).proto() == Some(vm.realm.regexp_proto));
     vm.realm.regexp_legacy_valid = own;
     let (true, Some(text)) = (own, string.as_str_id()) else { return };
     let mut spans = vm.realm.regexp_last.take().map_or_else(Vec::new, |last| last.spans);
@@ -104,8 +108,8 @@ fn legacy<const N: usize>(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> J
         return Ok(JsValue::from_str_id(last.input));
     }
     let Some((start, end)) = last.spans.first().copied().flatten() else { return Ok(cx.vm.new_string("")) };
-    let text = cx.vm.str_of(last.text).clone();
-    let input = Input::new(&text);
+    let text = OwnedInput::from_str_id(cx.vm, last.text);
+    let input = text.as_input();
     let span = match N {
         1 => Some((start, end)),
         2 => last.spans.last().copied().flatten().filter(|_| last.spans.len() > 1),
@@ -113,9 +117,10 @@ fn legacy<const N: usize>(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> J
         4 => Some((end, input.len() as u32)),
         n => last.spans.get(n - 4).copied().flatten(),
     };
-    let piece = span.map_or_else(String::new, |(lo, hi)| input.slice(lo as usize, hi as usize).into());
-    cx.vm.check_string_len(piece.len())?;
-    Ok(cx.vm.new_string(&piece))
+    match span {
+        Some((lo, hi)) => input.slice_value(cx.vm, lo as usize, hi as usize),
+        None => Ok(cx.vm.new_string("")),
+    }
 }
 
 /// `set RegExp.input` / `set RegExp.$_`
@@ -135,7 +140,7 @@ fn set_input(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsVal
 fn compile_method(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let own = this.as_obj().filter(|o| {
         let obj = cx.vm.heap.obj(*o);
-        matches!(obj.kind, ObjectKind::RegExp(_)) && obj.proto == Some(cx.vm.realm.regexp_proto)
+        matches!(obj.kind, ObjectKind::RegExp(_)) && obj.proto() == Some(cx.vm.realm.regexp_proto)
     });
     let Some(obj) = own else { return Err(cx.vm.type_error("RegExp.prototype.compile requires a RegExp of this realm")) };
     let (pattern, flags) = match compiled(cx.vm, arg(a, 0)) {
@@ -148,7 +153,7 @@ fn compile_method(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<
     let re = compile(&pattern, &flags).map_err(|e| cx.vm.throw_error(ErrorKind::SyntaxError, &e.message))?;
     cx.vm.check_alloc(re.approx_bytes())?;
     cx.vm.heap.note_alloc(re.approx_bytes());
-    cx.vm.heap.obj_mut(obj).kind = ObjectKind::RegExp(re);
+    cx.vm.set_object_kind(obj, ObjectKind::RegExp(re));
     set_last(cx, this, num(0))?;
     Ok(this)
 }

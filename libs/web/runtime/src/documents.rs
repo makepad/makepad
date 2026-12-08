@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Document type, ownership of detached roots, and XML node kinds over the shared arena.
 use crate::dom_bindings::reserve;
 use crate::js_host::{accessor, arg, method, with_host, HostClass, WebHost};
@@ -5,13 +6,16 @@ use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, ObjectKind};
 use makepad_web_dom::{Namespace, NodeData, NodeId};
-use makepad_web_net::Url;
+use makepad_web_net::{Origin, Url};
 use std::collections::{HashMap, HashSet};
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const SVG: &str = "http://www.w3.org/2000/svg";
-const XML: &str = "http://www.w3.org/XML/1998/namespace";
-const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+
+fn iframe_is_sandboxed_opaque(dom: &makepad_web_dom::Dom, iframe: NodeId) -> bool {
+    dom.get_attr(iframe, "sandbox").is_some_and(|tokens|
+        !tokens.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")))
+}
 
 #[derive(Default)]
 pub(crate) struct Documents {
@@ -19,12 +23,16 @@ pub(crate) struct Documents {
     pub xml_documents: HashSet<NodeId>,
     pub types: HashMap<NodeId, String>,
     pub urls: HashMap<NodeId, Url>,
+    pub about_bases: HashMap<NodeId, Url>,
     cloned_bases: HashMap<NodeId, Url>,
     pub instructions: HashMap<NodeId, String>,
     pub cdata: HashSet<NodeId>,
     pub names: HashMap<NodeId, (String, Option<String>)>,
     owners: HashMap<NodeId, NodeId>,
     pub template_docs: HashMap<NodeId, NodeId>,
+    pub open_parsers: HashMap<NodeId, makepad_web_dom::HtmlParser>,
+    /// Exact UTF-16 code units for CharacterData nodes containing unpaired surrogates.
+    pub utf16_cdata: HashMap<NodeId, Vec<u16>>,
 }
 impl Documents {
     pub fn mime(&self, n: NodeId) -> &str {
@@ -42,7 +50,10 @@ impl Documents {
         self.xml_documents.retain(|n| !freed.contains(n));
         self.types.retain(|n, _| !freed.contains(n));
         self.urls.retain(|n, _| !freed.contains(n));
+        self.about_bases.retain(|n, _| !freed.contains(n));
         self.cloned_bases.retain(|n, _| !freed.contains(n));
+        self.open_parsers.retain(|n, _| !freed.contains(n));
+        self.utf16_cdata.retain(|n, _| !freed.contains(n));
         self.instructions.retain(|n, _| !freed.contains(n));
         self.names.retain(|n, _| !freed.contains(n));
         self.cdata.retain(|n| !freed.contains(n));
@@ -79,11 +90,47 @@ impl WebHost {
         }
     }
 
-    pub(crate) fn document_base(&self, doc: NodeId) -> Url {
-        if doc == self.page.doc {
-            return self.page.base.clone();
+    /// Find the source of an inherited origin, checking every ancestor for sandboxing
+    /// and disconnection even after finding the nearest non-about document.
+    fn origin_document(&self, mut doc: NodeId) -> Option<NodeId> {
+        let mut source = None;
+        let mut depth = 0;
+        while doc != self.page.doc {
+            depth += 1;
+            if depth > crate::frames::MAX_IFRAME_DEPTH + 1 { return None; }
+            let iframe = self.frames.frame_of_doc(doc)?;
+            let frame = &self.frames.by_iframe[&iframe];
+            if frame.doc != doc || iframe_is_sandboxed_opaque(&self.page.dom, iframe) { return None; }
+            if !(frame.url.scheme() == "about" && matches!(frame.url.path(), "blank" | "srcdoc")) {
+                source.get_or_insert(doc);
+            }
+            doc = self.page.dom.composed_root(iframe);
         }
+        Some(source.unwrap_or(doc))
+    }
+
+    pub(crate) fn document_origin(&self, doc: NodeId) -> Origin {
+        match self.origin_document(doc) {
+            Some(id) if id == self.page.doc => self.page.origin.clone(),
+            Some(id) => self.document_url(id).origin(),
+            None => Origin::opaque(),
+        }
+    }
+
+    pub(crate) fn document_referrer_url(&self, doc: NodeId) -> Option<Url> {
+        let id = self.origin_document(doc)?;
+        if id == self.page.doc && matches!(self.page.origin, Origin::Opaque(_)) { return None; }
+        Some(self.document_url(id))
+    }
+
+    pub(crate) fn document_base(&self, doc: NodeId) -> Url {
         let url = self.document_url(doc);
+        let fallback = self
+            .documents
+            .about_bases
+            .get(&doc)
+            .cloned()
+            .unwrap_or_else(|| url.clone());
         let dom = &self.page.dom;
         let href = dom.descendants(doc).find_map(|n| {
             dom.element_data(n)
@@ -91,13 +138,18 @@ impl WebHost {
                 .and_then(|el| el.attr("href"))
         });
         if let Some(href) = href {
-            return Url::parse_with_base(href, &url).unwrap_or(url);
+            if let Ok(parsed) = Url::parse_with_base(href, &fallback) {
+                if !matches!(parsed.scheme(), "data" | "javascript") {
+                    return parsed;
+                }
+            }
+            return fallback;
         }
         self.documents
             .cloned_bases
             .get(&doc)
             .cloned()
-            .unwrap_or(url)
+            .unwrap_or(fallback)
     }
 
     pub(crate) fn owner_document(&self, n: NodeId) -> NodeId {
@@ -111,6 +163,9 @@ impl WebHost {
         if let Some(NodeData::Fragment { host: Some(host) }) =
             self.page.dom.node(root).map(|v| &v.data)
         {
+            if let Some(&adopted) = self.documents.owners.get(&root) {
+                return adopted;
+            }
             let owner = self.owner_document(*host);
             return self
                 .documents
@@ -144,6 +199,9 @@ impl WebHost {
         }
         Ok(())
     }
+    pub(crate) fn set_owner_explicit(&mut self, n: NodeId, doc: NodeId) {
+        self.documents.owners.insert(n, doc);
+    }
     pub(crate) fn set_owner(&mut self, n: NodeId, doc: NodeId) {
         if doc == self.page.doc || n == doc {
             self.documents.owners.remove(&n);
@@ -172,9 +230,15 @@ impl WebHost {
             }
             if self.page.dom.node(n).is_some_and(|node| node.is_document()) {
                 let url = self.document_url(n);
-                let base = self.document_base(n);
                 self.documents.urls.insert(copy, url);
-                self.documents.cloned_bases.insert(copy, base);
+                if let Some(about_base) = self.documents.about_bases.get(&n).cloned() {
+                    self.documents.about_bases.insert(copy, about_base);
+                }
+                let is_deep = self.page.dom.first_child(copy).is_some();
+                if !is_deep || !self.documents.about_bases.contains_key(&copy) {
+                    let base = self.document_base(n);
+                    self.documents.cloned_bases.insert(copy, base);
+                }
             }
             if self.documents.xml.contains(&n) {
                 self.documents.xml.insert(copy);
@@ -191,6 +255,7 @@ impl WebHost {
             if let Some(v) = self.documents.names.get(&n).cloned() {
                 self.documents.names.insert(copy, v);
             }
+            self.attrs.copy_for_clone(&self.page.dom, n, copy);
             stack.extend(self.page.dom.children(n).zip(self.page.dom.children(copy)));
             stack.extend(
                 self.page
@@ -217,20 +282,20 @@ pub(crate) fn xml_name(name: &str) -> bool {
 }
 
 pub(crate) fn element_ns(vm: &mut Vm, h: &mut WebHost, ns: &str, name: &str) -> JsResult<NodeId> {
-    let (prefix, local) = name
-        .split_once(':')
-        .map_or((None, name), |(p, l)| (Some(p), l));
-    if !crate::dom_bindings::valid_element_name(local)
-        || prefix.is_some_and(|p| !crate::dom_bindings::valid_element_name(p))
+    let ns_opt = (!ns.is_empty()).then_some(ns);
+    let (prefix, local) = name.split_once(':').map_or((None, name), |(p, l)| (Some(p), l));
+    if !makepad_web_dom::is_valid_element_local_name(local)
+        || prefix.is_some_and(|p| !makepad_web_dom::is_valid_namespace_prefix(p))
     {
         return Err(h.dom_exception(vm, "InvalidCharacterError", "Invalid qualified name"));
     }
-    if prefix.is_some() && ns.is_empty()
-        || prefix == Some("xml") && ns != XML
-        || (name == "xmlns" || prefix == Some("xmlns")) != (ns == XMLNS)
+    if prefix.is_some() && ns_opt.is_none()
+        || prefix == Some("xml") && ns_opt != Some(makepad_web_dom::XML_NAMESPACE)
+        || (name == "xmlns" || prefix == Some("xmlns")) != (ns_opt == Some(makepad_web_dom::XMLNS_NAMESPACE))
     {
         return Err(h.dom_exception(vm, "NamespaceError", "Invalid namespace for qualified name"));
     }
+    let ns = ns_opt.unwrap_or("");
     reserve(
         vm,
         h,
@@ -346,6 +411,12 @@ fn character(cx: &mut JsContext, t: JsValue, a: &[JsValue], pi: bool) -> JsResul
         return Err(cx.vm.type_error("Missing node data"));
     }
     let first = cx.to_string(a[0])?;
+    let has_unpaired_surrogate = if pi && first.contains('\u{FFFD}') {
+        let units = crate::character_data::js_val_to_utf16(cx, a[0], &first)?;
+        std::char::decode_utf16(units).any(|r| r.is_err())
+    } else {
+        false
+    };
     let data = if pi {
         cx.to_string(a[1])?
     } else {
@@ -355,7 +426,7 @@ fn character(cx: &mut JsContext, t: JsValue, a: &[JsValue], pi: bool) -> JsResul
         let doc = h.document_receiver(vm, t)?;
         reserve(vm, h, 1)?;
         let n = if pi {
-            if !xml_name(&first) || data.contains("?>") {
+            if has_unpaired_surrogate || !xml_name(&first) || data.contains("?>") {
                 return Err(h.dom_exception(
                     vm,
                     "InvalidCharacterError",
@@ -404,17 +475,18 @@ fn factory(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) -> JsResul
         return Err(cx.vm.type_error("Missing DOMImplementation argument"));
     }
     let mut strings = Vec::new();
-    for &v in a.iter().take(match kind {
+    for (idx, &v) in a.iter().take(match kind {
         "html" => 1,
         "xml" => 2,
         _ => 3,
-    }) {
-        strings.push(if kind == "xml" && v.is_nullish() {
+    }).enumerate() {
+        strings.push(if kind == "xml" && ((idx == 0 && v.is_nullish()) || (idx == 1 && v.is_null())) {
             String::new()
         } else {
             cx.to_string(v)?.to_string()
         });
     }
+    crate::dom_bindings::maybe_reap_dom(cx, 8)?;
     with_host(cx, |vm, h| {
         reserve(
             vm,
@@ -429,10 +501,7 @@ fn factory(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) -> JsResul
         )?;
         let n = match kind {
             "doctype" => {
-                if strings[0]
-                    .chars()
-                    .any(|c| matches!(c, '\0' | '\t' | '\n' | '\r' | '\x0c' | ' ' | '>'))
-                {
+                if !makepad_web_dom::is_valid_doctype_name(&strings[0]) {
                     return Err(h.dom_exception(
                         vm,
                         "InvalidCharacterError",

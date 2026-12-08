@@ -47,7 +47,7 @@ fn parts(millis: i64) -> [i64; 7] {
     ]
 }
 
-fn make(p: [f64; 7], offset: i32) -> f64 {
+fn wall_time(p: [f64; 7], offset: i32) -> f64 {
     if !p.iter().all(|v| v.is_finite()) {
         return f64::NAN;
     }
@@ -58,10 +58,16 @@ fn make(p: [f64; 7], offset: i32) -> f64 {
         return f64::NAN;
     }
     let days = days_from_civil(year as i64, m.rem_euclid(12.) as i64 + 1, 1) as f64 + (d - 1.);
-    clip(days * DAY as f64 + (((h * 60. + min - f64::from(offset)) * 60. + s) * 1000. + ms))
+    // ECMA-262 MakeTime: ((h * msPerHour + m * msPerMinute) + s * msPerSecond) + ms.
+    let time = ((h * 3_600_000. + (min - f64::from(offset)) * 60_000.) + s * 1_000.) + ms;
+    days * DAY as f64 + time
 }
 
-fn now(vm: &mut Vm) -> f64 {
+fn make(p: [f64; 7], offset: i32) -> f64 {
+    clip(wall_time(p, offset))
+}
+
+pub(crate) fn now(vm: &mut Vm) -> f64 {
     clip(match vm.clock_hook.as_mut() {
         Some(clock) => clock(),
         None => match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -95,7 +101,7 @@ fn date(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     let nt = cx.vm.native_new_target;
     if nt.is_undefined() {
         let t = now(cx.vm);
-        return Ok(cx.vm.new_string(&format_date(t, cx.vm.timezone_offset_east_minutes, Format::Local)));
+        return Ok(cx.vm.new_string(&format_date(t, cx.vm.local_offset_east_minutes_at(t), Format::Local)));
     }
     let t = match args {
         [] => now(cx.vm),
@@ -105,27 +111,34 @@ fn date(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
             } else {
                 let v = cx.to_primitive(v, Hint::Default)?;
                 if let Some(id) = v.as_str_id() {
-                    parse_time(cx.vm.str_of(id), cx.vm.timezone_offset_east_minutes)
+                    parse_time(cx.vm.str_of(id), cx.vm)
                 } else {
                     clip(cx.to_number(v)?)
                 }
             }
         }
-        _ => make(fields(cx, args)?, cx.vm.timezone_offset_east_minutes),
+        _ => {
+            let wall = wall_time(fields(cx, args)?, 0);
+            clip(cx.vm.local_wall_to_utc_ms(wall))
+        }
     };
     let proto = cx.prototype_for_new(nt, cx.vm.realm.date_proto)?;
     Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::Date(t))))
 }
 
-fn number(s: &str, digits: usize) -> Option<i64> {
-    if s.len() == digits && s.bytes().all(|b| b.is_ascii_digit()) {
+fn number_range(s: &str, min_d: usize, max_d: usize) -> Option<i64> {
+    if (min_d..=max_d).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
         s.parse().ok()
     } else {
         None
     }
 }
 
-fn timezone(s: &str, colon: bool) -> Option<i32> {
+fn number(s: &str, digits: usize) -> Option<i64> {
+    number_range(s, digits, digits)
+}
+
+fn timezone(s: &str, colon: bool, allow_hour_only: bool) -> Option<i32> {
     if matches!(s, "Z" | "GMT" | "UTC" | "UT") {
         return Some(0);
     }
@@ -134,6 +147,10 @@ fn timezone(s: &str, colon: bool) -> Option<i32> {
         b'+' => 1,
         _ => return None,
     };
+    if allow_hour_only && s.len() == 3 {
+        let h = number(s.get(1..3)?, 2)?;
+        return (h <= 23).then_some(sign * (h * 60) as i32);
+    }
     if colon && s.as_bytes().get(3) != Some(&b':') {
         return None;
     }
@@ -145,10 +162,11 @@ fn timezone(s: &str, colon: bool) -> Option<i32> {
     Some(sign * (h * 60 + m) as i32)
 }
 
-fn parse_clock(s: &str) -> Option<[f64; 4]> {
+fn parse_clock(s: &str, lax: bool) -> Option<[f64; 4]> {
+    let min_d = if lax { 1 } else { 2 };
     let mut split = s.split(':');
-    let h = number(split.next()?, 2)?;
-    let min = number(split.next()?, 2)?;
+    let h = number_range(split.next()?, min_d, 2)?;
+    let min = number_range(split.next()?, min_d, 2)?;
     let sec = split.next().unwrap_or("00");
     if split.next().is_some() {
         return None;
@@ -164,14 +182,14 @@ fn parse_clock(s: &str) -> Option<[f64; 4]> {
         }
         _ => return None,
     };
-    let sec = number(sec, 2)?;
+    let sec = number_range(sec, min_d, 2)?;
     if min > 59 || sec > 59 || h > 24 || (h == 24 && min + sec + ms != 0) {
         return None;
     }
     Some([h as f64, min as f64, sec as f64, ms as f64])
 }
 
-fn iso(s: &str, offset: i32) -> Option<f64> {
+fn iso(s: &str, vm: &Vm) -> Option<f64> {
     let ylen = if s.starts_with(['+', '-']) { 7 } else { 4 };
     let text = s.get(..ylen)?;
     let year = if ylen == 4 {
@@ -187,26 +205,35 @@ fn iso(s: &str, offset: i32) -> Option<f64> {
             n
         }
     };
-    let (date, time) = s[ylen..].split_once('T').map_or((&s[ylen..], None), |(a, b)| (a, Some(b)));
+    let rest = &s[ylen..];
+    let (date, time, lax) = if let Some((a, b)) = rest.split_once('T') {
+        (a, Some(b), false)
+    } else if let Some((a, b)) = rest.split_once(' ') {
+        (a, Some(b.trim_start()), true)
+    } else {
+        (rest, None, false)
+    };
+    let min_d = if lax { 1 } else { 2 };
     let mut parts = date.split('-');
     if parts.next() != Some("") {
         return None;
     }
-    let month = parts.next().map(|s| number(s, 2)).unwrap_or(Some(1))?;
-    let day = parts.next().map(|s| number(s, 2)).unwrap_or(Some(1))?;
+    let month = parts.next().map(|s| number_range(s, min_d, 2)).unwrap_or(Some(1))?;
+    let day = parts.next().map(|s| number_range(s, min_d, 2)).unwrap_or(Some(1))?;
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let (clock, off) = match time {
-        None => ([0.; 4], 0),
+        None => ([0.; 4], Some(0)),
         Some(t) => {
             let cut = t.find(['Z', '+', '-']).unwrap_or(t.len());
             let tz = &t[cut..];
-            let off = if tz.is_empty() { offset } else { timezone(tz, tz.contains(':'))? };
-            (parse_clock(&t[..cut])?, off)
+            let off = if tz.is_empty() { None } else { Some(timezone(tz, tz.contains(':'), lax)?) };
+            (parse_clock(&t[..cut], lax)?, off)
         }
     };
-    Some(make([year as f64, (month - 1) as f64, day as f64, clock[0], clock[1], clock[2], clock[3]], off))
+    let wall = wall_time([year as f64, (month - 1) as f64, day as f64, clock[0], clock[1], clock[2], clock[3]], off.unwrap_or(0));
+    Some(clip(if off.is_some() { wall } else { vm.local_wall_to_utc_ms(wall) }))
 }
 
 fn rfc(s: &str) -> Option<f64> {
@@ -227,17 +254,17 @@ fn rfc(s: &str) -> Option<f64> {
     } else if (50..100).contains(&y) {
         y += 1900;
     }
-    let [h, m, sec, ms] = parse_clock(it.next()?)?;
+    let [h, m, sec, ms] = parse_clock(it.next()?, false)?;
     let z = it.next()?;
     let zone = z.strip_prefix("GMT").filter(|v| !v.is_empty()).unwrap_or(z);
-    let off = timezone(zone, zone.contains(':'))?;
+    let off = timezone(zone, zone.contains(':'), false)?;
     if it.next().is_some() {
         return None;
     }
     Some(make([y as f64, month as f64, day as f64, h, m, sec, ms], off))
 }
 
-fn parse_time(s: &str, zone: i32) -> f64 {
+fn parse_time(s: &str, zone: &Vm) -> f64 {
     if !s.is_ascii() {
         return f64::NAN;
     }
@@ -287,7 +314,7 @@ fn get<const I: usize, const UTC: bool>(cx: &mut JsContext<'_>, this: JsValue, _
     if !t.is_finite() || I == 9 {
         return Ok(JsValue::number(t));
     }
-    let offset = cx.vm.timezone_offset_east_minutes;
+    let offset = if UTC { 0 } else { cx.vm.local_offset_east_minutes_at(t) };
     let ms = t as i64 + if UTC { 0 } else { i64::from(offset) * 60_000 };
     let v = match I {
         7 => (ms.div_euclid(DAY) + 4).rem_euclid(7),
@@ -304,7 +331,7 @@ fn set<const I: usize, const N: usize, const UTC: bool>(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let old = value(cx, this)?;
-    let off = if UTC { 0 } else { cx.vm.timezone_offset_east_minutes };
+    let off = if UTC { 0 } else { cx.vm.local_offset_east_minutes_at(old) };
     let base = if old.is_nan() { 0 } else { old as i64 + i64::from(off) * 60_000 };
     let mut p = parts(base).map(|v| v as f64);
     let first = cx.to_number(arg(args, 0))?;
@@ -321,9 +348,10 @@ fn set<const I: usize, const N: usize, const UTC: bool>(
             // whatever those conversions left it.
             return Ok(JsValue::number(f64::NAN));
         }
-        make(p, off)
+        let wall = wall_time(p, 0);
+        clip(if UTC { wall } else { cx.vm.local_wall_to_utc_ms(wall) })
     };
-    cx.vm.heap.obj_mut(this.as_obj().unwrap()).kind = ObjectKind::Date(t);
+    cx.vm.set_object_kind(this.as_obj().unwrap(), ObjectKind::Date(t));
     Ok(JsValue::number(t))
 }
 
@@ -363,7 +391,7 @@ pub(super) fn install(vm: &mut Vm) {
             ("now", 0, |cx, _, _| Ok(JsValue::number(now(cx.vm)))),
             ("parse", 1, |cx, _, a| {
                 let s = cx.to_string(arg(a, 0))?;
-                Ok(JsValue::number(parse_time(&s, cx.vm.timezone_offset_east_minutes)))
+                Ok(JsValue::number(parse_time(&s, cx.vm)))
             }),
             ("UTC", 7, |cx, _, a| Ok(JsValue::number(make(fields(cx, a)?, 0)))),
         ],
@@ -409,7 +437,7 @@ pub(super) fn install(vm: &mut Vm) {
                 proto,
                 &[($name, 0, |cx, t, _| {
                     let n = value(cx, t)?;
-                    let off = if $utc { 0 } else { cx.vm.timezone_offset_east_minutes };
+                    let off = if $utc { 0 } else { cx.vm.local_offset_east_minutes_at(n) };
                     Ok(cx.vm.new_string(&format_date(n, off, Format::$fmt)))
                 })],
             )
@@ -419,9 +447,42 @@ pub(super) fn install(vm: &mut Vm) {
     formatter!("toUTCString", Utc, true);
     formatter!("toDateString", Date, false);
     formatter!("toTimeString", Time, false);
-    formatter!("toLocaleString", Local, false);
-    formatter!("toLocaleDateString", Date, false);
-    formatter!("toLocaleTimeString", Time, false);
+    methods(
+        vm,
+        proto,
+        &[
+            ("toLocaleString", 0, |cx, t, args| {
+                let n = value(cx, t)?;
+                super::intl::datetime::date_to_locale_string(
+                    cx,
+                    n,
+                    args,
+                    super::intl::datetime::DtfRequired::Any,
+                    super::intl::datetime::DtfDefaults::All,
+                )
+            }),
+            ("toLocaleDateString", 0, |cx, t, args| {
+                let n = value(cx, t)?;
+                super::intl::datetime::date_to_locale_string(
+                    cx,
+                    n,
+                    args,
+                    super::intl::datetime::DtfRequired::Date,
+                    super::intl::datetime::DtfDefaults::Date,
+                )
+            }),
+            ("toLocaleTimeString", 0, |cx, t, args| {
+                let n = value(cx, t)?;
+                super::intl::datetime::date_to_locale_string(
+                    cx,
+                    n,
+                    args,
+                    super::intl::datetime::DtfRequired::Time,
+                    super::intl::datetime::DtfDefaults::Time,
+                )
+            }),
+        ],
+    );
     let utc = vm.atoms.intern("toUTCString");
     let alias = vm.atoms.intern("toGMTString");
     if let Some((crate::object::SlotValue::Data(f), _)) = vm.get_own(proto, utc) {

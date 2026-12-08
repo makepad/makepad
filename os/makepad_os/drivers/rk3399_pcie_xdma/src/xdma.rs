@@ -20,8 +20,25 @@
 //! need more descriptors than the ring holds. All buffers must be non-cacheable (see the crate
 //! doc). BAR1 is the FPGA's own 32-bit register window ([`Bar1Bus`]).
 
-use crate::mmio::poll;
 use makepad_os_core::drv::{Clock, DmaMem, Mmio};
+
+fn poll_backoff(
+    clock: &impl Clock,
+    timeout_ns: u64,
+    spin_ns: u64,
+    fast_step_ns: u64,
+    slow_step_ns: u64,
+    mut cond: impl FnMut() -> bool,
+) -> bool {
+    let start = clock.now_ns();
+    loop {
+        if cond() { return true; }
+        let elapsed = clock.now_ns().wrapping_sub(start);
+        if elapsed >= timeout_ns { return cond(); }
+        let step = if elapsed < spin_ns { fast_step_ns } else { slow_step_ns };
+        clock.wait(step.min(timeout_ns - elapsed));
+    }
+}
 
 pub const BAR0_LEN: u32 = 0x1_0000;
 pub const BAR1_LEN: u32 = 0x8000;
@@ -378,7 +395,8 @@ impl<M: Mmio> Xdma<M> {
             s & regs::STAT_ERRORS != 0 || (s & regs::STAT_BUSY == 0 && bar0.r32(cb + regs::CH_COMPLETED_COUNT) as usize >= n)
         };
         let ok = match completion {
-            Completion::Poll => poll(clock, self.timeout_ns, self.poll_ns, finished),
+            Completion::Poll => poll_backoff(clock, self.timeout_ns, 100_000, self.poll_ns,
+                                             self.poll_ns.max(150_000), finished),
             Completion::Irq(irq) => irq.wait_irq(self.timeout_ns) && finished(),
         };
         let status = self.bar0.r32(cb + regs::CH_STATUS);
@@ -471,6 +489,31 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
+
+    #[test]
+    fn xdma_poll_backoff_sleeps_after_100us_spin() {
+        #[derive(Default)]
+        struct RecordingClock {
+            now: std::cell::Cell<u64>,
+            waits: std::cell::RefCell<Vec<u64>>,
+        }
+        impl Clock for RecordingClock {
+            fn now_ns(&self) -> u64 { self.now.get() }
+            fn wait(&self, ns: u64) {
+                self.waits.borrow_mut().push(ns);
+                self.now.set(self.now.get() + ns);
+            }
+        }
+        let (_, mut x, ring) = setup(0x5000, vec![], 64, 1);
+        x.bar0.hang = true;
+        x.timeout_ns = 1_000_000;
+        let clock = RecordingClock::default();
+        assert_eq!(x.read_c2h(0, &ring, MEM_BUS + 0x4000, 64, &clock, Completion::Poll),
+                   Err(XdmaError::Timeout { completed: 0 }));
+        let waits = clock.waits.borrow();
+        assert_eq!(waits[..10], [x.poll_ns; 10]);
+        assert_eq!(waits[10..], [150_000; 6]);
+    }
 
     const MEM_BUS: u64 = 0x1000_0000;
 

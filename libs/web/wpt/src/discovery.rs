@@ -140,6 +140,11 @@ pub fn parse_metadata(html: &str) -> PageMetadata {
                 at = lower[end..].find("</script").map_or(lower.len(), |e| end + e + 1);
                 continue;
             }
+            "body" | "svg" | "img" | "iframe" => {
+                if !m.has_script && get(&attrs(), "onload").is_some() {
+                    m.has_script = true;
+                }
+            }
             _ => {}
         }
         at = end.min(lower.len());
@@ -158,17 +163,31 @@ pub fn module_key(rel_path: &str) -> String {
     }
 }
 
-/// Resolves `href` against the page at `base` (both under the served root).
+/// Resolves `href` against the page at `base` (both under the served root),
+/// preserving any `?query` string while stripping `#fragment`.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
-    let href = href.split(['?', '#']).next().unwrap_or("");
-    let mut parts: Vec<&str> = if let Some(abs) = href.strip_prefix('/') {
-        return normalize(abs.split('/').collect());
-    } else {
-        base.split('/').collect()
+    let href = href.trim();
+    if href.eq_ignore_ascii_case("about:blank") {
+        return "about:blank".to_owned();
+    }
+    let href = href.split('#').next().unwrap_or("").trim();
+    let (path_part, query) = match href.split_once('?') {
+        Some((p, q)) => (p.trim(), Some(q)),
+        None => (href, None),
     };
-    parts.pop();
-    parts.extend(href.split('/'));
-    normalize(parts)
+    let resolved = if let Some(abs) = path_part.strip_prefix('/') {
+        normalize(abs.split('/').collect())
+    } else {
+        let base_path = base.split(['?', '#']).next().unwrap_or(base);
+        let mut parts: Vec<&str> = base_path.split('/').collect();
+        parts.pop();
+        parts.extend(path_part.split('/'));
+        normalize(parts)
+    };
+    match query {
+        Some(q) => format!("{resolved}?{q}"),
+        None => resolved,
+    }
 }
 
 fn normalize(parts: Vec<&str>) -> String {
@@ -249,7 +268,8 @@ pub fn discover_wpt_dir(wpt_root: &Path, subdir: Option<&str>) -> std::io::Resul
         let html = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
         let meta = parse_metadata(&html);
         for (_, href) in &meta.links {
-            referenced.insert(resolve_href(&rel, href));
+            let resolved = resolve_href(&rel, href);
+            referenced.insert(resolved.split('?').next().unwrap_or(&resolved).to_owned());
         }
         pages.push((rel, meta));
     }
@@ -278,6 +298,7 @@ mod tests {
         assert_eq!(m.flags, vec!["ahem", "interact"]);
         assert_eq!(m.scripts, vec!["/resources/testharness.js"]);
         assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html#x"), "css/a/ref/r.html");
+        assert_eq!(resolve_href("css/a/b/t.html", "../ref/r.html?rotate#x"), "css/a/ref/r.html?rotate");
         assert_eq!(resolve_href("css/a/t.html", "/css/r.html"), "css/r.html");
         assert_eq!(module_key("css/CSS2/floats/f.xht"), "CSS2/floats");
         assert_eq!(module_key("css/css-grid/alignment/x.html"), "css-grid");

@@ -27,3 +27,6 @@ panic = "abort"
 opt-level = "s"
 lto = true
 codegen-units = 1
+
+[profile.release.package.makepad-os-core]
+opt-level = 3

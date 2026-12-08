@@ -1,4 +1,5 @@
 use crate::geom::{BorderRadii, BorderStyle, Color, EdgeSizes, Point, Rect, Size};
+use crate::media::VideoHandle;
 use crate::text::FontSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -6,6 +7,12 @@ pub struct ImageHandle(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SvgHandle(pub u64);
+
+impl SvgHandle {
+    /// The document's own SVG resources: every `<filter>`, `<clipPath>` and `<mask>` of its
+    /// inline `<svg>` elements, gathered into one picture that `url(#id)` references resolve in.
+    pub const DOC_DEFS: SvgHandle = SvgHandle((1 << 63) | 0xFFFF_FFFF);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PictureRef {
@@ -205,12 +212,30 @@ pub enum DisplayItem {
     },
     /// A non-rectangular clip, closed by `PopClip`.
     PushClipShape(ClipShape),
+    /// Clips to the SVG `<clipPath id=clip_id>` of `svg`, closed by `PopClip`; `bbox` as in
+    /// `PushSvgFilter`. A missing reference does not clip (CSS Masking 1 §8.2).
+    PushSvgClipPath {
+        bbox: Rect,
+        svg: SvgHandle,
+        clip_id: String,
+    },
     PopClip,
     /// Everything up to the matching `PopFilter` is drawn into a layer of
     /// `bounds`, which the ops then filter in order.
     PushFilter {
         bounds: Rect,
         ops: Vec<FilterOp>,
+    },
+    /// Like `PushFilter`, closed by `PopFilter`, for a chain that names SVG `<filter>`s:
+    /// `filter` is the computed list (`blur(2px) url("#f")`), whose `url()`s resolve in `svg`.
+    /// `bbox` is the element's border box: the object bounding box and the user space origin.
+    /// A reference that does not resolve leaves the content unfiltered (Filter Effects 1 §5).
+    PushSvgFilter {
+        bounds: Rect,
+        bbox: Rect,
+        svg: SvgHandle,
+        filter: String,
+        current_color: Color,
     },
     PopFilter,
     /// Filters what is already painted inside the rounded rectangle.
@@ -231,6 +256,16 @@ pub enum DisplayItem {
     MaskSource {
         luminance: bool,
     },
+    /// A masked group, closed by `PopMask` without a `MaskSource`: the mask is the SVG
+    /// `<mask id=mask_id>` of `svg`, read as luminance or alpha, or by its `mask-type` when
+    /// `luminance` is `None` (`mask-mode: match-source`). A missing reference hides the group.
+    PushSvgMask {
+        bounds: Rect,
+        bbox: Rect,
+        svg: SvgHandle,
+        mask_id: String,
+        luminance: Option<bool>,
+    },
     PopMask,
     /// A compositing group, closed by `PopGroup`. An isolated group is drawn on transparent, so
     /// that a blend inside it sees the group alone; `blend` is how the finished group goes onto
@@ -243,6 +278,19 @@ pub enum DisplayItem {
     /// 2D affine transform `[a, b, c, d, tx, ty]`.
     PushTransform([f32; 6]),
     PopTransform,
+    /// A projective 4×4 transform (column-major, CSS px) of flat content; content up to
+    /// `PopTransform3D` is drawn in its local space and projected. With `backface_hidden` it is
+    /// not drawn when its back faces the viewer.
+    PushTransform3D { matrix: [f32; 16], backface_hidden: bool },
+    PopTransform3D,
+    /// A 3D rendering context (`transform-style: preserve-3d`): its planes are depth-sorted
+    /// together, intersecting ones split, and drawn back to front at `PopScene3D`.
+    PushScene3D,
+    /// One plane of the enclosing scene, up to `EndPlane3D`: `matrix` maps its local space
+    /// (`bounds`, z = 0) into the scene's.
+    BeginPlane3D { matrix: [f32; 16], bounds: Rect, backface_hidden: bool },
+    EndPlane3D,
+    PopScene3D,
     PushScroll {
         id: ScrollId,
         offset: Point,
@@ -309,6 +357,10 @@ pub enum DisplayItem {
     DrawCanvas {
         rect: Rect,
         canvas: CanvasHandle,
+    },
+    DrawVideo {
+        rect: Rect,
+        video: VideoHandle,
     },
     FormControl {
         rect: Rect,

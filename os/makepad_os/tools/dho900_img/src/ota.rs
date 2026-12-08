@@ -21,7 +21,141 @@ fn target(s: &str) -> Result<SocketAddrV4> {
 }
 
 const RETRY: Duration = Duration::from_millis(150);
-const DEADLINE: Duration = Duration::from_secs(3);
+const DEADLINE: Duration = Duration::from_secs(15);
+const PIPELINE_MAX_WINDOW: usize = 24;
+const PIPELINE_MIN_WINDOW: usize = 4;
+
+fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) -> Result<OtaAck> {
+    let total_chunks = frame.len().div_ceil(CHUNK_MAX_DATA);
+    if total_chunks == 0 {
+        return Err("empty upload".into());
+    }
+    let mut datagram = [0u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
+    let send_chunk = |idx: usize, dg: &mut [u8; CHUNK_HDR_LEN + CHUNK_MAX_DATA]| -> Result<()> {
+        let offset = idx * CHUNK_MAX_DATA;
+        let end = (offset + CHUNK_MAX_DATA).min(frame.len());
+        let h = ChunkHeader { seq: idx as u32, offset: offset as u32, total_len: frame.len() as u32 };
+        let n = build_chunk(dg, h, &frame[offset..end]).ok_or("cannot encode chunk")?;
+        loop {
+            match socket.send(&dg[..n]) {
+                Ok(_) => return Ok(()),
+                Err(e) if is_transient_link_err(&e) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    };
+
+    // Always complete chunk 0 stop-and-wait so the board authorizes & allocates its staging buffer
+    // before we open the sliding window.
+    let first_end = CHUNK_MAX_DATA.min(frame.len());
+    let h0 = ChunkHeader { seq: 0, offset: 0, total_len: frame.len() as u32 };
+    let n0 = build_chunk(&mut datagram, h0, &frame[..first_end]).ok_or("cannot encode chunk")?;
+    let ack0 = exchange(socket, &datagram[..n0], seq, Some((0, first_end as u32)), total_chunks == 1)?;
+    if total_chunks == 1 {
+        return Ok(ack0);
+    }
+
+    // Go-Back-N sliding window for chunks 1..total_chunks (compatible with the board's exact
+    // in-order ChunkAssembler + cumulative ChunkAck(seq, received) without kernel changes).
+    let mut acked_chunks = 1usize;
+    let mut next_send = 1usize;
+    let mut window = 16usize;
+    let mut clean_acks = 0usize;
+    let mut last_progress = Instant::now();
+    let mut printed = start;
+    let mut buf = [0u8; UDP_MAX_PAYLOAD + 1];
+
+    loop {
+        while next_send < total_chunks && next_send < acked_chunks + window {
+            send_chunk(next_send, &mut datagram)?;
+            next_send += 1;
+        }
+
+        let wait_end = Instant::now() + RETRY;
+        let mut got_any = false;
+        let mut rewound = false;
+        loop {
+            let poll_end = if got_any {
+                Instant::now() + Duration::from_micros(200)
+            } else {
+                wait_end
+            };
+            let Some(n) = recv(socket, poll_end, &mut buf)? else {
+                break;
+            };
+            let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) else {
+                continue;
+            };
+            let status = OtaStatus::from_u16(ack.status);
+            if status == OtaStatus::ChunkAck {
+                got_any = true;
+                let rec = ack.detail as usize;
+                let rec_chunks = if rec >= frame.len() { total_chunks } else { rec / CHUNK_MAX_DATA };
+                if rec_chunks > acked_chunks {
+                    acked_chunks = rec_chunks;
+                    last_progress = Instant::now();
+                    clean_acks += 1;
+                    if clean_acks >= window * 2 && window < PIPELINE_MAX_WINDOW {
+                        window += 1;
+                        clean_acks = 0;
+                    }
+                    if printed.elapsed() >= Duration::from_millis(200) || rec >= frame.len() {
+                        eprintln!("{} / {} bytes acknowledged", rec.min(frame.len()), frame.len());
+                        printed = Instant::now();
+                    }
+                } else if !rewound && (ack.seq as usize) > acked_chunks && rec_chunks == acked_chunks {
+                    // Board saw a packet past a dropped chunk: Go-Back-N rewind and back off window.
+                    next_send = acked_chunks;
+                    window = (window / 2).max(PIPELINE_MIN_WINDOW);
+                    clean_acks = 0;
+                    rewound = true;
+                }
+                continue;
+            }
+            if ack.seq == seq || status != OtaStatus::Ok {
+                if status != OtaStatus::Ok {
+                    return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
+                }
+                eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
+                return Ok(ack);
+            }
+        }
+
+        if !got_any {
+            if last_progress.elapsed() >= DEADLINE {
+                return Err(format!("timed out waiting for sequence {seq}"));
+            }
+            next_send = acked_chunks;
+            window = (window / 2).max(PIPELINE_MIN_WINDOW);
+            clean_acks = 0;
+        } else if next_send == total_chunks && acked_chunks + 1 == total_chunks {
+            // Final chunk sent; wait briefly for board's SHA-256 + store commit verdict before retrying.
+            if let Some(n) = recv(socket, Instant::now() + RETRY, &mut buf)? {
+                if let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) {
+                    let status = OtaStatus::from_u16(ack.status);
+                    if status != OtaStatus::ChunkAck && (ack.seq == seq || status != OtaStatus::Ok) {
+                        if status != OtaStatus::Ok {
+                            return Err(format!("board refused request: {status:?} (detail {})", ack.detail));
+                        }
+                        eprintln!("{} / {} bytes acknowledged", frame.len(), frame.len());
+                        return Ok(ack);
+                    }
+                }
+            }
+            if last_progress.elapsed() >= DEADLINE {
+                return Err(format!("timed out waiting for final verdict on sequence {seq}"));
+            }
+            next_send = acked_chunks;
+        }
+    }
+}
+
+fn is_transient_link_err(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(49 | 50 | 51 | 64 | 65 | 100 | 101 | 113)
+    ) || matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+}
 
 fn recv(socket: &UdpSocket, end: Instant, buf: &mut [u8]) -> Result<Option<usize>> {
     loop {
@@ -34,6 +168,10 @@ fn recv(socket: &UdpSocket, end: Instant, buf: &mut [u8]) -> Result<Option<usize
             Ok(n) => return Ok(Some(n)),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_link_err(&e) => {
+                std::thread::sleep(Duration::from_millis(100));
+                return Ok(None);
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -43,7 +181,13 @@ fn exchange(socket: &UdpSocket, packet: &[u8], seq: u32, chunk: Option<(u32, u32
     let deadline = Instant::now() + DEADLINE;
     let mut buf = [0; UDP_MAX_PAYLOAD + 1];
     while Instant::now() < deadline {
-        socket.send(packet).map_err(|e| e.to_string())?;
+        if let Err(e) = socket.send(packet) {
+            if is_transient_link_err(&e) {
+                std::thread::sleep(RETRY);
+                continue;
+            }
+            return Err(e.to_string());
+        }
         let end = deadline.min(Instant::now() + RETRY);
         while let Some(n) = recv(socket, end, &mut buf)? {
             let Some(ack) = (&buf[..n]).try_into().ok().and_then(OtaAck::from_bytes) else { continue };
@@ -156,7 +300,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             let limit = STORE_PUT_MAX_BYTES - payload.len();
             file.take(limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
             if payload.len() > STORE_PUT_MAX_BYTES {
-                return Err("store upload exceeds 32 MiB including the key".into());
+                return Err("store upload exceeds 128 MiB including the key".into());
             }
             (PushKind::StorePut, payload, false)
         }
@@ -200,21 +344,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         let ack = if !matches!(kind, PushKind::StorePut | PushKind::KernelSlotStage) && frame.len() <= UDP_MAX_PAYLOAD {
             exchange(&socket, &frame, seq, None, true)?
         } else {
-            let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
-            let mut last = None;
-            let mut printed = start;
-            for (i, piece) in frame.chunks(CHUNK_MAX_DATA).enumerate() {
-                let offset = i * CHUNK_MAX_DATA;
-                let end = offset + piece.len();
-                let h = ChunkHeader { seq: i as u32, offset: offset as u32, total_len: frame.len() as u32 };
-                let n = build_chunk(&mut datagram, h, piece).ok_or("cannot encode chunk")?;
-                last = Some(exchange(&socket, &datagram[..n], seq, Some((h.seq, end as u32)), end == frame.len())?);
-                if printed.elapsed() >= Duration::from_millis(200) || end == frame.len() {
-                    eprintln!("{} / {} bytes acknowledged", end, frame.len());
-                    printed = Instant::now();
-                }
-            }
-            last.ok_or("empty upload")?
+            upload_chunked(&socket, &frame, seq, start)?
         };
         if kind == PushKind::ReadPstore {
             if let Some(text) = collect_text(&socket, ack.detail as usize)? {

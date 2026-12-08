@@ -15,12 +15,14 @@
 //!
 //! Cost: a style is built once per distinct (families, weight, italic) and cached; measuring is
 //! one shaping pass per distinct (style, size, text), cached by the layouter's LRU.
+#![forbid(unsafe_code)]
 
 use crate::{wt, WebResourceStore};
-use makepad_widgets::makepad_draw::text::{font::FontId, fonts::Fonts, layouter::LaidoutText};
+use makepad_widgets::makepad_draw::text::{font::FontId, font_family::FontFamilyId, fonts::Fonts, layouter::LaidoutText};
 use makepad_widgets::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
 /// CSS px to typographic points.
@@ -28,6 +30,198 @@ pub const PT_PER_CSS_PX: f32 = 0.75;
 
 /// Named families tried before the bundled face. A longer list keeps its first ones.
 const MAX_NAMED_FAMILIES: usize = 6;
+const MAX_STYLE_CACHE: usize = 512;
+const MAX_METRICS_CACHE: usize = 512;
+const MAX_WIDTH_CACHE: usize = 32_768;
+
+#[derive(Clone, Copy, Default)]
+struct FnvBuildHasher;
+
+struct FnvHasher(u64);
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Includes family boundaries as well as each CSS scalar. Equality disambiguates collisions.
+pub(crate) fn font_hash(font: &wt::FontSpec) -> u64 {
+    let mut h = FnvBuildHasher.build_hasher();
+    font.families.hash(&mut h);
+    font.size_px.to_bits().hash(&mut h);
+    font.weight.hash(&mut h);
+    font.italic.hash(&mut h);
+    font.letter_spacing.to_bits().hash(&mut h);
+    font.word_spacing.to_bits().hash(&mut h);
+    h.finish()
+}
+
+type FastMap<K, V> = HashMap<K, V, FnvBuildHasher>;
+
+trait StyleKey {
+    fn families(&self) -> &[String];
+    fn weight(&self) -> u16;
+    fn italic(&self) -> bool;
+    fn opsz_display(&self) -> bool;
+    fn res_fonts_gen(&self) -> u64;
+}
+
+impl PartialEq for dyn StyleKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.res_fonts_gen() == other.res_fonts_gen()
+            && self.weight() == other.weight()
+            && self.italic() == other.italic()
+            && self.opsz_display() == other.opsz_display()
+            && self.families() == other.families()
+    }
+}
+impl Eq for dyn StyleKey + '_ {}
+impl Hash for dyn StyleKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.res_fonts_gen().hash(state);
+        self.weight().hash(state);
+        self.italic().hash(state);
+        self.opsz_display().hash(state);
+        self.families().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedStyleKey {
+    families: Box<[String]>,
+    weight: u16,
+    italic: bool,
+    opsz_display: bool,
+    res_fonts_gen: u64,
+}
+
+impl Hash for OwnedStyleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn StyleKey).hash(state);
+    }
+}
+
+impl StyleKey for OwnedStyleKey {
+    fn families(&self) -> &[String] { &self.families }
+    fn weight(&self) -> u16 { self.weight }
+    fn italic(&self) -> bool { self.italic }
+    fn opsz_display(&self) -> bool { self.opsz_display }
+    fn res_fonts_gen(&self) -> u64 { self.res_fonts_gen }
+}
+
+impl<'a> std::borrow::Borrow<dyn StyleKey + 'a> for OwnedStyleKey {
+    fn borrow(&self) -> &(dyn StyleKey + 'a) { self }
+}
+
+struct BorrowedStyleKey<'a> {
+    families: &'a [String],
+    weight: u16,
+    italic: bool,
+    opsz_display: bool,
+    res_fonts_gen: u64,
+}
+
+impl StyleKey for BorrowedStyleKey<'_> {
+    fn families(&self) -> &[String] { self.families }
+    fn weight(&self) -> u16 { self.weight }
+    fn italic(&self) -> bool { self.italic }
+    fn opsz_display(&self) -> bool { self.opsz_display }
+    fn res_fonts_gen(&self) -> u64 { self.res_fonts_gen }
+}
+
+trait WidthKey {
+    fn family_id(&self) -> FontFamilyId;
+    fn size_bits(&self) -> u32;
+    fn text(&self) -> &str;
+}
+
+impl PartialEq for dyn WidthKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.family_id() == other.family_id()
+            && self.size_bits() == other.size_bits()
+            && self.text() == other.text()
+    }
+}
+impl Eq for dyn WidthKey + '_ {}
+impl Hash for dyn WidthKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.family_id().hash(state);
+        self.size_bits().hash(state);
+        self.text().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedWidthKey {
+    family_id: FontFamilyId,
+    size_bits: u32,
+    text: Box<str>,
+}
+
+impl Hash for OwnedWidthKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn WidthKey).hash(state);
+    }
+}
+
+impl WidthKey for OwnedWidthKey {
+    fn family_id(&self) -> FontFamilyId { self.family_id }
+    fn size_bits(&self) -> u32 { self.size_bits }
+    fn text(&self) -> &str { &self.text }
+}
+
+impl<'a> std::borrow::Borrow<dyn WidthKey + 'a> for OwnedWidthKey {
+    fn borrow(&self) -> &(dyn WidthKey + 'a) { self }
+}
+
+struct BorrowedWidthKey<'a> {
+    family_id: FontFamilyId,
+    size_bits: u32,
+    text: &'a str,
+}
+
+impl WidthKey for BorrowedWidthKey<'_> {
+    fn family_id(&self) -> FontFamilyId { self.family_id }
+    fn size_bits(&self) -> u32 { self.size_bits }
+    fn text(&self) -> &str { self.text }
+}
+
+/// Splits `text` into word-spacing units: contiguous non-space runs `(seg, false)` and individual
+/// space separators `(seg, true)` (`' '` or U+00A0). Preserves intra-word kerning and ligatures
+/// when only `word-spacing` is active (CSS Text 3 §8.1).
+pub(crate) fn word_spacing_segments(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let mut chars = rest.char_indices();
+        let (_, first) = chars.next()?;
+        if matches!(first, ' ' | '\u{A0}') {
+            let len = first.len_utf8();
+            let (seg, tail) = rest.split_at(len);
+            rest = tail;
+            return Some((seg, true));
+        }
+        let end = chars.find(|&(_, c)| matches!(c, ' ' | '\u{A0}')).map_or(rest.len(), |(i, _)| i);
+        let (seg, tail) = rest.split_at(end);
+        rest = tail;
+        Some((seg, false))
+    })
+}
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -88,6 +282,20 @@ pub struct WebFonts {
     named: HashMap<NamedKey, TextStyle>,
     #[rust]
     web_styles: HashMap<(Vec<FontId>, NamedKey), TextStyle>,
+    /// Fast style cache keyed directly by raw `FontSpec` fields + store font generation.
+    #[rust]
+    style_cache: FastMap<OwnedStyleKey, TextStyle>,
+    /// Cached font metrics for settled families, invalidated on font/resource generation changes.
+    #[rust]
+    metrics_cache: FastMap<(FontFamilyId, u32), wt::FontMetrics>,
+    /// Cached unwrapped text advances for settled families, invalidated on generation changes.
+    #[rust]
+    width_cache: FastMap<OwnedWidthKey, f32>,
+    #[rust]
+    measure_gen: (u64, u64),
+    /// Lookups that hit and missed the width, metrics and style caches, since creation.
+    #[rust]
+    cache_stats: [[u64; 2]; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,24 +333,35 @@ pub fn choose_families(families: &[String]) -> FamilyChoice {
         if name.is_empty() {
             continue;
         }
-        match name.to_ascii_lowercase().as_str() {
-            "monospace" | "ui-monospace" => {
-                choice.mono = true;
-                break;
-            }
-            "serif" | "ui-serif" => {
-                for serif in ["Times New Roman", "Liberation Serif", "DejaVu Serif"] {
-                    push(&mut choice.names, serif);
-                }
-                break;
-            }
-            "system-ui" | "-apple-system" | "blinkmacsystemfont" => {
-                push(&mut choice.names, "system-ui");
-                break;
-            }
-            "sans-serif" | "ui-sans-serif" | "ui-rounded" | "cursive" | "fantasy" | "emoji" | "math" | "fangsong" => break,
-            _ => push(&mut choice.names, name),
+        if name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("ui-monospace") {
+            choice.mono = true;
+            break;
         }
+        if name.eq_ignore_ascii_case("serif") || name.eq_ignore_ascii_case("ui-serif") {
+            for serif in ["Times New Roman", "Liberation Serif", "DejaVu Serif"] {
+                push(&mut choice.names, serif);
+            }
+            break;
+        }
+        if name.eq_ignore_ascii_case("system-ui")
+            || name.eq_ignore_ascii_case("-apple-system")
+            || name.eq_ignore_ascii_case("blinkmacsystemfont")
+        {
+            push(&mut choice.names, "system-ui");
+            break;
+        }
+        if name.eq_ignore_ascii_case("sans-serif")
+            || name.eq_ignore_ascii_case("ui-sans-serif")
+            || name.eq_ignore_ascii_case("ui-rounded")
+            || name.eq_ignore_ascii_case("cursive")
+            || name.eq_ignore_ascii_case("fantasy")
+            || name.eq_ignore_ascii_case("emoji")
+            || name.eq_ignore_ascii_case("math")
+            || name.eq_ignore_ascii_case("fangsong")
+        {
+            break;
+        }
+        push(&mut choice.names, name);
     }
     choice
 }
@@ -214,11 +433,16 @@ impl WebFonts {
         self.resolve_style(cx, font, Some(res))
     }
 
-    fn resolve_style(&mut self, cx: &mut Cx, font: &wt::FontSpec, res: Option<&WebResourceStore>) -> TextStyle {
-        let size_px = if font.size_px.is_finite() { font.size_px.max(0.0) } else { 0.0 };
-        let opsz_display = size_px >= 20.0;
+    fn insert_style_cache(
+        &mut self,
+        cx: &mut Cx,
+        font: &wt::FontSpec,
+        res: Option<&WebResourceStore>,
+        opsz_display: bool,
+        res_fonts_gen: u64,
+    ) -> TextStyle {
         let choice = choose_families(&font.families);
-        let mut style = if choice.names.is_empty() {
+        let style = if choice.names.is_empty() {
             self.bundled(choice.mono, font.weight >= 600, font.italic).clone()
         } else {
             let ids = res.map_or_else(Vec::new, |r| r.matching_names_with_cx(cx, &choice.names, font));
@@ -245,9 +469,120 @@ impl WebFonts {
                 }
             }
         };
+        if self.style_cache.len() >= MAX_STYLE_CACHE {
+            self.style_cache.clear();
+        }
+        let owned = OwnedStyleKey {
+            families: font.families.clone().into_boxed_slice(),
+            weight: font.weight,
+            italic: font.italic,
+            opsz_display,
+            res_fonts_gen,
+        };
+        self.style_cache.insert(owned, style.clone());
+        style
+    }
+
+    fn resolve_family_id(&mut self, cx: &mut Cx, font: &wt::FontSpec, res: Option<&WebResourceStore>) -> (FontFamilyId, f32) {
+        let size_px = if font.size_px.is_finite() { font.size_px.max(0.0) } else { 0.0 };
+        let opsz_display = size_px >= 20.0;
+        let res_fonts_gen = res.filter(|r| r.has_fonts()).map_or(0, |r| r.fonts_generation());
+        let lookup = BorrowedStyleKey {
+            families: &font.families,
+            weight: font.weight,
+            italic: font.italic,
+            opsz_display,
+            res_fonts_gen,
+        };
+        if let Some(style) = self.style_cache.get(&lookup as &dyn StyleKey) {
+            self.cache_stats[2][0] += 1;
+            return (style.font_family_id(), size_px);
+        }
+        self.cache_stats[2][1] += 1;
+        let style = self.insert_style_cache(cx, font, res, opsz_display, res_fonts_gen);
+        self.sync_measure_cache(cx); // Resolving a new variable face can advance the generation.
+        (style.font_family_id(), size_px)
+    }
+
+    fn resolve_style(&mut self, cx: &mut Cx, font: &wt::FontSpec, res: Option<&WebResourceStore>) -> TextStyle {
+        let size_px = if font.size_px.is_finite() { font.size_px.max(0.0) } else { 0.0 };
+        let opsz_display = size_px >= 20.0;
+        let res_fonts_gen = res.filter(|r| r.has_fonts()).map_or(0, |r| r.fonts_generation());
+        let lookup = BorrowedStyleKey {
+            families: &font.families,
+            weight: font.weight,
+            italic: font.italic,
+            opsz_display,
+            res_fonts_gen,
+        };
+        let mut style = if let Some(cached) = self.style_cache.get(&lookup as &dyn StyleKey) {
+            self.cache_stats[2][0] += 1;
+            cached.clone()
+        } else {
+            self.cache_stats[2][1] += 1;
+            self.insert_style_cache(cx, font, res, opsz_display, res_fonts_gen)
+        };
         style.font_size = size_px * PT_PER_CSS_PX;
         style.line_spacing = 1.0;
         style
+    }
+
+    /// Syncs `Fonts` generation once at the start of a paint frame.
+    pub(crate) fn sync_for_frame(&mut self, cx: &mut Cx) {
+        self.sync_measure_cache(cx);
+    }
+
+    /// Measures `text` assuming `sync_for_frame` already ran in this frame and
+    /// `family_id` was resolved via `TextStyleCacheEntry`. `None` resolves it here.
+    pub(crate) fn width_pre_resolved(
+        &mut self,
+        cx: &mut Cx,
+        family_id: Option<FontFamilyId>,
+        font: &wt::FontSpec,
+        text: &str,
+        res: Option<&WebResourceStore>,
+    ) -> f32 {
+        if text.is_empty() || !font.size_px.is_finite() || font.size_px <= 0.0 {
+            return 0.0;
+        }
+        let (family_id, size_px) = match family_id {
+            Some(id) => (id, font.size_px),
+            None => self.resolve_family_id(cx, font, res),
+        };
+        self.width_resolved(cx, font, text, res, family_id, size_px)
+    }
+
+    /// [`Self::metrics_with`] for a family resolved via `TextStyleCacheEntry`, under the same
+    /// frame-start sync as [`Self::width_pre_resolved`].
+    pub(crate) fn metrics_pre_resolved(
+        &mut self,
+        cx: &mut Cx,
+        family_id: Option<FontFamilyId>,
+        font: &wt::FontSpec,
+        res: Option<&WebResourceStore>,
+    ) -> wt::FontMetrics {
+        if !font.size_px.is_finite() || font.size_px <= 0.0 {
+            return wt::FontMetrics { ascent: 0.0, descent: 0.0, line_height: 0.0 };
+        }
+        let (family_id, size_px) = match family_id {
+            Some(id) => (id, font.size_px),
+            None => self.resolve_family_id(cx, font, res),
+        };
+        self.metrics_resolved(cx, font, res, family_id, size_px)
+    }
+
+    fn sync_measure_cache(&mut self, cx: &mut Cx) {
+        let gen = (Self::generation(cx), cx.script_resource_generation());
+        if self.measure_gen != gen {
+            self.measure_gen = gen;
+            self.metrics_cache.clear();
+            self.width_cache.clear();
+        }
+    }
+
+    fn is_family_loading(cx: &Cx, family_id: FontFamilyId) -> bool {
+        cx.get_global_ref::<Rc<RefCell<Fonts>>>()
+            .is_none_or(|fonts| fonts.borrow().is_font_family_loading(family_id))
     }
 
     /// `text` shaped as one unwrapped line in `font`.
@@ -261,17 +596,85 @@ impl WebFonts {
         self.measure_text.layout(cx, 0.0, 0.0, None, false, Align::default(), text)
     }
 
+    /// Cached font metrics for `font` against optional page `@font-face` resources.
+    pub fn metrics_with(&mut self, cx: &mut Cx, font: &wt::FontSpec, res: Option<&WebResourceStore>) -> wt::FontMetrics {
+        if !font.size_px.is_finite() || font.size_px <= 0.0 {
+            return wt::FontMetrics { ascent: 0.0, descent: 0.0, line_height: 0.0 };
+        }
+        self.sync_measure_cache(cx);
+        let (family_id, size_px) = self.resolve_family_id(cx, font, res);
+        self.metrics_resolved(cx, font, res, family_id, size_px)
+    }
+
+    fn metrics_resolved(&mut self, cx: &mut Cx, font: &wt::FontSpec, res: Option<&WebResourceStore>, family_id: FontFamilyId, size_px: f32) -> wt::FontMetrics {
+        let size_bits = size_px.to_bits();
+        if let Some(&metrics) = self.metrics_cache.get(&(family_id, size_bits)) {
+            self.cache_stats[1][0] += 1;
+            return metrics;
+        }
+        self.cache_stats[1][1] += 1;
+        self.measure_text.text_style = self.resolve_style(cx, font, res);
+        let laidout = self.measure_text.layout(cx, 0.0, 0.0, None, false, Align::default(), "x");
+        let metrics = match laidout.rows.first() {
+            Some(row) => {
+                let ascent = row.ascender_in_lpxs.max(0.0);
+                let descent = (-row.descender_in_lpxs).max(0.0);
+                wt::FontMetrics { ascent, descent, line_height: ascent + descent + row.line_gap_in_lpxs.max(0.0) }
+            }
+            // No face at all: the proportions of a typical Latin face.
+            None => wt::FontMetrics { ascent: size_px * 0.8, descent: size_px * 0.2, line_height: size_px * 1.2 },
+        };
+        self.sync_measure_cache(cx);
+        if !Self::is_family_loading(cx, family_id) && !laidout.rows.is_empty() {
+            if self.metrics_cache.len() >= MAX_METRICS_CACHE {
+                self.metrics_cache.clear();
+            }
+            self.metrics_cache.insert((family_id, size_bits), metrics);
+        }
+        metrics
+    }
+
     /// The advance of `text` as one unwrapped line, before letter and word spacing. A row's
     /// width counts the white space at its end, which inline layout needs.
     pub fn width_with(&mut self, cx: &mut Cx, font: &wt::FontSpec, text: &str, res: Option<&WebResourceStore>) -> f32 {
-        if text.is_empty() {
+        if text.is_empty() || !font.size_px.is_finite() || font.size_px <= 0.0 {
             return 0.0;
         }
-        let laidout = match res {
-            Some(res) => self.layout_with(cx, font, text, res),
-            None => self.layout(cx, font, text),
-        };
-        laidout.rows.iter().map(|row| row.width_in_lpxs).fold(0.0, f32::max)
+        self.sync_measure_cache(cx);
+        let (family_id, size_px) = self.resolve_family_id(cx, font, res);
+        self.width_resolved(cx, font, text, res, family_id, size_px)
+    }
+
+    fn width_resolved(&mut self, cx: &mut Cx, font: &wt::FontSpec, text: &str, res: Option<&WebResourceStore>, family_id: FontFamilyId, size_px: f32) -> f32 {
+        let size_bits = size_px.to_bits();
+        let lookup = BorrowedWidthKey { family_id, size_bits, text };
+        if let Some(&width) = self.width_cache.get(&lookup as &dyn WidthKey) {
+            self.cache_stats[0][0] += 1;
+            return width;
+        }
+        self.cache_stats[0][1] += 1;
+        self.measure_text.text_style = self.resolve_style(cx, font, res);
+        let laidout = self.measure_text.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
+        let width = laidout.rows.iter().map(|row| row.width_in_lpxs).fold(0.0, f32::max);
+        self.sync_measure_cache(cx);
+        if !Self::is_family_loading(cx, family_id) && (!laidout.has_missing_glyph || text.is_ascii()) {
+            if self.width_cache.len() >= MAX_WIDTH_CACHE {
+                self.width_cache.clear();
+            }
+            self.width_cache.insert(OwnedWidthKey { family_id, size_bits, text: text.into() }, width);
+        }
+        width
+    }
+
+    /// Hits, misses and entries of the text-width, font-metrics and font-style caches, in that
+    /// order. The counts are two integer increments per lookup, always on.
+    pub fn cache_counters(&self) -> [crate::perf_stats::CacheHitCounter; 3] {
+        let entries = [self.width_cache.len(), self.metrics_cache.len(), self.style_cache.len()];
+        std::array::from_fn(|i| crate::perf_stats::CacheHitCounter {
+            hits: self.cache_stats[i][0],
+            misses: self.cache_stats[i][1],
+            entries: entries[i] as u32,
+        })
     }
 
     /// Changes whenever a font family gains or loses a face (an installed font found, a lazy
@@ -290,44 +693,77 @@ pub struct MakepadTextMeasurer<'a> {
     cx: &'a mut Cx,
     fonts: &'a mut WebFonts,
     resources: Option<&'a WebResourceStore>,
+    last_font: Option<HotFont>,
+}
+
+struct HotFont {
+    last_font_hash: u64,
+    last_spec: wt::FontSpec,
+    last_resolved_family: FontFamilyId,
 }
 
 impl<'a> MakepadTextMeasurer<'a> {
     pub fn new(cx: &'a mut Cx, fonts: &'a mut WebFonts) -> Self {
-        Self { cx, fonts, resources: None }
+        fonts.sync_measure_cache(cx);
+        Self { cx, fonts, resources: None, last_font: None }
     }
 
     pub fn with_resources(cx: &'a mut Cx, fonts: &'a mut WebFonts, res: &'a WebResourceStore) -> Self {
-        Self { cx, fonts, resources: Some(res) }
+        fonts.sync_measure_cache(cx);
+        Self { cx, fonts, resources: Some(res), last_font: None }
+    }
+    fn family(&mut self, font: &wt::FontSpec) -> FontFamilyId {
+        // The family selection depends on weight, slant, optical size and the family
+        // list. Numeric fields fit in one word. Repeated words never hash family strings.
+        let hash = u64::from(font.size_px.to_bits()) | (u64::from(font.weight) << 32)
+            | (u64::from(font.italic) << 48);
+        if let Some(last) = &self.last_font {
+            if last.last_font_hash == hash && last.last_spec.families == font.families {
+                return last.last_resolved_family;
+            }
+        }
+        let (family, _) = self.fonts.resolve_family_id(self.cx, font, self.resources);
+        self.last_font = Some(HotFont { last_font_hash: hash, last_spec: font.clone(), last_resolved_family: family });
+        family
     }
 
-    fn layout(&mut self, font: &wt::FontSpec, text: &str) -> Rc<LaidoutText> {
-        match self.resources {
-            Some(res) => self.fonts.layout_with(self.cx, font, text, res),
-            None => self.fonts.layout(self.cx, font, text),
-        }
-    }
 }
 
 impl wt::TextMeasurer for MakepadTextMeasurer<'_> {
     fn font_metrics(&mut self, font: &wt::FontSpec) -> wt::FontMetrics {
-        let laidout = self.layout(font, "x");
-        match laidout.rows.first() {
-            Some(row) => {
-                let ascent = row.ascender_in_lpxs.max(0.0);
-                let descent = (-row.descender_in_lpxs).max(0.0);
-                wt::FontMetrics { ascent, descent, line_height: ascent + descent + row.line_gap_in_lpxs.max(0.0) }
-            }
-            // No face at all: the proportions of a typical Latin face.
-            None => {
-                let size = font.size_px.max(0.0);
-                wt::FontMetrics { ascent: size * 0.8, descent: size * 0.2, line_height: size * 1.2 }
-            }
+        if !font.size_px.is_finite() || font.size_px <= 0. {
+            return wt::FontMetrics { ascent: 0., descent: 0., line_height: 0. };
         }
+        let family = self.family(font);
+        self.fonts.metrics_resolved(self.cx, font, self.resources, family, font.size_px)
     }
 
     fn measure_width(&mut self, font: &wt::FontSpec, text: &str) -> f32 {
-        self.fonts.width_with(self.cx, font, text, self.resources) + font.spacing(text)
+        if text.is_empty() {
+            return 0.0;
+        }
+        let letter = if font.letter_spacing.is_finite() { font.letter_spacing } else { 0.0 };
+        let word = if font.word_spacing.is_finite() { font.word_spacing } else { 0.0 };
+        let valid = font.size_px.is_finite() && font.size_px > 0.;
+        let family = valid.then(|| self.family(font));
+        let mut width = |text: &str| family.map_or(0., |id|
+            self.fonts.width_resolved(self.cx, font, text, self.resources, id, font.size_px));
+        if letter != 0.0 {
+            // CSS Text 3 §8.2: non-zero letter-spacing disables cross-cluster ligatures/kerning;
+            // measure cluster-by-cluster so layout and GPU rendering match exactly.
+            wt::spacing_clusters(text)
+                .map(|c| width(c) + font.cluster_spacing(c))
+                .sum()
+        } else if word != 0.0 {
+            // CSS Text 3 §8.1: word-spacing keeps intra-word kerning/ligatures intact.
+            word_spacing_segments(text)
+                .map(|(seg, is_space)| {
+                    width(seg) + if is_space { word } else { 0.0 }
+                })
+                .sum()
+        } else {
+            width(text)
+        }
     }
 }
 

@@ -59,7 +59,6 @@ pub struct Parser<'a> {
     depth: u32,
     /// Inside a `for (` head, where `in` is not a binary operator.
     no_in: bool,
-    parenthesized: std::collections::HashSet<u32>,
     /// Array and object literals with a comma after a spread element: no
     /// destructuring pattern.
     rest_comma: std::collections::HashSet<u32>,
@@ -71,16 +70,29 @@ pub struct Parser<'a> {
 
 /// Parses a whole script; the returned function node is its top-level code.
 pub fn parse_script(src: &str, atoms: &mut AtomTable) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, atoms, false, false)
+    parse_program(src, &[], atoms, false, false)
 }
 
-/// Parses eval code; `super_prop` says it may hold a `super` property.
-pub(crate) fn parse_eval(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
-    parse_program(src, atoms, strict, super_prop)
+/// Parses eval code; `super_prop` says it may hold a `super` property, and
+/// `surrogates` holds any lone-surrogate byte offsets from ill-formed UTF-16.
+pub(crate) fn parse_eval_utf16(
+    src: &str,
+    surrogates: &[(usize, u16)],
+    atoms: &mut AtomTable,
+    strict: bool,
+    super_prop: bool,
+) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, surrogates, atoms, strict, super_prop)
 }
 
-fn parse_program(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
-    let mut p = Parser::new(src, atoms)?;
+fn parse_program(
+    src: &str,
+    surrogates: &[(usize, u16)],
+    atoms: &mut AtomTable,
+    strict: bool,
+    super_prop: bool,
+) -> PResult<(Ast, FuncNodeId)> {
+    let mut p = Parser::new_with_surrogates(src, surrogates, atoms, true, true)?;
     p.funcs.push(FnCtx { strict, super_prop, ..FnCtx::default() });
     let mut body = p.directives()?;
     while p.tok.tok != Tok::Eof {
@@ -120,7 +132,9 @@ pub(crate) fn parse_function_flags(
     is_async: bool,
     is_generator: bool,
 ) -> PResult<(Ast, FuncNodeId)> {
-    let mut p = Parser::new_with_mode(params, atoms, false, true)?;
+    // CreateDynamicFunction wraps `params` after `(` with no leading line
+    // terminator, so a leading `-->` is not an HTML close comment (Annex B).
+    let mut p = Parser::new_with_surrogates_at(params, &[], atoms, false, true, false)?;
     p.funcs.push(FnCtx::default());
     p.funcs.push(FnCtx { is_async, is_generator, in_params: true, ..FnCtx::default() });
     let names = p.params_to(true)?;
@@ -167,17 +181,35 @@ pub(crate) fn parse_function_flags(
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, atoms: &'a mut AtomTable) -> PResult<Self> {
-        Self::new_with_mode(src, atoms, true, true)
-    }
-
     fn new_with_mode(
         src: &'a str,
         atoms: &'a mut AtomTable,
         allow_hashbang: bool,
         allow_html_comments: bool,
     ) -> PResult<Self> {
-        let mut lx = Lexer::new_with_mode(src, allow_hashbang, allow_html_comments);
+        Self::new_with_surrogates(src, &[], atoms, allow_hashbang, allow_html_comments)
+    }
+
+    fn new_with_surrogates(
+        src: &'a str,
+        surrogates: &'a [(usize, u16)],
+        atoms: &'a mut AtomTable,
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+    ) -> PResult<Self> {
+        Self::new_with_surrogates_at(src, surrogates, atoms, allow_hashbang, allow_html_comments, true)
+    }
+
+    fn new_with_surrogates_at(
+        src: &'a str,
+        surrogates: &'a [(usize, u16)],
+        atoms: &'a mut AtomTable,
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+        at_line_start: bool,
+    ) -> PResult<Self> {
+        let mut lx = Lexer::new_with_surrogates(src, surrogates, allow_hashbang, allow_html_comments);
+        lx.set_at_line_start(at_line_start);
         let tok = lx.next_token(atoms)?;
         Ok(Self {
             lx,
@@ -190,7 +222,6 @@ impl<'a> Parser<'a> {
             funcs: Vec::new(),
             depth: 0,
             no_in: false,
-            parenthesized: Default::default(),
             rest_comma: Default::default(),
             escaped_ident: None,
             source_index: 0,
@@ -208,7 +239,7 @@ impl<'a> Parser<'a> {
             Tok::PrivateIdent(a) | Tok::Ident(a) | Tok::Keyword(_, a) => format!("token '{}'", self.atoms.to_rc(*a)),
             Tok::Num(n) => format!("number {}", number_to_string(*n)),
             Tok::BigInt(s) => format!("number {s}n"),
-            Tok::Str(_) => "string".to_string(),
+            Tok::Str(_) | Tok::StrUtf16(_) => "string".to_string(),
             Tok::Punct(p) => format!("token {p:?}"),
         };
         self.err(format!("Unexpected {what}"))
@@ -387,6 +418,7 @@ impl<'a> Parser<'a> {
         let key = match &self.tok.tok {
             Tok::Ident(a) | Tok::Keyword(_, a) => *a,
             Tok::Str(s) => self.atoms.intern(s),
+            Tok::StrUtf16(u) => self.atoms.intern_utf16(u),
             Tok::Num(n) => self.atoms.intern(&number_to_string(*n)),
             Tok::BigInt(s) => {
                 let key = crate::bigint::JsBigInt::parse_literal(s).unwrap_or_default().to_string_radix(10);
@@ -523,23 +555,24 @@ impl<'a> Parser<'a> {
         ctx.in_params = false;
         let param_eval = std::mem::take(&mut ctx.has_direct_eval);
         self.funcs.push(ctx);
-        let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let body = if kind == FuncKind::Arrow && !self.is_p(P::LBrace) {
             let line = self.tok.line;
             let value = self.assign()?;
             vec![self.ast.add_stmt(Stmt::Return(Some(value)), line)]
         } else {
+            let saved_no_in = std::mem::replace(&mut self.no_in, false);
             self.expect_p(P::LBrace)?;
             let mut body = self.directives()?;
             while !self.eat_p(P::RBrace)? {
                 if self.tok.tok == Tok::Eof {
+                    self.no_in = saved_no_in;
                     return self.unexpected();
                 }
                 body.push(self.statement_list_item()?);
             }
+            self.no_in = saved_no_in;
             body
         };
-        self.no_in = saved_no_in;
         let ctx = self.funcs.pop().expect("function context");
         self.check_params(name, &params, &ctx, kind)?;
         let mut uses_arguments = ctx.uses_arguments;

@@ -118,34 +118,44 @@ impl PublicSuffixList {
     }
     /// The registrable domain (public suffix plus one label) of `host`, or
     /// `None` for IP addresses, public suffixes and malformed names.
+    /// Per WHATWG URL §3.3, a trailing `.` on `host` is preserved in the result.
     pub(crate) fn registrable<'a>(&self, host: &'a str) -> Option<&'a str> {
         if host.starts_with('[') || host.parse::<Ipv4Addr>().is_ok() {
             return None;
         }
-        let host = host.strip_suffix('.').unwrap_or(host);
-        if host.is_empty() || host.split('.').any(str::is_empty) {
+        let trailing_dot = host.ends_with('.');
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() || trimmed.split('.').any(str::is_empty) {
             return None;
         }
+        let with_dot = |s: &'a str| -> &'a str {
+            if trailing_dot {
+                let start = trimmed.len() - s.len();
+                &host[start..]
+            } else {
+                s
+            }
+        };
         let rules = self.rules_set();
-        let mut current = host;
+        let mut current = trimmed;
         let mut child = None;
         let mut grandchild = None;
         loop {
             if rules.contains(&format!("!{current}")) {
-                return Some(current);
+                return Some(with_dot(current));
             }
             if rules.contains(&format!("*.{current}")) && child.is_some() {
-                return grandchild;
+                return grandchild.map(with_dot);
             }
             if rules.contains(current) {
-                return child;
+                return child.map(with_dot);
             }
             if let Some((_, parent)) = current.split_once('.') {
                 grandchild = child;
                 child = Some(current);
                 current = parent;
             } else {
-                return child;
+                return child.map(with_dot);
             }
         }
     }

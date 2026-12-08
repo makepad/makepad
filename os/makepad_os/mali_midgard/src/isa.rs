@@ -131,8 +131,10 @@ pub mod reg {
     /// Texture coordinate input / texel output registers.
     pub const TEX_IO_0: u8 = 28;
     pub const TEX_IO_1: u8 = 29;
-    /// Unused / condition-flag / discard destination register.
-    pub const UNUSED: u8 = 31;
+    /// Condition-flag / branch-predicate register (`r31`, `REGISTER_SELECT`).
+    pub const SELECT: u8 = 31;
+    /// Unused / discard register (`r24`, `REGISTER_UNUSED` — Midgard skips register-file roundtrip).
+    pub const UNUSED: u8 = 24;
 
     /// Map push-uniform vec4 index `0..8` to its physical Midgard register (`r23` down to `r16`).
     #[inline]
@@ -147,6 +149,7 @@ pub struct Swizzle(pub u8);
 
 impl Swizzle {
     pub const XYZW: Self = Self::lanes(0, 1, 2, 3);
+    pub const BGRA: Self = Self::lanes(2, 1, 0, 3);
     pub const XXXX: Self = Self::splat(0);
     pub const YYYY: Self = Self::splat(1);
     pub const ZZZZ: Self = Self::splat(2);
@@ -207,27 +210,200 @@ impl WriteMask {
     }
 }
 
-/// Source operand modifiers (`abs` and `neg`) on Midgard ALU float inputs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Midgard ALU lane-width mode (`reg_mode` at bits `[9:8]` of 48-bit `VectorAlu`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RegMode {
+    Bits8 = 0,
+    Bits16 = 1,
+    #[default]
+    Bits32 = 2,
+    Bits64 = 3,
+}
+
+impl RegMode {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v & 3 {
+            0 => Self::Bits8,
+            1 => Self::Bits16,
+            2 => Self::Bits32,
+            _ => Self::Bits64,
+        }
+    }
+}
+
+/// Midgard narrowing destination override (`dest_override` at bits `[37:36]` of `VectorAlu`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DestOverride {
+    /// Narrow 4×`f32` ALU result into the low 64-bit half `hr(2*dst)` (`[63:0]`).
+    Lower = 0,
+    /// Narrow 4×`f32` ALU result into the high 64-bit half `hr(2*dst+1)` (`[127:64]`).
+    Upper = 1,
+    /// Full-width write (`4×32b` in `Bits32`, `8×16b` in `Bits16`).
+    #[default]
+    None = 2,
+}
+
+impl DestOverride {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v & 3 {
+            0 => Some(Self::Lower),
+            1 => Some(Self::Upper),
+            2 => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Midgard vector source modifiers, with bits 0..4 encoding abs, neg, rep_low, rep_high and half.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SrcMod {
     pub abs: bool,
     pub neg: bool,
+    pub half: bool,
+    pub rep_low: bool,
+    pub rep_high: bool,
 }
 
 impl SrcMod {
-    pub const NONE: Self = Self { abs: false, neg: false };
-    pub const ABS: Self = Self { abs: true, neg: false };
-    pub const NEG: Self = Self { abs: false, neg: true };
+    pub const NONE: Self = Self { abs: false, neg: false, half: false, rep_low: false, rep_high: false };
+    pub const ABS: Self = Self { abs: true, neg: false, half: false, rep_low: false, rep_high: false };
+    pub const NEG: Self = Self { abs: false, neg: true, half: false, rep_low: false, rep_high: false };
+
+    /// Widen four f16 lanes from the low or high half of a register on a Bits32 ALU input.
+    /// While widening, bit 2 selects the upper half and bit 3 must be clear.
+    #[inline]
+    pub const fn widen(abs: bool, neg: bool, upper_half: bool) -> Self {
+        Self { abs, neg, half: true, rep_low: upper_half, rep_high: false }
+    }
 
     #[inline]
-    pub const fn bits(self) -> u8 {
+    pub const fn widen_upper(self) -> bool {
+        self.half && self.rep_low
+    }
+
+    #[inline]
+    pub const fn bits5(self) -> u8 {
+        (self.abs as u8)
+            | ((self.neg as u8) << 1)
+            | ((self.rep_low as u8) << 2)
+            | ((self.rep_high as u8) << 3)
+            | ((self.half as u8) << 4)
+    }
+
+    #[inline]
+    pub const fn from_bits5(v: u8) -> Self {
+        Self {
+            abs: v & 1 != 0,
+            neg: v & 2 != 0,
+            rep_low: v & 4 != 0,
+            rep_high: v & 8 != 0,
+            half: v & 16 != 0,
+        }
+    }
+
+    #[inline]
+    pub const fn float_bits(self) -> u8 {
         (self.abs as u8) | ((self.neg as u8) << 1)
     }
 
     #[inline]
-    pub const fn from_bits(v: u8) -> Self {
-        Self { abs: v & 1 != 0, neg: v & 2 != 0 }
+    pub const fn bits(self) -> u8 {
+        self.float_bits()
     }
+
+    #[inline]
+    pub const fn from_bits(v: u8) -> Self {
+        Self { abs: v & 1 != 0, neg: v & 2 != 0, half: false, rep_low: false, rep_high: false }
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        if self.half {
+            !self.rep_high
+        } else {
+            !(self.rep_low && self.rep_high)
+        }
+    }
+}
+
+/// Pure-Rust IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even, handles `±0`,
+/// subnormals, overflow to `±Inf`, and quiets NaNs).
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        let payload = (mant >> 13) as u16;
+        return sign | 0x7E00 | payload;
+    }
+
+    if exp == 0 {
+        return sign;
+    }
+
+    let e = exp - 127;
+    if e > 15 {
+        return sign | 0x7C00;
+    }
+
+    if e >= -14 {
+        let h_exp = (e + 15) as u32;
+        let q = mant >> 13;
+        let rem = mant & 0x1FFF;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0);
+        let rounded = (h_exp << 10) + q + u32::from(round_up);
+        return sign | (rounded as u16);
+    }
+
+    if e < -25 {
+        return sign;
+    }
+
+    // Subnormal range (`e in -25..=-15`): shift in `14..=24`.
+    let sig = 0x0080_0000u32 | mant;
+    let shift = (-1 - e) as u32;
+    let q = sig >> shift;
+    let rem = sig & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    let round_up = rem > half || (rem == half && (q & 1) != 0);
+    sign | ((q + u32::from(round_up)) as u16)
+}
+
+/// Pure-Rust exact IEEE-754 binary16 -> binary32 decode (handles `±0`, subnormals, `±Inf`, NaN).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let lz = mant.leading_zeros(); // in 22..=31
+        let f32_exp = 134 - lz;
+        let f32_mant = (mant << (lz - 8)) & 0x007F_FFFF;
+        return f32::from_bits(sign | (f32_exp << 23) | f32_mant);
+    }
+
+    if exp == 31 {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7F80_0000);
+        }
+        return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
+    }
+
+    let f32_exp = exp + 112;
+    let f32_mant = mant << 13;
+    f32::from_bits(sign | (f32_exp << 23) | f32_mant)
 }
 
 /// Output clamping/saturation modifier on Midgard ALU float instructions.
@@ -277,8 +453,8 @@ pub enum AluOp {
     Fmov = 0x30,
     Ffloor = 0x36,
     Fceil = 0x37,
-    Fround = 0x38,
-    Ftrunc = 0x39,
+    Fround = 0x34,
+    Ftrunc = 0x35,
     Feq = 0x80,
     Fne = 0x81,
     Flt = 0x82,
@@ -295,19 +471,19 @@ pub enum AluOp {
     Umax = 0x63,
     Iand = 0x70,
     Ior = 0x71,
-    Inot = 0x72,
+    Inot = 0x72, // `inand`: `~(a & b)`, pass `src1 = src2 = x`
     Ixor = 0x76,
-    Ishl = 0x78,
-    Ishr = 0x7A,
-    Ushr = 0x7B,
-    Imov = 0x7C,
+    Ishl = 0x6E,
+    Ishr = 0x68,
+    Ushr = 0x69,
+    Imov = 0x7B,
     Ieq = 0xA0,
     Ine = 0xA1,
-    Ilt = 0xA2,
-    Ile = 0xA3,
-    Ult = 0xA4,
-    Ule = 0xA5,
-    Icsel = 0xC6,
+    Ult = 0xA2,
+    Ule = 0xA3,
+    Ilt = 0xA4,
+    Ile = 0xA5,
+    Icsel = 0xC1,
 
     // Type conversions
     F2i = 0x99,
@@ -328,7 +504,7 @@ pub enum AluOp {
 impl AluOp {
     pub const fn preferred_unit(self) -> AluUnit {
         match self {
-            Self::Fmul | Self::Fmov | Self::Imul | Self::Fcsel | Self::Icsel => AluUnit::Vmul,
+            Self::Fmul | Self::Fmov | Self::Imul => AluUnit::Vmul,
             Self::Frcp
             | Self::Frsqrt
             | Self::Fsqrt
@@ -340,6 +516,66 @@ impl AluOp {
         }
     }
 
+    /// Whether this op outputs a 32-bit integer value (`midgard_is_integer_out_op`), which
+    /// requires `outmod = 2 (midgard_outmod_keeplo)` rather than `0 (ssat)` in 32-bit mode!
+    pub const fn is_integer_out(self) -> bool {
+        matches!(
+            self,
+            Self::Feq
+                | Self::Fne
+                | Self::Flt
+                | Self::Fle
+                | Self::F2i
+                | Self::F2u
+                | Self::Iadd
+                | Self::Isub
+                | Self::Imul
+                | Self::Imin
+                | Self::Umin
+                | Self::Imax
+                | Self::Umax
+                | Self::Iand
+                | Self::Ior
+                | Self::Inot
+                | Self::Ixor
+                | Self::Ishl
+                | Self::Ishr
+                | Self::Ushr
+                | Self::Imov
+                | Self::Ieq
+                | Self::Ine
+                | Self::Ult
+                | Self::Ule
+                | Self::Ilt
+                | Self::Ile
+                | Self::Icsel
+        )
+    }
+
+    /// Whether this unary op has Midgard's `QUIRK_FLIPPED_R24` (`src1 = UNUSED, src2 = input`).
+    /// Only `Fmov` and `Imov` are flipped; all other unary ops (`Ffloor`, `Fceil`, `Fround`,
+    /// `Ftrunc`, `F2i`, `F2u`, `I2f`, `U2f`, `VLUT` ops) read their operand from `src1`!
+    pub const fn is_flipped_unary(self) -> bool {
+        matches!(self, Self::Fmov | Self::Imov)
+    }
+
+    /// Whether this opcode executes natively in 8×16-bit `RegMode::Bits16` mode.
+    pub const fn supports_f16(self) -> bool {
+        matches!(
+            self,
+            Self::Fadd
+                | Self::Fmul
+                | Self::Fmin
+                | Self::Fmax
+                | Self::Fmov
+                | Self::Iand
+                | Self::Ior
+                | Self::Inot
+                | Self::Ixor
+                | Self::Imov
+        )
+    }
+
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0x10 => Some(Self::Fadd),
@@ -347,10 +583,10 @@ impl AluOp {
             0x28 => Some(Self::Fmin),
             0x2C => Some(Self::Fmax),
             0x30 => Some(Self::Fmov),
+            0x34 => Some(Self::Fround),
+            0x35 => Some(Self::Ftrunc),
             0x36 => Some(Self::Ffloor),
             0x37 => Some(Self::Fceil),
-            0x38 => Some(Self::Fround),
-            0x39 => Some(Self::Ftrunc),
             0x80 => Some(Self::Feq),
             0x81 => Some(Self::Fne),
             0x82 => Some(Self::Flt),
@@ -363,21 +599,21 @@ impl AluOp {
             0x61 => Some(Self::Umin),
             0x62 => Some(Self::Imax),
             0x63 => Some(Self::Umax),
+            0x68 => Some(Self::Ishr),
+            0x69 => Some(Self::Ushr),
+            0x6E => Some(Self::Ishl),
             0x70 => Some(Self::Iand),
             0x71 => Some(Self::Ior),
             0x72 => Some(Self::Inot),
             0x76 => Some(Self::Ixor),
-            0x78 => Some(Self::Ishl),
-            0x7A => Some(Self::Ishr),
-            0x7B => Some(Self::Ushr),
-            0x7C => Some(Self::Imov),
+            0x7B => Some(Self::Imov),
             0xA0 => Some(Self::Ieq),
             0xA1 => Some(Self::Ine),
-            0xA2 => Some(Self::Ilt),
-            0xA3 => Some(Self::Ile),
-            0xA4 => Some(Self::Ult),
-            0xA5 => Some(Self::Ule),
-            0xC6 => Some(Self::Icsel),
+            0xA2 => Some(Self::Ult),
+            0xA3 => Some(Self::Ule),
+            0xA4 => Some(Self::Ilt),
+            0xA5 => Some(Self::Ile),
+            0xC1 => Some(Self::Icsel),
             0x99 => Some(Self::F2i),
             0x9D => Some(Self::F2u),
             0xB8 => Some(Self::I2f),
@@ -399,6 +635,8 @@ impl AluOp {
 pub struct VectorAlu {
     pub unit: AluUnit,
     pub op: AluOp,
+    pub reg_mode: RegMode,
+    pub dest_override: DestOverride,
     pub dst: u8,
     pub src1: u8,
     pub src2: u8,
@@ -412,39 +650,61 @@ pub struct VectorAlu {
 }
 
 impl VectorAlu {
-    /// Encode the 16-bit `midgard_reg_info` word:
-    /// `[4:0] = src1`, `[9:5] = src2`, `[14:10] = dst`, `[15] = has_inline_const`.
+    /// Encode the 16-bit `midgard_reg_info` word (PROVEN on live Mali-T860 r2p0 `T31..T48`):
+    /// `[4:0] = src1`, `[9:5] = src2`, `[14:10] = dst`, `[15] = 0`.
     pub const fn encode_reg_info(&self) -> u16 {
         (self.src1 as u16 & 0x1F)
             | ((self.src2 as u16 & 0x1F) << 5)
             | ((self.dst as u16 & 0x1F) << 10)
-            | ((self.has_inline_const as u16) << 15)
     }
 
-    /// Encode the 48-bit `midgard_vector_alu` payload (6 bytes little-endian).
-    ///
-    /// Bit layout (`HARDWARE VERIFY (T860 r2p0)`):
-    /// - `[7:0]`   `op`
-    /// - `[9:8]`   `reg_mode` (`1` = 32-bit lanes)
-    /// - `[11:10]` `mod1` (`abs`/`neg`)
-    /// - `[19:12]` `swizzle1`
-    /// - `[21:20]` `mod2` (`abs`/`neg`)
-    /// - `[29:22]` `swizzle2`
-    /// - `[31:30]` `outmod`
-    /// - `[39:32]` `mask` (8-bit 2-bits/channel write mask)
-    /// - `[47:40]` `0`
-    pub fn encode_alu_word(&self) -> [u8; 6] {
+    /// Validate and encode the 48-bit `midgard_vector_alu` payload, returning `None` if an
+    /// architectural invariant is violated (`rep_high` with `rep_low` or `half`, `half` in `Bits16`,
+    /// `Bits16` on `VLUT`, or `dest_override != None` on non-`Bits32`/integer/`VLUT`).
+    pub fn try_encode_alu_word(&self) -> Option<[u8; 6]> {
+        if !self.mod1.is_valid() || !self.mod2.is_valid() {
+            return None;
+        }
+        if self.reg_mode == RegMode::Bits16 && (self.mod1.half || self.mod2.half || self.unit == AluUnit::Vlut) {
+            return None;
+        }
+        if self.dest_override != DestOverride::None
+            && (self.reg_mode != RegMode::Bits32 || self.op.is_integer_out() || self.unit == AluUnit::Vlut)
+        {
+            return None;
+        }
         let mut word = 0u64;
+        let s1 = (self.mod1.bits5() as u64) | ((self.swizzle1.0 as u64) << 5);
+        let s2 = (self.mod2.bits5() as u64) | ((self.swizzle2.0 as u64) << 5);
         word |= self.op as u64;
-        word |= 1u64 << 8; // 32-bit mode
-        word |= (self.mod1.bits() as u64) << 10;
-        word |= (self.swizzle1.0 as u64) << 12;
-        word |= (self.mod2.bits() as u64) << 20;
-        word |= (self.swizzle2.0 as u64) << 22;
-        word |= (self.outmod as u64) << 30;
-        word |= (self.mask.0 as u64) << 32;
+        word |= (self.reg_mode as u64 & 3) << 8;
+        word |= s1 << 10;
+        word |= s2 << 23;
+        word |= (self.dest_override as u64 & 3) << 36;
+        let hw_outmod = if self.op.is_integer_out() {
+            2u64 // midgard_outmod_keeplo (mandatory for integer-output ALU ops in both Bits16 and Bits32)
+        } else {
+            self.outmod as u64 & 3
+        };
+        word |= hw_outmod << 38;
+        word |= (self.mask.0 as u64) << 40;
         let bytes = word.to_le_bytes();
-        [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]
+        Some([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
+    }
+
+    /// Encode the 48-bit `midgard_vector_alu` payload (6 bytes little-endian, PROVEN on Mali-T860 r2p0 `T31..T48`):
+    /// - `[7:0]`   `op`
+    /// - `[9:8]`   `reg_mode` (`1` = 16-bit 8×`f16`, `2` = 32-bit 4×`f32`)
+    /// - `[22:10]` `src1` (13 bits: `[4:0] = mod1.bits5()`, `[12:5] = swizzle1`)
+    /// - `[35:23]` `src2` (13 bits: `[4:0] = mod2.bits5()`, `[12:5] = swizzle2`)
+    /// - `[37:36]` `dest_override` (`0` = Lower, `1` = Upper, `2` = None)
+    /// - `[39:38]` `outmod`
+    /// - `[47:40]` `mask` (8-bit write mask: 2b/lane in `Bits32`, 1b/lane in `Bits16`)
+    pub fn encode_alu_word(&self) -> [u8; 6] {
+        debug_assert!(self.mod1.is_valid() && self.mod2.is_valid());
+        debug_assert!(self.reg_mode != RegMode::Bits16 || (!self.mod1.half && !self.mod2.half));
+        self.try_encode_alu_word()
+            .expect("invalid Midgard VectorAlu source modifiers, register mode or destination override")
     }
 
     pub fn decode(unit: AluUnit, reg_info: u16, word: [u8; 6]) -> Option<Self> {
@@ -452,41 +712,69 @@ impl VectorAlu {
         padded[..6].copy_from_slice(&word);
         let w = u64::from_le_bytes(padded);
         let op = AluOp::from_u8((w & 0xFF) as u8)?;
+        let reg_mode = RegMode::from_u8(((w >> 8) & 3) as u8);
+        let dest_override = DestOverride::from_u8(((w >> 36) & 3) as u8)?;
+        let src1 = (reg_info & 0x1F) as u8;
+        let src2 = ((reg_info >> 5) & 0x1F) as u8;
+        let dst = ((reg_info >> 10) & 0x1F) as u8;
+        let s1 = (w >> 10) & 0x1FFF;
+        let s2 = (w >> 23) & 0x1FFF;
+        let mod1 = SrcMod::from_bits5((s1 & 0x1F) as u8);
+        let mod2 = SrcMod::from_bits5((s2 & 0x1F) as u8);
+        if !mod1.is_valid() || !mod2.is_valid() {
+            return None;
+        }
+        if reg_mode == RegMode::Bits16 && (mod1.half || mod2.half || unit == AluUnit::Vlut) {
+            return None;
+        }
+        if dest_override != DestOverride::None
+            && (reg_mode != RegMode::Bits32 || op.is_integer_out() || unit == AluUnit::Vlut)
+        {
+            return None;
+        }
+        let raw_outmod = ((w >> 38) & 3) as u8;
+        let outmod = if op.is_integer_out() && raw_outmod == 2 {
+            OutMod::None
+        } else {
+            OutMod::from_u8(raw_outmod)
+        };
         Some(Self {
             unit,
             op,
-            src1: (reg_info & 0x1F) as u8,
-            src2: ((reg_info >> 5) & 0x1F) as u8,
-            dst: ((reg_info >> 10) & 0x1F) as u8,
-            has_inline_const: (reg_info >> 15) & 1 != 0,
-            mod1: SrcMod::from_bits(((w >> 10) & 3) as u8),
-            swizzle1: Swizzle(((w >> 12) & 0xFF) as u8),
-            mod2: SrcMod::from_bits(((w >> 20) & 3) as u8),
-            swizzle2: Swizzle(((w >> 22) & 0xFF) as u8),
-            outmod: OutMod::from_u8(((w >> 30) & 3) as u8),
-            mask: WriteMask(((w >> 32) & 0xFF) as u8),
+            reg_mode,
+            dest_override,
+            src1,
+            src2,
+            dst,
+            has_inline_const: src1 == reg::INLINE_CONST || src2 == reg::INLINE_CONST,
+            mod1,
+            swizzle1: Swizzle(((s1 >> 5) & 0xFF) as u8),
+            mod2,
+            swizzle2: Swizzle(((s2 >> 5) & 0xFF) as u8),
+            outmod,
+            mask: WriteMask(((w >> 40) & 0xFF) as u8),
         })
     }
 }
 
-/// Control-flow / fragment-termination operation in an ALU bundle's branch slot.
+/// Control-flow / fragment-termination operation in an ALU bundle's branch slot (PROVEN T38/T45).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum BranchOp {
-    /// Unconditional or conditional jump to `offset` (signed quadword displacement).
-    Jump = 0x0,
-    /// Fragment tile-buffer color writeout (`r0` -> tile buffer) and shader exit!
-    WriteOut = 0x1,
-    /// Fragment kill (`discard()`).
-    Discard = 0x2,
+    /// Conditional or unconditional jump (`midgard_jmp_writeout_op_branch_cond = 2`).
+    Jump = 0x2,
+    /// Fragment kill (`discard()`, `midgard_jmp_writeout_op_discard = 4`).
+    Discard = 0x4,
+    /// Fragment tile-buffer color writeout (`r0` -> tile buffer) and shader exit (`op = 7`).
+    WriteOut = 0x7,
 }
 
 impl BranchOp {
     pub const fn from_u8(v: u8) -> Option<Self> {
-        match v & 0x3 {
-            0 => Some(Self::Jump),
-            1 => Some(Self::WriteOut),
-            2 => Some(Self::Discard),
+        match v & 0x7 {
+            2 | 1 => Some(Self::Jump),
+            4 => Some(Self::Discard),
+            7 => Some(Self::WriteOut),
             _ => None,
         }
     }
@@ -510,9 +798,26 @@ impl BranchCond {
             _ => None,
         }
     }
+
+    pub const fn to_cond16(self) -> u16 {
+        match self {
+            Self::Always => 0xFFFF,
+            Self::IfTrue => 0xFFFE,
+            Self::IfFalse => 0x0001, // PROVEN T78a/T81: VADD->r31 LUT index 0 is all-false, non-zero is true!
+        }
+    }
+
+    pub const fn from_cond16(v: u16) -> Option<Self> {
+        match v {
+            0xFFFF => Some(Self::Always),
+            0xFFFE | 0xAAAA | 0x0002 => Some(Self::IfTrue),
+            0x0001 | 0x5555 => Some(Self::IfFalse),
+            _ => None,
+        }
+    }
 }
 
-/// 48-bit Midgard extended branch / writeout / discard word (`midgard_branch_extended`).
+/// 48-bit Midgard extended branch / writeout / discard word (`midgard_branch_extended`, PROVEN T38/T45/T48).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BranchExtended {
     pub op: BranchOp,
@@ -537,23 +842,23 @@ impl BranchExtended {
         Self {
             op: BranchOp::Discard,
             cond,
-            dest_tag: BundleTag::Invalid,
+            dest_tag: BundleTag::EndOfShader,
             offset: 0,
         }
     }
 
-    /// Encode 48-bit `midgard_branch_extended` (`HARDWARE VERIFY (T860 r2p0)`):
-    /// - `[1:0]`   `op` (`Jump=0, WriteOut=1, Discard=2`)
-    /// - `[5:2]`   `dest_tag`
-    /// - `[7:6]`   `cond`
-    /// - `[31:8]`  signed 24-bit quadword offset
-    /// - `[47:32]` `0`
+    /// Encode 48-bit `midgard_branch_extended` (PROVEN on Mali-T860 r2p0 `T38/T45/T48`):
+    /// - `[2:0]`   `op` (`Jump=2, Discard=4, WriteOut=7`)
+    /// - `[6:3]`   `dest_tag`
+    /// - `[8:7]`   `0`
+    /// - `[31:9]`  signed 23-bit quadword offset
+    /// - `[47:32]` 16-bit condition (`Always=0xFFFF, IfTrue=0xAAAA, IfFalse=0x5555`)
     pub fn encode(&self) -> [u8; 6] {
         let mut w = 0u64;
-        w |= (self.op as u64) & 0x3;
-        w |= ((self.dest_tag as u64) & 0xF) << 2;
-        w |= ((self.cond as u64) & 0x3) << 6;
-        w |= ((self.offset as u32 & 0x00FF_FFFF) as u64) << 8;
+        w |= (self.op as u64) & 0x7;
+        w |= ((self.dest_tag as u64) & 0xF) << 3;
+        w |= ((self.offset as u32 & 0x007F_FFFF) as u64) << 9;
+        w |= (self.cond.to_cond16() as u64) << 32;
         let b = w.to_le_bytes();
         [b[0], b[1], b[2], b[3], b[4], b[5]]
     }
@@ -562,26 +867,26 @@ impl BranchExtended {
         let mut padded = [0u8; 8];
         padded[..6].copy_from_slice(&word);
         let w = u64::from_le_bytes(padded);
-        let op = BranchOp::from_u8((w & 0x3) as u8)?;
-        let dest_tag = BundleTag::from_u8(((w >> 2) & 0xF) as u8)?;
-        let cond = BranchCond::from_u8(((w >> 6) & 0x3) as u8)?;
-        let raw_off = ((w >> 8) & 0x00FF_FFFF) as i32;
-        // Sign-extend 24-bit displacement.
-        let offset = (raw_off << 8) >> 8;
+        let op = BranchOp::from_u8((w & 0x7) as u8)?;
+        let dest_tag = BundleTag::from_u8(((w >> 3) & 0xF) as u8)?;
+        let raw_off = ((w >> 9) & 0x007F_FFFF) as i32;
+        let offset = (raw_off << 9) >> 9;
+        let cond = BranchCond::from_cond16(((w >> 32) & 0xFFFF) as u16)?;
         Some(Self { op, cond, dest_tag, offset })
     }
 }
 
-/// Control word unit-presence bits in an ALU bundle's 32-bit header (`[31:4]`).
+/// Control word unit-presence bits in an ALU bundle's 32-bit header (PROVEN on Mali-T860 r2p0 `T31..T48`):
+/// `[3:0] = this_tag`, `[7:4] = next_tag`, `[17] = VMUL`, `[19] = SADD`, `[21] = VADD`,
+/// `[23] = SMUL`, `[25] = VLUT`, `[26] = BR_COMPACT`, `[27] = BR_EXTENDED`.
 pub mod alu_ctrl {
-    pub const VMUL: u32 = 1 << 4;
-    pub const SADD: u32 = 1 << 5;
-    pub const VADD: u32 = 1 << 6;
-    pub const SMUL: u32 = 1 << 7;
-    pub const VLUT: u32 = 1 << 8;
-    pub const BRANCH_EXT: u32 = 1 << 9;
-    pub const INLINE_CONST: u32 = 1 << 10;
-    pub const WRITEOUT: u32 = 1 << 11;
+    pub const VMUL: u32 = 1 << 17;
+    pub const SADD: u32 = 1 << 19;
+    pub const VADD: u32 = 1 << 21;
+    pub const SMUL: u32 = 1 << 23;
+    pub const VLUT: u32 = 1 << 25;
+    pub const BRANCH_COMPACT: u32 = 1 << 26;
+    pub const BRANCH_EXT: u32 = 1 << 27;
 }
 
 /// A complete Midgard ALU VLIW bundle (1..4 128-bit quadwords).
@@ -611,19 +916,22 @@ impl AluBundle {
         b
     }
 
-    pub fn writeout_r0() -> Self {
-        // Explicit `fmov r0, r0` + `BranchExtended::frag_writeout()` so the writeout bundle
-        // always has an active ALU op alongside the writeout control word.
+    /// Fragment writeout bundle copying `src_reg` (swizzled by `swiz`, e.g. `Swizzle::BGRA` for
+    /// linear BGRA8888 scanout) into `r0` with silicon-proven writeout mask `0xBF` + `BR_EXTENDED`
+    /// `op=7` (PROVEN bit-exact on Mali-T860 r2p0 `T48`!).
+    pub fn writeout_from(src_reg: u8, swiz: Swizzle) -> Self {
         let mov = VectorAlu {
             unit: AluUnit::Vmul,
             op: AluOp::Fmov,
+            reg_mode: RegMode::Bits32,
+            dest_override: DestOverride::None,
             dst: 0,
-            src1: 0,
-            src2: 0,
+            src1: reg::UNUSED,
+            src2: src_reg,
             has_inline_const: false,
-            mask: WriteMask::XYZW,
+            mask: WriteMask(0xBF),
             swizzle1: Swizzle::XYZW,
-            swizzle2: Swizzle::XYZW,
+            swizzle2: swiz,
             mod1: SrcMod::NONE,
             mod2: SrcMod::NONE,
             outmod: OutMod::None,
@@ -635,6 +943,38 @@ impl AluBundle {
             branch: Some(BranchExtended::frag_writeout()),
             inline_const: None,
         }
+    }
+
+    /// Fragment writeout bundle widening `4×f16` from `src_reg`'s low (`upper_half = false`)
+    /// or high (`upper_half = true`) 64-bit half into 32-bit `r0` (`mask = 0xBF`, `swiz`, e.g. `BGRA`).
+    pub fn writeout_from_f16(src_reg: u8, upper_half: bool, swiz: Swizzle) -> Self {
+        let mov = VectorAlu {
+            unit: AluUnit::Vmul,
+            op: AluOp::Fmov,
+            reg_mode: RegMode::Bits32,
+            dest_override: DestOverride::None,
+            dst: 0,
+            src1: reg::UNUSED,
+            src2: src_reg,
+            has_inline_const: false,
+            mask: WriteMask(0xBF),
+            swizzle1: Swizzle::XYZW,
+            swizzle2: swiz,
+            mod1: SrcMod::NONE,
+            mod2: SrcMod::widen(false, false, upper_half),
+            outmod: OutMod::None,
+        };
+        Self {
+            vmul: Some(mov),
+            vadd: None,
+            vlut: None,
+            branch: Some(BranchExtended::frag_writeout()),
+            inline_const: None,
+        }
+    }
+
+    pub fn writeout_r0() -> Self {
+        Self::writeout_from(0, Swizzle::XYZW)
     }
 
     pub fn is_writeout(&self) -> bool {
@@ -662,12 +1002,14 @@ impl AluBundle {
     }
 
     /// Serialize this ALU bundle with lookahead `next_tag` into `16 * quadwords()` bytes.
+    /// PROVEN T44: ALL `reg_info` words precede ALL 6-byte ALU bodies, followed by branch word!
     pub fn encode(&self, next_tag: BundleTag) -> Vec<u8> {
         let qw = self.quadwords();
         let total = qw * 16;
         let mut out = vec![0u8; total];
 
-        let mut ctrl = (next_tag as u32) & 0xF;
+        let this_tag = self.tag() as u32;
+        let mut ctrl = (this_tag & 0xF) | (((next_tag as u32) & 0xF) << 4);
         if self.vmul.is_some() {
             ctrl |= alu_ctrl::VMUL;
         }
@@ -680,12 +1022,6 @@ impl AluBundle {
         if self.branch.is_some() {
             ctrl |= alu_ctrl::BRANCH_EXT;
         }
-        if self.inline_const.is_some() {
-            ctrl |= alu_ctrl::INLINE_CONST;
-        }
-        if self.is_writeout() {
-            ctrl |= alu_ctrl::WRITEOUT;
-        }
 
         out[0..4].copy_from_slice(&ctrl.to_le_bytes());
         let mut pos = 4usize;
@@ -694,6 +1030,10 @@ impl AluBundle {
             if let Some(alu) = slot {
                 out[pos..pos + 2].copy_from_slice(&alu.encode_reg_info().to_le_bytes());
                 pos += 2;
+            }
+        }
+        for slot in [self.vmul, self.vadd, self.vlut] {
+            if let Some(alu) = slot {
                 out[pos..pos + 6].copy_from_slice(&alu.encode_alu_word());
                 pos += 6;
             }
@@ -716,37 +1056,64 @@ impl AluBundle {
             return None;
         }
         let ctrl = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let next_tag = BundleTag::from_u8((ctrl & 0xF) as u8)?;
+        let next_tag = BundleTag::from_u8(((ctrl >> 4) & 0xF) as u8)?;
         let mut pos = 4usize;
 
-        let mut read_alu = |flag: u32, unit: AluUnit| -> Option<Option<VectorAlu>> {
-            if ctrl & flag == 0 {
+        let has_vmul = ctrl & alu_ctrl::VMUL != 0;
+        let has_vadd = ctrl & alu_ctrl::VADD != 0;
+        let has_vlut = ctrl & alu_ctrl::VLUT != 0;
+        let mut ri_vmul = 0u16;
+        let mut ri_vadd = 0u16;
+        let mut ri_vlut = 0u16;
+        if has_vmul {
+            if pos + 2 > total { return None; }
+            ri_vmul = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+        }
+        if has_vadd {
+            if pos + 2 > total { return None; }
+            ri_vadd = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+        }
+        if has_vlut {
+            if pos + 2 > total { return None; }
+            ri_vlut = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+        }
+
+        let mut read_body = |present: bool, unit: AluUnit, ri: u16| -> Option<Option<VectorAlu>> {
+            if !present {
                 return Some(None);
             }
-            if pos + 8 > total {
+            if pos + 6 > total {
                 return None;
             }
-            let ri = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
             let mut w = [0u8; 6];
-            w.copy_from_slice(&bytes[pos + 2..pos + 8]);
-            pos += 8;
+            w.copy_from_slice(&bytes[pos..pos + 6]);
+            pos += 6;
             Some(Some(VectorAlu::decode(unit, ri, w)?))
         };
 
-        let vmul = read_alu(alu_ctrl::VMUL, AluUnit::Vmul)?;
-        let vadd = read_alu(alu_ctrl::VADD, AluUnit::Vadd)?;
-        let vlut = read_alu(alu_ctrl::VLUT, AluUnit::Vlut)?;
+        let vmul = read_body(has_vmul, AluUnit::Vmul, ri_vmul)?;
+        let vadd = read_body(has_vadd, AluUnit::Vadd, ri_vadd)?;
+        let vlut = read_body(has_vlut, AluUnit::Vlut, ri_vlut)?;
         let branch = if ctrl & alu_ctrl::BRANCH_EXT != 0 {
             if pos + 6 > total {
                 return None;
             }
             let mut w = [0u8; 6];
             w.copy_from_slice(&bytes[pos..pos + 6]);
+            pos += 6;
             Some(BranchExtended::decode(w)?)
         } else {
             None
         };
-        let inline_const = if ctrl & alu_ctrl::INLINE_CONST != 0 {
+        let uses_const = [vmul, vadd, vlut]
+            .into_iter()
+            .flatten()
+            .any(|a| a.has_inline_const);
+        let body_qw = pos.div_ceil(16).max(1);
+        let inline_const = if uses_const || body_qw < tag.quadwords() {
             let c_start = total - 16;
             let mut c = [0u32; 4];
             for (i, slot) in c.iter_mut().enumerate() {
@@ -760,32 +1127,39 @@ impl AluBundle {
     }
 }
 
-/// Hardware Midgard Load/Store opcodes (verified against Midgard ISA).
+/// Hardware Midgard Load/Store opcodes (verified on live Mali-T860 r2p0 `T30/T34/T50`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LdstOp {
-    Nop = 0x00,
-    /// Load 32-bit vertex/instance attribute (`0x94`, verified).
+    /// Load/store NOP (`0x03`, verified T30 — `0x00` faults `0x51`!).
+    Nop = 0x03,
+    /// Load 32-bit vertex/instance attribute (`0x94`, verified T34).
     LdAttr32 = 0x94,
-    /// Load & interpolate 32-bit varying in fragment shader (`0x98`, verified).
+    /// Load & interpolate 32-bit varying in fragment shader (`0x98`, verified T50).
     LdVary32 = 0x98,
+    /// Load & interpolate 16-bit (`f16`) varying in fragment shader (`0x99`, `midgard_op_ld_vary_16`).
+    LdVary16 = 0x99,
     /// Load `gl_FragCoord` / window position (`0x9C`).
     LdFragCoord = 0x9C,
     /// Load 128-bit vec4 from Uniform Buffer Object (`0xB0`).
     LdUboInt4 = 0xB0,
-    /// Store 32-bit varying (slot 0 = `gl_Position`, `1..` = generic varyings) (`0xD4`, verified).
+    /// Store 32-bit varying (slot 0 = `gl_Position`, `1..` = generic varyings) (`0xD4`, verified T34).
     StVary32 = 0xD4,
+    /// Store 16-bit (`f16`) varying (`0xD5`, `midgard_op_st_vary_16`).
+    StVary16 = 0xD5,
 }
 
 impl LdstOp {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0x00 => Some(Self::Nop),
+            0x03 => Some(Self::Nop),
             0x94 => Some(Self::LdAttr32),
             0x98 => Some(Self::LdVary32),
+            0x99 => Some(Self::LdVary16),
             0x9C => Some(Self::LdFragCoord),
             0xB0 => Some(Self::LdUboInt4),
             0xD4 => Some(Self::StVary32),
+            0xD5 => Some(Self::StVary16),
             _ => None,
         }
     }
@@ -831,9 +1205,9 @@ impl LdstWord {
     pub const fn nop() -> Self {
         Self {
             op: LdstOp::Nop,
-            reg: reg::UNUSED,
+            reg: 0,
             mask4: 0,
-            swizzle: Swizzle::XYZW,
+            swizzle: Swizzle(0),
             interp: VaryInterp::Perspective,
             index: 0,
             offset: 0,
@@ -853,9 +1227,25 @@ impl LdstWord {
     }
 
     pub const fn st_vary(src_reg: u8, vary_index: u16, mask4: u8) -> Self {
+        // PROVEN T34/T81: `ST_VARY_32` (`0xD4`) encodes `reg & 1` (0 = `r26`, 1 = `r27`),
+        // and `decode_u60` decodes back to `26` / `27` (`reg::LDST_DATA`).
+        let norm_reg = if src_reg <= 1 { 26 + src_reg } else { src_reg };
         Self {
             op: LdstOp::StVary32,
-            reg: src_reg,
+            reg: norm_reg,
+            mask4,
+            swizzle: Swizzle::XYZW,
+            interp: VaryInterp::Perspective,
+            index: vary_index,
+            offset: 0,
+        }
+    }
+
+    pub const fn st_vary_16(src_reg: u8, vary_index: u16, mask4: u8) -> Self {
+        let norm_reg = if src_reg <= 1 { 26 + src_reg } else { src_reg };
+        Self {
+            op: LdstOp::StVary16,
+            reg: norm_reg,
             mask4,
             swizzle: Swizzle::XYZW,
             interp: VaryInterp::Perspective,
@@ -876,9 +1266,24 @@ impl LdstWord {
         }
     }
 
-    pub const fn ld_frag_coord(dst_reg: u8, mask4: u8) -> Self {
+    /// Load & interpolate 4×`f16` (64-bit) varying into `dst_reg.lo` (`mask4 = 0x3`) or `dst_reg.hi`
+    /// (`mask4 = 0xC`) using 32-bit word swizzle `0x44 = lanes(0, 1, 0, 1)`.
+    pub const fn ld_vary_16(dst_reg: u8, vary_index: u16, mask4: u8, interp: VaryInterp) -> Self {
         Self {
-            op: LdstOp::LdFragCoord,
+            op: LdstOp::LdVary16,
+            reg: dst_reg,
+            mask4,
+            swizzle: Swizzle::lanes(0, 1, 0, 1),
+            interp,
+            index: vary_index,
+            offset: 0,
+        }
+    }
+
+    pub const fn ld_frag_coord(dst_reg: u8, mask4: u8) -> Self {
+        // Midgard v5 loads `gl_FragCoord` via `LD_VARY_32` from slot 0 (`gl_Position`, `ScreenLinear`).
+        Self {
+            op: LdstOp::LdVary32,
             reg: dst_reg,
             mask4,
             swizzle: Swizzle::XYZW,
@@ -900,35 +1305,110 @@ impl LdstWord {
         }
     }
 
-    /// Pack into 60 bits (`HARDWARE VERIFY (T860 r2p0)` for sub-field offsets beyond `op[7:0]`):
-    /// - `[7:0]`   `op`
-    /// - `[12:8]`  `reg`
+    /// Pack into 60 bits (Midgard `midgard_load_store_word`, verified against v5 spec + Mali-T860 r2p0):
+    /// - `[7:0]`   `op` (`Nop=0x03`, `LdAttr32=0x94`, `LdVary32=0x98`, `LdUboInt4=0xB0`, `StVary32=0xD4`)
+    /// - `[12:8]`  `reg` (for stores: `reg & 1`, selecting `r26` (0) or `r27` (1)!)
     /// - `[16:13]` `mask4`
     /// - `[24:17]` `swizzle`
-    /// - `[26:25]` `interp`
-    /// - `[42:27]` `index` (16 bits)
-    /// - `[58:43]` `offset` (16 bits)
-    /// - `[59]`    `0`
+    /// - `[26:25]` `arg_comp`, `[29:27]` `arg_reg` (`7` = `REGISTER_LDST_ZERO`!)
+    /// - `[30]`    `bitsize_toggle`
+    /// - `[32:31]` `index_format` (`2` = secondary varying table for `LdVary32`/`StVary32`)
+    /// - `[34:33]` `index_comp`, `[37:35]` `index_reg` (`7` = `REGISTER_LDST_ZERO`!)
+    /// - `[41:38]` `index_shift`
+    /// - `[59:42]` `signed_offset` (`index << 9` at `[59:51]` for attr/vary; `vp` at `[50:42]` for `LdVary32`;
+    ///             `1 | (byte_offset << 2)` for `LdUboInt4` immediate UBO index!)
     pub const fn encode_u60(&self) -> u64 {
-        (self.op as u64)
-            | ((self.reg as u64 & 0x1F) << 8)
+        if matches!(self.op, LdstOp::Nop) {
+            return LdstOp::Nop as u64;
+        }
+        const LDST_REG_ZERO: u64 = 7;
+        let reg_field = match self.op {
+            LdstOp::StVary32 | LdstOp::StVary16 => (self.reg as u64) & 1,
+            _ => (self.reg as u64) & 0x1F,
+        };
+        let mut w = (self.op as u64)
+            | (reg_field << 8)
             | ((self.mask4 as u64 & 0x0F) << 13)
-            | ((self.swizzle.0 as u64) << 17)
-            | ((self.interp as u64 & 0x03) << 25)
-            | ((self.index as u64) << 27)
-            | (((self.offset as u64) & 0xFFFF) << 43)
+            | ((self.swizzle.0 as u64) << 17);
+        match self.op {
+            LdstOp::LdAttr32 => {
+                w |= (LDST_REG_ZERO << 27)
+                    | (LDST_REG_ZERO << 35)
+                    | (((self.index as u64) & 0xFF) << 51);
+            }
+            LdstOp::StVary32 | LdstOp::StVary16 => {
+                w |= (LDST_REG_ZERO << 27)
+                    | (2u64 << 31) // is_secondary = 1 (varying table)
+                    | (LDST_REG_ZERO << 35)
+                    | (((self.index as u64) & 0xFF) << 51);
+            }
+            LdstOp::LdVary32 | LdstOp::LdVary16 => {
+                let vp: u64 = match self.interp {
+                    VaryInterp::Perspective => (1 << 4) | (1 << 6), // perspective_correction | interpolate_sample
+                    VaryInterp::Flat => (1 << 3) | (1 << 4) | (1 << 6), // flat_shading | perspective | sample
+                    VaryInterp::ScreenLinear => 1 << 6,
+                };
+                w |= (LDST_REG_ZERO << 27)
+                    | (2u64 << 31) // is_secondary = 1 (varying table)
+                    | (LDST_REG_ZERO << 35)
+                    | (vp << 42)
+                    | (((self.index as u64) & 0xFF) << 51);
+            }
+            LdstOp::LdUboInt4 => {
+                // Immediate UBO index across arg_comp[26:25] / arg_reg[29:27] / bitsize[30] / index_format[32:31],
+                // index_reg[37:35] = 7 (ZERO), signed_offset[42] = 0 (imm UBO index, matches Panfrost emit_ubo_read!),
+                // [59:44] = byte_offset (PACK_LDST_UBO_OFS = offset << 2)!
+                let idx = (self.index as u64) & 0xFF;
+                w |= (idx << 25)
+                    | (LDST_REG_ZERO << 35)
+                    | (((self.offset as u64) & 0xFFFF) << 44);
+            }
+            _ => {
+                w |= (LDST_REG_ZERO << 27)
+                    | (LDST_REG_ZERO << 35)
+                    | (((self.index as u64) & 0xFF) << 51);
+            }
+        }
+        w
     }
 
     pub fn decode_u60(w: u64) -> Option<Self> {
         let op = LdstOp::from_u8((w & 0xFF) as u8)?;
+        if op == LdstOp::Nop {
+            return Some(Self::nop());
+        }
+        let interp = match op {
+            LdstOp::LdVary32 | LdstOp::LdVary16 => {
+                let vp = (w >> 42) & 0x1FF;
+                if vp & (1 << 3) != 0 {
+                    VaryInterp::Flat
+                } else if vp & (1 << 4) != 0 {
+                    VaryInterp::Perspective
+                } else {
+                    VaryInterp::ScreenLinear
+                }
+            }
+            LdstOp::LdAttr32 | LdstOp::LdUboInt4 => VaryInterp::Flat,
+            LdstOp::LdFragCoord => VaryInterp::ScreenLinear,
+            _ => VaryInterp::Perspective,
+        };
+        let (index, offset) = if op == LdstOp::LdUboInt4 {
+            (((w >> 25) & 0xFF) as u16, ((w >> 44) & 0xFFFF) as u16)
+        } else {
+            (((w >> 51) & 0xFF) as u16, 0)
+        };
+        let reg = match op {
+            LdstOp::StVary32 | LdstOp::StVary16 => 26 + (((w >> 8) & 1) as u8),
+            _ => ((w >> 8) & 0x1F) as u8,
+        };
         Some(Self {
             op,
-            reg: ((w >> 8) & 0x1F) as u8,
+            reg,
             mask4: ((w >> 13) & 0x0F) as u8,
             swizzle: Swizzle(((w >> 17) & 0xFF) as u8),
-            interp: VaryInterp::from_u8(((w >> 25) & 0x03) as u8),
-            index: ((w >> 27) & 0xFFFF) as u16,
-            offset: ((w >> 43) & 0xFFFF) as u16,
+            interp,
+            index,
+            offset,
         })
     }
 }
@@ -953,16 +1433,20 @@ impl LdstBundle {
         BundleTag::LoadStore4
     }
 
+    /// Encode 128-bit LDST bundle (PROVEN T30/T34: `[3:0]=0x5`, `[7:4]=next_tag`, `[67:8]=w0`, `[127:68]=w1`).
     pub fn encode(&self, next_tag: BundleTag) -> [u8; 16] {
         let w0 = self.op0.encode_u60();
         let w1 = self.op1.encode_u60();
-        let raw: u128 = ((next_tag as u128) & 0xF) | ((w0 as u128) << 8) | ((w1 as u128) << 68);
+        let raw: u128 = (BundleTag::LoadStore4 as u128)
+            | (((next_tag as u128) & 0xF) << 4)
+            | ((w0 as u128) << 8)
+            | ((w1 as u128) << 68);
         raw.to_le_bytes()
     }
 
     pub fn decode(bytes: &[u8; 16]) -> Option<(Self, BundleTag)> {
         let raw = u128::from_le_bytes(*bytes);
-        let next_tag = BundleTag::from_u8((raw & 0xF) as u8)?;
+        let next_tag = BundleTag::from_u8(((raw >> 4) & 0xF) as u8)?;
         let mask60 = (1u64 << 60) - 1;
         let w0 = ((raw >> 8) as u64) & mask60;
         let w1 = ((raw >> 68) as u64) & mask60;
@@ -971,32 +1455,33 @@ impl LdstBundle {
 }
 
 /// Texture / derivative operation on Midgard's T-pipe (`TEX_4 = 0x3` / `0x2`).
+/// Packed as `op[3:0] | (mode[3:0] << 4)` for `midgard_texture_word` bits `[15:8]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TexOp {
-    /// 2D texture sample with implicit LOD (fragment stage).
-    Sample2dImplicit = 0x10,
-    /// 2D texture sample with explicit LOD in `.z` of `in_reg`.
-    Sample2dLod = 0x11,
-    /// 2D texture sample with explicit gradients.
-    Sample2dGrad = 0x12,
-    /// 2D depth shadow comparison sample at LOD 0.
-    Sample2dShadow = 0x13,
-    /// Screen-space horizontal derivative `dFdx` (Midgard executes derivatives on T-pipe).
-    Dfdx = 0x18,
-    /// Screen-space vertical derivative `dFdy`.
-    Dfdy = 0x19,
+    /// 2D texture sample with implicit LOD (`op=1 normal, mode=1 TEXTURE_NORMAL` -> `0x11`).
+    Sample2dImplicit = 0x11,
+    /// 2D texture sample with explicit LOD/gradient (`op=2 gradient, mode=1 TEXTURE_NORMAL` -> `0x12`).
+    Sample2dLod = 0x12,
+    /// 2D texture unfiltered fetch (`op=4 fetch, mode=1 TEXTURE_NORMAL` -> `0x14`).
+    Sample2dGrad = 0x14,
+    /// 2D depth shadow comparison sample (`op=1 normal, mode=5 TEXTURE_SHADOW` -> `0x51`).
+    Sample2dShadow = 0x51,
+    /// Screen-space horizontal derivative `dFdx` (`op=13 derivative, mode=0 TEXTURE_DFDX` -> `0x0D`).
+    Dfdx = 0x0D,
+    /// Screen-space vertical derivative `dFdy` (`op=13 derivative, mode=1 TEXTURE_DFDY` -> `0x1D`).
+    Dfdy = 0x1D,
 }
 
 impl TexOp {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0x10 => Some(Self::Sample2dImplicit),
-            0x11 => Some(Self::Sample2dLod),
-            0x12 => Some(Self::Sample2dGrad),
-            0x13 => Some(Self::Sample2dShadow),
-            0x18 => Some(Self::Dfdx),
-            0x19 => Some(Self::Dfdy),
+            0x11 => Some(Self::Sample2dImplicit),
+            0x12 => Some(Self::Sample2dLod),
+            0x14 => Some(Self::Sample2dGrad),
+            0x51 => Some(Self::Sample2dShadow),
+            0x0D => Some(Self::Dfdx),
+            0x1D => Some(Self::Dfdy),
             _ => None,
         }
     }
@@ -1009,9 +1494,9 @@ pub struct TexBundle {
     pub vertex_stage: bool,
     pub texture_idx: u16,
     pub sampler_idx: u16,
-    /// Input coordinate register (typically `r28` or `r29`).
+    /// Input coordinate register (`r28` or `r29`).
     pub in_reg: u8,
-    /// Output texel register (typically `r28` or `r29`).
+    /// Output texel register (`r28` or `r29`).
     pub out_reg: u8,
     pub in_swizzle: Swizzle,
     pub out_swizzle: Swizzle,
@@ -1027,29 +1512,39 @@ impl TexBundle {
         }
     }
 
-    /// Encode 128-bit `midgard_texture_word` (`HARDWARE VERIFY (T860 r2p0)`):
-    /// - `[3:0]`   `next_tag`
-    /// - `[11:4]`  `op`
-    /// - `[15:12]` `out_mask4`
-    /// - `[20:16]` `in_reg`
-    /// - `[25:21]` `out_reg`
-    /// - `[33:26]` `in_swizzle`
-    /// - `[41:34]` `out_swizzle`
-    /// - `[57:42]` `texture_idx`
-    /// - `[73:58]` `sampler_idx`
-    /// - `[74]`    `cont = 1` (single-cycle texture issue)
-    /// - `[75]`    `last = 1`
+    /// Encode exact 128-bit `midgard_texture_word`:
+    /// - `[3:0]`     `type` (`0x3` fragment / `0x2` vertex)
+    /// - `[7:4]`     `next_tag`
+    /// - `[11:8]`    `op` (`1=normal, 2=gradient, 4=fetch, 13=derivative`)
+    /// - `[15:12]`   `mode` (`1=TEXTURE_NORMAL, 5=SHADOW; 0=DFDX, 1=DFDY`)
+    /// - `[17:16]`   `exec` (`3 = MIDGARD_PARTIAL_EXECUTION_NONE`)
+    /// - `[19:18]`   `format` (`2 = 2D`)
+    /// - `[24]`      `in_reg_full = 1` (32-bit float)
+    /// - `[25]`      `in_reg_select` (`0=r28, 1=r29`)
+    /// - `[34:27]`   `in_reg_swizzle`
+    /// - `[37]`      `out_full = 1` (32-bit float)
+    /// - `[39:38]`   `sampler_type = 1` (`MALI_SAMPLER_FLOAT`)
+    /// - `[40]`      `out_reg_select` (`0=r28, 1=r29`)
+    /// - `[45:42]`   `mask` (4-bit channel mask)
+    /// - `[55:48]`   `swizzle` (`out_swizzle`)
+    /// - `[111:96]`  `sampler_handle`
+    /// - `[127:112]` `texture_handle`
     pub fn encode(&self, next_tag: BundleTag) -> [u8; 16] {
-        let mut raw: u128 = (next_tag as u128) & 0xF;
-        raw |= (self.op as u128) << 4;
-        raw |= ((self.out_mask4 as u128) & 0xF) << 12;
-        raw |= ((self.in_reg as u128) & 0x1F) << 16;
-        raw |= ((self.out_reg as u128) & 0x1F) << 21;
-        raw |= (self.in_swizzle.0 as u128) << 26;
-        raw |= (self.out_swizzle.0 as u128) << 34;
-        raw |= (self.texture_idx as u128) << 42;
-        raw |= (self.sampler_idx as u128) << 58;
-        raw |= 0b11u128 << 74; // cont | last
+        let mut raw: u128 = (self.tag() as u128) & 0xF;
+        raw |= ((next_tag as u128) & 0xF) << 4;
+        raw |= (self.op as u128) << 8;
+        raw |= 3u128 << 16; // exec = MIDGARD_PARTIAL_EXECUTION_NONE
+        raw |= 2u128 << 18; // format = 2D
+        raw |= 1u128 << 24; // in_reg_full = 1 (32-bit)
+        raw |= ((self.in_reg.saturating_sub(reg::TEX_IO_0) as u128) & 1) << 25;
+        raw |= (self.in_swizzle.0 as u128) << 27;
+        raw |= 1u128 << 37; // out_full = 1 (32-bit)
+        raw |= 1u128 << 38; // sampler_type = MALI_SAMPLER_FLOAT (1)
+        raw |= ((self.out_reg.saturating_sub(reg::TEX_IO_0) as u128) & 1) << 40;
+        raw |= ((self.out_mask4 as u128) & 0xF) << 42;
+        raw |= (self.out_swizzle.0 as u128) << 48;
+        raw |= (self.sampler_idx as u128) << 96;
+        raw |= (self.texture_idx as u128) << 112;
         raw.to_le_bytes()
     }
 
@@ -1060,19 +1555,19 @@ impl TexBundle {
             _ => return None,
         };
         let raw = u128::from_le_bytes(*bytes);
-        let next_tag = BundleTag::from_u8((raw & 0xF) as u8)?;
-        let op = TexOp::from_u8(((raw >> 4) & 0xFF) as u8)?;
+        let next_tag = BundleTag::from_u8(((raw >> 4) & 0xF) as u8)?;
+        let op = TexOp::from_u8(((raw >> 8) & 0xFF) as u8)?;
         Some((
             Self {
                 op,
                 vertex_stage,
-                out_mask4: ((raw >> 12) & 0xF) as u8,
-                in_reg: ((raw >> 16) & 0x1F) as u8,
-                out_reg: ((raw >> 21) & 0x1F) as u8,
-                in_swizzle: Swizzle(((raw >> 26) & 0xFF) as u8),
-                out_swizzle: Swizzle(((raw >> 34) & 0xFF) as u8),
-                texture_idx: ((raw >> 42) & 0xFFFF) as u16,
-                sampler_idx: ((raw >> 58) & 0xFFFF) as u16,
+                in_reg: reg::TEX_IO_0 + (((raw >> 25) & 1) as u8),
+                in_swizzle: Swizzle(((raw >> 27) & 0xFF) as u8),
+                out_reg: reg::TEX_IO_0 + (((raw >> 40) & 1) as u8),
+                out_mask4: ((raw >> 42) & 0xF) as u8,
+                out_swizzle: Swizzle(((raw >> 48) & 0xFF) as u8),
+                sampler_idx: ((raw >> 96) & 0xFFFF) as u16,
+                texture_idx: ((raw >> 112) & 0xFFFF) as u16,
             },
             next_tag,
         ))
@@ -1151,4 +1646,39 @@ pub fn decode_stream(first_tag: BundleTag, code: &[u8]) -> Result<Vec<(usize, Bu
         cur_tag = next_tag;
     }
     Err("Midgard instruction stream ended without END_OF_SHADER terminator".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn src_mod_bits5_matches_t860_silicon_wire_layout() {
+        for (modifier, bits) in [
+            (SrcMod::ABS, 0x01),
+            (SrcMod::NEG, 0x02),
+            (SrcMod { rep_low: true, ..SrcMod::NONE }, 0x04),
+            (SrcMod { rep_high: true, ..SrcMod::NONE }, 0x08),
+            (SrcMod::widen(false, false, false), 0x10),
+            (SrcMod::widen(false, false, true), 0x14),
+            (SrcMod::widen(true, true, true), 0x17),
+        ] {
+            assert_eq!(modifier.bits5(), bits);
+            assert_eq!(SrcMod::from_bits5(bits), modifier);
+            assert!(modifier.is_valid());
+        }
+        assert!(!SrcMod::from_bits5(0x0C).is_valid(), "both replication bits set");
+        assert!(!SrcMod::from_bits5(0x18).is_valid(), "rep_high set while widening");
+    }
+
+    #[test]
+    fn writeout_from_f16_emits_t860_half_and_upper_bits() {
+        for (upper, bits) in [(false, 0b10000), (true, 0b10100)] {
+            let mov = AluBundle::writeout_from_f16(3, upper, Swizzle::BGRA).vmul.unwrap();
+            assert_eq!(mov.mod2.bits5(), bits);
+            let mut word = [0; 8];
+            word[..6].copy_from_slice(&mov.encode_alu_word());
+            assert_eq!((u64::from_le_bytes(word) >> 23) & 0x1F, u64::from(bits));
+        }
+    }
 }

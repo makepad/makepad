@@ -1,5 +1,9 @@
 //! Style sheet, declaration list, media query and `@supports` parser.
 
+#[path = "cascade_ext.rs"]
+mod cascade_ext;
+pub use cascade_ext::{cssom_rules, cssom_selector, CssomRule, RuleContext, RuleKind};
+
 use crate::selector::SelectorList;
 use crate::tokenizer::{block_end, tokenize, Token};
 pub use crate::media::*;
@@ -30,7 +34,10 @@ impl Stylesheet {
                         _ => None,
                     };
                     if let Some(Token::Url(url) | Token::String(url)) = url.map(|at| &mut decl.value[at]) {
-                        if let Some(absolute) = resolve(url) { *url = absolute; }
+                        // CSS Values 4 §4.5: empty URLs and fragment-only local URLs never rebase.
+                        if !url.is_empty() && !url.starts_with('#') {
+                            if let Some(absolute) = resolve(url) { *url = absolute; }
+                        }
                     }
                     i += 1;
                 }
@@ -44,6 +51,7 @@ impl Stylesheet {
                     CssRule::Supports(r) => visit(&mut r.rules, resolve),
                     CssRule::Container(r) => visit(&mut r.rules, resolve),
                     CssRule::LayerBlock(r) => visit(&mut r.rules, resolve),
+                    CssRule::Scope(r) => visit(&mut r.rules, resolve),
                     CssRule::FontFace(r) => declarations(&mut r.declarations, resolve),
                     CssRule::Keyframes(r) => {
                         for frame in &mut r.keyframes { declarations(&mut frame.declarations, resolve); }
@@ -53,6 +61,47 @@ impl Stylesheet {
             }
         }
         visit(&mut self.rules, resolve);
+    }
+
+    /// Puts the rules of a sheet fetched for `@import ... layer(...)` into that
+    /// layer (Cascade 5 §6.3); its own `@import`s stay top level and import into it.
+    pub fn into_import_layer(mut self, layer: Option<&[String]>) -> Stylesheet {
+        let Some(layer) = layer else { return self };
+        let (mut imports, rules): (Vec<CssRule>, Vec<CssRule>) =
+            std::mem::take(&mut self.rules).into_iter().partition(|r| matches!(r, CssRule::Import(_)));
+        for r in &mut imports {
+            if let CssRule::Import(i) = r {
+                let inner = i.layer.take().unwrap_or_default();
+                i.layer = Some(layer.iter().cloned().chain(inner).collect());
+            }
+        }
+        imports.push(CssRule::LayerBlock(LayerBlockRule { name: layer.to_vec(), rules }));
+        self.rules = imports;
+        self
+    }
+
+    /// Bind implicit scope roots to the parent of the sheet's owner. CSSOM
+    /// continues to read the authored prelude. Only sheets containing an
+    /// implicit scope need the caller to identify an element.
+    pub fn bind_scope_root(&mut self, root: impl FnOnce() -> SelectorList) {
+        fn visit(rules: &mut [CssRule], root: &mut impl FnMut() -> SelectorList) {
+            for rule in rules {
+                let inner = match rule {
+                    CssRule::Scope(s) => {
+                        if s.start.is_none() { s.start = Some(root()); }
+                        &mut s.rules
+                    }
+                    CssRule::Media(s) => &mut s.rules,
+                    CssRule::Supports(s) => &mut s.rules,
+                    CssRule::LayerBlock(s) => &mut s.rules,
+                    CssRule::Container(s) => &mut s.rules,
+                    _ => continue,
+                };
+                visit(inner, root);
+            }
+        }
+        let root = std::cell::LazyCell::new(root);
+        visit(&mut self.rules, &mut || root.clone());
     }
 
     /// The `@import` rules of this sheet, for the caller to fetch.
@@ -75,8 +124,17 @@ pub enum CssRule {
     Keyframes(KeyframesRule),
     LayerBlock(LayerBlockRule),
     LayerStatement(LayerStatementRule),
+    Scope(ScopeRule),
     /// A valid `@property` rule.
     Property(crate::registered::PropertyRule),
+}
+
+/// `@scope (<start>)? [to (<end>)]? { ... }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeRule {
+    pub start: Option<SelectorList>,
+    pub end: Option<SelectorList>,
+    pub rules: Vec<CssRule>,
 }
 
 /// `@layer a.b { ... }`, or an anonymous `@layer { ... }`.
@@ -123,6 +181,11 @@ pub struct SupportsRule {
 pub struct ImportRule {
     pub url: String,
     pub media: MediaQueryList,
+    /// `layer` (anonymous: an empty name) or `layer(<name>)`: the imported
+    /// sheet's rules belong to this cascade layer (Cascade 5 §6.3).
+    pub layer: Option<Vec<String>>,
+    /// Optional import scope. An empty scope uses the stylesheet owner's parent.
+    pub scope: Option<(Option<SelectorList>, Option<SelectorList>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,7 +224,36 @@ pub fn parse_stylesheet(css: &str) -> Stylesheet {
 
 /// Parses the contents of a `style` attribute.
 pub fn parse_inline_style(css: &str) -> Vec<Declaration> {
-    parse_declaration_list(&tokenize(css))
+    let mut decls = parse_declaration_list(&tokenize(css));
+    // CSSOM inline-style serialization appends a trailing `;` after each declaration.
+    // When a non-custom property ends with an unclosed `(`, `[` or `{` at EOF (valid per
+    // CSS Syntax 3 §5.4.8), that trailing `;` was absorbed into the unclosed block; strip
+    // it and auto-close the open delimiters so parsers and subsequent edits see balanced tokens.
+    for d in &mut decls {
+        if d.name.starts_with("--") {
+            continue;
+        }
+        let mut stack: Vec<Token> = Vec::new();
+        for tok in &d.value {
+            match tok {
+                Token::Function(_) | Token::LeftParen => stack.push(Token::RightParen),
+                Token::LeftBracket => stack.push(Token::RightBracket),
+                Token::LeftBrace => stack.push(Token::RightBrace),
+                t if stack.last() == Some(t) => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        if !stack.is_empty() && d.value.last() == Some(&Token::Semicolon) {
+            d.value.pop();
+            while d.value.last() == Some(&Token::Whitespace) {
+                d.value.pop();
+            }
+            d.value.extend(stack.into_iter().rev());
+        }
+    }
+    decls
 }
 
 struct Parser<'a> {
@@ -172,6 +264,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn parse_rule_list(&mut self, top_level: bool) -> Vec<CssRule> {
         let mut rules = Vec::new();
+        let mut imports_allowed = top_level;
         loop {
             match self.t.get(self.pos) {
                 None => break,
@@ -180,9 +273,15 @@ impl<'a> Parser<'a> {
                 Some(Token::AtKeyword(name)) => {
                     let name = name.to_ascii_lowercase();
                     self.pos += 1;
-                    self.parse_at_rule(&name, &mut rules);
+                    self.parse_at_rule(&name, &mut rules, &mut imports_allowed);
                 }
-                Some(_) => self.parse_qualified_rule(&mut rules),
+                Some(_) => {
+                    let before = rules.len();
+                    self.parse_qualified_rule(&mut rules);
+                    if rules.len() > before {
+                        imports_allowed = false;
+                    }
+                }
             }
         }
         rules
@@ -231,7 +330,7 @@ impl<'a> Parser<'a> {
         crate::nesting::parse_style_rule(prelude, block, rules);
     }
 
-    fn parse_at_rule(&mut self, name: &str, rules: &mut Vec<CssRule>) {
+    fn parse_at_rule(&mut self, name: &str, rules: &mut Vec<CssRule>, imports_allowed: &mut bool) {
         let prelude = self.consume_prelude(true);
         let block = match self.t.get(self.pos) {
             Some(Token::Semicolon) => {
@@ -242,46 +341,77 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         match (name, block) {
-            ("media", Some(b)) => rules.push(CssRule::Media(MediaRule {
-                query: parse_media_query_list(prelude),
-                rules: Self::sub_rules(b),
-            })),
-            ("supports", Some(b)) => rules.push(CssRule::Supports(SupportsRule {
-                supported: eval_supports(prelude),
-                rules: Self::sub_rules(b),
-            })),
+            ("charset", None) => {}
+            ("import", None) if *imports_allowed => {
+                if let Some(rule) = parse_import(prelude) {
+                    rules.push(CssRule::Import(rule));
+                }
+            }
+            ("import", None) => {}
+            ("layer", None) => {
+                let names: Option<Vec<_>> = crate::values::split_commas(prelude).into_iter().map(|n| layer_name(trim_ws(n))).collect();
+                if let Some(names) = names {
+                    rules.push(CssRule::LayerStatement(LayerStatementRule { names }));
+                }
+            }
+            ("media", Some(b)) => {
+                *imports_allowed = false;
+                rules.push(CssRule::Media(MediaRule {
+                    query: parse_media_query_list(prelude),
+                    rules: Self::sub_rules(b),
+                }));
+            }
+            ("supports", Some(b)) => {
+                *imports_allowed = false;
+                rules.push(CssRule::Supports(SupportsRule {
+                    supported: eval_supports(prelude),
+                    rules: Self::sub_rules(b),
+                }));
+            }
             ("container", Some(b)) => {
+                *imports_allowed = false;
                 if let Some(mut rule) = ContainerRule::parse(prelude) {
                     rule.rules = Self::sub_rules(b);
                     rules.push(CssRule::Container(rule));
                 }
             }
-            ("import", None) => {
-                if let Some(rule) = parse_import(prelude) {
-                    rules.push(CssRule::Import(rule));
-                }
+            ("font-face", Some(b)) => {
+                *imports_allowed = false;
+                rules.push(CssRule::FontFace(FontFaceRule {
+                    declarations: parse_declaration_list(b),
+                }));
             }
-            ("font-face", Some(b)) => rules.push(CssRule::FontFace(FontFaceRule {
-                declarations: parse_declaration_list(b),
-            })),
             ("keyframes" | "-webkit-keyframes" | "-moz-keyframes", Some(b)) => {
+                *imports_allowed = false;
                 rules.push(CssRule::Keyframes(parse_keyframes(prelude, b)));
             }
             ("layer", Some(b)) => {
+                *imports_allowed = false;
                 let p = trim_ws(prelude);
                 if let Some(name) = if p.is_empty() { Some(Vec::new()) } else { layer_name(p) } {
                     rules.push(CssRule::LayerBlock(LayerBlockRule { name, rules: Self::sub_rules(b) }));
                 }
             }
-            ("property", Some(b)) => {
-                if let Some(rule) = crate::registered::parse_property_rule(prelude, b) {
-                    rules.push(CssRule::Property(rule));
+            ("scope", Some(b)) => {
+                *imports_allowed = false;
+                if let Some((start, end)) = scope_prelude_in(prelude, false) {
+                    let mut inner = Vec::new();
+                    let scope_sel = crate::selector::parse_selector_str(":where(:scope)").unwrap_or_default();
+                    let parent_toks = [
+                        Token::Colon,
+                        Token::Function("where".into()),
+                        Token::Colon,
+                        Token::Ident("scope".into()),
+                        Token::RightParen,
+                    ];
+                    crate::nesting::parse_scoped_block(&parent_toks, &scope_sel, b, &mut inner);
+                    rules.push(CssRule::Scope(ScopeRule { start, end, rules: inner }));
                 }
             }
-            ("layer", None) => {
-                let names: Option<Vec<_>> = crate::values::split_commas(prelude).into_iter().map(|n| layer_name(trim_ws(n))).collect();
-                if let Some(names) = names {
-                    rules.push(CssRule::LayerStatement(LayerStatementRule { names }));
+            ("property", Some(b)) => {
+                *imports_allowed = false;
+                if let Some(rule) = crate::registered::parse_property_rule(prelude, b) {
+                    rules.push(CssRule::Property(rule));
                 }
             }
             _ => {}
@@ -312,9 +442,66 @@ pub(crate) fn layer_name(t: &[Token]) -> Option<Vec<String>> {
     (t.len() % 2 == 1).then_some(out)
 }
 
+/// Parses `@scope` prelude: `[ ( <scope-start> ) ]? [ to ( <scope-end> ) ]?`.
+pub(crate) fn parse_scope_prelude(prelude: &[Token]) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
+    scope_prelude_in(prelude, true)
+}
+
+fn scope_prelude_in(prelude: &[Token], nested: bool) -> Option<(Option<SelectorList>, Option<SelectorList>)> {
+    let (start, end) = scope_bounds(prelude)?;
+    let parse = |tokens: &[Token], relative: bool| {
+        let relative_tokens;
+        let tokens = if relative {
+            relative_tokens = crate::nesting::desugar_scope_selector(tokens, true);
+            &relative_tokens[..]
+        } else { tokens };
+        let mut list = crate::selector::parse_selector_list_forgiving(tokens);
+        if list.selectors.len() != crate::values::split_commas(tokens).len() || list.selectors.is_empty() {
+            return None;
+        }
+        for selector in &mut list.selectors {
+            if selector.pseudo_element.is_some() || selector.slotted.is_some() { return None; }
+            if relative && !selector.has_scope() {
+                // An unanchored relative selector uses the descendant combinator.
+                use crate::selector::{Combinator, Compound, PseudoClass, SimpleSelector};
+                selector.compounds.push(Compound {
+                    simples: vec![SimpleSelector::Pseudo(PseudoClass::Scope)], combinator: Combinator::Descendant,
+                });
+            }
+        }
+        Some(list)
+    };
+    Some((match start { Some(t) => Some(parse(t, nested)?), None => None },
+          match end { Some(t) => Some(parse(t, true)?), None => None }))
+}
+
+fn scope_bounds(prelude: &[Token]) -> Option<(Option<&[Token]>, Option<&[Token]>)> {
+    fn group<'a>(tokens: &mut &'a [Token]) -> Option<&'a [Token]> {
+        if tokens.first() != Some(&Token::LeftParen) { return None; }
+        let close = block_end(tokens, 0);
+        let rest = tokens.get(close + 1..)?;
+        let inner = trim_ws(&tokens[1..close]);
+        *tokens = trim_ws(rest);
+        Some(inner)
+    }
+    let mut t = trim_ws(prelude);
+    let start = if t.first() == Some(&Token::LeftParen) { Some(group(&mut t)?) } else { None };
+    let end = if let [Token::Ident(word), rest @ ..] = t {
+        if !word.eq_ignore_ascii_case("to") { return None; }
+        t = trim_ws(rest);
+        Some(group(&mut t)?)
+    } else { None };
+    t.is_empty().then_some((start, end))
+}
+
 fn parse_import(prelude: &[Token]) -> Option<ImportRule> {
+    let (import, supported) = import_condition(prelude)?;
+    supported.then_some(import)
+}
+
+fn import_condition(prelude: &[Token]) -> Option<(ImportRule, bool)> {
     let p = trim_ws(prelude);
-    let (url, rest) = match p {
+    let (url, mut rest) = match p {
         [Token::String(u), rest @ ..] | [Token::Url(u), rest @ ..] => (u.clone(), rest),
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") => {
             let end = block_end(p, 0);
@@ -326,10 +513,47 @@ fn parse_import(prelude: &[Token]) -> Option<ImportRule> {
         }
         _ => return None,
     };
-    Some(ImportRule { url, media: parse_media_query_list(rest) })
+    rest = trim_ws(rest);
+    // Optional `layer` or `layer(<layer-name>)` (Cascade 5 §6.3).
+    let mut layer = None;
+    match rest {
+        [Token::Ident(w), after @ ..] if w.eq_ignore_ascii_case("layer") => {
+            layer = Some(Vec::new());
+            rest = trim_ws(after);
+        }
+        [Token::Function(f), ..] if f.eq_ignore_ascii_case("layer") => {
+            let end = block_end(rest, 0);
+            if let Some(name) = layer_name(trim_ws(&rest[1..end])).filter(|_| end < rest.len()) {
+                layer = Some(name);
+                rest = trim_ws(&rest[end + 1..]);
+            }
+        }
+        _ => {}
+    }
+    let mut scope = None;
+    if matches!(rest.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("scope")) {
+        let end = block_end(rest, 0);
+        if rest.get(end) != Some(&Token::RightParen) { return None; }
+        scope = Some(parse_scope_prelude(&rest[1..end])?);
+        rest = trim_ws(&rest[end + 1..]);
+    }
+    let mut supported = true;
+    // Optional `supports(<supports-condition> | <declaration>)` (Cascade 4 §3).
+    if let [Token::Function(f), ..] = rest {
+        if f.eq_ignore_ascii_case("supports") {
+            let end = block_end(rest, 0);
+            if end >= rest.len() {
+                return None;
+            }
+            let inner = trim_ws(&rest[1..end]);
+            supported = crate::cssom::eval_supports_import(inner)?;
+            rest = trim_ws(&rest[end + 1..]);
+        }
+    }
+    Some((ImportRule { url, media: parse_media_query_list(rest), layer, scope }, supported))
 }
 
-fn parse_keyframes(prelude: &[Token], block: &[Token]) -> KeyframesRule {
+pub(crate) fn parse_keyframes(prelude: &[Token], block: &[Token]) -> KeyframesRule {
     let name = trim_ws(prelude)
         .iter()
         .find_map(|t| match t {
@@ -419,6 +643,10 @@ pub(crate) fn parse_declaration(tokens: &[Token]) -> Option<Declaration> {
     let Some(Token::Ident(raw_name)) = t.first() else {
         return None;
     };
+    let custom = raw_name.starts_with("--");
+    if custom && raw_name.len() <= 2 {
+        return None;
+    }
     let rest = trim_ws(&t[1..]);
     let Some(Token::Colon) = rest.first() else {
         return None;
@@ -433,12 +661,19 @@ pub(crate) fn parse_declaration(tokens: &[Token]) -> Option<Declaration> {
             }
         }
     }
-    let custom = raw_name.starts_with("--");
+    if !crate::values::valid_declaration_value(value, false) {
+        return None;
+    }
     if value.is_empty() && !custom {
         return None;
     }
     let name = if custom { raw_name.clone() } else { raw_name.to_ascii_lowercase() };
-    Some(Declaration { name, value: value.to_vec(), important })
+    let val_vec = if custom && value.is_empty() {
+        vec![Token::Whitespace]
+    } else {
+        value.to_vec()
+    };
+    Some(Declaration { name, value: val_vec, important })
 }
 
 fn eval_supports(prelude: &[Token]) -> bool {
@@ -461,6 +696,12 @@ mod tests {
              f { g { nested: 1 } color: blue } ] broken { } h { top: 0",
         );
         assert_eq!(sheet.imports().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["a.css"]);
+        let layered = parse_stylesheet("@import url(b.css) layer(x.y); @import 'c.css' layer;");
+        let layers: Vec<_> = layered.imports().map(|i| i.layer.clone()).collect();
+        assert_eq!(layers, [Some(vec!["x".to_owned(), "y".to_owned()]), Some(vec![])], "import layers are kept");
+        let inner = parse_stylesheet("@import 'd.css'; a { color: red }").into_import_layer(Some(&["x".to_owned()]));
+        assert_eq!(inner.imports().next().and_then(|i| i.layer.clone()), Some(vec!["x".to_owned()]), "nested imports join the layer");
+        assert!(matches!(&inner.rules[1], CssRule::LayerBlock(l) if l.name == ["x"] && l.rules.len() == 1));
         let CssRule::Style(first) = &sheet.rules[1] else { panic!("style rule") };
         assert_eq!(first.selectors.selectors.len(), 2);
         let names: Vec<_> = first.declarations.iter().map(|d| d.name.as_str()).collect();

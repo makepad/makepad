@@ -179,6 +179,17 @@ impl<T: ConfigAccess + ?Sized> ConfigAccess for &T {
     fn write32(&self, offset: u16, value: u32) {
         (**self).write32(offset, value)
     }
+    // Forwarded so an accessor's own sub-dword handling (e.g. RW1C-safe 16-bit writes) is kept
+    // when it is passed by reference.
+    fn read16(&self, offset: u16) -> u16 {
+        (**self).read16(offset)
+    }
+    fn read8(&self, offset: u16) -> u8 {
+        (**self).read8(offset)
+    }
+    fn write16(&self, offset: u16, value: u16) {
+        (**self).write16(offset, value)
+    }
 }
 
 /// The offset of standard capability `id`, or 0. Bounded: a list that loops or points outside

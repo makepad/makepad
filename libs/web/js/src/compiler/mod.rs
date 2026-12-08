@@ -49,12 +49,20 @@ enum Control {
         entries: Vec<usize>,
         exits: Vec<Exit>,
     },
+    /// Inside a `finally` body while tracking script completion values: a
+    /// `break`/`continue` leaving the `finally` replaces the outer completion
+    /// with the finalizer's own completion (`UpdateEmpty(F, undefined)`).
+    FinallyBody {
+        outer_comp: u16,
+        fin_comp: u16,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum CompileMode<'a> {
     Script,
-    IndirectEval,
+    DynamicFunction(Option<crate::module::ModuleId>),
+    IndirectEval(Option<crate::module::ModuleId>),
     DirectEval(&'a DirectEvalSite),
     Module(crate::module::ModuleId, &'a [(Atom, BindingKind)]),
 }
@@ -75,6 +83,7 @@ struct FnState {
     is_async: bool,
     allow_super_call: bool,
     ops: Vec<Op>,
+    ic_atoms: Vec<Atom>,
     consts: Vec<ConstEntry>,
     str_consts: HashMap<Rc<str>, u32>,
     children: Vec<FuncId>,
@@ -89,6 +98,9 @@ struct FnState {
     /// Block-level function declarations Annex B.3.3 also copies to a
     /// function-scoped `var` when evaluated.
     annex_b_fns: HashSet<u32>,
+    /// Bytecode PC ranges `[lo, hi)` that execute in strict mode inside a
+    /// sloppy enclosing function (e.g. class heritage and computed keys).
+    strict_ranges: Vec<(u32, u32)>,
     /// The resource-list slots of the `using` regions being compiled,
     /// innermost last.
     using: Vec<u16>,
@@ -139,8 +151,9 @@ fn compile_body(
     let mut c = Compiler {
         module_id: match mode {
             CompileMode::DirectEval(site) => site.module_id,
+            CompileMode::IndirectEval(id) | CompileMode::DynamicFunction(id) => id,
             CompileMode::Module(id, _) => Some(id),
-            _ => None,
+            CompileMode::Script => None,
         },
         module_hoisted_fns: Vec::new(),
         ast,
@@ -171,6 +184,49 @@ impl<'a> Compiler<'a> {
         let f = self.f();
         f.ops.push(op);
         f.ops.len() - 1
+    }
+
+    fn alloc_ic(&mut self, atom: Atom) -> Option<u16> {
+        let f = self.f();
+        let idx = u16::try_from(f.ic_atoms.len()).ok()?;
+        f.ic_atoms.push(atom);
+        Some(idx)
+    }
+
+    fn emit_get_prop(&mut self, atom: Atom) -> usize {
+        let op = self.alloc_ic(atom).map_or(Op::GetProp(atom), Op::GetPropIC);
+        self.emit(op)
+    }
+
+    fn emit_set_prop(&mut self, atom: Atom) -> usize {
+        let op = self.alloc_ic(atom).map_or(Op::SetProp(atom), Op::SetPropIC);
+        self.emit(op)
+    }
+
+    fn emit_get_method(&mut self, atom: Atom) -> usize {
+        match self.alloc_ic(atom) {
+            Some(ic) => self.emit(Op::GetMethodIC(ic)),
+            None => {
+                self.emit(Op::Dup);
+                self.emit(Op::GetProp(atom));
+                self.emit(Op::Swap)
+            }
+        }
+    }
+
+    fn emit_get_global(&mut self, atom: Atom) -> usize {
+        let op = self.alloc_ic(atom).map_or(Op::GetGlobal(atom), Op::GetGlobalIC);
+        self.emit(op)
+    }
+
+    fn emit_set_global(&mut self, atom: Atom) -> usize {
+        let op = self.alloc_ic(atom).map_or(Op::SetGlobal(atom), Op::SetGlobalIC);
+        self.emit(op)
+    }
+
+    fn emit_define_prop(&mut self, atom: Atom, flags: u8) -> usize {
+        let op = self.alloc_ic(atom).map_or(Op::DefineProp(atom, flags), |ic| Op::DefinePropIC(ic, flags));
+        self.emit(op)
     }
 
     fn here(&mut self) -> u32 {
@@ -267,11 +323,18 @@ impl<'a> Compiler<'a> {
             }
         } else {
             if let CompileMode::DirectEval(site) = self.mode {
-                if let Some(b) = site.bindings.iter().find(|b| b.env_depth == 0 && b.name == name) {
+                if let Some(b) = site
+                    .bindings
+                    .iter()
+                    .find(|b| b.name == name && site.envs[..b.env_depth as usize].iter().all(|e| e.is_with))
+                {
                     if b.kind.is_lexical() {
-                        return self.err(format!("Identifier '{}' has already been declared", self.atoms.to_rc(name)));
+                        if !b.is_simple_catch {
+                            return self.err(format!("Identifier '{}' has already been declared", self.atoms.to_rc(name)));
+                        }
+                    } else {
+                        return Ok(());
                     }
-                    return Ok(());
                 }
                 if site.has_own_eval_env {
                     self.emit(Op::DeclareEvalVar(name));
@@ -293,7 +356,12 @@ impl<'a> Compiler<'a> {
                 return Ok(true);
             }
             CompileMode::DirectEval(site)
-                if site.bindings.iter().any(|b| b.env_depth == 0 && b.name == name && b.kind.is_lexical()) =>
+                if site.bindings.iter().any(|b| {
+                    b.name == name
+                        && site.envs[..b.env_depth as usize].iter().all(|e| e.is_with)
+                        && b.kind.is_lexical()
+                        && !b.is_simple_catch
+                }) =>
             {
                 return Ok(false);
             }
@@ -450,7 +518,7 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::GetDynamic(i))
             }
             Resolved::Global if name == Atom::UNDEFINED => self.emit(Op::PushUndefined),
-            Resolved::Global => self.emit(Op::GetGlobal(name)),
+            Resolved::Global => self.emit_get_global(name),
         };
         Ok(())
     }
@@ -484,7 +552,7 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::SetDynamic(i));
             }
             Resolved::Global => {
-                self.emit(Op::SetGlobal(name));
+                self.emit_set_global(name);
             }
         }
         Ok(())
@@ -545,5 +613,6 @@ mod module;
 pub(crate) use module::compile_module;
 mod function;
 mod pattern;
+mod peephole;
 mod stmt;
 mod using;

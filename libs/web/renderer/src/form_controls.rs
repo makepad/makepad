@@ -4,6 +4,7 @@ use super::paint_plan::{intersect, is_empty};
 use super::painter::{Affine, DisplayListPainter, DrawKind, ItemColors};
 use super::wt;
 use makepad_widgets::Cx2d;
+use std::borrow::Cow;
 
 const CONTROL_FACE: wt::Color = wt::Color::rgb(0xef, 0xef, 0xef);
 const CONTROL_FACE_PRESSED: wt::Color = wt::Color::rgb(0xd8, 0xd8, 0xd8);
@@ -24,12 +25,12 @@ pub(crate) struct ControlLook {
 impl DisplayListPainter {
     /// Place the label within its control's local box and carry its overflow clip through the transform.
     #[allow(clippy::too_many_arguments)]
-    fn draw_control_text(&mut self, cx: &mut Cx2d, res: &WebResourceStore, xf: Affine, rect: wt::Rect, align: f32, font: &wt::FontSpec,
-        color: wt::Color, ink: ItemColors<'_>, text: &str, clip: Option<RoundedClip>) {
+    fn draw_control_text(&mut self, cx: &mut Cx2d, res: &WebResourceStore, xf: Affine, rect: wt::Rect, align: f32,
+        scroll_x: f32, font: &wt::FontSpec, color: wt::Color, ink: ItemColors<'_>, text: &str, clip: Option<RoundedClip>) {
         if text.is_empty() || is_empty(rect) { return; }
         let laidout = self.fonts.layout_with(cx, font, text, res);
         let Some(row) = laidout.rows.first() else { return };
-        let left = rect.x + ((rect.width - row.width_without_hanging_in_lpxs()) * align).max(0.0);
+        let left = rect.x + ((rect.width - row.width_without_hanging_in_lpxs()) * align).max(0.0) - scroll_x;
         let top = rect.y + (rect.height - row.ascender_in_lpxs + row.descender_in_lpxs) * 0.5;
         self.text_at(cx, res, xf, wt::Point::new(left, top), font, color, ink, text, Some(rect), clip);
     }
@@ -40,7 +41,7 @@ impl DisplayListPainter {
         let text_kind = matches!(kind, wt::FormControlKind::Button { .. } | wt::FormControlKind::TextInput { .. } | wt::FormControlKind::Select { .. });
         if !look.face && !text_kind { return; }
         let (accent, text) = (look.accent.unwrap_or(CONTROL_ACCENT), if look.face { CONTROL_TEXT } else { look.ink });
-        let font = wt::FontSpec { size_px: if font_size > 0.0 { font_size } else { 13.333 }, ..wt::FontSpec::default() };
+        let font = wt::FontSpec { size_px: if font_size.is_finite() && font_size > 0.0 { font_size } else { 13.333 }, ..wt::FontSpec::default() };
         let edge = |w: f32| wt::EdgeSizes::all(w);
         let solid = [wt::BorderStyle::Solid; 4];
         let face = |color| ink.premul(color);
@@ -55,33 +56,38 @@ impl DisplayListPainter {
                     self.draw_box.draw_fill(cx, xf, rect, radii, face(fill), clip);
                     self.draw_box.draw_border(cx, xf, rect, radii, edge(1.0), [face(CONTROL_EDGE); 4], solid, clip);
                 }
-                self.draw_control_text(cx, res, xf, rect, 0.5, &font, text, ink, label, clip);
+                self.draw_control_text(cx, res, xf, rect, 0.5, 0.0, &font, text, ink, label, clip);
             }
             wt::FormControlKind::TextInput { value, placeholder, password, focused, caret } => {
                 let radii = wt::BorderRadii::all(2.0);
-                let (edge_width, edge_color) = if *focused { (2.0, CONTROL_ACCENT) } else { (1.0, CONTROL_EDGE) };
+                let (edge_width, edge_color) = if *focused { (2.0, accent) } else { (1.0, CONTROL_EDGE) };
                 if look.face {
                     self.draw_box.draw_fill(cx, xf, rect, radii, face(CONTROL_FIELD), clip);
                     self.draw_box.draw_border(cx, xf, rect, radii, edge(edge_width), [face(edge_color); 4], solid, clip);
                 }
-                let shown: String = if *password { value.chars().map(|_| '\u{2022}').collect() } else { value.clone() };
-                let inner = wt::Rect { x: rect.x + pad, y: rect.y, width: (rect.width - pad * 2.0).max(0.0), height: rect.height };
-                if shown.is_empty() {
-                    self.draw_control_text(cx, res, xf, inner, 0.0, &font, CONTROL_PLACEHOLDER, ink, placeholder, clip);
+                let shown: Cow<'_, str> = if *password {
+                    Cow::Owned("\u{2022}".repeat(value.chars().count()))
                 } else {
-                    self.draw_control_text(cx, res, xf, inner, 0.0, &font, text, ink, &shown, clip);
+                    Cow::Borrowed(value.as_str())
+                };
+                let inner = wt::Rect { x: rect.x + pad, y: rect.y, width: (rect.width - pad * 2.0).max(0.0), height: rect.height };
+                let (caret_x, scroll_x) = if *focused {
+                    // `caret` counts characters of the value.
+                    let byte_end = shown.char_indices().nth(*caret).map_or(shown.len(), |(i, _)| i);
+                    let before = &shown[..byte_end];
+                    let cx_pos = if before.is_empty() { 0.0 } else { self.fonts.width_with(cx, &font, before, Some(res)) };
+                    (cx_pos, (cx_pos + 1.0 - inner.width).max(0.0))
+                } else {
+                    (0.0, 0.0)
+                };
+                if shown.is_empty() {
+                    self.draw_control_text(cx, res, xf, inner, 0.0, 0.0, &font, CONTROL_PLACEHOLDER, ink, placeholder, clip);
+                } else {
+                    self.draw_control_text(cx, res, xf, inner, 0.0, scroll_x, &font, text, ink, &shown, clip);
                 }
                 if *focused {
-                    // `caret` counts characters of the value.
-                    let before: String = shown.chars().take(*caret).collect();
-                    let caret_x = if before.is_empty() {
-                        0.0
-                    } else {
-                        let laidout = self.fonts.layout_with(cx, &font, &before, res);
-                        laidout.rows.first().map_or(0.0, |row| row.width_in_lpxs)
-                    };
                     let height = (font.size_px * 1.2).min(rect.height);
-                    let caret_rect = wt::Rect { x: inner.x + caret_x, y: centre_y - height * 0.5, width: 1.0, height };
+                    let caret_rect = wt::Rect { x: inner.x + caret_x - scroll_x, y: centre_y - height * 0.5, width: 1.0, height };
                     self.begin(cx, DrawKind::Box);
                     let caret_rect = intersect(caret_rect, inner);
                     if !is_empty(caret_rect) {
@@ -107,7 +113,8 @@ impl DisplayListPainter {
             wt::FormControlKind::Range { value, focused, active } => {
                 let radius = (rect.height * 0.5).clamp(6.0, 10.0).min(rect.width * 0.5);
                 let track = wt::Rect::new(rect.x + radius, centre_y - 2.0, rect.width - 2.0 * radius, 4.0);
-                let fill = wt::Rect { width: track.width * value.clamp(0.0, 1.0), ..track };
+                let t = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.5 };
+                let fill = wt::Rect { width: track.width * t, ..track };
                 let thumb_x = fill.right();
                 if track.width > 0.0 {
                     self.draw_box.draw_fill(cx, xf, track, wt::BorderRadii::all(2.0), face(CONTROL_FACE_PRESSED), clip);
@@ -129,7 +136,7 @@ impl DisplayListPainter {
                 }
                 let arrow = 14.0;
                 let inner = wt::Rect { x: rect.x + pad, y: rect.y, width: (rect.width - pad * 2.0 - arrow).max(0.0), height: rect.height };
-                self.draw_control_text(cx, res, xf, inner, 0.0, &font, text, ink, selected_label, clip);
+                self.draw_control_text(cx, res, xf, inner, 0.0, 0.0, &font, text, ink, selected_label, clip);
                 if !look.face { return; }
                 // The arrow is a CSS triangle: a box that is all border, whose top side is inked
                 // and whose left and right sides are clear, so the mitres cut it to a point.

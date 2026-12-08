@@ -1,0 +1,11 @@
+[driver]
+name = "fs_iso9660"
+version = "0.1.0"
+root = "src/driver_entry.rs"
+probe = "driver_probe"
+remove = "driver_remove"
+deps = ["makepados_driver_api", "fs_common", "makepados_fs_api"]
+fs = ["iso9660"]
+allow_unsafe = false
+caps = ["storage"]
+stage = "hotplug"

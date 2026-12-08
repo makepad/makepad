@@ -222,10 +222,7 @@ pub enum TableLayout {
 }
 
 fn integer(v: &[Token]) -> Option<i32> {
-    match v {
-        [Token::Number { value, is_integer: true, .. }] if value.is_finite() => Some(*value as i32),
-        _ => None,
-    }
+    crate::calc::parse_integer(v, &LengthCtx::default())
 }
 
 /// A `<custom-ident>` usable as a grid line or area name.
@@ -241,11 +238,15 @@ pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
     if ident_in(v, &["auto"]) {
         return Some(GridLine::Auto);
     }
+    let mut count_is_calc = false;
     let (mut span, mut count, mut name) = (false, None, None);
-    for c in split_components(v) {
-        if ident_in(c, &["span"]) && !span && count.is_none() == name.is_none() {
+    let comps = split_components(v);
+    for (idx, c) in comps.iter().enumerate() {
+        let at_edge = (count.is_none() && name.is_none()) || idx + 1 == comps.len();
+        if ident_in(c, &["span"]) && !span && at_edge {
             span = true;
         } else if let (Some(n), None) = (integer(c), count) {
+            count_is_calc = matches!(c.first(), Some(Token::Function(_)));
             count = Some(n);
         } else if let (Some(n), None) = (line_name(c), &name) {
             name = Some(n);
@@ -253,9 +254,14 @@ pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
             return None;
         }
     }
-    let n = count.unwrap_or(if span { 1 } else { 0 });
+    if span && count.is_none() && name.is_none() {
+        return None;
+    }
+    let mut n = count.unwrap_or(if span { 1 } else { 0 });
+    if span && n <= 0 {
+        if count_is_calc { n = 1; } else { return None; }
+    }
     match (span, name) {
-        (true, _) if n <= 0 => None,
         (true, None) => Some(GridLine::Span(n.min(limit) as u16)),
         (true, Some(name)) => Some(GridLine::SpanNamed(n.min(limit) as u16, LineName::new(&name))),
         (false, None) => (n != 0).then(|| GridLine::Line(n.clamp(-limit, limit))),
@@ -264,17 +270,31 @@ pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
 }
 
 fn track_length(value: &[Token], ctx: &LengthCtx) -> Option<LengthPercentage> {
-    let length = parse_lp(value, ctx)?;
-    if matches!(length, LengthPercentage::Px(n) | LengthPercentage::Percent(n) if !n.is_finite() || n < 0.0) {
+    if matches!(value, [Token::Dimension { value: v, .. } | Token::Percentage(v)] if *v < 0.0) {
         return None;
     }
-    Some(length)
+    let length = parse_lp(value, ctx)?;
+    Some(match length {
+        LengthPercentage::Px(n) if !n.is_finite() => return None,
+        LengthPercentage::Percent(n) if !n.is_finite() => return None,
+        LengthPercentage::Px(n) => LengthPercentage::Px(n.max(0.0)),
+        LengthPercentage::Percent(n) => LengthPercentage::Percent(n.max(0.0)),
+        LengthPercentage::Calc(n) => LengthPercentage::Calc(std::sync::Arc::new(crate::values::CalcNode::Max(vec![
+            (*n).clone(),
+            crate::values::CalcNode::Value { px: 0.0, percent: 0.0 },
+        ]))),
+    })
 }
 
 fn breadth(value: &[Token], ctx: &LengthCtx) -> Option<TrackBreadth> {
     if let [Token::Dimension { value, unit, .. }] = value {
         if unit.eq_ignore_ascii_case("fr") {
-            return value.is_finite().then(|| TrackBreadth::Fr(value.max(0.0)));
+            return (value.is_finite() && *value >= 0.0).then_some(TrackBreadth::Fr(*value));
+        }
+    }
+    if matches!(value.first(), Some(Token::Function(_))) {
+        if let Some(fr) = crate::calc::parse_flex(value, ctx) {
+            return fr.is_finite().then_some(TrackBreadth::Fr(fr.max(0.0)));
         }
     }
     if ident_in(value, &["auto"]) {
@@ -286,6 +306,22 @@ fn breadth(value: &[Token], ctx: &LengthCtx) -> Option<TrackBreadth> {
     } else {
         track_length(value, ctx).map(TrackBreadth::Length)
     }
+}
+
+pub(crate) fn parse_track_size(value: &[Token], ctx: &LengthCtx) -> Option<TrackSize> {
+    track(value, ctx)
+}
+
+pub(crate) fn parse_track_sizes(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<Vec<TrackSize>> {
+    track_sizes(v, ctx, allow_names)
+}
+
+pub(crate) fn parse_line_names(c: &[Token]) -> Option<Vec<String>> {
+    names(c)
+}
+
+pub(crate) fn parse_template(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackEntry>> {
+    template(v, ctx)
 }
 
 fn track(value: &[Token], ctx: &LengthCtx) -> Option<TrackSize> {
@@ -306,22 +342,66 @@ fn track(value: &[Token], ctx: &LengthCtx) -> Option<TrackSize> {
     breadth(value, ctx).map(TrackSize::Single)
 }
 
-fn track_sizes(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackSize>> {
+fn is_fixed_track(t: &TrackSize) -> bool {
+    match t {
+        TrackSize::Single(TrackBreadth::Length(_)) => true,
+        TrackSize::MinMax(TrackBreadth::Length(_), _) => true,
+        TrackSize::MinMax(_, TrackBreadth::Length(_)) => true,
+        _ => false,
+    }
+}
+
+fn is_fixed_or_intrinsic(t: &TrackSize) -> bool {
+    if is_fixed_track(t) {
+        return true;
+    }
+    match t {
+        TrackSize::Single(TrackBreadth::Auto | TrackBreadth::MinContent | TrackBreadth::MaxContent) => true,
+        TrackSize::FitContent(_) => true,
+        TrackSize::MinMax(a, b) => !matches!(a, TrackBreadth::Fr(_)) && !matches!(b, TrackBreadth::Fr(_)),
+        _ => false,
+    }
+}
+
+/// True when `entries` uses a CSS Grid 3 intrinsic `repeat(auto-fill|auto-fit, ...)`.
+pub(crate) fn has_intrinsic_auto_repeat(entries: &[TrackEntry]) -> bool {
+    entries.iter().any(|e| {
+        matches!(e, TrackEntry::Repeat(TrackRepeat::AutoFill | TrackRepeat::AutoFit, s) if s.iter().any(|t| !is_fixed_track(t)))
+    })
+}
+
+fn track_sizes(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<Vec<TrackSize>> {
+    track_sizes_with_names(v, ctx, allow_names).map(|(s, _)| s)
+}
+
+fn track_sizes_with_names(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Option<(Vec<TrackSize>, Vec<Vec<String>>)> {
     let parts = split_components(v);
     if parts.is_empty() {
         return None;
     }
     let mut sizes = Vec::new();
+    let mut line_names: Vec<Vec<String>> = vec![Vec::new()];
+    let mut prev_names = false;
     for part in parts {
-        if names(part).is_some() {
+        if part.first() == Some(&Token::LeftBracket) {
+            if !allow_names || prev_names {
+                return None;
+            }
+            let ln = names(part)?;
+            if let Some(slot) = line_names.last_mut() {
+                *slot = ln;
+            }
+            prev_names = true;
             continue;
         }
+        prev_names = false;
         let size = track(part, ctx)?;
         if sizes.len() < MAX_GRID_TRACKS {
             sizes.push(size);
+            line_names.push(Vec::new());
         }
     }
-    Some(sizes)
+    (!sizes.is_empty()).then_some((sizes, line_names))
 }
 
 /// `[a b]`: the names of one grid line.
@@ -331,15 +411,32 @@ fn names(c: &[Token]) -> Option<Vec<String>> {
 }
 
 fn template(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackEntry>> {
+    template_ext(v, ctx).map(|(entries, _)| entries)
+}
+
+fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEntry>, Vec<(usize, Vec<Vec<String>>)>)> {
     if ident_in(v, &["none"]) {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
     let mut result = Vec::new();
+    let mut repeat_names: Vec<(usize, Vec<Vec<String>>)> = Vec::new();
+    let mut prev_names = false;
+    let mut has_auto_repeat = false;
+    let mut has_non_fixed = false;
     for part in split_components(v) {
         if part.first() == Some(&Token::LeftBracket) {
-            result.push(TrackEntry::LineNames(names(part)?));
+            if prev_names {
+                return None;
+            }
+            let ln = names(part)?;
+            prev_names = true;
+            if !ln.is_empty() {
+                result.push(TrackEntry::LineNames(ln));
+            }
             continue;
         }
+        prev_names = false;
+        let mut rnames: Option<Vec<Vec<String>>> = None;
         let entry = if let Some((_, args)) = comp_function(part).filter(|(name, _)| name.eq_ignore_ascii_case("repeat")) {
             let parts = split_commas(args);
             let [count, pattern] = parts.as_slice() else { return None };
@@ -355,15 +452,38 @@ fn template(v: &[Token], ctx: &LengthCtx) -> Option<Vec<TrackEntry>> {
                 }
                 TrackRepeat::Count(n.min(MAX_GRID_TRACKS as i32) as u16)
             };
-            TrackEntry::Repeat(repeat, track_sizes(pattern, ctx)?)
+            let (sizes, lns) = track_sizes_with_names(pattern, ctx, true)?;
+            if lns.iter().any(|slot| !slot.is_empty()) {
+                rnames = Some(lns);
+            }
+            let is_auto = matches!(repeat, TrackRepeat::AutoFit | TrackRepeat::AutoFill);
+            if is_auto {
+                if has_auto_repeat || !sizes.iter().all(is_fixed_or_intrinsic) {
+                    return None;
+                }
+                has_auto_repeat = true;
+            } else if !sizes.iter().all(is_fixed_track) {
+                has_non_fixed = true;
+            }
+            TrackEntry::Repeat(repeat, sizes)
         } else {
-            TrackEntry::Size(track(part, ctx)?)
+            let sz = track(part, ctx)?;
+            if !is_fixed_track(&sz) {
+                has_non_fixed = true;
+            }
+            TrackEntry::Size(sz)
         };
         if result.len() < MAX_GRID_TRACKS {
+            if let Some(lns) = rnames {
+                repeat_names.push((result.len(), lns));
+            }
             result.push(entry);
         }
     }
-    result.iter().any(|e| !matches!(e, TrackEntry::LineNames(_))).then_some(result)
+    if has_auto_repeat && has_non_fixed {
+        return None;
+    }
+    result.iter().any(|e| !matches!(e, TrackEntry::LineNames(_))).then_some((result, repeat_names))
 }
 
 fn auto_flow(v: &[Token]) -> Option<GridAutoFlow> {
@@ -389,43 +509,130 @@ fn auto_flow(v: &[Token]) -> Option<GridAutoFlow> {
     })
 }
 
-/// `display`: a legacy keyword or `<display-outside> || <display-inside>` (Display 3 §2).
-pub(crate) fn parse_display(v: &[Token]) -> Option<Display> {
+/// `display`: CSS Display 3 §2 full grammar, returning `(Display, Option<canonical_css>)`.
+pub(crate) fn parse_display_ext(v: &[Token]) -> Option<(Display, Option<&'static str>)> {
     use Display as D;
-    let words: Vec<String> = split_components(v).iter().map(|c| crate::values::comp_ident(c).map(str::to_ascii_lowercase)).collect::<Option<_>>()?;
-    let w: Vec<&str> = words.iter().map(String::as_str).collect();
-    let single = |w: &str| Some(match w {
-        "none" => D::None, "contents" => D::Contents, "block" | "flow" => D::Block, "inline" => D::Inline,
-        "inline-block" => D::InlineBlock, "flex" | "-webkit-box" | "-webkit-flex" => D::Flex,
-        "inline-flex" | "-webkit-inline-box" | "-webkit-inline-flex" => D::InlineFlex, "grid" => D::Grid,
-        "inline-grid" => D::InlineGrid, "table" => D::Table, "inline-table" => D::InlineTable,
-        "table-row-group" => D::TableRowGroup, "table-header-group" => D::TableHeaderGroup,
-        "table-footer-group" => D::TableFooterGroup, "table-row" => D::TableRow, "table-cell" => D::TableCell,
-        "table-caption" => D::TableCaption, "table-column" => D::TableColumn,
-        "table-column-group" => D::TableColumnGroup, "list-item" => D::ListItem, "flow-root" => D::FlowRoot,
-        "run-in" => D::Block, "ruby" => D::Inline,
-        _ => return None,
-    });
-    let pair = |outer: &str, inner: &str| Some(match (outer, inner) {
-        ("block", "flow") => D::Block, ("block", "flow-root") => D::FlowRoot, ("block", "flex") => D::Flex,
-        ("block", "grid") => D::Grid, ("block", "table") => D::Table, ("inline", "flow") => D::Inline,
-        ("inline", "flow-root") => D::InlineBlock, ("inline", "flex") => D::InlineFlex,
-        ("inline", "grid") => D::InlineGrid, ("inline", "table") => D::InlineTable,
-        _ => return None,
-    });
-    let outer = |x: &str| matches!(x, "block" | "inline");
-    match w.as_slice() {
-        [one] => single(one),
-        [a, b] if outer(a) && !outer(b) => pair(a, b),
-        [a, b] if outer(b) && !outer(a) => pair(b, a),
-        // `list-item` with `block` and/or `flow`, in any order.
-        _ if w.contains(&"list-item") && w.len() <= 3 => {
-            let rest: Vec<&str> = w.iter().copied().filter(|x| *x != "list-item").collect();
-            let ok = matches!(rest.as_slice(), [] | ["block"] | ["flow"] | ["block", "flow"] | ["flow", "block"]);
-            ok.then_some(D::ListItem)
-        }
-        _ => None,
+    let mut words = crate::values::components(v);
+    let first = crate::values::comp_ident(words.next()?)?;
+    let second = words.next();
+    if second.is_none() {
+        let lower;
+        let one = if first.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = first.to_ascii_lowercase();
+            &lower
+        } else { first };
+        return Some(match one {
+            "none" => (D::None, None), "contents" => (D::Contents, None),
+            "block" | "flow" => (D::Block, None), "inline" => (D::Inline, None),
+            "inline-block" => (D::InlineBlock, None), "flow-root" => (D::FlowRoot, None),
+            "flex" | "-webkit-flex" => (D::Flex, None),
+            "inline-flex" | "-webkit-inline-flex" => (D::InlineFlex, None),
+            "-webkit-box" => (D::Flex, Some("-webkit-box")),
+            "-webkit-inline-box" => (D::InlineFlex, Some("-webkit-inline-box")),
+            "grid" => (D::Grid, None), "inline-grid" => (D::InlineGrid, None),
+            "grid-lanes" => (D::Grid, Some("grid-lanes")),
+            "inline-grid-lanes" => (D::InlineGrid, Some("inline-grid-lanes")),
+            "table" => (D::Table, None), "inline-table" => (D::InlineTable, None),
+            "table-row-group" => (D::TableRowGroup, None), "table-header-group" => (D::TableHeaderGroup, None),
+            "table-footer-group" => (D::TableFooterGroup, None), "table-row" => (D::TableRow, None),
+            "table-cell" => (D::TableCell, None), "table-caption" => (D::TableCaption, None),
+            "table-column" => (D::TableColumn, None), "table-column-group" => (D::TableColumnGroup, None),
+            "list-item" => (D::ListItem, None),
+            "run-in" => (D::Block, Some("run-in")),
+            "ruby" => (D::Inline, Some("ruby")),
+            "ruby-base" => (D::Inline, Some("ruby-base")),
+            "ruby-text" => (D::Inline, Some("ruby-text")),
+            "ruby-base-container" => (D::Inline, Some("ruby-base-container")),
+            "ruby-text-container" => (D::Inline, Some("ruby-text-container")),
+            "math" => (D::Inline, Some("math")),
+            _ => return None,
+        });
     }
+    let mut words_lower = vec![first.to_ascii_lowercase()];
+    for component in second.into_iter().chain(words) {
+        words_lower.push(crate::values::comp_ident(component)?.to_ascii_lowercase());
+    }
+    let w: Vec<&str> = words_lower.iter().map(String::as_str).collect();
+    let is_outer = |x: &str| matches!(x, "block" | "inline" | "run-in");
+    let is_inner = |x: &str| matches!(x, "flow" | "flow-root" | "table" | "flex" | "grid" | "grid-lanes" | "ruby" | "math");
+    let list_count = w.iter().filter(|x| **x == "list-item").count();
+    if list_count > 1 {
+        return None;
+    }
+    if list_count == 1 {
+        if w.len() > 3 {
+            return None;
+        }
+        let (mut outer, mut inner) = (None, None);
+        for &tok in &w {
+            if tok == "list-item" { continue; }
+            if is_outer(tok) && outer.is_none() {
+                outer = Some(tok);
+            } else if matches!(tok, "flow" | "flow-root") && inner.is_none() {
+                inner = Some(tok);
+            } else {
+                return None;
+            }
+        }
+        let css = match (outer.unwrap_or("block"), inner.unwrap_or("flow")) {
+            ("block", "flow") => None,
+            ("block", "flow-root") => Some("flow-root list-item"),
+            ("inline", "flow") => Some("inline list-item"),
+            ("inline", "flow-root") => Some("inline flow-root list-item"),
+            ("run-in", "flow") => Some("run-in list-item"),
+            ("run-in", "flow-root") => Some("run-in flow-root list-item"),
+            _ => return None,
+        };
+        return Some((D::ListItem, css));
+    }
+    let [a, b] = w.as_slice() else { return None };
+    let (outer, inner) = if is_outer(a) && is_inner(b) {
+        (*a, *b)
+    } else if is_outer(b) && is_inner(a) {
+        (*b, *a)
+    } else {
+        return None;
+    };
+    Some(match (outer, inner) {
+        ("block", "flow") => (D::Block, None), ("block", "flow-root") => (D::FlowRoot, None),
+        ("block", "flex") => (D::Flex, None), ("block", "grid") => (D::Grid, None),
+        ("block", "grid-lanes") => (D::Grid, Some("grid-lanes")),
+        ("block", "table") => (D::Table, None), ("block", "ruby") => (D::Block, Some("block ruby")),
+        ("block", "math") => (D::Block, Some("block math")),
+        ("inline", "flow") => (D::Inline, None), ("inline", "flow-root") => (D::InlineBlock, None),
+        ("inline", "flex") => (D::InlineFlex, None), ("inline", "grid") => (D::InlineGrid, None),
+        ("inline", "grid-lanes") => (D::InlineGrid, Some("inline grid-lanes")),
+        ("inline", "table") => (D::InlineTable, None), ("inline", "ruby") => (D::Inline, Some("ruby")),
+        ("inline", "math") => (D::Inline, Some("math")),
+        ("run-in", "flow") => (D::Block, Some("run-in")),
+        ("run-in", "flow-root") => (D::FlowRoot, Some("run-in flow-root")),
+        ("run-in", "flex") => (D::Flex, Some("run-in flex")),
+        ("run-in", "grid") => (D::Grid, Some("run-in grid")),
+        ("run-in", "grid-lanes") => (D::Grid, Some("run-in grid-lanes")),
+        ("run-in", "table") => (D::Table, Some("run-in table")),
+        ("run-in", "ruby") => (D::Block, Some("run-in ruby")),
+        ("run-in", "math") => (D::Block, Some("run-in math")),
+        _ => return None,
+    })
+}
+
+/// Canonical Display 3 keyword serialization for `el.style.display`.
+pub(crate) fn canonical_display_css(v: &[Token]) -> Option<&'static str> {
+    let (d, ext) = parse_display_ext(v)?;
+    if let Some(s) = ext {
+        return Some(s);
+    }
+    Some(match d {
+        Display::None => "none", Display::Contents => "contents", Display::Block => "block",
+        Display::Inline => "inline", Display::InlineBlock => "inline-block", Display::FlowRoot => "flow-root",
+        Display::Flex => "flex", Display::InlineFlex => "inline-flex", Display::Grid => "grid",
+        Display::InlineGrid => "inline-grid", Display::Table => "table", Display::InlineTable => "inline-table",
+        Display::TableRowGroup => "table-row-group", Display::TableHeaderGroup => "table-header-group",
+        Display::TableFooterGroup => "table-footer-group", Display::TableRow => "table-row",
+        Display::TableCell => "table-cell", Display::TableCaption => "table-caption",
+        Display::TableColumn => "table-column", Display::TableColumnGroup => "table-column-group",
+        Display::ListItem => "list-item",
+    })
 }
 
 /// `auto || <ratio>`, where `<ratio>` is `<number [0,∞]> [ / <number [0,∞]> ]?`.
@@ -454,9 +661,9 @@ pub(crate) fn serialize_aspect_ratio(ar: AspectRatio) -> String {
 
 /// `none | <string>+`: every row has the same number of cells, and every
 /// named area is one filled rectangle (Grid 1 §7.3).
-pub(crate) fn parse_grid_template_areas(v: &[Token]) -> Option<Vec<GridArea>> {
+pub(crate) fn parse_grid_template_areas_dims(v: &[Token]) -> Option<(Vec<GridArea>, Option<(usize, usize)>)> {
     if ident_in(v, &["none"]) {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     for c in split_components(v) {
@@ -492,7 +699,8 @@ pub(crate) fn parse_grid_template_areas(v: &[Token]) -> Option<Vec<GridArea>> {
     }
     let count = |n: &str| rows.iter().flatten().filter(|c| c.as_deref() == Some(n)).count();
     let rect = |a: &GridArea| (a.row_end - a.row_start) * (a.col_end - a.col_start) == count(&a.name);
-    (!rows.is_empty() && areas.iter().all(rect)).then_some(areas)
+    let dims = (rows.len(), rows.first().map_or(0, Vec::len));
+    (!rows.is_empty() && areas.iter().all(rect)).then_some((areas, Some(dims)))
 }
 
 /// The used sizes of an empty grid's explicit tracks (Grid 1 §12): repeats
@@ -634,31 +842,56 @@ impl Builder<'_> {
                 }
             }
             P::TableLayout => assign!(table_layout, kw(v, &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)])),
-            P::GridTemplateColumns => assign!(grid_template_columns, template(v, ctx)),
-            P::GridTemplateRows => assign!(grid_template_rows, template(v, ctx)),
-            P::GridAutoColumns => assign!(grid_auto_columns, track_sizes(v, ctx)),
-            P::GridAutoRows => assign!(grid_auto_rows, track_sizes(v, ctx)),
+            P::GridTemplateColumns | P::GridTemplateRows => {
+                if let Some(sub) = crate::grid_shorthand::parse_subgrid_template(v) {
+                    if id == P::GridTemplateColumns {
+                        self.bx.grid_template_columns.clear();
+                        let ext = self.bx.ext.get_or_insert_with(Default::default);
+                        ext.grid_col_repeat_names = None;
+                        ext.set_extra(id, Some(sub));
+                    } else {
+                        self.bx.grid_template_rows.clear();
+                        let ext = self.bx.ext.get_or_insert_with(Default::default);
+                        ext.grid_row_repeat_names = None;
+                        ext.set_extra(id, Some(sub));
+                    }
+                    return true;
+                }
+                let Some((entries, rnames)) = template_ext(v, ctx) else { return false };
+                let opt = (!rnames.is_empty()).then_some(rnames);
+                if id == P::GridTemplateColumns {
+                    self.bx.grid_template_columns = entries;
+                    if opt.is_some() || self.bx.ext.is_some() {
+                        let ext = self.bx.ext.get_or_insert_with(Default::default);
+                        ext.grid_col_repeat_names = opt;
+                        ext.set_extra(id, None);
+                    }
+                } else {
+                    self.bx.grid_template_rows = entries;
+                    if opt.is_some() || self.bx.ext.is_some() {
+                        let ext = self.bx.ext.get_or_insert_with(Default::default);
+                        ext.grid_row_repeat_names = opt;
+                        ext.set_extra(id, None);
+                    }
+                }
+            }
+            P::GridAutoColumns => assign!(grid_auto_columns, track_sizes(v, ctx, false)),
+            P::GridAutoRows => assign!(grid_auto_rows, track_sizes(v, ctx, false)),
             P::GridAutoFlow => assign!(grid_auto_flow, auto_flow(v)),
             P::GridColumnStart => assign!(grid_column_start, grid_line(v)),
             P::GridColumnEnd => assign!(grid_column_end, grid_line(v)),
             P::GridRowStart => assign!(grid_row_start, grid_line(v)),
             P::GridRowEnd => assign!(grid_row_end, grid_line(v)),
             P::AspectRatio => assign!(aspect_ratio, parse_aspect_ratio(v, ctx)),
-            P::GridTemplateAreas => assign!(grid_template_areas, parse_grid_template_areas(v)),
-            P::JustifyItems | P::JustifySelf => {
-                let value = kw(v, &[
-                    ("auto", JustifySelf::Auto), ("normal", JustifySelf::Normal), ("stretch", JustifySelf::Stretch),
-                    ("start", JustifySelf::Start), ("flex-start", JustifySelf::Start),
-                    ("end", JustifySelf::End), ("flex-end", JustifySelf::End), ("center", JustifySelf::Center),
-                ]);
-                let Some(value) = value else { return false };
-                if id == P::JustifySelf {
-                    self.bx.justify_self = value;
-                } else if value != JustifySelf::Auto {
-                    self.bx.justify_items = value.resolve(JustifyItems::Stretch);
-                } else {
-                    return false;
+            P::GridTemplateAreas => {
+                let Some((areas, dims)) = parse_grid_template_areas_dims(v) else { return false };
+                self.bx.grid_template_areas = areas;
+                if dims.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.grid_areas_dims.is_some()) {
+                    self.bx.ext.get_or_insert_with(Default::default).grid_areas_dims = dims;
                 }
+            }
+            P::JustifyItems | P::JustifySelf => {
+                return self.apply_alignment(id, v);
             }
             _ => unreachable!("not a layout property"),
         }

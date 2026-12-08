@@ -2913,4 +2913,67 @@ mod tests {
         let got: Vec<u32> = frame.rgba[..32].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(got, texels.map(f32::to_bits), "the texels as stored");
     }
+
+    #[test]
+    fn eng3d_blend_add_and_max_rasterize_exact() {
+        let bin = splash_draw_binary(
+            r#"{
+                geom: shader.vertex_buffer(vec2f, nil)
+                rect: shader.instance(vec4f)
+                tint: shader.instance(vec4f)
+                vertex_pos: shader.vertex_position(vec4f)
+                pixel: shader.fragment_output(0, vec4f)
+                color: shader.varying(vec4f)
+                vertex: fn() {
+                    let p = self.rect.xy + self.geom * self.rect.zw
+                    self.color = self.tint
+                    self.vertex_pos = vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0)
+                }
+                fragment: fn() { self.pixel = self.color }
+            }"#,
+        )
+        .unwrap();
+        let (w, h) = (8u32, 8u32);
+        let c1 = [0.6f32, 0.2, 0.8, 0.5];
+        let c2 = [0.7f32, 0.5, 0.3, 0.75];
+        let px1 = c1.map(un8);
+        let px2 = c2.map(un8);
+        let add_px: [u8; 4] = core::array::from_fn(|k| un8(c2[k] + f32::from(px1[k]) / 255.0));
+        let max_px: [u8; 4] = core::array::from_fn(|k| un8(c2[k].max(f32::from(px1[k]) / 255.0)));
+        let premul_px = over(px1, c2);
+        assert_eq!(add_px, [255, 179, 255, 255], "ADD saturates R, B, and A");
+        assert_eq!(max_px, [179, 128, 204, 191], "MAX takes per-channel maximum");
+
+        let cases: &[(&str, Option<Blend>, [u8; 4])] = &[
+            ("NONE", None, px2),
+            ("PREMUL_OVER", Some(Blend::PREMUL_OVER), premul_px),
+            ("ADD", Some(Blend::ADD), add_px),
+            ("MAX", Some(Blend::MAX), max_px),
+        ];
+        let tx = SimNvTransport::default();
+        let mut dev = boot(&tx);
+        for &(name, blend, expected_overlap) in cases {
+            let mut s = Scene::new(bin.clone(), w, h);
+            UNIT_QUAD.iter().for_each(|v| s.vertex(&[("geom", v)]));
+            // Quad 1 covers x = 0..6, Quad 2 covers x = 2..8 (overlap x = 2..6).
+            s.instance(&[("rect", &[0.0, 0.0, 6.0 / 8.0, 1.0]), ("tint", &c1)]);
+            s.instance(&[("rect", &[2.0 / 8.0, 0.0, 6.0 / 8.0, 1.0]), ("tint", &c2)]);
+            s.instances = 2;
+            s.blend = blend;
+            s.clear = [0.0, 0.0, 0.0, 0.0];
+            let frame = render(&tx, &mut dev, &s).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    let want = if x < 2 {
+                        px1
+                    } else if x < 6 {
+                        expected_overlap
+                    } else {
+                        px2
+                    };
+                    assert_eq!(texel(&frame.rgba, w, x, y), want, "{name} pixel ({x}, {y})");
+                }
+            }
+        }
+    }
 }

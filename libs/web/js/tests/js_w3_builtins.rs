@@ -42,10 +42,12 @@ fn w3_annexb_global_lexical_is_skipped() {
         // B.3.3.3: an enclosing lexical of a direct eval also blocks the hoist.
         ("(function () { let q = 1; eval('{ function q() { return 2; } }'); return q; })()", "1"),
         ("(function () { eval('{ function q() { return 2; } }'); return q(); })()", "2"),
-        // B.3.3.1: `arguments` gets no new binding, but the copy still happens.
-        ("(function () { { function arguments() {} } return typeof arguments; })()", "function"),
-        ("(function () { var before = typeof arguments; { function arguments() {} } return before + ':' + typeof arguments; })()", "object:function"),
-        ("(function (a = 0) { { function arguments() {} } return typeof arguments; })()", "function"),
+        // B.3.2.1: when `argumentsObjectNeeded` is true, "arguments" is in
+        // `parameterNames`, so a block-scoped `function arguments()` is NOT hoisted
+        // (matching official Test262 annexB/language/function-code/block-decl-func-skip-arguments.js).
+        ("(function () { { function arguments() {} } return typeof arguments; })()", "object"),
+        ("(function () { var before = typeof arguments; var inside; { inside = typeof arguments; function arguments() {} } return before + ':' + inside + ':' + typeof arguments; })()", "object:function:object"),
+        ("(function (a = 0) { { function arguments() {} } return typeof arguments; })()", "object"),
     ]);
 }
 

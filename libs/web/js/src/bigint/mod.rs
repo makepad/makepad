@@ -104,6 +104,37 @@ impl JsBigInt {
         Self::from_parts(false, vec![v as u32, (v >> 32) as u32])
     }
 
+    pub fn from_i128(v: i128) -> Self {
+        let m = v.unsigned_abs();
+        Self::from_parts(
+            v < 0,
+            vec![m as u32, (m >> 32) as u32, (m >> 64) as u32, (m >> 96) as u32],
+        )
+    }
+
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.mag.len() > 4 {
+            return None;
+        }
+        let mut m = 0u128;
+        for (i, &limb) in self.mag.iter().enumerate() {
+            m |= (limb as u128) << (i * 32);
+        }
+        if self.neg {
+            if m == (i128::MAX as u128) + 1 {
+                Some(i128::MIN)
+            } else if m <= i128::MAX as u128 {
+                Some(-(m as i128))
+            } else {
+                None
+            }
+        } else if m <= i128::MAX as u128 {
+            Some(m as i128)
+        } else {
+            None
+        }
+    }
+
     /// The BigInt of a finite integral double, exactly; `None` otherwise.
     pub fn from_f64(n: f64) -> Option<Self> {
         if !n.is_finite() || n.fract() != 0.0 {

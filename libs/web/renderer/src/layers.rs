@@ -19,7 +19,7 @@ use crate::affine::{Affine, ColorMatrix};
 use crate::draw_web_box::RoundedClip;
 use crate::draw_web_calls::clip_vectors;
 use crate::draw_web_fx::{fx_passes, FxChain};
-use crate::paint_plan::{chain_unit, expand, intersect, reach, snapped_px, snapped_start, BackdropPlan, FxStage, LayerKind, LayerPlan, ShapeMask};
+use crate::paint_plan::{chain_unit, expand, intersect, reach, snapped_px, snapped_start, BackdropPlan, FxStage, LayerKind, LayerSpec, ShapeMask};
 use crate::painter::DisplayListPainter;
 use crate::wt;
 use makepad_widgets::makepad_draw::render_target::{RenderTarget, RenderTargetFormat};
@@ -96,13 +96,14 @@ script_mod! {
                     let d = self.rrect(local - self.box_rect.xy - half, half, self.box_radii)
                     cov = clamp(0.5 - d * self.box_scale, 0.0, 1.0)
                 }
-                return mix(below, filtered, cov * cover)
+                let f = filtered * (cov * cover)
+                return f + below * (1.0 - f.w)
             }
             let c = self.filter_color(self.bilinear(self.pos * self.image.size()))
             if self.aux_mode > 2.5 {
                 let mask = self.aux.sample_lod(self.pos, 0.0)
                 if self.aux_mode > 3.5 {
-                    cover = cover * dot(mask.xyz, vec3(0.2125, 0.7154, 0.0721))
+                    cover = cover * clamp(dot(mask.xyz, vec3(0.2125, 0.7154, 0.0721)), 0.0, 1.0)
                 } else { cover = cover * mask.w }
             } else if self.aux_mode > 0.5 {
                 // A shape mask stores the count of sixteen covered samples in one byte.
@@ -172,7 +173,18 @@ fn shape_mask(mask: &ShapeMask, first: (i32, i32), px: (u32, u32), dpi: f32) -> 
     let coverage = match mask.shape {
         wt::ClipShape::Ellipse { center, radii } => wt::ellipse_mask(view, m, *center, *radii),
         wt::ClipShape::Polygon { points, even_odd } => {
-            let device: Vec<_> = points.iter().map(|p| wt::Point::new(m[0] * p.x + m[2] * p.y + m[4], m[1] * p.x + m[3] * p.y + m[5])).collect();
+            let mut device: Vec<_> = points.iter().map(|p| wt::Point::new(m[0] * p.x + m[2] * p.y + m[4], m[1] * p.x + m[3] * p.y + m[5])).collect();
+            if xf.is_axis_aligned() && device.len() >= 3 {
+                let rectilinear = device.iter().enumerate().all(|(i, &a)| {
+                    let b = device[(i + 1) % device.len()];
+                    (a.x - b.x).abs() <= 1e-3 || (a.y - b.y).abs() <= 1e-3
+                });
+                if rectilinear {
+                    for v in &mut device {
+                        *v = wt::Point::new(v.x.round(), v.y.round());
+                    }
+                }
+            }
             wt::polygon_mask(view, &device, *even_odd)
         }
     };
@@ -292,6 +304,17 @@ impl LayerPool {
     }
 }
 
+/// The cropped copy of an enclosing layer handed to the next child layer that opens.
+pub(crate) struct ParentCrop {
+    pub(crate) texture: Texture,
+    /// Where the copy sits in the parent layer's pass coordinates.
+    pub(crate) rect: Rect,
+    /// Where the copy sits in viewport coordinates.
+    pub(crate) viewport_rect: Rect,
+    /// The render pass that draws the copy, registered as a producer via `cx.read_pass_id`.
+    pub(crate) pass_id: DrawPassId,
+}
+
 /// A layer being drawn.
 pub(crate) struct OpenLayer {
     /// The origin of the pass the layer sits in.
@@ -305,6 +328,8 @@ pub(crate) struct OpenLayer {
     mask_content: Option<Texture>,
     /// For a blended group: the copy of its owner under it, and where that copy is in the owner.
     blend_backdrop: Option<(Texture, Rect)>,
+    /// The cropped copy of the enclosing `PushBackdropHost` surface, inherited by nested layers.
+    pub(crate) host_backdrop: Option<(Texture, Rect, DrawPassId)>,
     splits: Vec<OpenSplit>,
     post: OpenChain,
 }
@@ -313,8 +338,8 @@ pub(crate) struct OpenLayer {
 enum OpenSplit {
     /// A backdrop filter's passes.
     Filter(OpenChain),
-    /// A blended group's backdrop: the target of the copy, and the part of the owner it takes.
-    Crop { slot: usize, rect: Rect },
+    /// A blended group's or host-backdrop's copy: its target, its place in the owner, and its viewport rect.
+    Crop { slot: usize, rect: Rect, viewport_rect: Rect },
 }
 
 /// A filter chain with its targets open, over `rect` of the layer.
@@ -403,13 +428,19 @@ impl DisplayListPainter {
     /// Runs an open chain over `input`, a texture of the layer whose texel (0, 0) is `offset`
     /// device pixels from the chain's. Each pass draws into its target, which is the pass being
     /// drawn once the one before it has closed. Returns the result and its device pixels per texel.
-    fn run_chain(&mut self, cx: &mut Cx2d, open: &OpenChain, input: Texture, offset: Vec2f) -> (Texture, (f64, f64)) {
+    fn run_chain(&mut self, cx: &mut Cx2d, open: &OpenChain, input: Texture, offset: Vec2f,
+        source_pass: Option<DrawPassId>) -> (Texture, (f64, f64)) {
         let dpi = cx.current_dpi_factor();
         let mut src = (input, (1.0, 1.0), offset);
         let mut stage = (usize::MAX, src.0.clone(), offset);
-        for (pass, &slot) in open.chain.passes.iter().zip(&open.passes) {
+        for (i, (pass, &slot)) in open.chain.passes.iter().zip(&open.passes).enumerate() {
             if pass.stage != stage.0 {
                 stage = (pass.stage, src.0.clone(), src.2);
+            }
+            if i == 0 {
+                if let Some(producer) = source_pass {
+                    cx.read_pass_id(producer);
+                }
             }
             let px = ((open.px.0 as f64 / pass.scale.0) as u32, (open.px.1 as f64 / pass.scale.1) as u32);
             self.draw_fx.draw_pass(cx, pass, (&src.0, src.1, src.2), (&stage.1, stage.2), px, dpi);
@@ -420,8 +451,8 @@ impl DisplayListPainter {
 
     /// Opens `layer` in the pass being drawn, whose viewport origin is `origin`. Returns the
     /// origin to draw the layer's content with.
-    pub(crate) fn begin_layer(&mut self, cx: &mut Cx2d, layer: &LayerPlan, origin: wt::Point,
-        blend_backdrop: Option<(Texture, Rect)>) -> (OpenLayer, wt::Point) {
+    pub(crate) fn begin_layer(&mut self, cx: &mut Cx2d, layer: &LayerSpec, origin: wt::Point,
+        parent_crop: Option<ParentCrop>, inherited_host: Option<(Texture, Rect, DrawPassId)>) -> (OpenLayer, wt::Point) {
         self.layers.tiles.clear();
         // A mask's target is also its hard pixel boundary. Snap in the parent pass so a
         // fractional viewport origin cannot expose one of the pool budget's spare edge texels.
@@ -434,16 +465,23 @@ impl DisplayListPainter {
         let inner = wt::Point::new((f64::from(origin.x) - rect.pos.x) as f32, (f64::from(origin.y) - rect.pos.y) as f32);
         let splits = if layer.kind == LayerKind::Mask { &layer.backdrops[..layer.content_splits] } else { &layer.backdrops };
         let (segments, splits) = self.open_segments(cx, splits, layer.extent, px, inner);
-        (OpenLayer { origin, rect, px, segments, splits, post, mask_content: None, blend_backdrop }, inner)
+        let (blend_backdrop, host_backdrop) = match parent_crop {
+            Some(crop) => (
+                Some((crop.texture.clone(), crop.rect)),
+                Some((crop.texture, crop.viewport_rect, crop.pass_id)),
+            ),
+            None => (None, inherited_host),
+        };
+        (OpenLayer { origin, rect, px, segments, splits, post, mask_content: None, blend_backdrop, host_backdrop }, inner)
     }
 
     /// Opens the segments of a layer's content and what each split needs between two of them.
-    /// A plan without filter stages is a blended group's split (`Planner::enter`).
+    /// A plan without filter stages is a blended group's or host-backdrop's crop split (`Planner::enter`).
     fn open_segments(&mut self, cx: &mut Cx2d, plans: &[BackdropPlan], extent: wt::Rect, px: (u32, u32),
         inner: wt::Point) -> (Vec<usize>, Vec<OpenSplit>) {
         let dpi = cx.current_dpi_factor();
         // The texture of each segment, first segment first: a new one after a backdrop filter,
-        // the same one after a blended group.
+        // the same one after a crop split.
         let mut textures = vec![self.layers.take(cx, px, RenderTargetFormat::Bgra8)];
         for plan in plans {
             let before = textures[textures.len() - 1];
@@ -458,13 +496,17 @@ impl DisplayListPainter {
             self.begin_target(cx, slot, px, dpi, kept_above);
             segments.push(slot);
             splits.push(if blend {
-                // The rectangle the group's own layer will take in this pass (`open_chain`).
+                // The rectangle the group's own layer or host-backdrop filter will read in this pass.
                 let (rect, crop) = layer_rect(plan.extent, inner, f64::from(dpi as f32), (1.0, 1.0));
+                let viewport_rect = Rect {
+                    pos: dvec2(rect.pos.x - f64::from(inner.x), rect.pos.y - f64::from(inner.y)),
+                    size: rect.size,
+                };
                 let slot = self.layers.take(cx, crop, RenderTargetFormat::Bgra8);
                 self.begin_target(cx, slot, crop, dpi, true);
-                OpenSplit::Crop { slot, rect }
+                OpenSplit::Crop { slot, rect, viewport_rect }
             } else {
-                let region = intersect(expand(plan.extent, reach(&plan.stages, dpi as f32)), extent);
+                let region = plan.host_region.unwrap_or_else(|| intersect(expand(plan.extent, reach(&plan.stages, dpi as f32)), extent));
                 OpenSplit::Filter(self.open_chain(cx, &plan.stages, region, inner))
             });
             kept_above = blend;
@@ -477,7 +519,7 @@ impl DisplayListPainter {
     }
 
     /// Keep the completed content (including its backdrop merges) and start the mask on transparent.
-    pub(crate) fn mask_source(&mut self, cx: &mut Cx2d, layer: &LayerPlan, open: &mut OpenLayer, origin: wt::Point) {
+    pub(crate) fn mask_source(&mut self, cx: &mut Cx2d, layer: &LayerSpec, open: &mut OpenLayer, origin: wt::Point) {
         self.layers.tiles.clear();
         open.mask_content = Some(self.close_target(cx, *open.segments.last().unwrap()));
         (open.segments, open.splits) = self.open_segments(cx, &layer.backdrops[layer.content_splits..], layer.extent, open.px, origin);
@@ -485,10 +527,9 @@ impl DisplayListPainter {
 
     /// Split `index` of the open `layer`: closes the segment drawn so far and starts the next.
     /// For a backdrop filter the next segment starts with the one before, filtered inside the
-    /// backdrop's box. For a blended group it carries on in the same texture, and the part of
-    /// it under the group is returned with its place in the layer, for the group's blend to
-    /// read. `origin` is the layer's content origin.
-    pub(crate) fn backdrop(&mut self, cx: &mut Cx2d, layer: &LayerPlan, open: &OpenLayer, index: usize, origin: wt::Point) -> Option<(Texture, Rect)> {
+    /// backdrop's box. For a blended group or host-backdrop split it carries on in the same texture,
+    /// and the cropped copy is returned for the child layer to read. `origin` is the layer's content origin.
+    pub(crate) fn backdrop(&mut self, cx: &mut Cx2d, layer: &LayerSpec, open: &OpenLayer, index: usize, origin: wt::Point) -> Option<ParentCrop> {
         let plan = &layer.backdrops[index];
         let segment = if open.mask_content.is_some() { index - layer.content_splits } else { index };
         self.layers.tiles.clear();
@@ -500,16 +541,17 @@ impl DisplayListPainter {
         let whole = Rect { pos: dvec2(0.0, 0.0), size: open.rect.size };
         let copy = match &open.splits[segment] {
             OpenSplit::Filter(chain) => {
-                self.merge_backdrop(cx, plan, chain, &below, whole, origin, dpi);
+                self.merge_backdrop(cx, plan, chain, &below, whole, origin, dpi, open.host_backdrop.as_ref());
                 None
             }
-            OpenSplit::Crop { slot, rect } => {
+            OpenSplit::Crop { slot, rect, viewport_rect } => {
                 // The copy's pass is `rect` of the layer: the layer's picture goes into it moved
                 // by that corner, a texel per pixel. Closing it leaves the next segment's pass,
                 // which already holds the picture.
+                let pass_id = self.layers.slots[*slot].target.pass.draw_pass_id();
                 let moved = Rect { pos: dvec2(-rect.pos.x, -rect.pos.y), size: whole.size };
                 self.draw_layer.draw_layer(cx, &below, None, moved, 1.0, None, None);
-                Some((self.close_target(cx, *slot), *rect))
+                Some(ParentCrop { texture: self.close_target(cx, *slot), rect: *rect, viewport_rect: *viewport_rect, pass_id })
             }
         };
         for rect in &plan.open_clips {
@@ -519,17 +561,54 @@ impl DisplayListPainter {
         copy
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_backdrop(&mut self, cx: &mut Cx2d, plan: &BackdropPlan, chain: &OpenChain, below: &Texture,
-        whole: Rect, origin: wt::Point, dpi: f64) {
+        whole: Rect, origin: wt::Point, dpi: f64, host_backdrop: Option<&(Texture, Rect, DrawPassId)>) {
         let xf = Affine::translation(origin.x, origin.y).then_inner(&plan.transform);
         let det = xf.a * xf.d - xf.b * xf.c;
+        let host = if plan.host_region.is_some() {
+            match host_backdrop {
+                Some(h) => Some(h),
+                None => {
+                    for &slot in &chain.passes { self.close_target(cx, slot); }
+                    self.draw_layer.draw_layer(cx, below, None, whole, 1.0, None, None);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if det == 0.0 || !det.is_finite() {
             for &slot in &chain.passes { self.close_target(cx, slot); }
             self.draw_layer.draw_layer(cx, below, None, whole, 1.0, None, None);
         } else {
-            let offset = vec2((chain.rect.pos.x * dpi).round() as f32, (chain.rect.pos.y * dpi).round() as f32);
-            let (filtered, _) = self.run_chain(cx, chain, below.clone(), offset);
-            let fx = if chain.passes.is_empty() { whole } else { chain.rect };
+            let (source, offset, source_pass, raw_fx) = match host {
+                Some((tex, host_vp, pass_id)) => {
+                    let chain_vp = dvec2(chain.rect.pos.x - f64::from(origin.x), chain.rect.pos.y - f64::from(origin.y));
+                    let offset = vec2(
+                        ((chain_vp.x - host_vp.pos.x) * dpi).round() as f32,
+                        ((chain_vp.y - host_vp.pos.y) * dpi).round() as f32,
+                    );
+                    let raw_fx = Rect {
+                        pos: dvec2(host_vp.pos.x + f64::from(origin.x), host_vp.pos.y + f64::from(origin.y)),
+                        size: host_vp.size,
+                    };
+                    (tex.clone(), offset, Some(*pass_id), raw_fx)
+                }
+                None => {
+                    let offset = vec2((chain.rect.pos.x * dpi).round() as f32, (chain.rect.pos.y * dpi).round() as f32);
+                    (below.clone(), offset, None, whole)
+                }
+            };
+            let (filtered, _) = self.run_chain(cx, chain, source, offset, source_pass);
+            let fx = if chain.passes.is_empty() {
+                if let Some(producer) = source_pass {
+                    cx.read_pass_id(producer);
+                }
+                raw_fx
+            } else {
+                chain.rect
+            };
             let draw = &mut self.draw_layer;
             draw.fx_rect = vec4(fx.pos.x as f32, fx.pos.y as f32, fx.size.x as f32, fx.size.y as f32);
             let t = snap_out(shift(plan.extent, origin), dpi as f32);
@@ -551,7 +630,7 @@ impl DisplayListPainter {
 
     /// Closes `open`, runs its filter chain and draws the result into the pass it sits in.
     /// Returns that pass's origin.
-    pub(crate) fn end_layer(&mut self, cx: &mut Cx2d, layer: &LayerPlan, open: OpenLayer) -> wt::Point {
+    pub(crate) fn end_layer(&mut self, cx: &mut Cx2d, layer: &LayerSpec, open: OpenLayer, list: &wt::DisplayList) -> wt::Point {
         let dpi = cx.current_dpi_factor();
         self.layers.tiles.clear();
         let last = self.close_target(cx, open.segments[open.segments.len() - 1]);
@@ -559,12 +638,12 @@ impl DisplayListPainter {
             self.draw_layer.aux_mode = if layer.luminance { 4.0 } else { 3.0 };
             (content, Some(last))
         } else if let Some(shape) = layer.shape.as_ref() {
-            let first = ((f64::from(open.rect.pos.x as f32 - open.origin.x) * dpi).round() as i32,
-                (f64::from(open.rect.pos.y as f32 - open.origin.y) * dpi).round() as i32);
+            let first = (((open.rect.pos.x - f64::from(open.origin.x)) * dpi).round() as i32,
+                ((open.rect.pos.y - f64::from(open.origin.y)) * dpi).round() as i32);
             self.draw_layer.aux_mode = 1.0;
-            (last, Some(self.layers.mask(cx, shape, first, open.px, dpi as f32)))
+            (last, Some(self.layers.mask(cx, &shape.borrowed(list), first, open.px, dpi as f32)))
         } else { (last, None) };
-        let (result, _) = self.run_chain(cx, &open.post, content, vec2(0.0, 0.0));
+        let (result, _) = self.run_chain(cx, &open.post, content, vec2(0.0, 0.0), None);
         let clip = layer.outer_clip.map(|clip| RoundedClip { rect: shift(clip.rect, open.origin), radii: clip.radii });
         match (layer.kind, &open.blend_backdrop) {
             (LayerKind::Blend(mode), Some((below, at))) => {

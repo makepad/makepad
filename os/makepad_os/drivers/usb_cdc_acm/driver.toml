@@ -1,0 +1,8 @@
+name = "usb_cdc_acm"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+usb_class = "02:02:*"
+caps = ["usb"]
+stage = "hotplug"
+allow_unsafe = false

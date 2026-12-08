@@ -108,11 +108,13 @@ struct StageCx<'a> {
     stage: Stage,
     io: &'a DrawIo,
     kills: bool,
-    /// Vertex: the attribute words written as the program's last act, and the registers that
-    /// hold them meanwhile.
-    stores: Vec<(u16, VRef)>,
-    /// Fragment: the output lanes by address (`16 * target + 4 * lane`) and their registers.
-    outputs: Vec<(u16, VRef)>,
+    /// Vertex: the attribute words written as the program's last act, the registers that
+    /// hold them meanwhile, and whether a register holds an explicit `f16` lane (widened to
+    /// its f32 word as it is written).
+    stores: Vec<(u16, VRef, bool)>,
+    /// Fragment: the output lanes by address (`16 * target + 4 * lane`), their registers, and
+    /// whether a register holds an explicit `f16` lane.
+    outputs: Vec<(u16, VRef, bool)>,
     /// Fragment: the fragment's clip w (the reciprocal of the interpolated 1/w), once a
     /// perspective lane was read.
     w: Option<VRef>,
@@ -863,6 +865,28 @@ impl<'a> Lower<'a> {
         self.copy(zero)
     }
 
+    /// The scalar of each lane of I/O global `ty`, in flattened order. An attribute or varying
+    /// lane is one 32-bit word; an explicit `f16` lane travels as its f32 word (the hardware
+    /// interpolates f32) and is an `f16` register inside the stage. Nothing narrows on its own.
+    fn io_scalars(&self, ty: TyId, out: &mut Vec<IrScalar>) -> R<()> {
+        match self.m.get(ty) {
+            IrTy::Array(elem, n) => {
+                for _ in 0..*n {
+                    self.io_scalars(*elem, out)?;
+                }
+                Ok(())
+            }
+            IrTy::Struct(s) => self.m.structs[*s as usize].fields.iter().try_for_each(|f| self.io_scalars(f.ty, out)),
+            _ => match self.elem(ty)? {
+                (s @ (Bool | F32 | I32 | U32 | F16), n) => {
+                    out.extend(core::iter::repeat_n(s, n));
+                    Ok(())
+                }
+                (s, _) => Err(format!("a draw stage's {s:?} I/O global: 32-bit or explicit f16 lanes only")),
+            },
+        }
+    }
+
     /// Every leaf of `ty` is one 32-bit word (what an attribute lane or a bank-0 word holds).
     fn words_only(&self, ty: TyId) -> R<()> {
         match self.m.get(ty) {
@@ -915,8 +939,12 @@ impl<'a> Lower<'a> {
                 if !scratch {
                     return Err(format!("unsupported SASS draw resource {:?} ({stage:?} stage)", g.kind));
                 }
-                self.words_only(g.ty)?;
-                Place::Regs(self.stage_lanes(stage, io, gi, n)?)
+                let mut scalars = Vec::with_capacity(n);
+                self.io_scalars(g.ty, &mut scalars)?;
+                if scalars.len() != n {
+                    return Err(format!("a draw stage's I/O global of {} lanes flattens to {n}", scalars.len()));
+                }
+                Place::Regs(self.stage_lanes(stage, io, gi, &scalars)?)
             };
             self.globals.push(Some(p));
         }
@@ -927,31 +955,42 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The `n` lanes of I/O global `global`: attribute loads, interpolated inputs, or zeroed
-    /// registers the epilogue writes out (and plain scratch for a lane `io` does not list).
-    fn stage_lanes(&mut self, stage: Stage, io: &DrawIo, global: u32, n: usize) -> R<Vec<VRef>> {
+    /// The lanes of I/O global `global`, one per entry of `scalars`: attribute loads,
+    /// interpolated inputs, or zeroed registers the epilogue writes out (and plain scratch for
+    /// a lane `io` does not list). An `f16` lane read from attribute memory is narrowed from its
+    /// f32 word (`F2FP.F16.F32`); one written out is widened back at the epilogue.
+    fn stage_lanes(&mut self, stage: Stage, io: &DrawIo, global: u32, scalars: &[IrScalar]) -> R<Vec<VRef>> {
+        let n = scalars.len();
         let find = |list: &[IoLane], c: usize| list.iter().find(|l| l.global == global && usize::from(l.comp) == c).copied();
         let mut regs = Vec::with_capacity(n);
         while regs.len() < n {
             let c = regs.len();
+            let half = scalars[c] == F16;
             if let (Stage::Vertex, Some(l)) = (stage, find(&io.vs_in, c)) {
                 // A whole attribute in one load when its other three lanes follow.
                 let quad = l.addr % 16 == 0 && c + 4 <= n && (1..4).all(|k| find(&io.vs_in, c + k).is_some_and(|x| x.addr == l.addr + 4 * k as u16));
                 let comps = if quad { 4 } else { 1 };
                 let d = self.def(Opc::Ald { offset: l.addr, comps }, None, Src::Zero, None);
-                regs.extend((0..comps).map(|k| VRef { v: d.v, c: k }));
+                for k in 0..comps {
+                    let word = VRef { v: d.v, c: k };
+                    let r = if scalars[c + usize::from(k)] == F16 { self.convert(word, F32, F16)? } else { word };
+                    regs.push(r);
+                }
                 continue;
             }
             let reg = match (stage, find(&io.varyings, c), find(&io.fs_out, c)) {
                 (Stage::Vertex, Some(l), _) => {
                     let r = self.zeroed();
-                    self.stage.as_mut().unwrap().stores.push((l.addr, r));
+                    self.stage.as_mut().unwrap().stores.push((l.addr, r, half));
                     r
                 }
-                (Stage::Fragment, Some(l), _) => self.interpolated(l),
+                (Stage::Fragment, Some(l), _) => {
+                    let r = self.interpolated(l);
+                    if half { self.convert(r, F32, F16)? } else { r }
+                }
                 (Stage::Fragment, None, Some(l)) => {
                     let r = self.zeroed();
-                    self.stage.as_mut().unwrap().outputs.push((l.addr, r));
+                    self.stage.as_mut().unwrap().outputs.push((l.addr, r, half));
                     r
                 }
                 _ => self.zeroed(),
@@ -992,8 +1031,15 @@ impl<'a> Lower<'a> {
     fn stage_epilogue(&mut self) -> R<()> {
         let Some(cx) = self.stage.as_mut() else { return Ok(()) };
         let stage = cx.stage;
-        let mut stores = core::mem::take(&mut cx.stores);
-        let mut outputs = core::mem::take(&mut cx.outputs);
+        let stores = core::mem::take(&mut cx.stores);
+        let outputs = core::mem::take(&mut cx.outputs);
+        // An explicit `f16` lane leaves as its f32 word (`HADD2.F32`), read at the end so it
+        // carries the lane's last value.
+        let mut widen = |list: Vec<(u16, VRef, bool)>| -> R<Vec<(u16, VRef)>> {
+            list.into_iter().map(|(addr, r, half)| Ok((addr, if half { self.convert(r, F16, F32)? } else { r }))).collect()
+        };
+        let mut stores = widen(stores)?;
+        let mut outputs = widen(outputs)?;
         stores.sort_by_key(|s| s.0);
         outputs.sort_by_key(|s| s.0);
         if stores.windows(2).chain(outputs.windows(2)).any(|w| w[0].0 == w[1].0) {
@@ -1101,6 +1147,7 @@ impl<'a> Lower<'a> {
                 let grads = self.gather(&[dx[0], dy[0], dx[1], dy[1]]);
                 self.def(Opc::Txd { dim: TexDim::D2 }, Some(head), Src::Reg(grads), None)
             }
+            SampleKind::Bias => return Err("SASS has no lod-bias sample yet (TEX.B.LB is not encoded)".into()),
             SampleKind::Video => return Err("SASS does not sample video textures".into()),
         };
         Ok((0..self.flat_len(ty).min(4) as u8).map(|c| VRef { v: quad.v, c }).collect())
@@ -3652,6 +3699,178 @@ mod division_tests {
                     assert_eq!((q0 + dq + fix, r1 - fix * d), (a / d, a % d), "{a}/{d}, reciprocal {b:#x}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod f16_stage_tests {
+    use crate::gfx::DrawIo;
+    use crate::isa::disasm::decode;
+    use crate::isa::{Opc, PhysInst, SassWord, Src};
+    use crate::{compile_draw, CompileOptions, CompiledDraw};
+    use makepad_script::makepad_shader::shader_ir_draw::build_sass_entries;
+    use makepad_script::shader_backend::ShaderBackend;
+    use makepad_script::shader_ir_draw::{compile_draw_shader_ir_with, IrCompileOptions};
+    use makepad_script::*;
+
+    /// A Splash draw shader compiled for SM120, `precise` or relaxed.
+    fn compile_splash(src: &str, precise: bool) -> Result<CompiledDraw, String> {
+        let mut host = ScriptVmHost::new(0i32, ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.capture_errors();
+        let code = format!("use mod.pod.*\nuse mod.math.*\nuse mod.shader\n{src}");
+        let value = vm.eval(ScriptMod::new("", "", "draw.splash", 0, 0, &code, &[]));
+        let errors = vm.take_errors();
+        if !errors.is_empty() {
+            return Err(format!("splash: {errors:?}"));
+        }
+        let obj = value.as_object().ok_or("not a draw shader object")?;
+        let output = compile_draw_shader_ir_with(&mut vm, obj, &IrCompileOptions::new(ShaderBackend::Metal, false, false, false, false));
+        if output.has_errors {
+            return Err(output.errors.join("\n"));
+        }
+        let mut ir = output.ir.clone();
+        let info = build_sass_entries(&output, &mut ir, &vm)?;
+        ir.precise = precise;
+        compile_draw(&ir, info.vertex, info.fragment, &DrawIo::from_info(&info)?, CompileOptions::default())
+    }
+
+    fn count(words: &[SassWord], f: impl Fn(Opc) -> bool) -> usize {
+        words.iter().enumerate().filter(|(k, w)| f(decode(**w, 16 * *k as u32).unwrap().inst.opc)).count()
+    }
+
+    /// The decoded program, and for each instruction the instructions that last wrote its
+    /// `a` register and each register its `b` operand reads (straight-line code: the writer
+    /// before it in program order).
+    struct Flow {
+        insts: Vec<PhysInst>,
+        a_from: Vec<Option<usize>>,
+        b_from: Vec<Vec<Option<usize>>>,
+    }
+
+    fn flow(words: &[SassWord]) -> Flow {
+        let insts: Vec<PhysInst> = words.iter().enumerate().map(|(k, w)| decode(*w, 16 * k as u32).unwrap().inst).collect();
+        let mut last = [None; 256];
+        let (mut a_from, mut b_from) = (Vec::new(), Vec::new());
+        for (k, i) in insts.iter().enumerate() {
+            a_from.push(i.a.and_then(|r| last[usize::from(r)]));
+            let reads = match i.opc { Opc::Ast { comps, .. } => comps, _ => 1 };
+            b_from.push(match i.b {
+                Src::Reg(r) => (0..reads).map(|j| last.get(usize::from(r) + usize::from(j)).copied().flatten()).collect(),
+                _ => Vec::new(),
+            });
+            let writes = match i.opc { Opc::Ald { comps, .. } => comps, Opc::Tex { .. } | Opc::Txd { .. } => 4, _ => 1 };
+            if let Some(d) = i.d.filter(|&d| d != 255) {
+                for j in 0..writes {
+                    if let Some(slot) = last.get_mut(usize::from(d) + usize::from(j)) {
+                        *slot = Some(k);
+                    }
+                }
+            }
+        }
+        Flow { insts, a_from, b_from }
+    }
+
+    impl Flow {
+        /// The instruction that made the value `at` names, looking through register moves.
+        fn origin(&self, mut at: Option<usize>) -> Option<usize> {
+            while let Some(k) = at {
+                if self.insts[k].opc != Opc::Mov {
+                    return Some(k);
+                }
+                at = self.b_from[k].first().copied().flatten();
+            }
+            None
+        }
+        fn opc(&self, at: Option<usize>) -> Option<Opc> {
+            self.origin(at).map(|k| self.insts[k].opc)
+        }
+    }
+
+    /// Explicit `f16` / `vec2h` / `vec3h` / `vec4h` varyings (ten f16 lanes, every one computed
+    /// from the geometry so none folds away) beside an f32 varying, with f16 locals and math
+    /// in both stages.
+    const F16_QUAD: &str = r#"{
+        geom: shader.vertex_buffer(vec2f, nil)
+        vertex_pos: shader.vertex_position(vec4f)
+        fb0: shader.fragment_output(0, vec4f)
+        uv: shader.varying(vec2f)
+        v_s: shader.varying(f16)
+        v_2: shader.varying(vec2h)
+        v_3: shader.varying(vec3h)
+        v_4: shader.varying(vec4h)
+        vertex: fn() {
+            self.uv = self.geom
+            let x = f16(self.geom.x)
+            let y = f16(self.geom.y)
+            self.v_s = x * 0.5h
+            self.v_2 = vec2h(x, y) + vec2h(0.25h, 0.125h)
+            self.v_3 = vec3h(y, x, x + y)
+            self.v_4 = mix(vec4h(0.0h), vec4h(x, y, 0.5h, 1.0h), y)
+            self.vertex_pos = vec4f(self.geom.x * 2.0 - 1.0, self.geom.y * 2.0 - 1.0, 0.0, 1.0)
+        }
+        fragment: fn() {
+            let gain = f16(clamp(self.uv.y, 0.0, 1.0))
+            let t = self.v_4 * vec4h(gain, gain, gain, 1.0h)
+            let r = t.x + self.v_s + self.v_2.x + self.v_3.x
+            let g = t.y + self.v_2.y + self.v_3.y
+            let b = t.z + self.v_3.z
+            self.fb0 = vec4f(f32(r), f32(g), f32(b), f32(t.w))
+        }
+    }"#;
+
+    #[test]
+    fn explicit_f16_varyings_compile_to_sm120() {
+        let f16_lanes = 1 + 2 + 3 + 4;
+        let is_ast = |o| matches!(o, Opc::Ast { .. });
+        let is_ipa = |o| matches!(o, Opc::Ipa { .. });
+        let is_widen = |o| matches!(o, Opc::F2F16 { .. });
+        let is_narrow = |o| matches!(o, Opc::F2Fp { .. });
+        for precise in [false, true] {
+            let d = compile_splash(F16_QUAD, precise).unwrap_or_else(|e| panic!("precise={precise}: {e}"));
+            let (vs, fs) = (&d.vertex.words, &d.fragment.words);
+            // Vertex: each f16 lane leaves as its f32 word, widened by `HADD2.F32` right
+            // before the `AST` that stores it.
+            let v = flow(vs);
+            assert!(count(vs, is_ast) >= 1, "precise={precise}: the vertex stage stores its varyings");
+            let widened_stores = (0..v.insts.len())
+                .filter(|&k| is_ast(v.insts[k].opc))
+                .flat_map(|k| v.b_from[k].clone())
+                .filter(|&w| v.opc(w).is_some_and(is_widen))
+                .count();
+            assert_eq!(widened_stores, f16_lanes, "precise={precise}: stored words widened from f16");
+            // Fragment: each f16 lane arrives as an interpolated f32 word (`IPA`, times the
+            // fragment's w for a perspective lane) and `F2FP.F16` narrows it.
+            let f = flow(fs);
+            let narrowed_inputs = (0..f.insts.len())
+                .filter(|&k| is_narrow(f.insts[k].opc))
+                .filter_map(|k| f.origin(f.b_from[k].first().copied().flatten()))
+                .filter(|&m| f.insts[m].opc == Opc::FMul { rz: true } && f.opc(f.a_from[m]).is_some_and(is_ipa))
+                .count();
+            assert_eq!(narrowed_inputs, f16_lanes, "precise={precise}: interpolated words narrowed to f16");
+        }
+    }
+
+    /// No automatic narrowing: an all-f32 draw has no f16 conversion anywhere.
+    #[test]
+    fn f32_draw_gets_no_f16_conversions() {
+        let src = r#"{
+            geom: shader.vertex_buffer(vec2f, nil)
+            vertex_pos: shader.vertex_position(vec4f)
+            fb0: shader.fragment_output(0, vec4f)
+            tint: shader.varying(vec4f)
+            vertex: fn() {
+                self.tint = vec4f(self.geom.x, self.geom.y, 0.5, 1.0) * 0.5
+                self.vertex_pos = vec4f(self.geom.x * 2.0 - 1.0, self.geom.y * 2.0 - 1.0, 0.0, 1.0)
+            }
+            fragment: fn() {
+                self.fb0 = self.tint * vec4f(2.0, 2.0, 2.0, 1.0)
+            }
+        }"#;
+        let d = compile_splash(src, false).unwrap();
+        for (stage, words) in [("vertex", &d.vertex.words), ("fragment", &d.fragment.words)] {
+            assert_eq!(count(words, |o| matches!(o, Opc::F2F16 { .. } | Opc::F2Fp { .. })), 0, "{stage}: an f32 draw narrowed");
         }
     }
 }

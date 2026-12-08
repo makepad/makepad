@@ -18,8 +18,8 @@ use makepad_os_core::hal::PhysAddr;
 use makepad_os_core::sync::TicketSpinLock;
 
 pub const PAGE: usize = 4096;
-// A maximum-size 32 MiB OTA frame also carries its wire header.
-pub const MAX_ORDER: usize = 15;
+// Match STORE_PUT_MAX_BYTES (128 MiB): buddy orders 0..=15 cover up to 128 MiB contiguous allocations.
+pub const MAX_ORDER: usize = 16;
 type Buddy = BuddyAllocator<'static, PAGE, MAX_ORDER>;
 
 struct Hhdm;

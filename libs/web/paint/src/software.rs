@@ -18,91 +18,55 @@ pub use crate::software_diff::{
 };
 use makepad_web_css::mul_affine;
 use makepad_web_types::{
-    BlendMode,
-    BorderRadii, BorderStyle, CanvasHandle, Color, CoverageMask, DisplayItem, DisplayList, EdgeSizes, FixedTextMeasurer,
-    FilterOp, FontMetrics, FontSpec, FormControlKind, ImageHandle, PictureRef, Point, Rect, TextDecoration, TextMeasurer,
+    media::VideoFrameSurface,
+    BlendMode, BorderRadii, BorderStyle, CanvasHandle, Color, CoverageMask, DisplayItem, DisplayList, EdgeSizes,
+    FilterOp, FontSpec, FormControlKind, ImageHandle, PictureRef, Point, Rect, SvgHandle, TextDecoration, VideoHandle,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[path = "software_fx.rs"]
 mod software_fx;
+#[path = "software_ellipse.rs"]
+mod software_ellipse;
 #[path = "software_layer.rs"]
 mod software_layer;
 #[path = "software_mask.rs"]
 mod software_mask;
 #[path = "software_blend.rs"]
 mod software_blend;
+#[path = "software_svg.rs"]
+mod software_svg;
+#[path = "software_svg_extra.rs"]
+mod software_svg_extra;
+#[path = "software_svg_filter.rs"]
+mod software_svg_filter;
+#[path = "software_svg_filter_ops.rs"]
+mod software_svg_filter_ops;
+#[path = "software_svg_geom.rs"]
+mod software_svg_geom;
+#[path = "software_svg_mask.rs"]
+mod software_svg_mask;
+#[path = "software_text.rs"]
+mod software_text;
+#[path = "software_video.rs"]
+mod software_video;
+#[path = "svg_defs_bridge.rs"]
+pub(crate) mod svg_defs_bridge;
+#[path = "transform_3d.rs"]
+pub(crate) mod transform_3d;
+pub use software_video::{nv12_to_rgba8, video_frame_to_rgba8};
 pub use software_blend::blend;
-use software_layer::{intersect, pixel_bounds, Clip, Layer, RoundedClip, Space, DEVICE_COORD_LIMIT};
 pub use software_fx::triple_box_blur;
+pub use software_svg::{rasterize_svg_document, rasterize_svg_document_with_measurer, SvgPicture};
+pub use software_text::{ahem_glyph_shape, is_ahem_font, AhemGlyphShape, AhemTextMeasurer};
+use software_layer::{intersect, pixel_bounds, Clip, Layer, RoundedClip, Space, DEVICE_COORD_LIMIT};
 
 pub const MAX_RASTER_DIM: u32 = 4096;
 pub const MAX_RASTER_PIXELS: usize = 4096 * 4096;
 /// Pushes nested deeper than this still pair with their pops but change nothing.
 pub const MAX_STATE_DEPTH: usize = 128;
 pub const MAX_SHADOW_BLUR_RADIUS: usize = 64;
-
-/// True when `font.families` names the W3C Ahem test font (case-insensitive).
-pub fn is_ahem_font(font: &FontSpec) -> bool {
-    font.families.iter().any(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').eq_ignore_ascii_case("ahem"))
-}
-
-/// The inked part of an Ahem glyph within its `1em` square.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AhemGlyphShape {
-    /// U+0020 and U+00A0.
-    Blank,
-    /// `X` and every other printable glyph: `y` in `[0, 1em]`.
-    FullSquare,
-    /// `É` (U+00C9) and `x`: `y` in `[0, 0.8em]`, above the baseline.
-    AscenderBar,
-    /// `p`: `y` in `[0.8em, 1em]`, below the baseline.
-    DescenderBar,
-}
-
-pub fn ahem_glyph_shape(ch: char) -> AhemGlyphShape {
-    match ch {
-        ' ' | '\u{A0}' => AhemGlyphShape::Blank,
-        '\u{C9}' | 'x' => AhemGlyphShape::AscenderBar,
-        'p' => AhemGlyphShape::DescenderBar,
-        _ => AhemGlyphShape::FullSquare,
-    }
-}
-
-/// Characters that take no advance: zero width space and control characters.
-fn zero_width(ch: char) -> bool {
-    ch == '\u{200B}' || ch.is_control()
-}
-
-/// East Asian wide and fullwidth characters: `1em` wide in every font, as in the fonts that have them.
-fn wide_glyph(ch: char) -> bool {
-    matches!(ch as u32, 0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x4DBF | 0x4E00..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1AFF0..=0x1B2FF | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD)
-}
-
-/// Ahem metrics (`ascent 0.8em`, `descent 0.2em`, `line-height 1em`, every
-/// glyph `1em` wide); every other font measures as [`FixedTextMeasurer`],
-/// with East Asian wide characters `1em` wide.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AhemTextMeasurer;
-
-impl TextMeasurer for AhemTextMeasurer {
-    fn font_metrics(&mut self, font: &FontSpec) -> FontMetrics {
-        if !is_ahem_font(font) {
-            return FixedTextMeasurer.font_metrics(font);
-        }
-        let em = font.size_px.max(0.0);
-        FontMetrics { ascent: em * 0.8, descent: em * 0.2, line_height: em }
-    }
-
-    fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
-        if !is_ahem_font(font) {
-            let wide = text.chars().filter(|c| wide_glyph(*c)).count() as f32;
-            return FixedTextMeasurer.measure_width(font, text) + wide * 0.4 * font.size_px.max(1.0);
-        }
-        text.chars().filter(|c| !zero_width(*c)).count() as f32 * font.size_px.max(0.0) + font.spacing(text)
-    }
-}
 
 /// Straight-alpha RGBA8 pixels, row by row (`rgba.len() == width * height * 4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +113,34 @@ impl RgbaFramebuffer {
 pub struct SoftwareResources {
     pub images: HashMap<ImageHandle, RgbaFramebuffer>,
     pub canvases: HashMap<CanvasHandle, RgbaFramebuffer>,
+    pub videos: HashMap<VideoHandle, RgbaFramebuffer>,
+    pub svgs: HashMap<SvgHandle, Arc<SvgPicture>>,
+}
+
+impl SoftwareResources {
+    /// Parses `source` and stores it under `handle`; invalid markup removes any prior entry.
+    pub fn put_svg(&mut self, handle: SvgHandle, source: &str) {
+        if let Some(pic) = SvgPicture::parse(source) {
+            self.svgs.insert(handle, Arc::new(pic));
+        } else {
+            self.svgs.remove(&handle);
+        }
+    }
+
+    /// Stores an already-parsed shared `SvgDocument` under `handle`.
+    pub fn put_svg_doc(&mut self, handle: SvgHandle, doc: Arc<makepad_svg::SvgDocument>) {
+        self.svgs.insert(handle, Arc::new(SvgPicture::from_doc(doc)));
+    }
+
+    pub fn remove_svg(&mut self, handle: SvgHandle) { self.svgs.remove(&handle); }
+
+    /// Converts and stores a decoded video frame for headless software rasterization.
+    pub fn put_video_frame(&mut self, handle: VideoHandle, frame: &VideoFrameSurface) {
+        if let Some(rgba) = video_frame_to_rgba8(frame) {
+            self.videos.insert(handle, RgbaFramebuffer { width: frame.width, height: frame.height, rgba });
+        }
+    }
+    pub fn remove_video(&mut self, handle: VideoHandle) { self.videos.remove(&handle); }
 }
 
 type Px = [f32; 4];
@@ -218,6 +210,9 @@ enum Kind {
     Transform,
     Mask,
     Group,
+    Transform3D,
+    Scene3D,
+    Plane3D,
 }
 
 enum Frame {
@@ -230,7 +225,11 @@ enum Frame {
     Mask { outer_clip: Clip, content: Option<Layer>, luminance: bool },
     /// The source of a mask that the depth cap left without layers: its draws are hidden.
     MaskHidden,
-    Group { layered: bool, blend: BlendMode },
+    Group { layered: bool, blend: BlendMode, backdrop_host: bool },
+    /// An SVG `<filter>`, `<clipPath>` or `<mask>` named by an HTML box.
+    Bridge(svg_defs_bridge::BridgeFrame),
+    /// A 3D rendering context, or one of its planes.
+    Space3d(transform_3d::Frame3d),
     Ignored(Kind),
 }
 
@@ -243,6 +242,8 @@ impl Frame {
             Frame::Filter { .. } => Kind::Filter,
             Frame::Mask { .. } | Frame::MaskHidden => Kind::Mask,
             Frame::Group { .. } => Kind::Group,
+            Frame::Bridge(b) => b.kind(),
+            Frame::Space3d(f) => f.kind(),
             Frame::Ignored(k) => *k,
         }
     }
@@ -250,6 +251,10 @@ impl Frame {
 
 struct Raster<'a> {
     layers: Vec<Layer>,
+    /// Enclosing backdrop layer indices saved by `PushGroup { Normal, isolate: false }`, consumed once by the element's `BackdropFilter`.
+    backdrop_hosts: Vec<Option<usize>>,
+    /// Inline SVG currently being drawn, for fragment references into the containing document.
+    inline_svg: Option<SvgHandle>,
     transform: [f32; 6],
     clip: Clip,
     frames: Vec<Frame>,
@@ -334,8 +339,14 @@ impl Raster<'_> {
             Frame::Filter { outer_clip, ops } => self.finish_filter(outer_clip, &ops),
             Frame::Mask { outer_clip, content, luminance } => self.finish_mask(outer_clip, content, luminance),
             Frame::MaskHidden => self.hidden -= 1,
-            Frame::Group { layered: true, blend } => self.blend_top(blend),
-            Frame::Group { .. } => {}
+            Frame::Group { layered, blend, backdrop_host } => {
+                if backdrop_host {
+                    self.backdrop_hosts.pop();
+                }
+                if layered {
+                    self.blend_top(blend);
+                }
+            }
             Frame::Opacity { layered, hidden } => {
                 if hidden {
                     self.hidden -= 1;
@@ -344,6 +355,8 @@ impl Raster<'_> {
                     self.composite_top();
                 }
             }
+            Frame::Bridge(b) => self.finish_bridge(b),
+            Frame::Space3d(f) => self.finish_3d(f),
             Frame::Ignored(_) => {}
         }
     }
@@ -393,7 +406,7 @@ impl Raster<'_> {
                 } else if a <= 0.0 {
                     self.hidden += 1;
                     self.push(Frame::Opacity { layered: false, hidden: true });
-                } else if a < 1.0 && self.hidden == 0 {
+                } else if software_fx::establishes_backdrop_root(item) && self.hidden == 0 {
                     let parent = self.layers.last().expect("base layer");
                     let mut layer = Layer::new(intersect(parent.bounds, self.clip.bounds), [0.0; 4], a);
                     layer.domain = intersect(parent.domain, self.clip.bounds);
@@ -426,10 +439,13 @@ impl Raster<'_> {
             DisplayItem::PushClipShape(shape) => self.push_shape(shape),
             DisplayItem::PushFilter { ops, .. } => self.push_filter(ops),
             DisplayItem::PopFilter => self.pop(Kind::Filter),
+            DisplayItem::PushSvgFilter { .. } | DisplayItem::PushSvgClipPath { .. } | DisplayItem::PushSvgMask { .. } => self.push_bridge(item),
+            DisplayItem::PushTransform3D { .. } | DisplayItem::PopTransform3D | DisplayItem::PushScene3D
+            | DisplayItem::BeginPlane3D { .. } | DisplayItem::EndPlane3D | DisplayItem::PopScene3D => self.item_3d(item),
             DisplayItem::PushMask { bounds } => self.push_mask(*bounds),
             DisplayItem::MaskSource { luminance } => self.mask_source(*luminance),
             DisplayItem::PopMask => self.pop(Kind::Mask),
-            DisplayItem::PushGroup { blend, isolate } => self.push_group(*blend, *isolate),
+            DisplayItem::PushGroup { blend, .. } => self.push_group(*blend, software_fx::establishes_backdrop_root(item)),
             DisplayItem::PopGroup => self.pop(Kind::Group),
             DisplayItem::BackdropFilter { rect, radii, ops } => self.backdrop(*rect, *radii, ops),
             DisplayItem::BoxShadow { rect, offset, blur, spread, color, radii, inset } => {
@@ -440,12 +456,16 @@ impl Raster<'_> {
                 self.text(*pos, *max_width, text, font, *color, *decoration),
             DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Image(id) } => {
                 if let Some(fb) = self.res.images.get(id).filter(|fb| fb.width > 0 && fb.height > 0 && !fb.rgba.is_empty()) {
-                    self.fill_tiled(*rect, *radii, *tile, *pitch, |u| fb.sample_tile(u, *tile));
+                    self.fill_tiled(*rect, *radii, *tile, *pitch, |u, size| fb.sample_tile(u, Rect::new(0.0, 0.0, size.width, size.height)));
                 }
             }
             DisplayItem::DrawImage { rect, image } => self.picture(*rect, self.res.images.get(image)),
             DisplayItem::DrawCanvas { rect, canvas } => self.picture(*rect, self.res.canvases.get(canvas)),
-            DisplayItem::DrawSvg { .. } | DisplayItem::FillImage { picture: PictureRef::Svg(_), .. } => {}
+            DisplayItem::DrawVideo { rect, video } => self.picture(*rect, self.res.videos.get(video)),
+            DisplayItem::DrawSvg { rect, svg } => self.draw_svg(*rect, *svg),
+            DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Svg(id) } => {
+                self.fill_svg(*rect, *radii, *tile, *pitch, *id);
+            }
             DisplayItem::FormControl { rect, kind, font_size, face, accent, ink, .. } => {
                 self.control(*rect, kind, *font_size, (*face, *accent, *ink));
             }
@@ -455,13 +475,29 @@ impl Raster<'_> {
 
 fn lerp_stops(stops: &[(f32, Px)], t: f32) -> Px {
     let Some(first) = stops.first() else { return [0.0; 4] };
-    if t <= first.0 {
+    if t.is_nan() || (!first.0.is_nan() && t <= first.0) {
         return first.1;
     }
     for w in stops.windows(2) {
         let ((a, ca), (b, cb)) = (w[0], w[1]);
-        if t <= b {
-            let k = if b > a { (t - a) / (b - a) } else { 1.0 };
+        if b.is_nan() || t <= b {
+            if ca == cb {
+                return ca;
+            }
+            let k = if a.is_nan() || b.is_nan() || !(b > a) {
+                1.0
+            } else {
+                let span = b - a;
+                if span.is_finite() {
+                    ((t - a) / span).clamp(0.0, 1.0)
+                } else if a.is_infinite() && b.is_infinite() {
+                    0.5
+                } else if a.is_infinite() {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
             return std::array::from_fn(|i| ca[i] + (cb[i] - ca[i]) * k);
         }
     }
@@ -504,13 +540,27 @@ impl Raster<'_> {
     #[allow(clippy::too_many_arguments)]
     fn shadow(&mut self, rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, radii: BorderRadii, inset: bool) {
         let Some(sp) = self.space() else { return };
-        if color.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        if color.a == 0 || (inset && (rect.width <= 0.0 || rect.height <= 0.0)) {
             return;
         }
         let r = (blur.max(0.0) * 0.5).round().min(MAX_SHADOW_BLUR_RADIUS as f32) as usize;
-        let grow = |v: f32, d: f32| if v > 0.0 { (v + d).max(0.0) } else { 0.0 };
+        // CSS Backgrounds 3 §7.1.1 / CSSWG #7103: cubic spread corner adjustment when
+        // expanding small radii, while preserving full circular/pill arcs (`2*r >= min(w, h)`).
+        let min_side = rect.width.min(rect.height);
+        let grow = |v: f32, d: f32| {
+            if v <= 0.0 {
+                0.0
+            } else if d > 0.0 && v < d && !(min_side > 0.0 && v * 2.0 >= min_side - 1e-3) {
+                v + d * (1.0 + (v / d - 1.0).powi(3))
+            } else {
+                (v + d).max(0.0)
+            }
+        };
         let d = if inset { -spread } else { spread };
         let shape = Rect::new(rect.x + offset.x - d, rect.y + offset.y - d, rect.width + 2.0 * d, rect.height + 2.0 * d);
+        if !inset && (shape.width <= 0.0 || shape.height <= 0.0) {
+            return;
+        }
         let shape_radii = BorderRadii { tl: grow(radii.tl, d), tr: grow(radii.tr, d), br: grow(radii.br, d), bl: grow(radii.bl, d) };
         let area = if inset { rect } else { shape };
         let bounds = intersect(
@@ -556,99 +606,61 @@ impl Raster<'_> {
         let widths = [w.top, w.right, w.bottom, w.left];
         let paint = styles.map(|s| !matches!(s, BorderStyle::None | BorderStyle::Hidden));
         let colors = colors.map(premul);
+        let side_color = |s: usize, d_norm: f32, p: Point| -> Px {
+            if !paint[s] {
+                return [0.0; 4];
+            }
+            let bw = widths[s];
+            let along = if s % 2 == 0 { p.x - rect.x } else { p.y - rect.y };
+            let on = match styles[s] {
+                BorderStyle::Double if bw >= 3.0 => !(1.0 / 3.0..2.0 / 3.0).contains(&d_norm),
+                BorderStyle::Dashed => along.rem_euclid(6.0 * bw) < 3.0 * bw,
+                BorderStyle::Dotted => along.rem_euclid(2.0 * bw) < bw,
+                _ => true,
+            };
+            if on { colors[s] } else { [0.0; 4] }
+        };
         self.blit(pixel_bounds(sp.device_rect(rect), 1.0), &|x, y| {
             let cov = sp.coverage(rect, outer_radii, x, y) * (1.0 - sp.coverage(inner, inner_radii, x, y));
             if cov <= 0.0 {
                 return [0.0; 4];
             }
             let p = sp.local(x, y);
-            // Depth into each side over its width: the least one owns the
-            // pixel, which draws the miters from outer to inner corners.
+            // Depth into each side over its width: the least two compete at corner miters.
             let depth = [p.y - rect.y, rect.right() - p.x, rect.bottom() - p.y, p.x - rect.x];
-            let mut side = 0;
-            let mut best = f32::MAX;
+            let (mut s1, mut b1) = (0usize, f32::MAX);
+            let (mut s2, mut b2) = (0usize, f32::MAX);
             for s in 0..4 {
-                if widths[s] > 0.0 && depth[s] / widths[s] < best {
-                    best = depth[s] / widths[s];
-                    side = s;
+                if widths[s] > 0.0 {
+                    let v = depth[s] / widths[s];
+                    if v < b1 {
+                        (s2, b2) = (s1, b1);
+                        (s1, b1) = (s, v);
+                    } else if v < b2 {
+                        (s2, b2) = (s, v);
+                    }
                 }
             }
-            if best == f32::MAX || !paint[side] {
+            if b1 == f32::MAX {
                 return [0.0; 4];
             }
-            let bw = widths[side];
-            let along = if side % 2 == 0 { p.x - rect.x } else { p.y - rect.y };
-            let on = match styles[side] {
-                BorderStyle::Double if bw >= 3.0 => !(1.0 / 3.0..2.0 / 3.0).contains(&best),
-                BorderStyle::Dashed => along.rem_euclid(6.0 * bw) < 3.0 * bw,
-                BorderStyle::Dotted => along.rem_euclid(2.0 * bw) < bw,
-                _ => true,
-            };
-            if on { scale(colors[side], cov) } else { [0.0; 4] }
+            let c1 = side_color(s1, b1, p);
+            if b1 < 1.0
+                && b2 < 1.0
+                && s1 % 2 != s2 % 2
+                && (paint[s1] != paint[s2] || colors[s1] != colors[s2] || styles[s1] != styles[s2])
+            {
+                let (w1, w2) = (widths[s1], widths[s2]);
+                let dist = (depth[s2] * w1 - depth[s1] * w2) / w1.hypot(w2) * sp.scale;
+                if dist < 0.5 {
+                    let t = (0.5 + dist).clamp(0.0, 1.0);
+                    let c2 = side_color(s2, b2, p);
+                    let blended: Px = std::array::from_fn(|k| c1[k] * t + c2[k] * (1.0 - t));
+                    return scale(blended, cov);
+                }
+            }
+            scale(c1, cov)
         });
-    }
-
-    fn text(&mut self, pos: Point, max_width: f32, text: &str, font: &FontSpec, color: Color, decoration: TextDecoration) {
-        let em = font.size_px.max(0.0);
-        let mut x = pos.x;
-        // Each cluster ends with the letter and word spacing of its font; none is zero.
-        let clusters = || makepad_web_types::spacing_clusters(text).map(|c| (c, font.cluster_spacing(c)));
-        if is_ahem_font(font) {
-            for (cluster, gap) in clusters() {
-                for ch in cluster.chars().filter(|c| !zero_width(*c)) {
-                    let (top, height) = match ahem_glyph_shape(ch) {
-                        AhemGlyphShape::Blank => (0.0, 0.0),
-                        AhemGlyphShape::FullSquare => (0.0, em),
-                        AhemGlyphShape::AscenderBar => (0.0, 0.8 * em),
-                        AhemGlyphShape::DescenderBar => (0.8 * em, 0.2 * em),
-                    };
-                    if height > 0.0 {
-                        self.fill(Rect::new(x, pos.y + top, em, height), BorderRadii::ZERO, color);
-                    }
-                    x += em;
-                }
-                x += gap;
-            }
-        } else {
-            let em = em.max(1.0);
-            let cell_h = 0.8 * em / 8.0;
-            for (ch, gap) in clusters().flat_map(|(c, gap)| { let last = c.chars().count() - 1; c.chars().enumerate().map(move |(i, ch)| (ch, if i == last { gap } else { 0.0 })) }) {
-                let code = ch as u32;
-                let advance = if wide_glyph(ch) { em } else { 0.6 * em };
-                let cell_w = advance / 6.0;
-                let bits = if (0x20..0x7F).contains(&code) { FONT_5X7[(code - 0x20) as usize] } else if ch.is_whitespace() { 0 } else { BOX_GLYPH };
-                for row in 0..7 {
-                    let line = (bits >> ((6 - row) * 5)) & 0x1F;
-                    let mut col = 0;
-                    while col < 5 {
-                        if line & (0x10 >> col) == 0 {
-                            col += 1;
-                            continue;
-                        }
-                        let start = col;
-                        while col < 5 && line & (0x10 >> col) != 0 {
-                            col += 1;
-                        }
-                        let cell = Rect::new(x + start as f32 * cell_w, pos.y + (row + 1) as f32 * cell_h, (col - start) as f32 * cell_w, cell_h);
-                        self.fill(cell, BorderRadii::ZERO, color);
-                    }
-                }
-                x += advance + gap;
-            }
-        }
-        if x > pos.x && (decoration.underline || decoration.overline || decoration.line_through) {
-            let width = if max_width.is_finite() && max_width > 0. { max_width } else { x - pos.x };
-            let thickness = decoration.thickness.unwrap_or((em / 12.0).max(1.0));
-            let ascent = AhemTextMeasurer.font_metrics(font).ascent;
-            let underline = decoration.underline_offset.map_or(em * 0.9, |o| ascent + o);
-            let ink = if decoration.color.a == 0 { color } else { decoration.color };
-            for (on, y, overline) in [(decoration.underline, underline, false),
-                (decoration.overline, 0., true), (decoration.line_through, em * 0.45, false)] {
-                if on && thickness > 0. {
-                    self.decoration(Rect::new(pos.x, pos.y+y, width, thickness), decoration.style, ink, overline);
-                }
-            }
-        }
     }
 
     fn picture(&mut self, rect: Rect, fb: Option<&RgbaFramebuffer>) {
@@ -667,9 +679,8 @@ impl Raster<'_> {
                 return [0.0; 4];
             }
             let p = sp.local(x, y);
-            let u = (((p.x - rect.x) / rect.width * fb.width as f32) as i64).clamp(0, fb.width as i64 - 1) as u32;
-            let v = (((p.y - rect.y) / rect.height * fb.height as f32) as i64).clamp(0, fb.height as i64 - 1) as u32;
-            scale(premul(fb.pixel(u, v)), cov)
+            let u = Point::new(p.x - rect.x, p.y - rect.y);
+            scale(fb.sample_tile(u, rect), cov)
         });
     }
 
@@ -698,6 +709,43 @@ impl Raster<'_> {
     }
 }
 
+/// When a rounded box background (`FillRect`/`FillImage`/`FillGradient`) is immediately covered
+/// by an opaque solid border on all four sides of the same box, returns a small inset behind the
+/// outer border edge so background pixels never bleed or double-composite at antialiased corners.
+fn opaque_border_inset(items: &[DisplayItem], idx: usize, rect: Rect, radii: BorderRadii) -> f32 {
+    if !has_radii(radii) {
+        return 0.0;
+    }
+    for next in items.get(idx + 1..).unwrap_or(&[]) {
+        match next {
+            DisplayItem::Border { rect: br, widths, colors, styles, radii: brad } => {
+                if *br == rect && *brad == radii {
+                    let ws = [widths.top, widths.right, widths.bottom, widths.left];
+                    if (0..4).all(|k| ws[k] >= 2.0 && styles[k] == BorderStyle::Solid && colors[k].a == 255) {
+                        return (ws.into_iter().fold(f32::INFINITY, f32::min) * 0.5).min(1.0);
+                    }
+                }
+                break;
+            }
+            DisplayItem::FillRect { .. }
+            | DisplayItem::FillImage { .. }
+            | DisplayItem::FillGradient { .. }
+            | DisplayItem::BoxShadow { inset: true, .. } => continue,
+            _ => break,
+        }
+    }
+    0.0
+}
+
+fn inset_rounded(rect: Rect, radii: BorderRadii, inset: f32) -> (Rect, BorderRadii) {
+    let r = Rect::new(rect.x + inset, rect.y + inset, (rect.width - 2.0 * inset).max(0.0), (rect.height - 2.0 * inset).max(0.0));
+    let rad = BorderRadii {
+        tl: (radii.tl - inset).max(0.0), tr: (radii.tr - inset).max(0.0),
+        br: (radii.br - inset).max(0.0), bl: (radii.bl - inset).max(0.0),
+    };
+    (r, rad)
+}
+
 /// Rasterizes `list` at its viewport size (each side clamped to
 /// `1..=MAX_RASTER_DIM`) over its canvas background, composited on white.
 pub fn rasterize_display_list(list: &DisplayList, resources: &SoftwareResources) -> RgbaFramebuffer {
@@ -709,14 +757,39 @@ pub fn rasterize_display_list(list: &DisplayList, resources: &SoftwareResources)
     let bounds = [0, 0, w, h];
     let mut r = Raster {
         layers: vec![Layer::new(bounds, base, 1.0)],
+        backdrop_hosts: Vec::new(), inline_svg: None,
         transform: IDENTITY,
         clip: Clip { bounds, shapes: Vec::new() },
         frames: Vec::new(),
         hidden: 0,
         res: resources,
     };
-    for item in &list.items {
-        r.item(item);
+    for (idx, item) in list.items.iter().enumerate() {
+        match item {
+            DisplayItem::FillRect { rect, color, radii } => {
+                let ins = opaque_border_inset(&list.items, idx, *rect, *radii);
+                let (rect, radii) = if ins > 0.0 { inset_rounded(*rect, *radii, ins) } else { (*rect, *radii) };
+                r.fill(rect, radii, *color);
+            }
+            DisplayItem::FillGradient { rect, radii, tile, pitch, fill } => {
+                let ins = opaque_border_inset(&list.items, idx, *rect, *radii);
+                let (rect, radii) = if ins > 0.0 { inset_rounded(*rect, *radii, ins) } else { (*rect, *radii) };
+                r.fill_gradient(rect, radii, *tile, *pitch, fill);
+            }
+            DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Image(id) } => {
+                if let Some(fb) = r.res.images.get(id).filter(|fb| fb.width > 0 && fb.height > 0 && !fb.rgba.is_empty()) {
+                    let ins = opaque_border_inset(&list.items, idx, *rect, *radii);
+                    let (rect, radii) = if ins > 0.0 { inset_rounded(*rect, *radii, ins) } else { (*rect, *radii) };
+                    r.fill_tiled(rect, radii, *tile, *pitch, |u, size| fb.sample_tile(u, Rect::new(0.0, 0.0, size.width, size.height)));
+                }
+            }
+            DisplayItem::FillImage { rect, radii, tile, pitch, picture: PictureRef::Svg(id) } => {
+                let ins = opaque_border_inset(&list.items, idx, *rect, *radii);
+                let (rect, radii) = if ins > 0.0 { inset_rounded(*rect, *radii, ins) } else { (*rect, *radii) };
+                r.fill_svg(rect, radii, *tile, *pitch, *id);
+            }
+            _ => r.item(item),
+        }
     }
     while let Some(kind) = r.frames.last().map(Frame::kind) {
         r.pop(kind);
@@ -730,29 +803,10 @@ pub fn rasterize_display_list(list: &DisplayList, resources: &SoftwareResources)
     fb
 }
 
-/// A hollow box for characters outside printable ASCII.
-const BOX_GLYPH: u64 = 0x7e318c63f;
-
-/// 5x7 glyphs for U+0020..=U+007E: seven rows of five bits, top row first.
-const FONT_5X7: [u64; 95] = [
-    0x000000000, 0x108421004, 0x294000000, 0x2bea52bea, 0x11f4717c4, 0x632222263, 0x32544564d, 0x108000000,
-    0x088842082, 0x208210888, 0x009575480, 0x0084f9080, 0x000003088, 0x0000f8000, 0x00000018c, 0x002222200,
-    0x3a33ae62e, 0x11842108e, 0x3a211111f, 0x7c441062e, 0x08ca97c42, 0x7e1e0862e, 0x1910f462e, 0x7c2222108,
-    0x3a317462e, 0x3a317844c, 0x018c03180, 0x018c03088, 0x088882082, 0x001f07c00, 0x208208888, 0x3a2111004,
-    0x3a216d6ae, 0x3a31fc631, 0x7a31f463e, 0x3a308422e, 0x72518c65c, 0x7e10f421f, 0x7e10f4210, 0x3a30bc62f,
-    0x4631fc631, 0x38842108e, 0x1c4210a4c, 0x4654c5251, 0x42108421f, 0x4775ac631, 0x4639ace31, 0x3a318c62e,
-    0x7a31f4210, 0x3a318d64d, 0x7a31f5251, 0x3e107043e, 0x7c8421084, 0x46318c62e, 0x46318c544, 0x4631ad6aa,
-    0x462a22a31, 0x462a21084, 0x7c222221f, 0x39084210e, 0x020820820, 0x38421084e, 0x115100000, 0x00000001f,
-    0x208000000, 0x000e0be2f, 0x4216cc63e, 0x000e8422e, 0x042d9c62f, 0x000e8fe0e, 0x1928e2108, 0x01f18bc2e,
-    0x4216cc631, 0x100c2108e, 0x080610a4c, 0x4212a6292, 0x30842108e, 0x001aad631, 0x0016cc631, 0x000e8c62e,
-    0x001e8fa10, 0x000d9bc21, 0x0016cc210, 0x000e8383e, 0x211c42126, 0x00118c66d, 0x00118c544, 0x00118d6aa,
-    0x001151151, 0x00118bc2e, 0x001f1111f, 0x088441082, 0x108421084, 0x208411088, 0x0008a8800,
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_web_types::Size;
+    use makepad_web_types::{Size, TextMeasurer};
 
     fn list(items: Vec<DisplayItem>) -> DisplayList {
         DisplayList { viewport: Size::new(40.0, 20.0), content_size: Size::ZERO, background: Color::WHITE, items }
@@ -815,5 +869,65 @@ mod tests {
         assert_eq!(k.max_difference, FuzzyRange { min: 0, max: 3 });
         assert!(parse_fuzzy_meta("0-2").is_none());
         assert!(FuzzySpec::EXACT.matches(&PixelDiff::default()));
+    }
+
+    #[test]
+    fn box_shadow_spread_cubic_circular_and_empty_box() {
+        let green = Color::rgb(0, 128, 0);
+        // Empty 0x0 box with positive spread still casts a solid shadow.
+        let empty = rasterize_display_list(
+            &list(vec![DisplayItem::BoxShadow {
+                rect: Rect::new(10.0, 10.0, 0.0, 0.0),
+                offset: Point::ZERO,
+                blur: 0.0,
+                spread: 4.0,
+                color: green,
+                radii: BorderRadii::ZERO,
+                inset: false,
+            }]),
+            &SoftwareResources::default(),
+        );
+        assert_eq!(empty.pixel(10, 10), green);
+        assert_eq!(empty.pixel(5, 10), Color::WHITE);
+        // Full circular arc (2*r == min_side) expands linearly by spread without flattening.
+        let circle = rasterize_display_list(
+            &list(vec![DisplayItem::BoxShadow {
+                rect: Rect::new(12.0, 6.0, 8.0, 8.0),
+                offset: Point::ZERO,
+                blur: 0.0,
+                spread: 4.0,
+                color: green,
+                radii: BorderRadii::all(4.0),
+                inset: false,
+            }]),
+            &SoftwareResources::default(),
+        );
+        assert_eq!(circle.pixel(9, 3), Color::WHITE, "expanded circle keeps radius 8 outside corner (8,2)");
+    }
+
+    #[test]
+    fn border_miter_stays_inside_corner_and_full_turn_cleans_trig_noise() {
+        let red = Color::rgb(255, 0, 0);
+        let lime = Color::rgb(0, 255, 0);
+        let fb = rasterize_display_list(
+            &list(vec![DisplayItem::Border {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                widths: EdgeSizes::all(6.0),
+                colors: [red, red, red, lime],
+                styles: [BorderStyle::Solid; 4],
+                radii: BorderRadii::ZERO,
+            }]),
+            &SoftwareResources::default(),
+        );
+        assert_eq!(fb.pixel(5, 6), lime, "straight left border past inner corner does not bleed top color");
+        // 360-degree turn with tiny trig noise snaps identically to identity on half-pixel rects.
+        let half = DisplayItem::FillRect { rect: Rect::new(2.5, 2.5, 6.0, 6.0), color: lime, radii: BorderRadii::ZERO };
+        let plain = rasterize_display_list(&list(vec![half.clone()]), &SoftwareResources::default());
+        let (s, c) = std::f32::consts::TAU.sin_cos();
+        let turned = rasterize_display_list(
+            &list(vec![DisplayItem::PushTransform([c, s, -s, c, -2e-5, 2e-5]), half, DisplayItem::PopTransform]),
+            &SoftwareResources::default(),
+        );
+        assert_eq!(plain.rgba, turned.rgba);
     }
 }

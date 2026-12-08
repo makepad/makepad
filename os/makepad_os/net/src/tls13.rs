@@ -7,9 +7,10 @@
 //! `TlsConn` takes bytes from the wire (`feed_wire`) and gives bytes for it (`take_wire`);
 //! `TlsStream` drives one over any `Read + Write` (a `std::net::TcpStream`).
 //!
-//! What a client checks of the server's certificate: that its CertificateVerify signature is
-//! right for the leaf's key, and, when `pinned_sha256` is set, that the leaf is that one. No
-//! chain is built and no name is matched: there is no trust store on the device.
+//! What a client checks of the server's certificate: its chain to the embedded Mozilla roots,
+//! validity and name (`TlsVerifyMode::WebPki`), or the leaf's SHA-256 pin; then the
+//! CertificateVerify signature for the leaf's key. The ClientHello (`tls13_hello.rs`) carries
+//! the extensions browsers send; a server picks its ALPN protocol with `set_server_alpn`.
 //!
 //! Records are numbered with 64-bit counters (`checked_add`): a TLS 1.3 connection updates
 //! its sending keys every 2^24 records; a counter that would wrap ends the connection.
@@ -17,15 +18,40 @@
 //! Cost: one P-256 or X25519 key exchange per handshake, plus one ECDSA signature (server) or
 //! verification (client); per record one AES-GCM pass over its bytes.
 
-use crate::crypto::{self, Aes128Gcm, Sha256};
+#![forbid(unsafe_code)]
+
+use crate::crypto::{self, Aes128Gcm};
+use crate::roots::RootStore;
+use crate::tls13_verify::{self, HashBuf, RecordAead, TranscriptHash};
+use hello::{
+    EXT_ALPN, EXT_COOKIE, EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET, EXT_KEY_SHARE, EXT_RENEGOTIATION_INFO,
+    EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS,
+};
+
+/// The ClientHello builder; a file beside this one, so the device's store needs no other root.
+#[path = "tls13_hello.rs"]
+mod hello;
+pub use hello::{decompress_certificate, CertDecompressor, TlsHelloProfile};
+pub use crate::tls13_verify::{
+    TlsCipherSuite, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256,
+};
+use crate::x509;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::{Arc, OnceLock};
 
-pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+/// The embedded Mozilla roots, parsed once per process: every WebPKI config shares them (a
+/// fresh parse checks the bundle's CRC over its 71 KiB, slow in debug builds).
+fn mozilla_roots() -> Arc<RootStore> {
+    static MOZILLA_ROOTS: OnceLock<Arc<RootStore>> = OnceLock::new();
+    Arc::clone(MOZILLA_ROOTS.get_or_init(|| Arc::new(RootStore::mozilla_embedded())))
+}
+
 pub const TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02B;
 const SCSV_RENEGOTIATION: u16 = 0x00FF;
 const GROUP_X25519: u16 = 0x001D;
 const GROUP_P256: u16 = 0x0017;
+const GROUP_P384: u16 = 0x0018;
 const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 
 const CT_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -44,17 +70,7 @@ const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_CLIENT_KEY_EXCHANGE: u8 = 16;
 const HS_FINISHED: u8 = 20;
 const HS_KEY_UPDATE: u8 = 24;
-const HS_MESSAGE_HASH: u8 = 254;
-
-const EXT_SERVER_NAME: u16 = 0;
-const EXT_SUPPORTED_GROUPS: u16 = 10;
-const EXT_EC_POINT_FORMATS: u16 = 11;
-const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
-const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
-const EXT_SUPPORTED_VERSIONS: u16 = 43;
-const EXT_COOKIE: u16 = 44;
-const EXT_KEY_SHARE: u16 = 51;
-const EXT_RENEGOTIATION_INFO: u16 = 0xFF01;
+const HS_COMPRESSED_CERTIFICATE: u8 = 25;
 
 /// The largest plaintext of one record.
 const MAX_PLAINTEXT: usize = 1 << 14;
@@ -82,6 +98,10 @@ pub enum TlsError {
     HandshakeFailure,
     BadCertificate,
     UnsupportedCertificate,
+    CertificateExpired,
+    CertificateNotYetValid,
+    UnknownCa,
+    HostnameMismatch,
     IllegalParameter,
     DecodeError,
     /// A Finished or a signature that does not verify.
@@ -106,8 +126,10 @@ impl TlsError {
             TlsError::BadRecordMac => 20,
             TlsError::RecordOverflow => 22,
             TlsError::HandshakeFailure => 40,
-            TlsError::BadCertificate => 42,
+            TlsError::BadCertificate | TlsError::CertificateNotYetValid | TlsError::HostnameMismatch => 42,
             TlsError::UnsupportedCertificate => 43,
+            TlsError::CertificateExpired => 45,
+            TlsError::UnknownCa => 48,
             TlsError::IllegalParameter => 47,
             TlsError::DecodeError => 50,
             TlsError::DecryptError => 51,
@@ -143,12 +165,57 @@ pub struct TlsServerConfig {
     pub cert_der: Vec<u8>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
+pub enum TlsVerifyMode {
+    /// Standard WebPKI verification against `RootStore` + UTC clock + SNI hostname.
+    WebPki { roots: Arc<RootStore>, now_utc_secs: Option<u64> },
+    /// Pin exact leaf certificate SHA-256 (existing tests / OTA / local peers).
+    PinnedSha256([u8; 32]),
+    /// Explicit opt-in skip (only for diagnostics / `connect_capture`).
+    InsecureSkipVerify,
+}
+
+#[derive(Clone)]
 pub struct TlsClientConfig {
-    /// Sent as SNI.
+    /// Sent as SNI (and verified against SAN in `TlsVerifyMode::WebPki`).
     pub server_name: Option<String>,
-    /// When set, the server's leaf certificate must have this SHA-256.
-    pub pinned_sha256: Option<[u8; 32]>,
+    /// Server certificate verification policy.
+    pub verify: TlsVerifyMode,
+    /// Optional ALPN protocol identifiers (e.g. `vec![b"http/1.1".to_vec()]`).
+    pub alpn: Vec<Vec<u8>>,
+    pub hello_profile: TlsHelloProfile,
+    pub cert_compress_algs: Vec<u16>,
+    pub cert_decompressor: Option<CertDecompressor>,
+}
+
+impl Default for TlsClientConfig {
+    fn default() -> Self {
+        Self::new(None, TlsVerifyMode::WebPki { roots: mozilla_roots(), now_utc_secs: None })
+    }
+}
+
+impl TlsClientConfig {
+    fn new(server_name: Option<String>, verify: TlsVerifyMode) -> Self {
+        Self {
+            server_name, verify, alpn: Vec::new(), hello_profile: TlsHelloProfile::Safari,
+            cert_compress_algs: Vec::new(), cert_decompressor: None,
+        }
+    }
+
+    /// Standard WebPKI verification with embedded roots and the system UTC clock.
+    pub fn webpki(host: impl Into<String>) -> Self {
+        Self { server_name: Some(host.into()), ..Self::default() }
+    }
+
+    /// Pin-verified client config (checks exact leaf SHA-256 and CertificateVerify).
+    pub fn pinned(server_name: Option<String>, sha256: [u8; 32]) -> Self {
+        Self::new(server_name, TlsVerifyMode::PinnedSha256(sha256))
+    }
+
+    /// Explicit opt-in unverified mode for certificate capture / diagnostics.
+    pub fn insecure(server_name: Option<String>) -> Self {
+        Self::new(server_name, TlsVerifyMode::InsecureSkipVerify)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,30 +317,6 @@ fn plain_record(out: &mut Vec<u8>, kind: u8, version: u16, payload: &[u8]) {
 // Key schedules
 // ---------------------------------------------------------------------------------------------
 
-/// HKDF-Expand-Label (RFC 8446 7.1).
-fn expand_label(secret: &[u8; 32], label: &str, context: &[u8], out: &mut [u8]) {
-    let mut info = Vec::with_capacity(10 + label.len() + context.len());
-    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
-    info.push(6 + label.len() as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label.as_bytes());
-    info.push(context.len() as u8);
-    info.extend_from_slice(context);
-    crypto::hkdf_expand(secret, &info, out);
-}
-
-fn derive_secret(secret: &[u8; 32], label: &str, transcript: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    expand_label(secret, label, transcript, &mut out);
-    out
-}
-
-fn finished_mac(secret: &[u8; 32], transcript: &[u8; 32]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    expand_label(secret, "finished", &[], &mut key);
-    crypto::hmac_sha256(&key, &[transcript])
-}
-
 /// TLS 1.2's PRF with SHA-256 (RFC 5246 5).
 fn prf12(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
     let mut a = crypto::hmac_sha256(secret, &[label, seed]);
@@ -287,18 +330,15 @@ fn prf12(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
 /// The protection of one direction's records.
 enum Protect {
     /// TLS 1.3: the nonce is the IV xor the record number; the content type is inside.
-    Tls13 { gcm: Aes128Gcm, iv: [u8; 12], seq: u64 },
+    Tls13 { aead: RecordAead, iv: [u8; 12], seq: u64 },
     /// TLS 1.2 GCM: a 4-byte salt, the record number sent as the explicit nonce.
     Tls12 { gcm: Aes128Gcm, salt: [u8; 4], seq: u64 },
 }
 
 impl Protect {
-    fn tls13(secret: &[u8; 32]) -> Protect {
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        expand_label(secret, "key", &[], &mut key);
-        expand_label(secret, "iv", &[], &mut iv);
-        Protect::Tls13 { gcm: Aes128Gcm::new(&key), iv, seq: 0 }
+    fn tls13(suite: TlsCipherSuite, secret: &HashBuf) -> Protect {
+        let (aead, iv) = RecordAead::from_secret(suite, secret);
+        Protect::Tls13 { aead, iv, seq: 0 }
     }
 
     fn seq(&self) -> u64 {
@@ -318,7 +358,7 @@ impl Protect {
     fn seal(&mut self, kind: u8, plain: &[u8], out: &mut Vec<u8>) -> Result<(), TlsError> {
         let seq = self.next_seq()?;
         match self {
-            Protect::Tls13 { gcm, iv, .. } => {
+            Protect::Tls13 { aead, iv, .. } => {
                 let mut nonce = *iv;
                 for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
                     *n ^= s;
@@ -328,7 +368,7 @@ impl Protect {
                 inner.push(kind);
                 let header = [CT_APPLICATION_DATA, 3, 3, ((inner.len() + 16) >> 8) as u8, (inner.len() + 16) as u8];
                 out.extend_from_slice(&header);
-                gcm.seal(&nonce, &header, &inner, out);
+                aead.seal(&nonce, &header, &inner, out);
             }
             Protect::Tls12 { gcm, salt, .. } => {
                 let mut nonce = [0u8; 12];
@@ -353,7 +393,7 @@ impl Protect {
         let seq = self.next_seq()?;
         let mut plain = Vec::with_capacity(payload.len());
         match self {
-            Protect::Tls13 { gcm, iv, .. } => {
+            Protect::Tls13 { aead, iv, .. } => {
                 if header[0] != CT_APPLICATION_DATA {
                     return Err(TlsError::UnexpectedMessage);
                 }
@@ -361,7 +401,7 @@ impl Protect {
                 for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
                     *n ^= s;
                 }
-                if !gcm.open(&nonce, header, payload, &mut plain) {
+                if !aead.open(&nonce, header, payload, &mut plain) {
                     return Err(TlsError::BadRecordMac);
                 }
                 // The content type is the last byte that is not padding.
@@ -430,12 +470,15 @@ struct ClientHello {
     ems: bool,
     renegotiation: bool,
     point_formats: bool,
+    /// The ALPN protocols offered, in the client's order.
+    alpn: Vec<Vec<u8>>,
 }
 
 pub struct TlsConn {
     is_client: bool,
     state: State,
     version: Option<NegotiatedVersion>,
+    suite: TlsCipherSuite,
     /// Wire bytes not yet a whole record.
     rx: Vec<u8>,
     /// Wire bytes to send.
@@ -443,26 +486,30 @@ pub struct TlsConn {
     /// Handshake bytes not yet a whole message.
     hs_buf: Vec<u8>,
     app_in: VecDeque<u8>,
-    transcript: Sha256,
+    transcript: TranscriptHash,
     read: Option<Protect>,
     write: Option<Protect>,
-    read_secret: [u8; 32],
-    write_secret: [u8; 32],
+    read_secret: HashBuf,
+    write_secret: HashBuf,
     /// The handshake secret, the handshake traffic secrets (client, server) and the
     /// application ones, until used.
-    hs_secret: [u8; 32],
-    hs_secrets: ([u8; 32], [u8; 32]),
-    ap_secrets: ([u8; 32], [u8; 32]),
+    hs_secret: HashBuf,
+    hs_secrets: (HashBuf, HashBuf),
+    ap_secrets: (HashBuf, HashBuf),
     random: [u8; 32],
     peer_random: [u8; 32],
     session_id: Vec<u8>,
     eph_x25519: [u8; 32],
     eph_p256: [u8; 32],
+    eph_p384: [u8; 48],
     /// The group of the key share this side sent (client) or chose (server).
     group: u16,
     client_cfg: TlsClientConfig,
     server_cfg: Option<TlsServerConfig>,
-    peer_cert: Option<Vec<u8>>,
+    peer_chain: Vec<Vec<u8>>,
+    negotiated_alpn: Option<Vec<u8>>,
+    /// A server's ALPN protocols, in its order of preference.
+    server_alpn: Vec<Vec<u8>>,
     peer_closed: bool,
     write_closed: bool,
     /// TLS 1.2: whether the extended master secret was agreed, the master secret, and the
@@ -473,8 +520,10 @@ pub struct TlsConn {
     pending_write12: Option<Protect>,
     /// Whether a HelloRetryRequest was part of this handshake.
     pub(crate) retried: bool,
-    /// Test hook: a server that prefers P-256 over X25519 (makes an X25519-first client retry).
-    pub(crate) prefer_p256: bool,
+    /// Test hook: the group a server prefers over X25519 (makes an X25519-first client retry).
+    pub(crate) prefer_group: Option<u16>,
+    /// Test hook: force the server arm to pick a specific TLS 1.3 cipher suite.
+    pub(crate) prefer_suite: Option<TlsCipherSuite>,
     /// Records sent under one key before a TLS 1.3 KeyUpdate.
     pub(crate) key_update_after: u64,
 }
@@ -488,31 +537,42 @@ impl TlsConn {
             *d = seed;
             seed = crypto::sha256(&seed);
         });
+        // The P-384 secret comes from the P-256 one, domain-separated: only one of them is used
+        // in a handshake, and its 256 bits exceed P-384's 192-bit security level.
+        let mut eph_p384 = crate::hash_ext::sha384(&[&b"mkp-p384-eph"[..], &eph_p256[..]].concat());
+        while crate::p384::p384_public_from_secret(&eph_p384).is_none() {
+            eph_p384 = crate::hash_ext::sha384(&eph_p384);
+        }
+        let z = HashBuf::zero(32);
         TlsConn {
             is_client,
             state: if is_client { State::ClientWaitServerHello } else { State::ServerWaitClientHello },
             version: None,
+            suite: TlsCipherSuite::Aes128GcmSha256,
             rx: Vec::new(),
             tx: Vec::new(),
             hs_buf: Vec::new(),
             app_in: VecDeque::new(),
-            transcript: Sha256::new(),
+            transcript: TranscriptHash::new(),
             read: None,
             write: None,
-            read_secret: [0; 32],
-            write_secret: [0; 32],
-            hs_secret: [0; 32],
-            hs_secrets: ([0; 32], [0; 32]),
-            ap_secrets: ([0; 32], [0; 32]),
+            read_secret: z,
+            write_secret: z,
+            hs_secret: z,
+            hs_secrets: (z, z),
+            ap_secrets: (z, z),
             random: random32,
             peer_random: [0; 32],
             session_id: Vec::new(),
             eph_x25519,
             eph_p256,
+            eph_p384,
             group: GROUP_X25519,
             client_cfg: TlsClientConfig::default(),
             server_cfg: None,
-            peer_cert: None,
+            peer_chain: Vec::new(),
+            negotiated_alpn: None,
+            server_alpn: Vec::new(),
             peer_closed: false,
             write_closed: false,
             ems12: false,
@@ -520,13 +580,17 @@ impl TlsConn {
             pending_read12: None,
             pending_write12: None,
             retried: false,
-            prefer_p256: false,
+            prefer_group: None,
+            prefer_suite: None,
             key_update_after: KEY_UPDATE_AFTER,
         }
     }
 
     /// A client; its ClientHello is ready in `take_wire` at once.
     pub fn new_client(cfg: TlsClientConfig, random32: [u8; 32], eph_x25519: [u8; 32], eph_p256: [u8; 32]) -> Result<Self, TlsError> {
+        if cfg.cert_decompressor.is_some() && cfg.cert_compress_algs.len() > 127 {
+            return Err(TlsError::IllegalParameter);
+        }
         let mut conn = TlsConn::new(true, random32, eph_x25519, eph_p256);
         conn.client_cfg = cfg;
         // A session id makes middleboxes take the TLS 1.3 handshake for a 1.2 resumption.
@@ -547,6 +611,12 @@ impl TlsConn {
         Ok(conn)
     }
 
+    /// A server's ALPN protocols, most preferred first (RFC 7301): the first one the client also
+    /// offers is chosen. Set before the ClientHello arrives.
+    pub fn set_server_alpn(&mut self, protocols: &[&[u8]]) {
+        self.server_alpn = protocols.iter().map(|p| p.to_vec()).collect();
+    }
+
     pub fn handshake_done(&self) -> bool {
         self.state == State::Connected
     }
@@ -555,9 +625,29 @@ impl TlsConn {
         self.version.filter(|_| self.handshake_done())
     }
 
+    /// Negotiated TLS 1.3 cipher suite (if TLS 1.3 completed).
+    pub fn cipher_suite(&self) -> Option<TlsCipherSuite> {
+        (self.handshake_done() && self.version == Some(NegotiatedVersion::Tls13)).then_some(self.suite)
+    }
+
+    /// Negotiated ALPN protocol identifier, if any.
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.negotiated_alpn.as_deref()
+    }
+
     /// The server's leaf certificate, as a client received it.
     pub fn peer_cert_der(&self) -> Option<&[u8]> {
-        self.peer_cert.as_deref()
+        self.peer_chain.first().map(|v| v.as_slice())
+    }
+
+    /// The server's full certificate chain (leaf first), as received in TLS `Certificate`.
+    pub fn peer_cert_chain_der(&self) -> &[Vec<u8>] {
+        &self.peer_chain
+    }
+
+    /// Plaintext bytes already decrypted and buffered for reading.
+    pub fn buffered_app_len(&self) -> usize {
+        self.app_in.len()
     }
 
     /// Whether the peer sent close_notify: no more application data comes.
@@ -721,25 +811,40 @@ impl TlsConn {
             (State::ClientWaitServerHello, HS_SERVER_HELLO) => self.client_on_server_hello(msg),
             (State::ClientWaitEncryptedExtensions, HS_ENCRYPTED_EXTENSIONS) => {
                 let mut r = Reader(body);
-                r.vec16()?;
+                let mut exts = Reader(r.vec16()?);
                 r.end()?;
+                while !exts.done() {
+                    let ext_kind = exts.u16()?;
+                    let mut ed = Reader(exts.vec16()?);
+                    if ext_kind == EXT_ALPN {
+                        let mut plist = Reader(ed.vec16()?);
+                        let proto = plist.vec8()?;
+                        plist.end()?;
+                        ed.end()?;
+                        if !self.client_cfg.alpn.iter().any(|p| p.as_slice() == proto) {
+                            return Err(TlsError::IllegalParameter);
+                        }
+                        self.negotiated_alpn = Some(proto.to_vec());
+                    }
+                }
                 self.transcript.update(msg);
                 self.state = State::ClientWaitCertificate;
                 Ok(())
             }
-            (State::ClientWaitCertificate, HS_CERTIFICATE) => self.client_on_certificate(msg),
+            (State::ClientWaitCertificate, HS_CERTIFICATE) => self.client_on_certificate_body(body, msg),
+            (State::ClientWaitCertificate, HS_COMPRESSED_CERTIFICATE) => self.client_on_compressed_certificate(msg),
             (State::ClientWaitCertificateVerify, HS_CERTIFICATE_VERIFY) => self.client_on_certificate_verify(msg),
             (State::ClientWaitFinished, HS_FINISHED) => self.client_on_finished(msg),
             (State::ServerWaitClientHello, HS_CLIENT_HELLO) => self.server_on_client_hello(msg),
             (State::ServerWaitFinished, HS_FINISHED) => {
-                let expected = finished_mac(&self.hs_secrets.0, &self.transcript_hash());
-                if !crypto::constant_time_eq(body, &expected) {
+                let expected = self.suite.finished_mac(&self.hs_secrets.0, &self.transcript_hash());
+                if !crypto::constant_time_eq(body, expected.as_slice()) {
                     return Err(TlsError::DecryptError);
                 }
                 self.transcript.update(msg);
                 self.key_change_aligned()?;
                 self.read_secret = self.ap_secrets.0;
-                self.read = Some(Protect::tls13(&self.read_secret));
+                self.read = Some(Protect::tls13(self.suite, &self.read_secret));
                 self.state = State::Connected;
                 Ok(())
             }
@@ -751,8 +856,8 @@ impl TlsConn {
         }
     }
 
-    fn transcript_hash(&self) -> [u8; 32] {
-        self.transcript.clone().finish()
+    fn transcript_hash(&self) -> HashBuf {
+        self.transcript.current_hash()
     }
 
     /// The shared secret of our ephemeral key for `group` and the peer's share.
@@ -770,6 +875,10 @@ impl TlsConn {
                 let share: &[u8; 65] = share.try_into().map_err(|_| TlsError::IllegalParameter)?;
                 Ok(crypto::p256_ecdh(&self.eph_p256, share).ok_or(TlsError::IllegalParameter)?.to_vec())
             }
+            GROUP_P384 => {
+                let share: &[u8; 97] = share.try_into().map_err(|_| TlsError::IllegalParameter)?;
+                Ok(crate::p384::p384_ecdh(&self.eph_p384, share).ok_or(TlsError::IllegalParameter)?.to_vec())
+            }
             _ => Err(TlsError::IllegalParameter),
         }
     }
@@ -777,63 +886,46 @@ impl TlsConn {
     fn public_share(&self, group: u16) -> Vec<u8> {
         match group {
             GROUP_P256 => crypto::p256_public_from_secret(&self.eph_p256).expect("a valid ephemeral secret").to_vec(),
+            GROUP_P384 => crate::p384::p384_public_from_secret(&self.eph_p384).expect("a valid ephemeral secret").to_vec(),
             _ => crypto::x25519_public(&self.eph_x25519).to_vec(),
         }
     }
 
     /// The handshake secrets from the shared secret and the transcript through ServerHello.
-    fn derive_handshake_secrets(&mut self, shared: &[u8]) -> [u8; 32] {
-        let early = crypto::hkdf_extract(&[0; 32], &[0; 32]);
-        let empty_hash = crypto::sha256(&[]);
-        let derived = derive_secret(&early, "derived", &empty_hash);
-        let hs = crypto::hkdf_extract(&derived, shared);
+    fn derive_handshake_secrets(&mut self, shared: &[u8]) -> HashBuf {
+        let zeros = [0u8; 48];
+        let z = &zeros[..self.suite.hash_len()];
+        let early = self.suite.hkdf_extract(z, z);
+        let empty_hash = self.suite.empty_hash();
+        let derived = self.suite.derive_secret(&early, "derived", &empty_hash);
+        let hs = self.suite.hkdf_extract(derived.as_slice(), shared);
         let h = self.transcript_hash();
-        self.hs_secrets = (derive_secret(&hs, "c hs traffic", &h), derive_secret(&hs, "s hs traffic", &h));
+        self.hs_secrets = (
+            self.suite.derive_secret(&hs, "c hs traffic", &h),
+            self.suite.derive_secret(&hs, "s hs traffic", &h),
+        );
         hs
     }
 
     /// The application secrets from the handshake secret and the transcript through the
     /// server's Finished.
-    fn derive_application_secrets(&mut self, hs: &[u8; 32]) {
-        let empty_hash = crypto::sha256(&[]);
-        let derived = derive_secret(hs, "derived", &empty_hash);
-        let master = crypto::hkdf_extract(&derived, &[0; 32]);
+    fn derive_application_secrets(&mut self, hs: &HashBuf) {
+        let zeros = [0u8; 48];
+        let z = &zeros[..self.suite.hash_len()];
+        let empty_hash = self.suite.empty_hash();
+        let derived = self.suite.derive_secret(hs, "derived", &empty_hash);
+        let master = self.suite.hkdf_extract(derived.as_slice(), z);
         let h = self.transcript_hash();
-        self.ap_secrets = (derive_secret(&master, "c ap traffic", &h), derive_secret(&master, "s ap traffic", &h));
+        self.ap_secrets = (
+            self.suite.derive_secret(&master, "c ap traffic", &h),
+            self.suite.derive_secret(&master, "s ap traffic", &h),
+        );
     }
 
     // --- the client --------------------------------------------------------------------------
 
     fn client_hello(&self, group: u16, cookie: Option<&[u8]>) -> Vec<u8> {
-        handshake(HS_CLIENT_HELLO, |m| {
-            m.extend_from_slice(&[3, 3]);
-            m.extend_from_slice(&self.random);
-            prefixed(m, 1, |m| m.extend_from_slice(&self.session_id));
-            prefixed(m, 2, |m| m.extend_from_slice(&TLS_AES_128_GCM_SHA256.to_be_bytes()));
-            m.extend_from_slice(&[1, 0]);
-            prefixed(m, 2, |m| {
-                if let Some(name) = &self.client_cfg.server_name {
-                    extension(m, EXT_SERVER_NAME, |m| {
-                        prefixed(m, 2, |m| {
-                            m.push(0);
-                            prefixed(m, 2, |m| m.extend_from_slice(name.as_bytes()));
-                        })
-                    });
-                }
-                extension(m, EXT_SUPPORTED_GROUPS, |m| prefixed(m, 2, |m| m.extend_from_slice(&[0x00, 0x1D, 0x00, 0x17])));
-                extension(m, EXT_SIGNATURE_ALGORITHMS, |m| prefixed(m, 2, |m| m.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes())));
-                extension(m, EXT_SUPPORTED_VERSIONS, |m| prefixed(m, 1, |m| m.extend_from_slice(&[3, 4])));
-                if let Some(cookie) = cookie {
-                    extension(m, EXT_COOKIE, |m| prefixed(m, 2, |m| m.extend_from_slice(cookie)));
-                }
-                extension(m, EXT_KEY_SHARE, |m| {
-                    prefixed(m, 2, |m| {
-                        m.extend_from_slice(&group.to_be_bytes());
-                        prefixed(m, 2, |m| m.extend_from_slice(&self.public_share(group)));
-                    })
-                });
-            });
-        })
+        hello::build_client_hello(&self.random, &self.session_id, &self.client_cfg, group, &self.public_share(group), cookie)
     }
 
     fn client_on_server_hello(&mut self, msg: &[u8]) -> Result<(), TlsError> {
@@ -845,6 +937,7 @@ impl TlsConn {
         let session_id = r.vec8()?;
         let suite = r.u16()?;
         let compression = r.u8()?;
+        if r.done() { return Err(TlsError::ProtocolVersion); }
         let mut exts = Reader(r.vec16()?);
         r.end()?;
         let (mut version, mut share, mut cookie) = (None, None, None);
@@ -864,21 +957,23 @@ impl TlsConn {
         if version != Some(0x0304) {
             return Err(TlsError::ProtocolVersion);
         }
-        if suite != TLS_AES_128_GCM_SHA256 || compression != 0 || session_id != self.session_id.as_slice() {
+        let chosen_suite = TlsCipherSuite::from_u16(suite).ok_or(TlsError::IllegalParameter)?;
+        if compression != 0 || session_id != self.session_id.as_slice() {
             return Err(TlsError::IllegalParameter);
         }
+        if self.retried && chosen_suite != self.suite {
+            return Err(TlsError::IllegalParameter);
+        }
+        self.suite = chosen_suite;
         if random == HRR_RANDOM {
             // A HelloRetryRequest: the server wants a share for another group.
             let Some((group, None)) = share else { return Err(TlsError::IllegalParameter) };
-            if self.retried || group == self.group || (group != GROUP_X25519 && group != GROUP_P256) {
+            if self.retried || group == self.group || !matches!(group, GROUP_X25519 | GROUP_P256 | GROUP_P384) {
                 return Err(TlsError::IllegalParameter);
             }
             self.retried = true;
             self.group = group;
-            let ch1 = self.transcript_hash();
-            self.transcript = Sha256::new();
-            self.transcript.update(&[HS_MESSAGE_HASH, 0, 0, 32]);
-            self.transcript.update(&ch1);
+            self.transcript.reset_for_hrr(chosen_suite);
             self.transcript.update(msg);
             let hello = self.client_hello(group, cookie.as_deref());
             self.transcript.update(&hello);
@@ -889,32 +984,31 @@ impl TlsConn {
         if group != self.group {
             return Err(TlsError::IllegalParameter);
         }
+        self.transcript.select_suite(chosen_suite);
         self.peer_random = random;
         self.transcript.update(msg);
         let shared = self.key_exchange(group, &key)?;
         self.hs_secret = self.derive_handshake_secrets(&shared);
         self.key_change_aligned()?;
-        self.read = Some(Protect::tls13(&self.hs_secrets.1));
+        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
+        // RFC 8446 §6: from here an alert (a certificate this client refuses) goes out under the
+        // client handshake key, which the server now reads with.
+        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
         self.version = Some(NegotiatedVersion::Tls13);
         self.state = State::ClientWaitEncryptedExtensions;
         Ok(())
     }
 
-    fn client_on_certificate(&mut self, msg: &[u8]) -> Result<(), TlsError> {
-        let mut r = Reader(&msg[4..]);
-        r.vec8()?; // the request context: empty for a server's certificate
-        let mut list = Reader(r.vec24()?);
-        r.end()?;
-        let leaf = list.vec24()?;
-        list.vec16()?; // its extensions
-        crypto::parse_x509_leaf(leaf)?;
-        if let Some(pin) = self.client_cfg.pinned_sha256 {
-            if crypto::sha256(leaf) != pin {
-                return Err(TlsError::BadCertificate);
-            }
-        }
-        self.peer_cert = Some(leaf.to_vec());
-        self.transcript.update(msg);
+    fn client_on_compressed_certificate(&mut self, msg: &[u8]) -> Result<(), TlsError> {
+        let body = decompress_certificate(&msg[4..], &self.client_cfg, MAX_HANDSHAKE_MESSAGE)?;
+        self.client_on_certificate_body(&body, msg)
+    }
+
+    fn client_on_certificate_body(&mut self, body: &[u8], transcript_msg: &[u8]) -> Result<(), TlsError> {
+        let chain = hello::parse_certificate_chain(body)?;
+        tls13_verify::verify_server_chain(&chain, &self.client_cfg)?;
+        self.peer_chain = chain;
+        self.transcript.update(transcript_msg);
         self.state = State::ClientWaitCertificateVerify;
         Ok(())
     }
@@ -924,40 +1018,33 @@ impl TlsConn {
         let scheme = r.u16()?;
         let sig = r.vec16()?;
         r.end()?;
-        if scheme != SIG_ECDSA_P256_SHA256 {
-            return Err(TlsError::IllegalParameter);
-        }
-        let leaf = crypto::parse_x509_leaf(self.peer_cert.as_deref().ok_or(TlsError::InternalError)?)?;
-        let content = certificate_verify_content(&self.transcript_hash());
-        let raw = crypto::ecdsa_raw_from_der(sig).ok_or(TlsError::DecodeError)?;
-        if !crypto::p256_verify(&leaf.point, &content, &raw) {
-            return Err(TlsError::DecryptError);
-        }
+        let leaf_der = self.peer_chain.first().ok_or(TlsError::InternalError)?;
+        let leaf = x509::parse_cert(leaf_der).map_err(|_| TlsError::BadCertificate)?;
+        tls13_verify::verify_certificate_verify(&leaf.pub_key, scheme, self.transcript_hash().as_slice(), sig)?;
         self.transcript.update(msg);
         self.state = State::ClientWaitFinished;
         Ok(())
     }
 
     fn client_on_finished(&mut self, msg: &[u8]) -> Result<(), TlsError> {
-        let expected = finished_mac(&self.hs_secrets.1, &self.transcript_hash());
-        if !crypto::constant_time_eq(&msg[4..], &expected) {
+        let expected = self.suite.finished_mac(&self.hs_secrets.1, &self.transcript_hash());
+        if !crypto::constant_time_eq(&msg[4..], expected.as_slice()) {
             return Err(TlsError::DecryptError);
         }
         self.transcript.update(msg);
         let hs = self.hs_secret;
         self.derive_application_secrets(&hs);
-        let verify = finished_mac(&self.hs_secrets.0, &self.transcript_hash());
-        let fin = handshake(HS_FINISHED, |m| m.extend_from_slice(&verify));
+        let verify = self.suite.finished_mac(&self.hs_secrets.0, &self.transcript_hash());
+        let fin = handshake(HS_FINISHED, |m| m.extend_from_slice(verify.as_slice()));
         self.transcript.update(&fin);
         // The compatibility ChangeCipherSpec, then the Finished under the handshake key.
         plain_record(&mut self.tx, CT_CHANGE_CIPHER_SPEC, 0x0303, &[1]);
-        self.write = Some(Protect::tls13(&self.hs_secrets.0));
         self.send_handshake(&fin)?;
         self.key_change_aligned()?;
         self.write_secret = self.ap_secrets.0;
         self.read_secret = self.ap_secrets.1;
-        self.write = Some(Protect::tls13(&self.write_secret));
-        self.read = Some(Protect::tls13(&self.read_secret));
+        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
+        self.read = Some(Protect::tls13(self.suite, &self.read_secret));
         self.state = State::Connected;
         Ok(())
     }
@@ -977,7 +1064,7 @@ impl TlsConn {
         if !compression.contains(&0) {
             return Err(TlsError::IllegalParameter);
         }
-        let mut hello = ClientHello { legacy_version, random, session_id, suites, versions: Vec::new(), groups: Vec::new(), shares: Vec::new(), sig_algs: Vec::new(), ems: false, renegotiation: false, point_formats: false };
+        let mut hello = ClientHello { legacy_version, random, session_id, suites, versions: Vec::new(), groups: Vec::new(), shares: Vec::new(), sig_algs: Vec::new(), ems: false, renegotiation: false, point_formats: false, alpn: Vec::new() };
         hello.renegotiation = hello.suites.contains(&SCSV_RENEGOTIATION);
         if r.done() {
             return Ok(hello);
@@ -1008,6 +1095,12 @@ impl TlsConn {
                     }
                 }
                 EXT_EC_POINT_FORMATS => hello.point_formats = true,
+                EXT_ALPN => {
+                    let mut list = Reader(d.vec16()?);
+                    while !list.done() {
+                        hello.alpn.push(list.vec8()?.to_vec());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1016,8 +1109,17 @@ impl TlsConn {
 
     fn server_on_client_hello(&mut self, msg: &[u8]) -> Result<(), TlsError> {
         let hello = TlsConn::parse_client_hello(&msg[4..])?;
-        if hello.versions.contains(&0x0304) && hello.suites.contains(&TLS_AES_128_GCM_SHA256) {
-            return self.server13_on_client_hello(msg, hello);
+        if hello.versions.contains(&0x0304) {
+            let suite = if let Some(pref) = self.prefer_suite {
+                hello.suites.contains(&(pref as u16)).then_some(pref)
+            } else {
+                [TlsCipherSuite::Aes128GcmSha256, TlsCipherSuite::Aes256GcmSha384, TlsCipherSuite::ChaCha20Poly1305Sha256]
+                    .into_iter()
+                    .find(|&s| hello.suites.contains(&(s as u16)))
+            };
+            if let Some(suite) = suite {
+                return self.server13_on_client_hello(msg, hello, suite);
+            }
         }
         if self.retried {
             return Err(TlsError::IllegalParameter); // the second hello must offer what the first did
@@ -1028,11 +1130,15 @@ impl TlsConn {
         Err(if hello.versions.is_empty() && hello.legacy_version < 0x0303 { TlsError::ProtocolVersion } else { TlsError::HandshakeFailure })
     }
 
-    fn server13_on_client_hello(&mut self, msg: &[u8], hello: ClientHello) -> Result<(), TlsError> {
+    fn server13_on_client_hello(&mut self, msg: &[u8], hello: ClientHello, suite: TlsCipherSuite) -> Result<(), TlsError> {
         if !hello.sig_algs.contains(&SIG_ECDSA_P256_SHA256) {
             return Err(TlsError::HandshakeFailure);
         }
-        let preference: [u16; 2] = if self.prefer_p256 { [GROUP_P256, GROUP_X25519] } else { [GROUP_X25519, GROUP_P256] };
+        if self.retried && suite != self.suite {
+            return Err(TlsError::IllegalParameter);
+        }
+        self.suite = suite;
+        let preference = self.prefer_group.into_iter().chain([GROUP_X25519, GROUP_P256, GROUP_P384]);
         let group = preference.into_iter().find(|g| hello.groups.contains(g)).ok_or(TlsError::HandshakeFailure)?;
         let share = hello.shares.iter().find(|(g, _)| *g == group).map(|(_, key)| key.clone());
         let Some(share) = share else {
@@ -1043,10 +1149,7 @@ impl TlsConn {
             self.retried = true;
             self.group = group;
             self.transcript.update(msg);
-            let ch1 = self.transcript_hash();
-            self.transcript = Sha256::new();
-            self.transcript.update(&[HS_MESSAGE_HASH, 0, 0, 32]);
-            self.transcript.update(&ch1);
+            self.transcript.reset_for_hrr(suite);
             let hrr = self.server_hello(&HRR_RANDOM, &hello.session_id, |m| m.extend_from_slice(&group.to_be_bytes()));
             self.transcript.update(&hrr);
             plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &hrr);
@@ -1055,6 +1158,7 @@ impl TlsConn {
         if self.retried && group != self.group {
             return Err(TlsError::IllegalParameter);
         }
+        self.transcript.select_suite(suite);
         self.group = group;
         self.peer_random = hello.random;
         self.version = Some(NegotiatedVersion::Tls13);
@@ -1070,11 +1174,20 @@ impl TlsConn {
         plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &sh);
         let hs = self.derive_handshake_secrets(&shared);
         self.key_change_aligned()?;
-        self.write = Some(Protect::tls13(&self.hs_secrets.1));
-        self.read = Some(Protect::tls13(&self.hs_secrets.0));
+        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
+        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
 
         let cfg = self.server_cfg.clone().ok_or(TlsError::InternalError)?;
-        let ee = handshake(HS_ENCRYPTED_EXTENSIONS, |m| m.extend_from_slice(&[0, 0]));
+        // RFC 7301 §3.2: the server's most preferred protocol the client offered.
+        self.negotiated_alpn = self.server_alpn.iter().find(|p| hello.alpn.contains(p)).cloned();
+        let alpn = self.negotiated_alpn.clone();
+        let ee = handshake(HS_ENCRYPTED_EXTENSIONS, |m| {
+            prefixed(m, 2, |m| {
+                if let Some(proto) = &alpn {
+                    extension(m, EXT_ALPN, |m| prefixed(m, 2, |m| prefixed(m, 1, |m| m.extend_from_slice(proto))));
+                }
+            })
+        });
         self.transcript.update(&ee);
         let cert = handshake(HS_CERTIFICATE, |m| {
             m.push(0);
@@ -1085,20 +1198,21 @@ impl TlsConn {
         });
         self.transcript.update(&cert);
         let d: &[u8; 32] = cfg.key_x963[65..].try_into().unwrap();
-        let sig = crypto::p256_sign_rfc6979(d, &certificate_verify_content(&self.transcript_hash())).ok_or(TlsError::InternalError)?;
+        let cv_content = tls13_verify::certificate_verify_content(self.transcript_hash().as_slice());
+        let sig = crypto::p256_sign_rfc6979(d, &cv_content).ok_or(TlsError::InternalError)?;
         let cv = handshake(HS_CERTIFICATE_VERIFY, |m| {
             m.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
             prefixed(m, 2, |m| m.extend_from_slice(&crypto::ecdsa_der_from_raw(&sig)));
         });
         self.transcript.update(&cv);
-        let verify = finished_mac(&self.hs_secrets.1, &self.transcript_hash());
-        let fin = handshake(HS_FINISHED, |m| m.extend_from_slice(&verify));
+        let verify = self.suite.finished_mac(&self.hs_secrets.1, &self.transcript_hash());
+        let fin = handshake(HS_FINISHED, |m| m.extend_from_slice(verify.as_slice()));
         self.transcript.update(&fin);
         let flight = [ee, cert, cv, fin].concat();
         self.send_handshake(&flight)?;
         self.derive_application_secrets(&hs);
         self.write_secret = self.ap_secrets.1;
-        self.write = Some(Protect::tls13(&self.write_secret));
+        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
         self.state = State::ServerWaitFinished;
         Ok(())
     }
@@ -1108,7 +1222,7 @@ impl TlsConn {
             m.extend_from_slice(&[3, 3]);
             m.extend_from_slice(random);
             prefixed(m, 1, |m| m.extend_from_slice(session_id));
-            m.extend_from_slice(&TLS_AES_128_GCM_SHA256.to_be_bytes());
+            m.extend_from_slice(&(self.suite as u16).to_be_bytes());
             m.push(0);
             prefixed(m, 2, |m| {
                 extension(m, EXT_SUPPORTED_VERSIONS, |m| m.extend_from_slice(&[3, 4]));
@@ -1124,10 +1238,11 @@ impl TlsConn {
             _ => return Err(TlsError::DecodeError),
         };
         self.key_change_aligned()?;
-        let mut next = [0u8; 32];
-        expand_label(&self.read_secret, "traffic upd", &[], &mut next);
-        self.read_secret = next;
-        self.read = Some(Protect::tls13(&self.read_secret));
+        let mut next = [0u8; 48];
+        let n = self.suite.hash_len();
+        self.suite.hkdf_expand_label(&self.read_secret, "traffic upd", &[], &mut next[..n]);
+        self.read_secret = HashBuf::from_slice(&next[..n]);
+        self.read = Some(Protect::tls13(self.suite, &self.read_secret));
         if requested && !self.write_closed {
             self.update_write_key(false)?;
         }
@@ -1138,10 +1253,11 @@ impl TlsConn {
     fn update_write_key(&mut self, request_peer: bool) -> Result<(), TlsError> {
         let msg = handshake(HS_KEY_UPDATE, |m| m.push(u8::from(request_peer)));
         self.send_handshake(&msg)?;
-        let mut next = [0u8; 32];
-        expand_label(&self.write_secret, "traffic upd", &[], &mut next);
-        self.write_secret = next;
-        self.write = Some(Protect::tls13(&self.write_secret));
+        let mut next = [0u8; 48];
+        let n = self.suite.hash_len();
+        self.suite.hkdf_expand_label(&self.write_secret, "traffic upd", &[], &mut next[..n]);
+        self.write_secret = HashBuf::from_slice(&next[..n]);
+        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
         Ok(())
     }
 
@@ -1224,7 +1340,7 @@ impl TlsConn {
         self.transcript.update(msg);
         let mut master = [0u8; 48];
         if self.ems12 {
-            prf12(&pms, b"extended master secret", &self.transcript_hash(), &mut master);
+            prf12(&pms, b"extended master secret", &self.transcript.sha256_hash(), &mut master);
         } else {
             prf12(&pms, b"master secret", &[&self.peer_random[..], &self.random[..]].concat(), &mut master);
         }
@@ -1243,13 +1359,13 @@ impl TlsConn {
 
     fn server12_on_finished(&mut self, msg: &[u8]) -> Result<(), TlsError> {
         let mut expected = [0u8; 12];
-        prf12(&self.master12, b"client finished", &self.transcript_hash(), &mut expected);
+        prf12(&self.master12, b"client finished", &self.transcript.sha256_hash(), &mut expected);
         if !crypto::constant_time_eq(&msg[4..], &expected) {
             return Err(TlsError::DecryptError);
         }
         self.transcript.update(msg);
         let mut verify = [0u8; 12];
-        prf12(&self.master12, b"server finished", &self.transcript_hash(), &mut verify);
+        prf12(&self.master12, b"server finished", &self.transcript.sha256_hash(), &mut verify);
         let write = self.pending_write12.take().ok_or(TlsError::InternalError)?;
         plain_record(&mut self.tx, CT_CHANGE_CIPHER_SPEC, 0x0303, &[1]);
         self.write = Some(write);
@@ -1306,15 +1422,6 @@ impl TlsConn {
     }
 }
 
-/// What a TLS 1.3 server's CertificateVerify signs (RFC 8446 4.4.3).
-fn certificate_verify_content(transcript: &[u8; 32]) -> Vec<u8> {
-    let mut content = vec![0x20u8; 64];
-    content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
-    content.push(0);
-    content.extend_from_slice(transcript);
-    content
-}
-
 // ---------------------------------------------------------------------------------------------
 // A stream
 // ---------------------------------------------------------------------------------------------
@@ -1352,8 +1459,15 @@ impl<S: Read + Write> TlsStream<S> {
 
     /// Accepts a client over `sock` (96 bytes of `random` for its secrets).
     pub fn accept(sock: S, cfg: TlsServerConfig, random: &[u8; 96]) -> std::io::Result<Self> {
+        Self::accept_alpn(sock, cfg, random, &[])
+    }
+
+    /// `accept`, choosing from `alpn` (most preferred first) the protocol the client offers.
+    pub fn accept_alpn(sock: S, cfg: TlsServerConfig, random: &[u8; 96], alpn: &[&[u8]]) -> std::io::Result<Self> {
         let (r, x, p) = split_random(random);
-        TlsStream { conn: TlsConn::new_server(cfg, r, x, p)?, sock, buf: vec![0; 1 << 14], wire_out: Vec::new(), wire_off: 0 }.handshake()
+        let mut conn = TlsConn::new_server(cfg, r, x, p)?;
+        conn.set_server_alpn(alpn);
+        TlsStream { conn, sock, buf: vec![0; 1 << 14], wire_out: Vec::new(), wire_off: 0 }.handshake()
     }
 
     /// Writes what is kept of earlier records, then what the connection has made since. An
@@ -1379,7 +1493,12 @@ impl<S: Read + Write> TlsStream<S> {
 
     /// Reads once from the socket and feeds what came. False at its end.
     fn pull(&mut self) -> std::io::Result<bool> {
-        let n = self.sock.read(&mut self.buf)?;
+        let n = loop {
+            match self.sock.read(&mut self.buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                r => break r?,
+            }
+        };
         if n == 0 {
             return Ok(false);
         }
@@ -1417,6 +1536,11 @@ impl<S: Read + Write> TlsStream<S> {
 
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.sock
+    }
+
+    /// Decrypted plaintext bytes buffered inside the TLS connection.
+    pub fn buffered(&self) -> usize {
+        self.conn.buffered_app_len()
     }
 
     /// Sends close_notify.
@@ -1480,7 +1604,7 @@ mod tests {
     }
 
     fn pair(cfg: &TlsServerConfig, n: u8) -> (TlsConn, TlsConn) {
-        let client = TlsConn::new_client(TlsClientConfig { server_name: Some("makepados".into()), pinned_sha256: Some(crypto::sha256(&cfg.cert_der)) }, seed("cr", n), seed("cx", n), seed("cp", n)).unwrap();
+        let client = TlsConn::new_client(TlsClientConfig::pinned(Some("makepados".into()), crypto::sha256(&cfg.cert_der)), seed("cr", n), seed("cx", n), seed("cp", n)).unwrap();
         let server = TlsConn::new_server(cfg.clone(), seed("sr", n), seed("sx", n), seed("sp", n)).unwrap();
         (client, server)
     }
@@ -1530,7 +1654,7 @@ mod tests {
                 extension(m, EXT_EXTENDED_MASTER_SECRET, |_| {});
             });
         });
-        let mut transcript = Sha256::new();
+        let mut transcript = crypto::Sha256::new();
         transcript.update(&ch);
         let mut wire = Vec::new();
         plain_record(&mut wire, CT_HANDSHAKE, 0x0301, &ch);
@@ -1668,7 +1792,7 @@ mod tests {
 
         // P-256 by HelloRetryRequest: the client offers an X25519 share, the server wants P-256.
         let (mut client, mut server) = pair(&cfg, 2);
-        server.prefer_p256 = true;
+        server.prefer_group = Some(GROUP_P256);
         pump(&mut client, &mut server).unwrap();
         assert!(client.handshake_done() && server.handshake_done() && client.retried && server.retried, "the P-256 handshake completes after a HelloRetryRequest");
         assert_eq!(client.group, GROUP_P256);
@@ -1687,7 +1811,7 @@ mod tests {
         server.take_wire(&mut alert);
         assert_eq!(alert, [CT_ALERT, 3, 3, 0, 2, 2, 10], "an unexpected_message alert goes out");
         // A pinned certificate that is not the server's.
-        let mut client = TlsConn::new_client(TlsClientConfig { server_name: None, pinned_sha256: Some([7; 32]) }, seed("cr", 4), seed("cx", 4), seed("cp", 4)).unwrap();
+        let mut client = TlsConn::new_client(TlsClientConfig::pinned(None, [7; 32]), seed("cr", 4), seed("cx", 4), seed("cp", 4)).unwrap();
         let mut server = TlsConn::new_server(cfg.clone(), seed("sr", 4), seed("sx", 4), seed("sp", 4)).unwrap();
         assert!(matches!(pump(&mut client, &mut server), Err(TlsError::BadCertificate) | Err(TlsError::PeerAlert(42))), "a pin mismatch ends the handshake");
 
@@ -1705,6 +1829,22 @@ mod tests {
         server.take_wire(&mut wire);
         let (kind, plain) = read.open(wire[..5].try_into().unwrap(), &wire[5..]).unwrap();
         assert_eq!((kind, plain.as_slice()), (CT_APPLICATION_DATA, &b"pong over 1.2"[..]), "TLS 1.2 data server to client");
+    }
+
+    /// P-384 by HelloRetryRequest: the client's first share is X25519, the server wants P-384;
+    /// the retried handshake completes and carries data both ways.
+    #[test]
+    fn tls13_p384_hello_retry_request() {
+        let cfg = server_config();
+        let (mut client, mut server) = pair(&cfg, 9);
+        server.prefer_group = Some(GROUP_P384);
+        pump(&mut client, &mut server).unwrap();
+        assert!(client.handshake_done() && server.handshake_done(), "the P-384 handshake completes");
+        assert!(client.retried && server.retried, "it took a HelloRetryRequest");
+        assert_eq!((client.group, server.group), (GROUP_P384, GROUP_P384), "both sides agreed on P-384");
+        assert_eq!(client.public_share(GROUP_P384).len(), 97, "a P-384 share is an uncompressed 97-byte point");
+        assert_eq!(exchange(&mut client, &mut server, b"p384 up"), b"p384 up", "client to server after the retry");
+        assert_eq!(exchange(&mut server, &mut client, b"p384 down"), b"p384 down", "server to client after the retry");
     }
 
     /// Real OpenSSL on both ends, when an `openssl` is on the PATH (else the test says so and
@@ -1818,7 +1958,7 @@ mod tests {
         sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
         let mut random = [0u8; 96];
         random.copy_from_slice(&[seed("client live", 0), seed("client live x", 0), seed("client live p", 0)].concat());
-        let mut tls = TlsStream::connect(sock, TlsClientConfig { server_name: Some("localhost".into()), pinned_sha256: Some(crypto::sha256(&cfg.cert_der)) }, &random)
+        let mut tls = TlsStream::connect(sock, TlsClientConfig::pinned(Some("localhost".into()), crypto::sha256(&cfg.cert_der)), &random)
             .unwrap_or_else(|e| panic!("our client's handshake with s_server: {e}; s_server said:\n{}", server_log(&dir)));
         tls.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
         let mut page = Vec::new();

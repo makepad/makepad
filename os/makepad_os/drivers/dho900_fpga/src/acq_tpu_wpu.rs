@@ -56,9 +56,13 @@ pub const fn max_rate_hz(ratio: u32) -> u64 {
 pub fn decimation(rate_hz: u64, ratio: u32) -> [u32; 3] {
     let rate = rate_hz.max(1);
     if rate > DECIMATION_BASE_HZ {
-        [0x8000 | ((max_rate_hz(ratio) / rate) as u32 & 0xff), 0, 1]
+        // Fast-mode decimation (> 62.5 MSa/s) requires a non-zero power-of-two divider;
+        // non-power-of-two dividers (e.g. 3 for 100 MSa/s at ratio=4) stall triggering on silicon.
+        let raw_div = (max_rate_hz(ratio) / rate).clamp(1, 128) as u32;
+        let div = 1u32 << (31 - raw_div.leading_zeros());
+        [0x8000 | (div & 0xff), 0, 1]
     } else {
-        [0, 0, (DECIMATION_BASE_HZ / rate) as u32]
+        [0, 0, (DECIMATION_BASE_HZ / rate).max(1) as u32]
     }
 }
 
@@ -670,6 +674,15 @@ pub trait FrameSource {
     fn read_frame(&mut self, buf: &mut [u8]) -> Result<(), FrameError>;
 }
 
+/// Force after two ten-division sweeps, bounded for responsive auto triggering.
+pub const fn adaptive_force_after_ns(timebase_ps: u64) -> u64 {
+    let sweep_ns = timebase_ps / 100;
+    let two_sweeps = sweep_ns.saturating_mul(2);
+    if two_sweeps < 14_000_000 { 14_000_000 }
+    else if two_sweeps > 30_000_000 { 30_000_000 }
+    else { two_sweeps }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureConfig {
     pub ch_mask: u8,
@@ -768,6 +781,13 @@ mod tests {
     const NS: u64 = 1_000_000;
     const US: u64 = 1_000_000_000;
 
+    #[test]
+    fn adaptive_force_after_clamps_fast_and_slow_timebases() {
+        for ps in [100_000_000, 500_000_000, 700_000_000] { assert_eq!(adaptive_force_after_ns(ps), 14_000_000); }
+        assert_eq!(adaptive_force_after_ns(1_000_000_000), 20_000_000);
+        for ps in [1_500_000_000, 5_000_000_000, 100_000_000_000] { assert_eq!(adaptive_force_after_ns(ps), 30_000_000); }
+    }
+
     fn tpu_regs(t: &Trigger, scale_nv: i64) -> crate::bus::ShadowRegs {
         let sim = Sim::new();
         let mut f = Fpga::new(sim.fpga());
@@ -780,11 +800,18 @@ mod tests {
         assert_eq!([0x1, 0x3, 0x7, 0xf, 0].map(ratio_for_mask), [1, 2, 4, 4, 1]);
         assert_eq!(decimation(1_250_000_000, 1), [0x8001, 0, 1]);
         assert_eq!(decimation(625_000_000, 1), [0x8002, 0, 1]);
+        assert_eq!(decimation(100_000_000, 4), [0x8002, 0, 1], "fast mode snaps non-power-of-two divider to power of two");
+        assert_eq!(decimation(1_000_000_000, 4), [0x8001, 0, 1], "fast mode clamps above max_rate_hz to div=1");
+        assert_eq!(decimation(156_250_000, 4), [0x8002, 0, 1]);
+        assert_eq!(decimation(78_125_000, 4), [0x8004, 0, 1]);
+        assert_eq!(decimation(62_500_000, 4), [0, 0, 1]);
         assert_eq!(decimation(1_000_000, 4), [0, 0, 62]);
         assert_eq!(pre_post(1000, 250, 4), (937, 63));
         let sim = Sim::new();
         let mut f = Fpga::new(sim.fpga());
         let clock = SimClock::default();
+        set_segment(&mut f, 0, 1000);
+        assert_eq!(&sim.st().writes[..], &[(0x10e4, 0), (0x10e0, 1000)], "MEMSEL then SEGMENT");
         let r = set_timebase(&mut f, &clock, &Timebase { ch_mask: 0x5, rate_hz: 625_000_000, depth: 1000, post_points: 500, k: 1 });
         assert_eq!(r, 2);
         assert_eq!((f.sh.get(0x10d0), f.sh.get(0x1080), f.sh.get(0x1084)), (0x8001, 0x00f0_00f0, 0x00f0_00f0));
@@ -804,6 +831,12 @@ mod tests {
         set_channel_gain(&mut f, 0xf, 1, &wpu_gain(4.0, None));
         assert_eq!(f.sh.get(0x105c), 0x5555_5599, "CH2 fields 1,3 at x2");
         assert_eq!((f.sh.get(0x14d4), f.sh.get(0x14dc)), (2048, (-32768i32) as u32));
+        // 3-channel unity gain preserves upper 16 bits and disabled CH4 gain field when seeded to 0x5555_5555.
+        f.wr(0x105c, 0x5555_5555);
+        for ch in 0..3 {
+            set_channel_gain(&mut f, 0x7, ch, &wpu_gain(1.0, None));
+        }
+        assert_eq!(f.sh.get(0x105c), 0x5555_5555, "3-ch unity preserves CH4 & upper ADC_GAIN fields");
         set_invert(&mut f, 2, true);
         assert_eq!(f.sh.get(0x1004), 1 << 18);
     }

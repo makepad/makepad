@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The document owns URL resolution, fetches and HTML scheduling. The realm owns
 //! module records, including the live bindings and the evaluation promise.
 use crate::events_js::{dispatch, LiveEvent};
@@ -8,10 +9,10 @@ use crate::session::{Events, PageSession};
 use crate::{DecodedPayload, FetchId, FetchJob, ResourceKind};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, ModuleHooks, ModuleId, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsException, JsValue, ModuleHooks, ModuleId, ModuleType, ObjId, ObjectKind};
 use makepad_web_dom::{Dom, NodeId};
-use makepad_web_net::{CredentialsMode, RequestMode, Url};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use makepad_web_net::{CredentialsMode, RedirectMode, RequestMode, Url};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 pub(crate) enum DeferItem {
@@ -28,19 +29,45 @@ impl DeferItem {
 #[derive(Clone)]
 enum LoadError {
     Message(String),
-    Exception(JsException),
+    Exception(JsException, Option<String>),
 }
 
 impl LoadError {
     fn exception(&self, vm: &mut Vm) -> JsException {
         match self {
             Self::Message(msg) => vm.type_error(msg),
-            Self::Exception(e) => *e,
+            Self::Exception(e, _) => *e,
         }
     }
 
     fn trace(&self, tr: &mut GcTracer) {
-        if let Self::Exception(JsException::Thrown(v)) = self { tr.mark_value(*v); }
+        if let Self::Exception(JsException::Thrown(v), _) = self { tr.mark_value(*v); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum RuntimeModuleKind {
+    JavaScript,
+    Json,
+    Text,
+    Bytes,
+    Css,
+}
+
+impl From<ModuleType> for RuntimeModuleKind {
+    fn from(k: ModuleType) -> Self {
+        match k {
+            ModuleType::JavaScript => Self::JavaScript,
+            ModuleType::Json => Self::Json,
+            ModuleType::Text => Self::Text,
+            ModuleType::Bytes => Self::Bytes,
+        }
+    }
+}
+
+impl RuntimeModuleKind {
+    fn of_attribute(v: &str) -> Option<Self> {
+        if v == "css" { Some(Self::Css) } else { ModuleType::of_attribute(v).map(Self::from) }
     }
 }
 
@@ -49,7 +76,16 @@ impl LoadError {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum ModuleKey {
     Inline(String),
-    External(String),
+    External(String, RuntimeModuleKind),
+}
+
+impl ModuleKey {
+    fn kind(&self) -> RuntimeModuleKind {
+        match self {
+            Self::Inline(_) => RuntimeModuleKind::JavaScript,
+            Self::External(_, kind) => *kind,
+        }
+    }
 }
 
 enum ModuleEntry {
@@ -60,17 +96,26 @@ enum ModuleEntry {
 
 #[derive(Clone, Copy)]
 enum GraphTarget {
-    DeferredScript { node: NodeId },
-    AsyncScript { node: NodeId },
-    OrderedScript { node: NodeId },
+    DeferredScript { node: NodeId, external: bool },
+    AsyncScript { node: NodeId, external: bool },
+    OrderedScript { node: NodeId, external: bool },
     DynamicImport { cap: Capability },
 }
 
 impl GraphTarget {
     fn node(self) -> Option<NodeId> {
         match self {
-            Self::AsyncScript { node } | Self::OrderedScript { node } | Self::DeferredScript { node } => Some(node),
+            Self::AsyncScript { node, .. } | Self::OrderedScript { node, .. } | Self::DeferredScript { node, .. } => Some(node),
             Self::DynamicImport { .. } => None,
+        }
+    }
+
+    fn is_external(self) -> bool {
+        match self {
+            Self::AsyncScript { external, .. }
+            | Self::OrderedScript { external, .. }
+            | Self::DeferredScript { external, .. } => external,
+            Self::DynamicImport { .. } => false,
         }
     }
 }
@@ -89,6 +134,7 @@ pub(crate) struct DocumentModules {
     resolved_specifiers: HashSet<String>,
     entries: HashMap<ModuleKey, ModuleEntry>,
     url_by_fetch: HashMap<u64, ModuleKey>,
+    integrity_by_fetch: HashMap<u64, String>,
     url_by_module: HashMap<ModuleId, Url>,
     graphs: BTreeMap<u64, PendingGraph>,
     pub evaluating_defer: bool,
@@ -98,7 +144,7 @@ pub(crate) struct DocumentModules {
     resolve_cb: Option<ObjId>,
     settled_cb: Option<ObjId>,
     dynamic_waiters: HashMap<u64, (Capability, ObjId)>,
-    script_waiters: HashMap<u64, (NodeId, bool)>,
+    script_waiters: HashMap<u64, (NodeId, bool, bool)>,
 }
 
 impl DocumentModules {
@@ -116,7 +162,7 @@ impl DocumentModules {
 
     pub fn pin_nodes(&self, pin: &mut impl FnMut(NodeId)) {
         for graph in self.graphs.values() { if let Some(n) = graph.target.node() { pin(n); } }
-        for &(n, _) in self.script_waiters.values() { pin(n); }
+        for &(n, _, _) in self.script_waiters.values() { pin(n); }
     }
 
     pub fn is_ready(&self, id: u64) -> bool {
@@ -178,6 +224,10 @@ fn init_import_meta(cx: &mut JsContext, mid: ModuleId, meta: ObjId) -> JsResult<
 }
 
 fn dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str) -> JsResult<ObjId> {
+    typed_dynamic_import(cx, referrer, spec, ModuleType::JavaScript)
+}
+
+pub(crate) fn typed_dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str, kind: ModuleType) -> JsResult<ObjId> {
     let url = with_host(cx, |vm, h| {
         let base = referrer.and_then(|m| h.modules.url_by_module.get(&m)).unwrap_or(&h.page.base).clone();
         h.modules.resolve(spec, &base).map_err(|e| vm.type_error(&e))
@@ -187,7 +237,7 @@ fn dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str) ->
     let cap = Capability::new(cx);
     cx.root_reset(mark);
     let cap = cap?;
-    let key = ModuleKey::External(url.to_string());
+    let key = ModuleKey::External(url.to_string(), RuntimeModuleKind::from(kind));
     // A module whose fetch already failed rejects at once, with no host turn.
     let failed = with_host(cx, |vm, h| Ok(match h.modules.entries.get(&key) {
         Some(ModuleEntry::Failed(e)) => Some(e.exception(vm)),
@@ -206,8 +256,11 @@ fn dynamic_import(cx: &mut JsContext, referrer: Option<ModuleId>, spec: &str) ->
         h.modules.graphs.insert(graph_id, PendingGraph {
             root_url: key, target: GraphTarget::DynamicImport { cap }, credentials, ready_to_run: false, error: None,
         });
+        let blob = if url.scheme() == "blob" {
+            h.blob_urls.get(url.to_string().split('#').next().unwrap()).cloned()
+        } else { None };
         let action = if submitted {
-            HostAction::ModuleFetch { url_id: graph_id, url, credentials, blocks_load: false }
+            HostAction::ModuleFetch { url_id: graph_id, url, credentials, blocks_load: false, blob }
         } else { HostAction::ModuleAdvance };
         h.actions.push(action);
         Ok(cap.promise())
@@ -223,36 +276,44 @@ fn settled(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue
         let result = if rejected { Err(JsException::Thrown(value)) } else { Ok(JsValue::from_obj(ns)) };
         // A rejection nobody handles is reported as `unhandledrejection`.
         cap.settle(cx, result)?;
-    } else if let Some((target, event)) = with_host(cx, |vm, h| {
-        let Some((node, deferred)) = h.modules.script_waiters.remove(&id) else { return Ok(None) };
+    } else if let Some((target, load_event)) = with_host(cx, |vm, h| {
+        let Some((node, deferred, external)) = h.modules.script_waiters.remove(&id) else { return Ok(None) };
         if deferred {
             h.modules.evaluating_defer = false;
             h.actions.push(HostAction::ModuleDeferContinue);
         }
         let target = h.wrap_node(vm, node);
-        let kind = if rejected { "error" } else { "load" };
-        let (_, ev) = h.new_event(vm, "Event", LiveEvent::new(kind, false, false, JsValue::NULL));
-        Ok(Some((target, ev)))
+        let load_event = external.then(|| h.new_event(vm, "Event", LiveEvent::new("load", false, false, JsValue::NULL)).1);
+        Ok(Some((target, load_event)))
     })? {
         cx.root(target);
-        cx.root(event);
-        if rejected { report_throw(cx, value)?; }
-        dispatch(cx, target, event)?;
+        if let Some(ev) = load_event { cx.root(ev); }
+        if rejected {
+            let url = with_host(cx, |_, h| Ok(h.page.url.to_string()))?;
+            crate::events_extra::report_exception_at(cx, value, &url, 1, 1)?;
+        }
+        if let Some(ev) = load_event {
+            dispatch(cx, target, ev)?;
+        }
     }
     Ok(JsValue::UNDEFINED)
 }
 
 pub(crate) fn is_js_mime(content_type: Option<&str>, _scheme: &str) -> bool {
-    let essence = content_type.unwrap_or("").split(';').next().unwrap_or("").trim();
-    javascript_mime(essence)
+    content_type
+        .and_then(makepad_web_net::MimeType::parse)
+        .is_some_and(|m| m.is_javascript())
+}
+
+pub(crate) fn is_json_mime(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(makepad_web_net::MimeType::parse)
+        .is_some_and(|m| m.is_json())
 }
 
 pub(crate) fn javascript_mime(essence: &str) -> bool {
-    matches!(essence.to_ascii_lowercase().as_str(),
-        "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" |
-        "application/x-javascript" | "application/x-ecmascript" | "text/x-javascript" | "text/x-ecmascript" |
-        "text/jscript" | "text/livescript" | "text/javascript1.0" | "text/javascript1.1" |
-        "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5")
+    !essence.contains(';')
+        && makepad_web_net::MimeType::parse(essence).is_some_and(|m| m.is_javascript())
 }
 
 impl PageSession {
@@ -271,33 +332,38 @@ impl PageSession {
 
     pub(crate) fn prepare_module_script(&mut self, node: NodeId, parser_inserted: bool, asynchronous: bool, src: Option<&str>, events: &mut Events) {
         let id = self.host.fresh_id();
+        let base = self.host.document_base(self.host.owner_document(node));
         let page = &mut self.host.page;
-        let base = page.base.clone();
         let credentials = if page.dom.get_attr(node, "crossorigin").is_some_and(|s| s.eq_ignore_ascii_case("use-credentials")) {
             CredentialsMode::Include
         } else { CredentialsMode::SameOrigin };
+        let is_external = src.is_some();
         let target = if parser_inserted && !asynchronous {
             page.defer_queue.push_back(DeferItem::Module { graph_id: id, node });
-            GraphTarget::DeferredScript { node }
-        } else if !parser_inserted && !asynchronous && src.is_some() {
-            page.ordered_scripts.push_back(DeferItem::Module { graph_id:id, node });
-            GraphTarget::OrderedScript { node }
-        } else { GraphTarget::AsyncScript { node } };
+            GraphTarget::DeferredScript { node, external: is_external }
+        } else if !parser_inserted && !asynchronous && is_external {
+            page.ordered_scripts.push_back(DeferItem::Module { graph_id: id, node });
+            GraphTarget::OrderedScript { node, external: true }
+        } else { GraphTarget::AsyncScript { node, external: is_external } };
         let external = src.map(|s| {
             if s.is_empty() { return Err("Empty module script URL".to_string()); }
             Url::parse_with_base(s, &base).map_err(|e| e.to_string())
         });
         let key = match &external {
-            Some(Ok(u)) => ModuleKey::External(u.to_string()),
+            Some(Ok(u)) => ModuleKey::External(u.to_string(), RuntimeModuleKind::JavaScript),
             _ => ModuleKey::Inline(format!("{base}#inline-module-{id}")),
         };
+        let integrity = page.dom.get_attr(node, "integrity").filter(|s| !s.trim().is_empty()).map(str::to_owned);
         let mods = &mut self.host.modules;
         mods.graphs.insert(id, PendingGraph {
             root_url: key.clone(), credentials, target, ready_to_run: false, error: None,
         });
         let result = match external {
             Some(Ok(url)) => match mods.reserve(&key, id, self.config.max_modules_per_document) {
-                Ok(true) => return self.submit_module_fetch(id, url, credentials, true, events),
+                Ok(true) => {
+                    if let Some(int) = integrity { mods.integrity_by_fetch.insert(id, int); }
+                    return self.submit_module_fetch(id, url, credentials, true, None, events);
+                }
                 other => other.map(|_| ()),
             },
             Some(Err(error)) => Err(error),
@@ -315,18 +381,74 @@ impl PageSession {
     fn compile_document_module(&mut self, key: ModuleKey, source: &str, base: Url) {
         let js = self.js.as_mut().expect("script-enabled document");
         let mods = &mut self.host.modules;
-        let compiled = js.compile_module(source, &base.to_string()).map_err(LoadError::Exception)
+        let url_str = base.to_string();
+        let compiled = js.compile_module(source, &url_str).map_err(|e| LoadError::Exception(e, Some(url_str.clone())))
             .and_then(|(id, requests)| {
-                let deps = requests.iter().map(|s| mods.resolve(s, &base).map(|u| (ModuleKey::External(u.to_string()), u)))
-                    .collect::<Result<_, _>>().map_err(LoadError::Message)?;
+                let attrs_list = js.module_request_attributes(id).to_vec();
+                // HTML / ECMA-262 import attributes: validate attribute keys across
+                // all static requests before specifier resolution or `type` checks.
+                for attrs in &attrs_list {
+                    for (k, _) in attrs {
+                        if &**k != "type" {
+                            let err = js.with_context(None, |cx| {
+                                Err::<(), _>(cx.vm.throw_error(
+                                    makepad_js::ErrorKind::SyntaxError,
+                                    &format!("Unsupported import attribute '{k}'"),
+                                ))
+                            }).unwrap_err();
+                            return Err(LoadError::Exception(err, Some(url_str.clone())));
+                        }
+                    }
+                }
+                let mut deps = Vec::with_capacity(requests.len());
+                for (spec, attrs) in requests.iter().zip(&attrs_list) {
+                    let url = mods.resolve(spec, &base).map_err(|msg| {
+                        let err = js.with_context(None, |cx| Err::<(), _>(cx.vm.type_error(&msg))).unwrap_err();
+                        LoadError::Exception(err, Some(url_str.clone()))
+                    })?;
+                    let kind = match attrs.iter().find(|(k, _)| &**k == "type") {
+                        None => RuntimeModuleKind::JavaScript,
+                        Some((_, v)) => match RuntimeModuleKind::of_attribute(v) {
+                            Some(k) => k,
+                            None => {
+                                let err = js.with_context(None, |cx| {
+                                    Err::<(), _>(cx.vm.type_error(&format!("Unsupported module type '{v}'")))
+                                }).unwrap_err();
+                                return Err(LoadError::Exception(err, Some(url_str.clone())));
+                            }
+                        },
+                    };
+                    deps.push((ModuleKey::External(url.to_string(), kind), url));
+                }
                 mods.url_by_module.insert(id, base);
                 Ok(ModuleEntry::Ready { id, dep_urls: deps })
             });
         mods.entries.insert(key, compiled.unwrap_or_else(ModuleEntry::Failed));
     }
 
-    pub(crate) fn submit_module_fetch(&mut self, url_id: u64, url: Url, credentials: CredentialsMode, blocks_load: bool, events: &mut Events) {
+    pub(crate) fn submit_module_fetch(
+        &mut self,
+        url_id: u64,
+        url: Url,
+        credentials: CredentialsMode,
+        blocks_load: bool,
+        blob: Option<crate::blob_js::BlobData>,
+        events: &mut Events,
+    ) {
         if !self.host.modules.url_by_fetch.contains_key(&url_id) { return; }
+        if let Some(blob) = blob {
+            let payload = DecodedPayload::Bytes {
+                bytes: blob.slice_bytes().to_vec(),
+                content_type: (!blob.mime.is_empty()).then_some(blob.mime),
+                headers: Vec::new(),
+                final_url: url,
+                status: 200,
+                redirected: false, manual_redirect: false,
+                same_origin_chain: true,
+            };
+            self.module_arrived(url_id, Ok(payload), events);
+            return;
+        }
         let result = if self.pending.is_some() {
             Err("Document is navigating".into())
         } else if self.requested >= self.config.max_subresources {
@@ -336,7 +458,7 @@ impl PageSession {
             let fetch_id = FetchId(self.handle());
             self.worker.submit(FetchJob {
                 nav_id: self.nav_id, fetch_id, kind: ResourceKind::Module { url_id, blocks_load },
-                url, credentials, mode: RequestMode::Cors, origin: Some(self.host.page.origin.clone()),
+                url, credentials, redirect: RedirectMode::Follow, mode: RequestMode::Cors, origin: Some(self.host.page.origin.clone()),
                 allow_file: self.host.page.is_file, method: "GET".into(), headers: vec![], body: vec![],
             })
         };
@@ -348,61 +470,185 @@ impl PageSession {
 
     pub(crate) fn module_arrived(&mut self, url_id: u64, result: Result<DecodedPayload, String>, events: &mut Events) {
         let Some(key) = self.host.modules.url_by_fetch.remove(&url_id) else { return };
-        let source = result.and_then(|payload| match payload {
-            DecodedPayload::Bytes { bytes, content_type, final_url, .. } => {
-                if !is_js_mime(content_type.as_deref(), final_url.scheme()) {
-                    return Err(format!("Expected a JavaScript MIME type for {final_url}"));
-                }
-                Ok((String::from_utf8(bytes).map_err(|_| format!("Invalid UTF-8 module at {final_url}"))?, final_url))
+        let integrity = self.host.modules.integrity_by_fetch.remove(&url_id);
+        let result = match (integrity, result) {
+            (Some(expected), Ok(DecodedPayload::Bytes { bytes, .. })) if !crate::sri::matches_integrity(&expected, &bytes) => {
+                Err("Failed module integrity check".into())
             }
-            _ => Err("Invalid module response".into()),
-        });
-        match source {
-            Ok((source, url)) => self.compile_document_module(key, source.strip_prefix('\u{feff}').unwrap_or(&source), url),
-            Err(error) => { self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message(error))); }
+            (_, other) => other,
+        };
+        match (key.kind(), result) {
+            (RuntimeModuleKind::JavaScript, Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. })) => {
+                let source = if !is_js_mime(content_type.as_deref(), final_url.scheme()) {
+                    Err(format!("Expected a JavaScript MIME type for {final_url}"))
+                } else {
+                    String::from_utf8(bytes).map_err(|_| format!("Invalid UTF-8 module at {final_url}"))
+                };
+                match source {
+                    Ok(source) => self.compile_document_module(key, source.strip_prefix('\u{feff}').unwrap_or(&source), final_url),
+                    Err(error) => { self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message(error))); }
+                }
+            }
+            (RuntimeModuleKind::Json, Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. })) => {
+                if !is_json_mime(content_type.as_deref()) {
+                    let error = format!("Expected a JSON MIME type for {final_url}");
+                    self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message(error)));
+                } else {
+                    let js = self.js.as_mut().expect("script-enabled document");
+                    let mods = &mut self.host.modules;
+                    // HTML §8.1.6.5 JSON module UTF-8 decode: strip UTF-8 BOM only; UTF-16 BOM fails JSON parse.
+                    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+                    let url_str = final_url.to_string();
+                    let entry = match js.json_module(&url_str, &text) {
+                        Ok(id) => {
+                            mods.url_by_module.insert(id, final_url);
+                            ModuleEntry::Ready { id, dep_urls: Vec::new() }
+                        }
+                        Err(e) => ModuleEntry::Failed(LoadError::Exception(e, Some(url_str))),
+                    };
+                    mods.entries.insert(key, entry);
+                }
+            }
+            (RuntimeModuleKind::Text, Ok(DecodedPayload::Bytes { bytes, final_url, .. })) => {
+                let js = self.js.as_mut().expect("script-enabled document");
+                let mods = &mut self.host.modules;
+                let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+                let url_str = final_url.to_string();
+                let entry = match js.text_module(&url_str, &text) {
+                    Ok(id) => {
+                        mods.url_by_module.insert(id, final_url);
+                        ModuleEntry::Ready { id, dep_urls: Vec::new() }
+                    }
+                    Err(e) => ModuleEntry::Failed(LoadError::Exception(e, Some(url_str))),
+                };
+                mods.entries.insert(key, entry);
+            }
+            (RuntimeModuleKind::Bytes, Ok(DecodedPayload::Bytes { bytes, final_url, .. })) => {
+                let js = self.js.as_mut().expect("script-enabled document");
+                let mods = &mut self.host.modules;
+                let url_str = final_url.to_string();
+                let entry = match js.bytes_module(&url_str, bytes) {
+                    Ok(id) => {
+                        mods.url_by_module.insert(id, final_url);
+                        ModuleEntry::Ready { id, dep_urls: Vec::new() }
+                    }
+                    Err(e) => ModuleEntry::Failed(LoadError::Exception(e, Some(url_str))),
+                };
+                mods.entries.insert(key, entry);
+            }
+            (RuntimeModuleKind::Css, Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. })) => {
+                let is_css = content_type
+                    .as_deref()
+                    .map(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/css"))
+                    .unwrap_or(false);
+                if !is_css {
+                    let error = format!("Expected a CSS MIME type for {final_url}");
+                    self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message(error)));
+                } else {
+                    let js = self.js.as_mut().expect("script-enabled document");
+                    let mods = &mut self.host.modules;
+                    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+                    let url_str = final_url.to_string();
+                    let wrapper = format!(
+                        "const __s = new CSSStyleSheet({{ baseURL: {} }});\n__s.replaceSync({});\nexport default __s;\n",
+                        js_str_lit(&url_str),
+                        js_str_lit(&text),
+                    );
+                    let entry = match js.compile_module(&wrapper, &url_str) {
+                        Ok((id, _)) => {
+                            mods.url_by_module.insert(id, final_url);
+                            ModuleEntry::Ready { id, dep_urls: Vec::new() }
+                        }
+                        Err(e) => ModuleEntry::Failed(LoadError::Exception(e, Some(url_str))),
+                    };
+                    mods.entries.insert(key, entry);
+                }
+            }
+            (_, Ok(_)) => {
+                self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message("Invalid module response".into())));
+            }
+            (_, Err(error)) => {
+                self.host.modules.entries.insert(key, ModuleEntry::Failed(LoadError::Message(error)));
+            }
         }
         let nav = self.nav_id;
         for fetch in self.update_module_graphs(events) {
             if self.nav_id != nav { break; }
-            self.submit_module_fetch(fetch.id, fetch.url, fetch.credentials, fetch.blocks_load, events);
+            self.submit_module_fetch(fetch.id, fetch.url, fetch.credentials, fetch.blocks_load, None, events);
         }
     }
 }
 
-/// Walk the graph in increasing distance from this root. Test membership before
-/// the depth limit so a cycle's back edge never counts as a new descendant.
+/// Walk the graph in spec DFS pre-order. Test membership before the depth limit
+/// so a cycle's back edge never counts as a new descendant. Continue fetching
+/// all reachable descendants before settling so network/MIME errors take
+/// priority over parse errors (HTML §8.1.6.3.5).
 enum GraphState {
-    Loading(Vec<Url>),
+    Loading(Vec<(ModuleKey, Url)>),
     Ready(Vec<(ModuleId, usize, ModuleId)>),
 }
 
 impl DocumentModules {
     fn inspect(&self, root: &ModuleKey, max_depth: usize) -> Result<GraphState, LoadError> {
-        let mut queue = VecDeque::from([(root, None::<&Url>, 0)]);
-        let mut seen = HashSet::from([root]);
-        let mut missing = Vec::new();
-        let mut fetching = false;
-        let mut edges = Vec::new();
-        while let Some((key, url, depth)) = queue.pop_front() {
-            if depth > max_depth { return Err(LoadError::Message("Module graph depth limit exceeded".into())); }
-            match self.entries.get(key) {
+        #[allow(clippy::too_many_arguments)]
+        fn walk<'a>(
+            mods: &'a DocumentModules,
+            key: &'a ModuleKey,
+            url: Option<&'a Url>,
+            depth: usize,
+            max_depth: usize,
+            seen: &mut HashSet<&'a ModuleKey>,
+            missing: &mut Vec<(ModuleKey, Url)>,
+            fetching: &mut bool,
+            edges: &mut Vec<(ModuleId, usize, ModuleId)>,
+            net_err: &mut Option<LoadError>,
+            js_err: &mut Option<LoadError>,
+        ) {
+            if depth > max_depth {
+                if net_err.is_none() {
+                    *net_err = Some(LoadError::Message("Module graph depth limit exceeded".into()));
+                }
+                return;
+            }
+            match mods.entries.get(key) {
                 None => match url {
-                    Some(url) => missing.push(url.clone()),
-                    None => return Err(LoadError::Message("Module root unavailable".into())),
+                    Some(u) => missing.push((key.clone(), u.clone())),
+                    None if net_err.is_none() => *net_err = Some(LoadError::Message("Module root unavailable".into())),
+                    None => {}
                 },
-                Some(ModuleEntry::Fetching) => fetching = true,
-                Some(ModuleEntry::Failed(e)) => return Err(e.clone()),
+                Some(ModuleEntry::Fetching) => *fetching = true,
+                Some(ModuleEntry::Failed(e @ LoadError::Message(_))) => {
+                    if net_err.is_none() { *net_err = Some(e.clone()); }
+                }
+                Some(ModuleEntry::Failed(e @ LoadError::Exception(..))) => {
+                    if js_err.is_none() { *js_err = Some(e.clone()); }
+                }
                 Some(ModuleEntry::Ready { id, dep_urls }) => {
-                    for (i, (dep, url)) in dep_urls.iter().enumerate() {
-                        if let Some(ModuleEntry::Ready { id: child, .. }) = self.entries.get(dep) {
+                    for (i, (dep, dep_url)) in dep_urls.iter().enumerate() {
+                        if let Some(ModuleEntry::Ready { id: child, .. }) = mods.entries.get(dep) {
                             edges.push((*id, i, *child));
                         }
-                        if seen.insert(dep) { queue.push_back((dep, Some(url), depth + 1)); }
+                        if seen.insert(dep) {
+                            walk(mods, dep, Some(dep_url), depth + 1, max_depth, seen, missing, fetching, edges, net_err, js_err);
+                        }
                     }
                 }
             }
         }
-        Ok(if fetching || !missing.is_empty() { GraphState::Loading(missing) } else { GraphState::Ready(edges) })
+        let mut seen = HashSet::from([root]);
+        let mut missing = Vec::new();
+        let mut fetching = false;
+        let mut edges = Vec::new();
+        let mut net_err = None;
+        let mut js_err = None;
+        walk(self, root, None, 0, max_depth, &mut seen, &mut missing, &mut fetching, &mut edges, &mut net_err, &mut js_err);
+        if fetching || !missing.is_empty() {
+            return Ok(GraphState::Loading(missing));
+        }
+        if let Some(e) = net_err.or(js_err) {
+            return Err(e);
+        }
+        Ok(GraphState::Ready(edges))
     }
 }
 
@@ -418,7 +664,7 @@ impl PageSession {
         let nav = self.nav_id;
         for fetch in self.update_module_graphs(events) {
             if self.nav_id != nav { break; }
-            self.submit_module_fetch(fetch.id, fetch.url, fetch.credentials, fetch.blocks_load, events);
+            self.submit_module_fetch(fetch.id, fetch.url, fetch.credentials, fetch.blocks_load, None, events);
         }
     }
 
@@ -448,11 +694,10 @@ impl PageSession {
                     None => mods.inspect(&graph.root_url, self.config.max_module_graph_depth),
                 };
                 let error = match state {
-                    Ok(GraphState::Loading(urls)) => {
-                        if urls.len() <= self.config.max_modules_per_document.saturating_sub(mods.entries.len()) {
-                            for url in urls {
+                    Ok(GraphState::Loading(missing)) => {
+                        if missing.len() <= self.config.max_modules_per_document.saturating_sub(mods.entries.len()) {
+                            for (key, url) in missing {
                                 let url_id = self.host.fresh_id();
-                                let key = ModuleKey::External(url.to_string());
                                 if self.host.modules.reserve(&key, url_id, self.config.max_modules_per_document) == Ok(true) {
                                     fetches.push(ModuleFetch { id: url_id, url, credentials, blocks_load });
                                 }
@@ -500,16 +745,37 @@ impl PageSession {
         let result = if let Some(e) = graph.error.clone() { Err(e) } else {
             let Some(ModuleEntry::Ready { id: root, .. }) = self.host.modules.entries.get(&graph.root_url) else { unreachable!() };
             let root = *root;
+            let root_url = self.host.modules.url_by_module.get(&root).map(ToString::to_string);
             let js = self.js.as_mut().unwrap();
             (|| -> JsResult<()> {
-                js.link_module(root, Some(&mut self.host))?;
+                if let Err(e) = js.link_module(root, Some(&mut self.host)) {
+                    if let (JsException::Thrown(val), Some(u)) = (e, root_url.as_deref()) {
+                        let _ = js.with_context(None, |cx| {
+                            if let Some(obj) = val.as_obj() {
+                                let key = cx.vm.atoms.intern("message");
+                                if let Ok(cur) = cx.get_v(val, key) {
+                                    if let Ok(msg) = cx.to_string(cur) {
+                                        if !msg.contains(u) {
+                                            let tagged = cx.vm.new_string(&format!("{msg} ({u})"));
+                                            field(cx.vm, obj, "message", tagged);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        });
+                    }
+                    return Err(e);
+                }
                 match target {
                     GraphTarget::DynamicImport { cap } => {
                         let ns = js.module_namespace(root)?;
                         self.host.modules.dynamic_waiters.insert(id, (cap, ns));
                     }
-                    GraphTarget::AsyncScript { node } | GraphTarget::OrderedScript { node } | GraphTarget::DeferredScript { node } => {
-                        self.host.modules.script_waiters.insert(id, (node, matches!(target, GraphTarget::DeferredScript { .. })));
+                    GraphTarget::AsyncScript { node, external }
+                    | GraphTarget::OrderedScript { node, external }
+                    | GraphTarget::DeferredScript { node, external } => {
+                        self.host.modules.script_waiters.insert(id, (node, matches!(target, GraphTarget::DeferredScript { .. }), external));
                         self.stats.scripts_executed += 1;
                     }
                 }
@@ -523,7 +789,7 @@ impl PageSession {
                 }))?;
                 js.observe_promise(promise, yes, no);
                 Ok(())
-            })().map_err(LoadError::Exception)
+            })().map_err(|e| LoadError::Exception(e, root_url))
         };
         if let Err(error) = result { self.fail_graph(id, target, error, events); }
         else { self.host.modules.graphs.remove(&id); }
@@ -534,6 +800,10 @@ impl PageSession {
     fn fail_graph(&mut self, id: u64, target: GraphTarget, error: LoadError, events: &mut Events) {
         self.host.modules.dynamic_waiters.remove(&id);
         self.host.modules.script_waiters.remove(&id);
+        let (is_js_err, err_url) = match &error {
+            LoadError::Exception(_, u) => (true, u.clone()),
+            LoadError::Message(_) => (false, None),
+        };
         let js = self.js.as_mut().unwrap();
         let result = js.with_context(Some(&mut self.host), |cx| {
             let e = error.exception(cx.vm);
@@ -550,6 +820,13 @@ impl PageSession {
                 }
                 match e {
                     JsException::Thrown(_) if matches!(target, GraphTarget::DynamicImport { .. }) => Ok(()),
+                    JsException::Thrown(v) if is_js_err => {
+                        let url = match err_url.as_deref() {
+                            Some(u) => u.to_owned(),
+                            None => with_host(cx, |_, h| Ok(h.page.url.to_string()))?,
+                        };
+                        crate::events_extra::report_exception_at(cx, v, &url, 1, 1)
+                    }
                     JsException::Thrown(v) => report_throw(cx, v),
                     other => Err(other),
                 }
@@ -561,13 +838,18 @@ impl PageSession {
         self.host.modules.graphs.remove(&id);
         if matches!(target, GraphTarget::DeferredScript { .. }) { self.host.modules.evaluating_defer = false; }
         if let Some(node) = target.node() {
-            self.fire(Some(node), "error", "Event", false, false, Default::default(), events);
+            if !is_js_err {
+                self.fire(Some(node), "error", "Event", false, false, Default::default(), events);
+            } else if target.is_external() {
+                self.fire(Some(node), "load", "Event", false, false, Default::default(), events);
+            }
         }
     }
 
     pub(crate) fn cancel_module_loads(&mut self) {
         let mods = &mut self.host.modules;
         mods.url_by_fetch.clear();
+        mods.integrity_by_fetch.clear();
         mods.entries.retain(|_, entry| !matches!(entry, ModuleEntry::Fetching));
         mods.script_waiters.clear();
         mods.evaluating_defer = false;
@@ -600,4 +882,23 @@ impl PageSession {
         });
         if let Err(e) = result { self.report_error(e); }
     }
+}
+
+fn js_str_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

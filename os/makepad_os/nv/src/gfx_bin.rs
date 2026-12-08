@@ -1326,4 +1326,70 @@ pub(crate) mod tests {
             assert!(b.validate().is_err() && b.encode().is_err(), "{what}: passed validation");
         }
     }
+
+    #[test]
+    fn baremetal_boot_shaders_compile_nv_sass_sm120() {
+        use makepad_script::{id, NoTrap};
+
+        const SRC: &str = include_str!("../../../../tools/run/boot/resources/baremetal_boot.splash");
+        let mut host = ScriptVmHost::new(0i32, ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.capture_errors();
+        makepad_script::glyph_coverage::script_mod(&mut vm);
+        let value = vm.eval(ScriptMod::new("", "baremetal_boot", "baremetal_boot.splash", 0, 0, SRC, &[]));
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "baremetal_boot.splash eval errors: {errors:?}");
+        let root = value.as_object().expect("baremetal_boot.splash root object");
+
+        for (name, key, expected_inst_words) in [
+            ("boot_backdrop", id!(boot_backdrop), 0u16),
+            ("boot_stars", id!(boot_stars), 8u16),
+            ("boot_ring", id!(boot_ring), 12u16),
+            ("boot_glyph", id!(boot_glyph), 14u16),
+        ] {
+            let shader = vm
+                .heap()
+                .value(root, key.into(), NoTrap)
+                .as_object()
+                .unwrap_or_else(|| panic!("missing shader `{name}` in baremetal_boot.splash"));
+            let output = compile_draw_shader_ir_with(
+                &mut vm,
+                shader,
+                &IrCompileOptions::new(ShaderBackend::Metal, false, false, false, false),
+            );
+            assert!(
+                !output.has_errors,
+                "{name} ShaderIR errors: {:?}",
+                output.errors
+            );
+            let mut ir = output.ir.clone();
+            let raw = NvDrawBinary::compile_dialect(&output, &mut ir, &vm)
+                .unwrap_or_else(|e| panic!("{name} SM120 SASS compile failed: {e}"));
+            let bin = NvDrawBinary::decode(&raw)
+                .unwrap_or_else(|e| panic!("{name} MKPGFX1 decode failed: {e}"));
+            assert_eq!(bin.encode().unwrap(), raw, "{name} MKPGFX1 roundtrip mismatch");
+            assert_eq!(
+                bin.instance_words, expected_inst_words,
+                "{name} instance_words mismatch"
+            );
+            eprintln!(
+                "[sm120] {name}: {} B | VS {} B, regs={} | FS {} B, regs={}",
+                raw.len(),
+                bin.vertex.code_bytes.len(),
+                bin.vertex.reg_count,
+                bin.fragment.code_bytes.len(),
+                bin.fragment.reg_count,
+            );
+            assert!(
+                bin.vertex.reg_count <= 48,
+                "{name} VS reg_count={} exceeded <= 48 budget",
+                bin.vertex.reg_count
+            );
+            assert!(
+                bin.fragment.reg_count <= 48,
+                "{name} FS reg_count={} exceeded <= 48 budget",
+                bin.fragment.reg_count
+            );
+        }
+    }
 }

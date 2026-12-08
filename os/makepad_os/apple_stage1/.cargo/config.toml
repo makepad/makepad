@@ -1,0 +1,19 @@
+# Stage-1 is a static position-independent executable: iBoot picks its load address, `_start` applies the
+# R_AARCH64_RELATIVE entries to __DATA before any Rust runs (linker/stage1.ld, src/entry.rs).
+[build]
+target = "aarch64-unknown-none"
+
+[target.aarch64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    # The prebuilt core is not PIC: its .rodata (jump tables) carries absolute pointers, which
+    # lld refuses in a read-only input section unless told otherwise. The script places those
+    # sections in __DATA and the packer refuses any relocation outside __DATA.
+    "-C", "link-arg=-znotext",
+    # No strict-align flag: aarch64-unknown-none's target spec already has `+strict-align`, for
+    # this crate and the prebuilt core alike. With SCTLR.M == 0 every access is Device-nGnRnE,
+    # where an unaligned one faults whatever SCTLR.A says.
+    "-Z", "allow-features=",
+]

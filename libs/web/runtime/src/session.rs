@@ -8,23 +8,24 @@
 //! Work after a change is as small as the change: `style` restyles, lays out
 //! and paints; `layout` keeps the computed styles; `paint` (a scroll) only
 //! builds the display list again.
+#![forbid(unsafe_code)]
 
 pub(crate) mod navigation;
+#[path = "session_cmd.rs"]
+mod session_cmd;
 
-use crate::charset;
-use crate::fetch_worker::{DecodedPayload, FetchCompleted, FetchId, FetchJob, FetchWorkerHandle, NavFetchJob, NavId, ResourceKind};
+use crate::fetch_worker::{FetchCompleted, FetchId, FetchJob, FetchWorkerHandle, NavId, ResourceKind};
 use crate::history::{History, HistoryEntry};
 use crate::js_host::WebHost;
 use crate::page::{DocMeta, Page};
+use crate::scroll_fast::FrameChange;
 use crate::scripts::ReadyState;
-use crate::tree_build::ImageState;
 use crate::{PageStats, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_js::JsRuntime;
 use makepad_web_dom::{Dom, Namespace, NodeId, PseudoState};
 use makepad_web_layout::PaintableTree;
-use makepad_web_net::{CredentialsMode, NetLimits, NetTransport, ReferrerPolicy, RequestMode, Url};
-use makepad_web_paint::build_display_list;
-use makepad_web_types::{DisplayList, ImageHandle, PageCommand, PageEvent, Point, Size, SvgHandle, TextMeasurer};
+use makepad_web_net::{NetLimits, NetTransport, ReferrerPolicy, RequestMode, Url};
+use makepad_web_types::{DisplayList, PageCommand, PageEvent, Point, Size, TextMeasurer};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -105,8 +106,8 @@ pub struct PageSession {
     /// What the arriving document's response said; taken by `install`. Refreshes in a row.
     next_doc: Option<DocMeta>, pub(crate) refresh_hops: u8,
     pub(crate) popstate_after_load: bool,
-    loading: bool,
-    load_started: Instant,
+    pub(crate) loading: bool,
+    pub(crate) load_started: Instant,
     /// Subresources asked for and not yet answered, and asked for in all.
     pub(crate) outstanding: usize,
     pub(crate) requested: usize,
@@ -115,13 +116,15 @@ pub struct PageSession {
     documents: u64,
     pub(crate) url: String,
     pub(crate) title: String,
-    display_list: Option<DisplayList>,
     pub(crate) restore: Option<Restore>,
     pub(crate) stats: PageStats,
     /// A document's first frame waits for the style sheets on their way, up to the deadline;
     /// the resource changes made meanwhile wait with it, so the page before stays whole.
-    pending_stylesheets: usize, awaiting_first_paint: bool, first_paint_deadline: Option<Instant>,
+    pub(crate) pending_stylesheets: usize, awaiting_first_paint: bool, first_paint_deadline: Option<Instant>,
     holding: bool, frame_held: bool, deferred_resources: Events,
+    pub(crate) a11y: crate::a11y::A11yState,
+    /// The network log and the frame samples DevTools reads.
+    pub(crate) devtools: crate::devtools_perf::DevToolsSessionState,
 }
 
 impl PageSession {
@@ -161,11 +164,11 @@ impl PageSession {
             documents: 0,
             url: String::new(),
             title: String::new(),
-            display_list: None,
             restore: None,
             stats: PageStats::default(),
             pending_stylesheets: 0, awaiting_first_paint: false, first_paint_deadline: None,
-            holding: false, frame_held: false, deferred_resources: Vec::new(),
+            holding: false, frame_held: false, deferred_resources: Vec::new(), a11y: Default::default(),
+            devtools: Default::default(),
         }
     }
 
@@ -176,6 +179,7 @@ impl PageSession {
         cmd: PageCommand,
         measurer: &mut dyn TextMeasurer,
     ) -> Vec<RuntimeEvent> {
+        self.host.clock.refresh_anim();
         let mut events = Vec::new();
         match cmd {
             PageCommand::Navigate { url } => match Url::parse(&url) {
@@ -201,15 +205,20 @@ impl PageSession {
             PageCommand::Stop => self.stop(&mut events),
             PageCommand::Input(input) => self.handle_input(input, &mut events),
             PageCommand::EvalJs { id, source } => self.eval_command(id, &source, &mut events),
+            PageCommand::SetMuted(muted) => self.set_muted(muted),
+            cmd @ (PageCommand::MediaPermissionDecision { .. } | PageCommand::RevokeMediaCapture { .. }
+                | PageCommand::MediaDevicesChanged) => self.handle_rtc_command(cmd, &mut events),
             PageCommand::SetDarkMode(dark) => {
                 if dark != self.host.dark_mode {
                     self.host.dark_mode = dark;
+                    crate::media_js::refresh_responsive_images(&mut self.host);
                     self.host.dirty.style = true;
                     self.notify_media(&mut events);
                 }
             }
         }
         self.settle(measurer, &mut events);
+        self.devtools_end_turn();
         events
     }
 
@@ -226,6 +235,8 @@ impl PageSession {
             || self.host.xhrs.wakeup(now).is_some_and(|d| d.is_zero())
             || self.host.abort_timeouts.iter().any(|t| crate::fetch_js::abort_due(t.due_ms, now))
             || self.host.smooth_scrolls.is_active() || !self.host.raf_queue.is_empty() || self.has_active_animations() || !self.host.animations.pending_events.is_empty()
+            || self.host.media_playback.has_pending_work() || self.host.media_playback.has_active_playback()
+            || self.subsystems_have_pending_work()
     }
 
     pub fn advance_time(&mut self, delta: Duration, run_raf: bool, measurer: &mut dyn TextMeasurer) -> Vec<RuntimeEvent> {
@@ -234,14 +245,15 @@ impl PageSession {
     }
 
     pub fn next_wakeup(&self) -> Option<Duration> {
-        if self.pending.is_none() && !self.host.page.pending_script_errors.is_empty() { return Some(Duration::ZERO); }
+        if self.pending.is_none() && (!self.host.page.pending_script_errors.is_empty() || self.host.media.has_pending()) { return Some(Duration::ZERO); }
         if !self.host.pending_reads.is_empty() || self.host.intersection_pending { return Some(Duration::ZERO); }
         let now=self.host.clock.now();
         let abort=self.host.abort_timeouts.iter().map(|t|t.due_ms).min_by(f64::total_cmp)
             .map(|due| if crate::fetch_js::abort_due(due, now) { Duration::ZERO }
                 else { Duration::from_secs_f64((due-now)/1000.) });
         let paint = self.first_paint_deadline.filter(|_| self.holding).map(|d| d.saturating_duration_since(Instant::now()));
-        self.host.timers.next_wakeup(now).into_iter().chain(abort).chain(paint).chain(self.host.xhrs.wakeup(now)).min()
+        self.host.timers.next_wakeup(now).into_iter().chain(abort).chain(paint).chain(self.host.xhrs.wakeup(now)).chain(self.host.media_playback.next_wakeup())
+            .chain(self.subsystems_next_wakeup()).min()
     }
 
     pub fn set_stress_gc(&mut self, on: bool) {
@@ -260,16 +272,21 @@ impl PageSession {
         self.cancel_module_loads();
         self.host.abort_websockets();
         self.host.revoke_document_blobs();
+        self.host.media_playback.close_all(&mut self.host.events_out, &mut self.host.page.pictures.videos);
         crate::blob_js::cancel_file_readers(&mut self.host);
+        self.reset_subsystems();
         self.host.firing_aborts.clear();
         self.host.abort_timeouts.clear();
         self.in_after_turn = false;
         if let Some(js) = &mut self.js { js.clear_microtasks(); }
         let mut host = WebHost::new(page, self.host.viewport, self.config.clone(), self.worker.clone(), self.local_storage.clone(), self.session_storage.clone());
         host.xhrs.navigation = Some(self.nav_id);
-        host.dpi = self.host.dpi;
-        host.dark_mode = self.host.dark_mode;
+        (host.dpi, host.dark_mode, host.media_playback.tab_muted) = (self.host.dpi, self.host.dark_mode, self.host.media_playback.tab_muted);
+        host.timezone = self.host.timezone.clone();
         self.js = host.install_realm(self.stress_gc);
+        // The frame on screen stays readable, and comparable, until the new document's first.
+        host.paint_cache.carry_frame_list(self.host.paint_cache.take_frame_list());
+        host.sub.devtools = self.host.sub.devtools.carry_over(&self.host.engine);
         self.host = host;
     }
 
@@ -278,25 +295,42 @@ impl PageSession {
     }
 
     /// One turn: the answers that came, `first` ahead of them, then what is due and the frame.
-    fn turn(&mut self, first: Option<FetchCompleted>, run_raf: bool, measurer: &mut dyn TextMeasurer) -> Events {
+    pub(crate) fn turn(&mut self, first: Option<FetchCompleted>, run_raf: bool, measurer: &mut dyn TextMeasurer) -> Events {
+        self.host.clock.refresh_anim();
         let mut events = Vec::new();
         self.step_xhr_deadlines(&mut events);
-        if let Some(done) = first { self.complete(done, &mut events); }
-        while let Some(done) = self.worker.try_recv() {
-            self.complete(done, &mut events);
+        let mut next = first;
+        while let Some(mut done) = next.take().or_else(|| self.worker.try_recv()) {
+            let doc_timing = if done.kind == ResourceKind::Document && done.nav_id == self.nav_id {
+                done.telemetry.as_ref().map(|t| (t.timing, t.redirect_count))
+            } else {
+                None
+            };
+            self.devtools_net_answered(&mut done);
+            self.complete(done, doc_timing, &mut events);
         }
         self.poll_websockets(&mut events);
         self.step_abort_timeouts(&mut events);
         self.step_file_readers(&mut events);
+        self.drain_media_events(&mut events);
+        self.step_media(&mut events);
+        self.step_subsystems(&mut events);
+        let timed = self.host.sub.devtools.start_js();
         self.run_timers(&mut events);
+        self.host.sub.devtools.end_js(timed, |p| &mut p.js_timers_us);
         self.step_animations(&mut events);
         if run_raf {
             self.step_smooth_scrolls(&mut events);
+            let timed = self.host.sub.devtools.start_js();
             self.run_raf(&mut events);
+            self.host.sub.devtools.end_js(timed, |p| &mut p.js_raf_us);
         }
+        let timed = self.host.sub.devtools.start_js();
         self.microtasks(&mut events);
+        self.host.sub.devtools.end_js(timed, |p| &mut p.js_microtasks_us);
         self.settle(measurer, &mut events);
         if self.run_idle_callback(&mut events) { self.settle(measurer, &mut events); }
+        self.devtools_end_turn();
         events
     }
 
@@ -346,7 +380,9 @@ impl PageSession {
         let mut events = Vec::new();
         // The user's own scrolling wins over a position being restored.
         self.restore = None;
-        if self.host.scroll_to(None, Point::new(x, y), false) {
+        if self.host.scroll_to(None, Point::new(x, y), false)
+            && self.host.events.has_any_listener(&self.host.page.dom, self.host.page.doc, "scroll")
+        {
             self.fire(Some(self.host.page.doc), "scroll", "Event", true, false, Default::default(), &mut events);
         }
         self.settle(measurer, &mut events);
@@ -396,7 +432,7 @@ impl PageSession {
     }
 
     pub fn display_list(&self) -> Option<&DisplayList> {
-        self.display_list.as_ref()
+        self.host.paint_cache.frame_list()
     }
 
     // ----- navigation -----
@@ -419,261 +455,6 @@ impl PageSession {
         let (scroll, document) = (self.host.paint_tree.viewport_scroll, self.document);
         if let Some(entry) = self.history.current_mut().filter(|e| e.document == document) {
             entry.scroll = scroll;
-        }
-    }
-
-    /// Leaves whatever is in flight: its answers will carry an old id.
-    fn abandon(&mut self) {
-        if let Some(js) = &mut self.js { js.clear_microtasks(); }
-        self.nav_id = NavId(self.nav_id.0 + 1);
-        self.host.xhrs.abandon(self.nav_id);
-        self.worker.cancel_before(self.nav_id);
-        self.host.discard_mutations();
-        self.popstate_after_load = false;
-        if !self.host.pending_fetches.is_empty() {
-            self.cancel_js_fetches(self.host.pending_fetches.keys().copied().collect(),"Navigation canceled the request");
-        }
-        self.pending = None;
-        self.outstanding = 0;
-        self.pending_stylesheets = 0;
-    }
-
-    /// The start of a navigation.
-    fn leave(&mut self, events: &mut Events) {
-        self.host.smooth_scrolls.clear();
-        self.cancel_module_loads();
-        self.host.abort_websockets();
-        self.host.revoke_document_blobs();
-        crate::blob_js::cancel_file_readers(&mut self.host);
-        self.host.firing_aborts.clear();
-        self.host.abort_timeouts.clear();
-        self.cancel_font_loads(events);
-        self.save_scroll();
-        self.abandon();
-        self.refresh_hops = 0;
-        self.host.xhrs.navigation = None;
-        self.loading = true;
-        self.load_started = Instant::now();
-        page_event(events, PageEvent::LoadingChanged(true));
-    }
-
-    pub(crate) fn fetch_document_with(&mut self, mut job: NavFetchJob, intent: Intent, restore: Option<Restore>, events: &mut Events) {
-        self.leave(events);
-        self.requested = 0;
-        self.url = job.url.to_string();
-        page_event(events, PageEvent::UrlChanged(self.url.clone()));
-        (job.nav_id, job.fetch_id) = (self.nav_id, FetchId(self.handle()));
-        let url = job.url.clone();
-        let (referrer, referrer_policy) = (job.referrer.clone(), job.referrer_policy);
-        self.pending = Some(Pending { url: url.clone(), intent, restore, referrer, referrer_policy });
-        if let Err(err) = self.worker.submit_navigation(job) {
-            self.pending = None;
-            let address = url.to_string();
-            self.show_error(url, &address, &err, intent, events);
-        }
-    }
-
-    /// Shows history entry `index` again, fetching its document when it is not
-    /// the one on screen.
-    fn revisit(&mut self, index: usize, intent: Intent, restore: Point, events: &mut Events) {
-        let Some(entry) = self.history.get(index).cloned() else { return };
-        let restore = Some(Restore::Offset(restore));
-        match (Url::parse(&entry.url), entry.html) {
-            (url, Some(html)) => {
-                self.leave(events);
-                self.url = entry.url;
-                page_event(events, PageEvent::UrlChanged(self.url.clone()));
-                let url = url.unwrap_or_else(|_| about_blank());
-                self.install(&html, url, intent, Some(html.clone()), restore, events);
-            }
-            (Ok(url), None) => self.fetch_document(url, intent, restore, events),
-            (Err(err), None) => {
-                self.leave(events);
-                self.url = entry.url.clone();
-                page_event(events, PageEvent::UrlChanged(self.url.clone()));
-                self.show_error(about_blank(), &entry.url, &err.to_string(), intent, events);
-            }
-        }
-    }
-
-    pub(crate) fn reload(&mut self, events: &mut Events) {
-        let index = self.history.cursor();
-        let Some(entry) = self.history.get(index) else { return };
-        let scroll = if entry.document == self.document { self.host.paint_tree.viewport_scroll } else { entry.scroll };
-        self.revisit(index, Intent::Replace, scroll, events);
-    }
-
-    pub(crate) fn traverse(&mut self, delta: isize, events: &mut Events) {
-        // Going back twice before the first page came goes two entries back.
-        let from = match &self.pending {
-            Some(Pending { intent: Intent::Traverse(i), .. }) => *i,
-            _ => self.history.cursor(),
-        };
-        let Some(index) = from.checked_add_signed(delta).filter(|&i| i < self.history.len()) else {
-            return;
-        };
-        let Some(entry) = self.history.get(index).cloned() else { return };
-        if entry.document != self.document {
-            self.save_scroll();
-            self.revisit(index, Intent::Traverse(index), entry.scroll, events);
-            return;
-        }
-        // Another place in the document on screen.
-        self.save_scroll();
-        if self.pending.is_some() {
-            self.abandon();
-            self.loading = false;
-            page_event(events, PageEvent::LoadingChanged(false));
-        }
-        let old_url = self.url.clone();
-        self.history.go(index);
-        self.url = entry.url.clone();
-        if let Ok(url) = Url::parse(&entry.url) {
-            self.host.set_document_url(url);
-        }
-        self.restore = Some(Restore::Offset(entry.scroll));
-        self.host.dirty.paint = true;
-        page_event(events, PageEvent::UrlChanged(entry.url.clone()));
-        self.history_changed(events);
-        self.traversal_events(&old_url, &entry, events);
-    }
-
-    fn stop(&mut self, events: &mut Events) {
-        let was_pending = self.pending.is_some();
-        self.cancel_font_loads(events);
-        self.abandon();
-        self.cancel_module_loads();
-        self.loading = false;
-        self.restore = None;
-        if was_pending {
-            let shown = self.history.current().map_or_else(String::new, |e| e.url.clone());
-            self.url = shown.clone();
-            page_event(events, PageEvent::UrlChanged(shown));
-        }
-        page_event(events, PageEvent::LoadingChanged(false));
-    }
-
-    // ----- answers -----
-
-    fn complete(&mut self, done: FetchCompleted, events: &mut Events) {
-        if done.nav_id != self.nav_id {
-            return;
-        }
-        match done.kind {
-            ResourceKind::Document => self.document_arrived(done.result, events),
-            ResourceKind::Stylesheet { .. } => {
-                self.outstanding = self.outstanding.saturating_sub(1);
-                self.pending_stylesheets = self.pending_stylesheets.saturating_sub(1);
-                if let Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. }) = done.result {
-                    let css = charset::decode_css(&bytes, content_type.as_deref());
-                    self.stats.stylesheets_loaded += 1;
-                    self.host.page.sheet_cache.insert(done.requested_url.to_string(), (css, final_url));
-                    self.host.page.sheets_changed = true;
-                } else if let Err(err) = done.result {
-                    console(events, format!("{}: {err}", done.requested_url));
-                }
-            }
-            ResourceKind::Script { script_id } => {
-                self.outstanding = self.outstanding.saturating_sub(1);
-                self.script_arrived(script_id, done.result, events);
-            }
-            ResourceKind::Module { url_id, blocks_load } => {
-                if blocks_load { self.outstanding = self.outstanding.saturating_sub(1); }
-                self.module_arrived(url_id, done.result, events);
-            }
-            ResourceKind::JsFetch { fetch_id } => self.js_fetch_arrived(fetch_id, done.result, events),
-            ResourceKind::Xhr { id, .. } => self.xhr_arrived(id, done.fetch_id, done.result, events),
-            ResourceKind::Font { face_id } => {
-                self.outstanding = self.outstanding.saturating_sub(1);
-                self.font_arrived(face_id, done.result, events);
-            }
-            ResourceKind::Image { key } => {
-                self.outstanding = self.outstanding.saturating_sub(1);
-                let state = match done.result {
-                    Ok(DecodedPayload::ImageRgba { width, height, rgba }) => {
-                        let handle = ImageHandle(self.handle());
-                        events.push(RuntimeEvent::Resource(ResourceOp::PutImageRgba { handle, width, height, rgba }));
-                        self.stats.images_loaded += 1;
-                        ImageState::Raster { handle, size: Size::new(width as f32, height as f32) }
-                    }
-                    Ok(DecodedPayload::Svg { width, height, source }) => {
-                        let handle = SvgHandle(self.handle());
-                        events.push(RuntimeEvent::Resource(ResourceOp::PutSvg { handle, source }));
-                        self.stats.images_loaded += 1;
-                        ImageState::Svg { handle, size: Size::new(width, height) }
-                    }
-                    Ok(_) => ImageState::Failed,
-                    Err(err) => {
-                        console(events, format!("{}: {err}", done.requested_url));
-                        ImageState::Failed
-                    }
-                };
-                if let Some(slot) = self.host.page.pictures.states.get_mut(key as usize) {
-                    *slot = state;
-                    self.host.dirty.layout = true;
-                }
-            }
-        }
-    }
-
-    fn document_arrived(&mut self, result: Result<DecodedPayload, String>, events: &mut Events) {
-        let Some(Pending { url, intent, restore, referrer, referrer_policy }) = self.pending.take() else { return };
-        let address = url.to_string();
-        let (bytes, headers, content_type, final_url, status) = match result {
-            Ok(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, .. }) => {
-                (bytes, headers, content_type, final_url, status)
-            }
-            Ok(_) => return self.show_error(url, &address, "not a document", intent, events),
-            Err(err) => return self.show_error(url, &address, &err, intent, events),
-        };
-        if status >= 400 && bytes.is_empty() {
-            let reason = format!("the server answered with HTTP status {status}");
-            return self.show_error(final_url, &address, &reason, intent, events);
-        }
-        let content_type = content_type.as_deref();
-        let mime = content_type
-            .map(|t| t.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        let html = match mime.as_str() {
-            "" | "text/html" | "application/xhtml+xml" => charset::decode_html(&bytes, content_type),
-            "image/svg+xml" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
-            | "image/x-icon" => {
-                format!("<!doctype html><body style=\"margin:0\"><img src=\"{}\">", escape(&final_url.to_string()))
-            }
-            m if m.starts_with("text/") || m.ends_with("json") || m.ends_with("javascript") || m.ends_with("xml") => {
-                format!("<!doctype html><pre>\n{}</pre>", escape(&charset::decode_text(&bytes, content_type)))
-            }
-            other => {
-                let reason = format!("this browser cannot show content of type {other}");
-                return self.show_error(final_url, &address, &reason, intent, events);
-            }
-        };
-        let shown = final_url.to_string();
-        if shown != self.url {
-            self.url = shown.clone();
-            page_event(events, PageEvent::UrlChanged(shown));
-        }
-        self.next_doc = Some(DocMeta::from_response(&headers, &bytes, content_type, referrer.as_ref(), referrer_policy, &final_url));
-        self.install(&html, final_url, intent, None, restore, events);
-    }
-
-    /// A page that says why `address` is not shown, in its place in history.
-    fn show_error(&mut self, url: Url, address: &str, reason: &str, intent: Intent, events: &mut Events) {
-        let html = format!(
-            "<!doctype html><meta charset=utf-8><title>Could not load page</title><style>\
-             body{{font-family:sans-serif;margin:48px;background:#ffffff;color:#202124}}\
-             h1{{font-size:22px}}p{{color:#5f6368}}code{{font-family:monospace}}\
-             @media (prefers-color-scheme: dark){{body{{background:#202124;color:#e8eaed}}p{{color:#9aa0a6}}}}\
-             </style><h1>Could not load this page</h1><p><code>{}</code></p><p>{}</p>",
-            escape(address),
-            escape(reason),
-        );
-        let shown = address.to_string();
-        self.install(&html, url, intent, None, None, events);
-        // The address stays the one asked for, so a reload tries it again.
-        self.url = shown.clone();
-        if let Some(entry) = self.history.current_mut() {
-            entry.url = shown;
         }
     }
 
@@ -708,10 +489,15 @@ impl PageSession {
         self.first_paint_deadline = Some(Instant::now() + FIRST_PAINT_WAIT);
         let (dom, doc) = Dom::new_document();
         let address = url.to_string();
+        // The markup as it came, for the Sources panel: the host's own text is shared.
+        let raw = host_html.clone().unwrap_or_else(|| crate::devtools_resources::kept_html(html));
         self.commit(intent, &address, host_html);
+        self.a11y.on_document_installed(self.document);
         self.host.input.reset(events);
         events.append(&mut self.host.events_out);
         self.reset_realm(Page::new(dom, doc, url));
+        self.host.page.raw_document_html = Some(raw);
+        self.devtools_net_navigated();
         self.host.adopt(meta);
         self.restore = restore;
         self.requested = 0;
@@ -759,6 +545,10 @@ impl PageSession {
     }
 
     pub(crate) fn fetch_subresource(&mut self, kind: ResourceKind, url: Url, mode: RequestMode, events: &mut Events) -> bool {
+        self.fetch_subresource_cors(kind, url, mode, crate::session_ext::CorsSetting::NoCors, events)
+    }
+
+    pub(crate) fn fetch_subresource_cors(&mut self, kind: ResourceKind, url: Url, mode: RequestMode, cors: crate::session_ext::CorsSetting, events: &mut Events) -> bool {
         if self.pending.is_some() { return false; }
         if self.requested >= self.config.max_subresources {
             if let ResourceKind::Font { face_id } = kind { self.font_arrived(face_id, Err("subresource limit".into()), events); }
@@ -766,20 +556,23 @@ impl PageSession {
             return false;
         }
         self.requested += 1;
-        let mode = if matches!(kind, ResourceKind::Font { .. }) { RequestMode::Cors } else { mode };
+        let (mode, credentials) = self.subresource_cors(kind, mode, cors);
+        let fetch_id = FetchId(self.handle());
+        self.devtools_net_asked(fetch_id.0, kind, &url);
         let job = FetchJob {
-            fetch_id: FetchId(self.handle()),
+            fetch_id,
             nav_id: self.nav_id,
             kind,
             url,
             origin: Some(self.host.page.origin.clone()),
-            mode, credentials: CredentialsMode::SameOrigin, headers: vec![], body: vec![],
+            mode, credentials, redirect: makepad_web_net::RedirectMode::Follow, headers: vec![], body: vec![],
             allow_file: self.host.page.is_file,
             method: "GET".to_string(),
         };
         let sent = match self.worker.submit(job) {
-            Ok(()) => true,
+            Ok(()) => { self.a11y.on_net_start(fetch_id, "GET"); true }
             Err(error) => {
+                self.devtools.net.failed(fetch_id.0, &error);
                 if let ResourceKind::Font { face_id } = kind { self.font_arrived(face_id, Err(error), events); }
                 false
             }
@@ -823,23 +616,27 @@ impl PageSession {
         }
         self.host.viewport = size;
         self.host.dpi = dpi;
+        crate::media_js::refresh_responsive_images(&mut self.host);
     }
 
     /// Brings the frame up to date and ends a load that has nothing left to
     /// wait for.
-    fn settle(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events) {
+    pub(crate) fn settle(&mut self, measurer: &mut dyn TextMeasurer, events: &mut Events) {
         for _ in 0..8 {
             let doc = self.document;
             self.after_turn(events);
             if self.document == doc { self.finish_parsing_events(events); }
             if self.document == doc { break; }
         }
+        self.step_media(events);
         self.run_page_requests(events);
         self.flush(measurer, events);
         self.deliver_font_updates(events);
+        self.drain_media_events(events);
         if !self.host.actions.is_empty() || !self.host.events_out.is_empty() {
             self.after_turn(events);
         }
+        self.a11y.track_pending_fetches(&self.host.pending_fetches);
         if self.loading && self.pending.is_none() && self.host.ready_state == ReadyState::Complete && self.outstanding == 0 {
             self.loading = false;
             self.restore = None;
@@ -877,18 +674,38 @@ impl PageSession {
             self.host.intersection_pending |= self.host.dirty.paint;
             self.host.dirty.paint |= paint_before_callbacks;
         }
+        self.flush_web_3d(events);
         crate::elem_bindings::upload_canvases(&mut self.host,events);
+        events.append(&mut self.host.events_out);
         let dirty = std::mem::take(&mut self.host.dirty.paint);
         if !dirty && (self.holding || !self.frame_held) { return; }
-        let list = build_display_list(&self.host.paint_tree, self.host.viewport);
+        let was_held = self.frame_held || self.awaiting_first_paint;
+        let had_resource = events.iter().any(|e| matches!(e, RuntimeEvent::Resource(_)));
+        // The list stays in the paint cache: an untouched list costs nothing, a scroll
+        // shift one clone for the event, and only a rebuild a full comparison.
+        let timed = self.host.sub.devtools.start();
+        let change = self.host.build_frame_display_list();
+        self.host.sub.devtools.lap(timed, |p| &mut p.paint_build_us);
         self.stats.dom_nodes = self.host.page.dom.node_count();
         self.stats.layout_boxes = self.host.paint_tree.nodes.len();
-        self.stats.display_items = list.items.len();
-        self.display_list = Some(list.clone());
+        self.stats.display_items = self.host.paint_cache.frame_list().map_or(0, |l| l.items.len());
+        let unchanged = !was_held && !had_resource && match change {
+            FrameChange::Same => true,
+            FrameChange::Scrolled => false,
+            FrameChange::Rebuilt => self.host.paint_cache.rebuilt_matches_previous(),
+        };
+        self.host.paint_cache.release_previous();
         // A held frame is built and kept, and goes out in the first turn that holds no longer.
         (self.frame_held, self.awaiting_first_paint) = (self.holding, self.holding);
-        if self.holding { return; }
-        page_event(events, PageEvent::Frame(list));
+        if self.holding {
+            return;
+        }
+        if !unchanged {
+            if let Some(list) = self.host.paint_cache.frame_list() {
+                page_event(events, PageEvent::Frame(list.clone()));
+            }
+            self.devtools_frame_sample();
+        }
         if laid_out && !self.loading {
             events.push(RuntimeEvent::StatsUpdated(self.stats));
         }
@@ -928,22 +745,18 @@ impl PageSession {
 }
 
 /// `%XX` escapes undone; a fragment that is not UTF-8 after that stays as it is.
-fn percent_decoded(text: &str) -> String {
+pub(crate) fn percent_decoded(text: &str) -> String {
     let input = text.as_bytes();
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        let escape = input
-            .get(i + 1..i + 3)
-            .filter(|_| input[i] == b'%')
+        let escape = input.get(i + 1..i + 3).filter(|_| input[i] == b'%')
             .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
         out.push(escape.unwrap_or(input[i]));
         i += if escape.is_some() { 3 } else { 1 };
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
-
-
 /// Text made safe to put in markup, in content and in quoted attributes.
 pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")

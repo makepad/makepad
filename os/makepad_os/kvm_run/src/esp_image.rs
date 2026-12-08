@@ -10,9 +10,15 @@
 //! opens a device. Putting the image on a stick is the operator's own act, with their own
 //! tool; nothing here writes to a disk.
 
-use makepad_os_core::abi::{crc32_ieee, NetBootCfg};
+use makepad_os_core::abi::{crc32_ieee, BootSlotConfig, NetBootCfg};
 use makepad_os_core::gpt::{self, GptEntry, LbaWrite, NsGeometry};
 use makepad_os_core::hal::HalError;
+use makepad_os_core::lz4_boot::{
+    self, encode_block_entry, Lz4BootHeader, MKPLZ4_BLOCK_ENTRY_LEN, MKPLZ4_COMP_RAW_BIT,
+    MKPLZ4_DEFAULT_BLOCK_SIZE, MKPLZ4_FLAG_BLOCK_CRC, MKPLZ4_FLAG_SHA256, MKPLZ4_HEADER_LEN,
+    MKPLZ4_MAGIC, MKPLZ4_MAX_BLOCK_SIZE, MKPLZ4_MIN_BLOCK_SIZE, MKPLZ4_VERSION,
+};
+use makepad_os_core::ota::Sha256;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -53,8 +59,321 @@ const COPY_CHUNK: usize = 1 << 20;
 
 const USAGE: &str = "\
 makepad-kvm disk esp create <out.img> --size-mb N --efi <BOOTX64.EFI> --kernel <elf>
-                            [--jit <file>] [--store <store.img>] [--net <file>]
+                            [--kernel-b <elf>] [--ab-slots] [--jit <file>] [--store <store.img>]
+                            [--net <file>] [--subdir] [--compress-lz4 | --no-compress-lz4]
 makepad-kvm disk esp show <image>";
+
+const LZ4_PACK_USAGE: &str = "\
+makepad-kvm disk lz4-pack <in> <out> [--block-size N] [--level N]";
+
+const LZ4_VERIFY_USAGE: &str = "\
+makepad-kvm disk lz4-verify <in>";
+
+const MAX_VERIFY_UNCOMPRESSED: u64 = 1024 << 20;
+
+// ---------------------------------------------------------------------------------------------
+// MKPLZ401 host encoder (LZ4 default via makepad-lz4 + hash-chain LZ4-HC block encoder)
+// ---------------------------------------------------------------------------------------------
+
+fn push_lz4_extra_len(out: &mut Vec<u8>, len: usize) {
+    if len < 15 {
+        return;
+    }
+    let mut rem = len - 15;
+    while rem >= 255 {
+        out.push(255);
+        rem -= 255;
+    }
+    out.push(rem as u8);
+}
+
+fn emit_lz4_literals(out: &mut Vec<u8>, lit: &[u8]) {
+    let tok_lit = lit.len().min(15) as u8;
+    out.push(tok_lit << 4);
+    push_lz4_extra_len(out, lit.len());
+    out.extend_from_slice(lit);
+}
+
+fn emit_lz4_sequence(out: &mut Vec<u8>, lit: &[u8], offset: usize, match_len: usize) {
+    let match_code = match_len - 4;
+    let tok_lit = lit.len().min(15) as u8;
+    let tok_mat = match_code.min(15) as u8;
+    out.push((tok_lit << 4) | tok_mat);
+    push_lz4_extra_len(out, lit.len());
+    out.extend_from_slice(lit);
+    out.extend_from_slice(&(offset as u16).to_le_bytes());
+    push_lz4_extra_len(out, match_code);
+}
+
+/// Standard LZ4-HC block compressor (hash chain + lazy matching), emitting standard LZ4 block
+/// bytes compatible with both `makepad_os_core::lz4_boot` and `makepad_lz4::decompress_safe`.
+fn compress_lz4_hc_block(input: &[u8], hc_level: i32) -> Vec<u8> {
+    const MINMATCH: usize = 4;
+    const LASTLITERALS: usize = 5;
+    const MFLIMIT: usize = 12;
+    const MAX_DISTANCE: usize = 65_535;
+    const HASH_BITS: usize = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    const CHAIN_SIZE: usize = 1 << 16;
+    const CHAIN_MASK: usize = CHAIN_SIZE - 1;
+
+    let mut out = Vec::with_capacity(input.len() + input.len() / 255 + 16);
+    if input.is_empty() {
+        out.push(0);
+        return out;
+    }
+    if input.len() < MFLIMIT + 1 {
+        emit_lz4_literals(&mut out, input);
+        return out;
+    }
+
+    let max_attempts = (1usize << (hc_level.clamp(2, 9) as u32)).min(256);
+    let nice_len = if hc_level >= 9 { 128 } else { 64 };
+    let mf_limit = input.len() - MFLIMIT;
+    let match_limit = input.len() - LASTLITERALS;
+
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut chain = vec![0u16; CHAIN_SIZE];
+    let mut next_to_insert = 0usize;
+
+    let hash4 = |p: usize| -> usize {
+        let v = u32::from_le_bytes([input[p], input[p + 1], input[p + 2], input[p + 3]]);
+        ((v.wrapping_mul(2_654_435_761)) >> (32 - HASH_BITS)) as usize
+    };
+
+    let insert_up_to = |head: &mut [u32], chain: &mut [u16], next: &mut usize, target: usize| {
+        let limit = target.min(mf_limit + 1);
+        while *next < limit {
+            let p = *next;
+            let h = hash4(p);
+            let prev = head[h];
+            let delta = if prev != u32::MAX && p > prev as usize && p - prev as usize <= MAX_DISTANCE {
+                (p - prev as usize) as u16
+            } else {
+                0
+            };
+            chain[p & CHAIN_MASK] = delta;
+            head[h] = p as u32;
+            *next += 1;
+        }
+    };
+
+    let find_best = |head: &[u32], chain: &[u16], pos: usize| -> (usize, usize) {
+        let h = hash4(pos);
+        let mut cand = head[h];
+        let mut best_len = MINMATCH - 1;
+        let mut best_off = 0usize;
+        let mut attempts = max_attempts;
+        let p_u32 = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+        let max_len = match_limit - pos;
+
+        while cand != u32::MAX && attempts > 0 {
+            let c = cand as usize;
+            if pos <= c || pos - c > MAX_DISTANCE {
+                break;
+            }
+            // Fast end-byte rejection before scanning from start of match.
+            if best_len < max_len
+                && input[c + best_len] == input[pos + best_len]
+                && u32::from_le_bytes([input[c], input[c + 1], input[c + 2], input[c + 3]]) == p_u32
+            {
+                let mut mlen = MINMATCH;
+                while mlen + 8 <= max_len
+                    && input[c + mlen..c + mlen + 8] == input[pos + mlen..pos + mlen + 8]
+                {
+                    mlen += 8;
+                }
+                while mlen < max_len && input[c + mlen] == input[pos + mlen] {
+                    mlen += 1;
+                }
+                if mlen > best_len {
+                    best_len = mlen;
+                    best_off = pos - c;
+                    if best_len >= nice_len || best_len == max_len {
+                        break;
+                    }
+                }
+            }
+            let delta = chain[c & CHAIN_MASK] as usize;
+            if delta == 0 || c < delta {
+                break;
+            }
+            cand = (c - delta) as u32;
+            attempts -= 1;
+        }
+        (best_len, best_off)
+    };
+
+    let mut anchor = 0usize;
+    let mut pos = 0usize;
+
+    while pos <= mf_limit {
+        insert_up_to(&mut head, &mut chain, &mut next_to_insert, pos);
+        let (mut ml, mut off) = find_best(&head, &chain, pos);
+        if ml < MINMATCH {
+            pos += 1;
+            continue;
+        }
+
+        // Lazy matching: check if advancing by 1 literal yields a strictly better match.
+        while pos + 1 <= mf_limit && ml < nice_len {
+            insert_up_to(&mut head, &mut chain, &mut next_to_insert, pos + 1);
+            let (ml2, off2) = find_best(&head, &chain, pos + 1);
+            if ml2 > ml + 1 {
+                pos += 1;
+                ml = ml2;
+                off = off2;
+            } else {
+                break;
+            }
+        }
+
+        emit_lz4_sequence(&mut out, &input[anchor..pos], off, ml);
+        pos += ml;
+        anchor = pos;
+    }
+
+    emit_lz4_literals(&mut out, &input[anchor..]);
+    out
+}
+
+/// Encodes `raw` into the `MKPLZ401` block-compressed boot container.
+///
+/// Uses `makepad_lz4::compress_default` when `hc_level <= 1` and hash-chain LZ4-HC when
+/// `hc_level > 1`, falling back to `MKPLZ4_COMP_RAW_BIT` per block whenever LZ4 does not
+/// strictly shrink the block. Computes per-block IEEE CRC-32, full uncompressed SHA-256,
+/// and header CRC-32.
+pub fn encode_mkplz4(raw: &[u8], block_size: u32, hc_level: i32) -> Vec<u8> {
+    let block_size = if block_size == 0 { MKPLZ4_DEFAULT_BLOCK_SIZE } else { block_size };
+    assert!(
+        block_size.is_power_of_two() && (MKPLZ4_MIN_BLOCK_SIZE..=MKPLZ4_MAX_BLOCK_SIZE).contains(&block_size),
+        "MKPLZ401 block_size {block_size} must be a power of 2 in {MKPLZ4_MIN_BLOCK_SIZE}..={MKPLZ4_MAX_BLOCK_SIZE}"
+    );
+
+    let bs = block_size as usize;
+    let block_count = if raw.is_empty() { 0 } else { raw.len().div_ceil(bs) };
+    let payload_sha256 = Sha256::digest(raw);
+    let hdr = Lz4BootHeader {
+        version: MKPLZ4_VERSION,
+        flags: MKPLZ4_FLAG_SHA256 | MKPLZ4_FLAG_BLOCK_CRC,
+        uncompressed_len: raw.len() as u64,
+        block_size,
+        block_count: block_count as u32,
+        payload_sha256,
+    };
+    let mut hdr_bytes = [0u8; MKPLZ4_HEADER_LEN];
+    hdr.write_to(&mut hdr_bytes);
+
+    let mut table = Vec::with_capacity(block_count * MKPLZ4_BLOCK_ENTRY_LEN);
+    let mut data = Vec::with_capacity(raw.len() / 2 + 64);
+
+    for chunk in raw.chunks(bs) {
+        let compressed = if hc_level <= 1 {
+            makepad_lz4::compress_default(chunk).ok()
+        } else {
+            Some(compress_lz4_hc_block(chunk, hc_level))
+        };
+        match compressed {
+            Some(comp) if comp.len() < chunk.len() => {
+                let crc = lz4_boot::crc32_ieee(&comp);
+                table.extend_from_slice(&encode_block_entry(comp.len() as u32, chunk.len() as u32, crc));
+                data.extend_from_slice(&comp);
+            }
+            _ => {
+                let crc = lz4_boot::crc32_ieee(chunk);
+                table.extend_from_slice(&encode_block_entry(
+                    (chunk.len() as u32) | MKPLZ4_COMP_RAW_BIT,
+                    chunk.len() as u32,
+                    crc,
+                ));
+                data.extend_from_slice(chunk);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(MKPLZ4_HEADER_LEN + table.len() + data.len());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(&table);
+    out.extend_from_slice(&data);
+    out
+}
+
+fn hex_sha256(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// `makepad-kvm disk lz4-pack <in> <out> [--block-size N] [--level N]`.
+pub fn lz4_pack_command(args: &[String]) -> Result<i32, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.len() < 2 {
+        return Err(format!("usage:\n{LZ4_PACK_USAGE}"));
+    }
+    let input_path = args[0];
+    let output_path = args[1];
+    let mut block_size = MKPLZ4_DEFAULT_BLOCK_SIZE;
+    let mut level = 9i32;
+    let mut rest = args[2..].iter();
+    while let Some(&opt) = rest.next() {
+        let val = *rest.next().ok_or_else(|| format!("{opt}: missing value\nusage:\n{LZ4_PACK_USAGE}"))?;
+        match opt {
+            "--block-size" => {
+                block_size = val.parse::<u32>().map_err(|_| format!("--block-size `{val}`: expected bytes"))?;
+                if !block_size.is_power_of_two() || !(MKPLZ4_MIN_BLOCK_SIZE..=MKPLZ4_MAX_BLOCK_SIZE).contains(&block_size) {
+                    return Err(format!(
+                        "--block-size {block_size}: must be a power of 2 in {MKPLZ4_MIN_BLOCK_SIZE}..={MKPLZ4_MAX_BLOCK_SIZE}"
+                    ));
+                }
+            }
+            "--level" => {
+                level = val.parse::<i32>().map_err(|_| format!("--level `{val}`: expected integer"))?;
+            }
+            _ => return Err(format!("{opt}: unknown option\nusage:\n{LZ4_PACK_USAGE}")),
+        }
+    }
+    let raw = std::fs::read(input_path).map_err(|e| format!("{input_path}: {e}"))?;
+    let packed = encode_mkplz4(&raw, block_size, level);
+    let hdr = lz4_boot::parse_header(&packed, MAX_VERIFY_UNCOMPRESSED)
+        .map_err(|e| format!("internal encode check failed: {e:?}"))?;
+    std::fs::write(output_path, &packed).map_err(|e| format!("{output_path}: {e}"))?;
+    let pct = if raw.is_empty() { 100.0 } else { (packed.len() as f64 * 100.0) / raw.len() as f64 };
+    println!(
+        "{output_path}: {} -> {} bytes ({pct:.1}%), blocks={}, block_size={}, sha256={}",
+        raw.len(),
+        packed.len(),
+        hdr.block_count,
+        hdr.block_size,
+        hex_sha256(&hdr.payload_sha256),
+    );
+    Ok(0)
+}
+
+/// `makepad-kvm disk lz4-verify <in>`.
+pub fn lz4_verify_command(args: &[String]) -> Result<i32, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let [path] = args[..] else {
+        return Err(format!("usage:\n{LZ4_VERIFY_USAGE}"));
+    };
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let hdr = lz4_boot::parse_header(&data, MAX_VERIFY_UNCOMPRESSED)
+        .map_err(|e| format!("{path}: invalid MKPLZ401 header: {e:?}"))?;
+    let mut out = vec![0u8; hdr.uncompressed_len as usize];
+    let (hdr, written) = lz4_boot::decompress_image(&data, &mut out, MAX_VERIFY_UNCOMPRESSED)
+        .map_err(|e| format!("{path}: verification failed: {e:?}"))?;
+    println!(
+        "{path}: OK ({} -> {} bytes, blocks={}, block_size={}, sha256={})",
+        data.len(),
+        written,
+        hdr.block_count,
+        hdr.block_size,
+        hex_sha256(&hdr.payload_sha256),
+    );
+    Ok(0)
+}
 
 fn put16(buf: &mut [u8], at: usize, v: u16) {
     buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -101,6 +420,7 @@ fn random_guid() -> [u8; 16] {
 enum Node {
     Dir(Vec<Entry>),
     File { source: PathBuf, len: u64 },
+    Bytes(Vec<u8>),
 }
 
 struct Entry {
@@ -125,6 +445,13 @@ impl Entry {
             return Err(format!("{source}: {} bytes is more than a FAT32 file holds", meta.len()));
         }
         Ok(Self { name: name.into(), node: Node::File { source: source.into(), len: meta.len() }, first_cluster: 0, clusters: 0 })
+    }
+
+    fn bytes(name: &str, data: Vec<u8>) -> Result<Self, String> {
+        if data.len() as u64 > u64::from(u32::MAX) {
+            return Err(format!("{name}: {} bytes is more than a FAT32 file holds", data.len()));
+        }
+        Ok(Self { name: name.into(), node: Node::Bytes(data), first_cluster: 0, clusters: 0 })
     }
 }
 
@@ -309,6 +636,7 @@ impl Layout {
             let bytes = match &e.node {
                 Node::Dir(children) => ((2 + Self::dir_slots(children)?) * DIR_ENTRY_LEN) as u64,
                 Node::File { len, .. } => *len,
+                Node::Bytes(data) => data.len() as u64,
             };
             (e.first_cluster, e.clusters) = self.take(bytes, &e.name)?;
         }
@@ -348,6 +676,7 @@ fn dir_table(entries: &[Entry], own: Option<(u32, u32)>, bytes: usize) -> Result
         let (attr, len) = match &e.node {
             Node::Dir(_) => (ATTR_DIRECTORY, 0),
             Node::File { len, .. } => (ATTR_ARCHIVE, *len as u32),
+            Node::Bytes(data) => (ATTR_ARCHIVE, data.len() as u32),
         };
         table.extend_from_slice(&short_entry(&short, attr, e.first_cluster, len));
     }
@@ -383,6 +712,11 @@ fn write_tree(out: &File, geo: &Geometry, entries: &[Entry], own: u32) -> Result
                     file.read_exact_at(&mut buf[..n], done).map_err(|e| format!("{}: {e}", source.display()))?;
                     write_at(out, &buf[..n], geo.cluster_offset(e.first_cluster) + done)?;
                     done += n as u64;
+                }
+            }
+            Node::Bytes(data) => {
+                if !data.is_empty() {
+                    write_at(out, data, geo.cluster_offset(e.first_cluster))?;
                 }
             }
         }
@@ -449,19 +783,75 @@ struct CreateArgs<'a> {
     megabytes: u64,
     efi: &'a str,
     kernel: &'a str,
+    kernel_b: Option<&'a str>,
     jit: Option<&'a str>,
     store: Option<&'a str>,
     net: Option<&'a str>,
+    /// Stage all MakepadOS files inside `\EFI\makepados\` (with `\EFI\BOOT\BOOTX64.EFI` still
+    /// present for fallback OVMF auto-boot) instead of the ESP root `\`.
+    subdir: bool,
+    /// Compress kernel, jit, and store into `MKPLZ401` (`.lz4`) payloads.
+    compress_lz4: bool,
+    /// Emit A/B slot layout (`makepados_a.elf(.lz4)`, `makepados_b.elf(.lz4)`, `makepados.cfg`).
+    ab_slots: bool,
 }
 
-/// The first bytes of `path` must be `magic`: a kernel in the loader's place boots nothing.
-fn expect_magic(path: &str, magic: &[u8], what: &str) -> Result<(), String> {
-    let mut head = vec![0u8; magic.len()];
+/// The first bytes of `path` must match one of `magics`: a kernel in the loader's place boots nothing.
+fn expect_any_magic(path: &str, magics: &[&[u8]], what: &str) -> Result<(), String> {
+    let max_len = magics.iter().map(|m| m.len()).max().unwrap_or(0);
+    let mut head = vec![0u8; max_len];
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    if file.read_exact_at(&mut head, 0).is_err() || head != magic {
+    let meta_len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len() as usize;
+    let to_read = max_len.min(meta_len);
+    if to_read > 0 {
+        file.read_exact_at(&mut head[..to_read], 0).map_err(|e| format!("{path}: {e}"))?;
+    }
+    let ok = magics.iter().any(|m| to_read >= m.len() && &head[..m.len()] == *m);
+    if !ok {
         return Err(format!("{path}: not {what}"));
     }
     Ok(())
+}
+
+/// Prepares a boot payload entry, optionally compressing it into `MKPLZ401` (`<name>.lz4`) and
+/// optionally returning the canonical uncompressed SHA-256 digest (for `BootSlotConfig`).
+fn prepare_payload_entry(
+    source: &str,
+    base_name: &str,
+    compress_lz4: bool,
+    need_sha256: bool,
+) -> Result<(Entry, Option<[u8; 32]>), String> {
+    if !compress_lz4 {
+        let sha = if need_sha256 {
+            let raw = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+            let digest = if lz4_boot::is_mkplz4(&raw) {
+                lz4_boot::parse_header(&raw, MAX_VERIFY_UNCOMPRESSED)
+                    .map_err(|e| format!("{source}: invalid MKPLZ401 container: {e:?}"))?
+                    .payload_sha256
+            } else {
+                Sha256::digest(&raw)
+            };
+            Some(digest)
+        } else {
+            None
+        };
+        return Ok((Entry::file(base_name, source)?, sha));
+    }
+
+    let raw = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+    let lz4_name = format!("{base_name}.lz4");
+    if lz4_boot::is_mkplz4(&raw) {
+        let hdr = lz4_boot::parse_header(&raw, MAX_VERIFY_UNCOMPRESSED)
+            .map_err(|e| format!("{source}: invalid MKPLZ401 container: {e:?}"))?;
+        let sha = need_sha256.then_some(hdr.payload_sha256);
+        return Ok((Entry::bytes(&lz4_name, raw)?, sha));
+    }
+
+    let packed = encode_mkplz4(&raw, MKPLZ4_DEFAULT_BLOCK_SIZE, 9);
+    let hdr = lz4_boot::parse_header(&packed, MAX_VERIFY_UNCOMPRESSED)
+        .map_err(|e| format!("{source}: internal MKPLZ401 encode check failed: {e:?}"))?;
+    let sha = need_sha256.then_some(hdr.payload_sha256);
+    Ok((Entry::bytes(&lz4_name, packed)?, sha))
 }
 
 /// Refuses an output that is, or would lie among, device nodes. `create_new` already refuses
@@ -481,23 +871,55 @@ fn refuse_device_path(out: &str) -> Result<(), String> {
 
 fn create(args: &CreateArgs) -> Result<Geometry, String> {
     let geo = Geometry::for_disk(args.megabytes)?;
-    expect_magic(args.efi, b"MZ", "an EFI application (no MZ header)")?;
-    expect_magic(args.kernel, b"\x7FELF", "an ELF kernel")?;
+    expect_any_magic(args.efi, &[b"MZ"], "an EFI application (no MZ header)")?;
+    expect_any_magic(args.kernel, &[b"\x7FELF", &MKPLZ4_MAGIC], "an ELF kernel")?;
+    if let Some(kb) = args.kernel_b {
+        expect_any_magic(kb, &[b"\x7FELF", &MKPLZ4_MAGIC], "an ELF kernel")?;
+    }
     if let Some(net) = args.net {
         let text = std::fs::read(net).map_err(|e| format!("{net}: {e}"))?;
         if text.len() > NetBootCfg::MAX_FILE_LEN || NetBootCfg::parse(&text).is_none() {
-            return Err(format!("{net}: not a network identity the loader accepts (`ip=a.b.c.d/prefix [gw=a.b.c.d]`, at most {} bytes)", NetBootCfg::MAX_FILE_LEN));
+            return Err(format!("{net}: not a network identity the loader accepts (`ip=a.b.c.d/prefix [gw=a.b.c.d] [watchdog_secs=N]`, at most {} bytes)", NetBootCfg::MAX_FILE_LEN));
         }
     }
-    let mut root = vec![
-        Entry::dir("EFI", vec![Entry::dir("BOOT", vec![Entry::file("BOOTX64.EFI", args.efi)?])]),
-        Entry::file("makepados.elf", args.kernel)?,
-    ];
-    for (name, source) in [("makepad-jit", args.jit), ("store.img", args.store), ("makepados.net", args.net)] {
+    let mut payload = Vec::new();
+    if args.ab_slots || args.kernel_b.is_some() {
+        let (slot_a_entry, sha_a) = prepare_payload_entry(args.kernel, "makepados_a.elf", args.compress_lz4, true)?;
+        let kb_path = args.kernel_b.unwrap_or(args.kernel);
+        let (slot_b_entry, sha_b) = prepare_payload_entry(kb_path, "makepados_b.elf", args.compress_lz4, true)?;
+        payload.push(slot_a_entry);
+        payload.push(slot_b_entry);
+        let mut cfg = BootSlotConfig::new_default();
+        if let Some(d) = sha_a {
+            cfg.slot_a_digest.copy_from_slice(&d[..16]);
+        }
+        if let Some(d) = sha_b {
+            cfg.slot_b_digest.copy_from_slice(&d[..16]);
+        }
+        cfg.crc32 = cfg.compute_crc32();
+        payload.push(Entry::bytes("makepados.cfg", cfg.to_bytes().to_vec())?);
+    } else {
+        let (kernel_entry, _) = prepare_payload_entry(args.kernel, "makepados.elf", args.compress_lz4, false)?;
+        payload.push(kernel_entry);
+    }
+    for (name, source) in [("makepad-jit", args.jit), ("store.img", args.store)] {
         if let Some(source) = source {
-            root.push(Entry::file(name, source)?);
+            let (entry, _) = prepare_payload_entry(source, name, args.compress_lz4, false)?;
+            payload.push(entry);
         }
     }
+    if let Some(net) = args.net {
+        payload.push(Entry::file("makepados.net", net)?);
+    }
+    let mut root = if args.subdir {
+        let mut makepados = vec![Entry::file("BOOTX64.EFI", args.efi)?];
+        makepados.extend(payload);
+        vec![Entry::dir("EFI", vec![Entry::dir("BOOT", vec![Entry::file("BOOTX64.EFI", args.efi)?]), Entry::dir("makepados", makepados)])]
+    } else {
+        let mut entries = vec![Entry::dir("EFI", vec![Entry::dir("BOOT", vec![Entry::file("BOOTX64.EFI", args.efi)?])])];
+        entries.extend(payload);
+        entries
+    };
     let mut layout = Layout::new(geo);
     let (root_first, root_clusters) = layout.take(((1 + Layout::dir_slots(&root)?) * DIR_ENTRY_LEN) as u64, "the root directory")?;
     debug_assert_eq!(root_first, ROOT_CLUSTER);
@@ -753,14 +1175,46 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     match args[..] {
         ["show", path] => show(path)?,
         ["create", out, ref options @ ..] => {
-            let mut create_args = CreateArgs { out, megabytes: 0, efi: "", kernel: "", jit: None, store: None, net: None };
+            let mut create_args = CreateArgs {
+                out,
+                megabytes: 0,
+                efi: "",
+                kernel: "",
+                kernel_b: None,
+                jit: None,
+                store: None,
+                net: None,
+                subdir: false,
+                compress_lz4: true,
+                ab_slots: false,
+            };
             let mut options = options.iter();
             while let Some(&option) = options.next() {
+                match option {
+                    "--subdir" => {
+                        create_args.subdir = true;
+                        continue;
+                    }
+                    "--compress-lz4" => {
+                        create_args.compress_lz4 = true;
+                        continue;
+                    }
+                    "--no-compress-lz4" => {
+                        create_args.compress_lz4 = false;
+                        continue;
+                    }
+                    "--ab-slots" => {
+                        create_args.ab_slots = true;
+                        continue;
+                    }
+                    _ => {}
+                }
                 let value = *options.next().ok_or_else(|| format!("{option}: missing value\nusage:\n{USAGE}"))?;
                 match option {
                     "--size-mb" => create_args.megabytes = value.parse().ok().filter(|&m| m != 0).ok_or_else(|| format!("size `{value}`: expected megabytes"))?,
                     "--efi" => create_args.efi = value,
                     "--kernel" => create_args.kernel = value,
+                    "--kernel-b" => create_args.kernel_b = Some(value),
                     "--jit" => create_args.jit = Some(value),
                     "--store" => create_args.store = Some(value),
                     "--net" => create_args.net = Some(value),
@@ -825,7 +1279,7 @@ mod tests {
         let net = b"ip=192.0.2.10/24 gw=192.0.2.1\n".to_vec();
         let sources = [("BOOTX64.EFI", &efi), ("kernel.elf", &kernel), ("jit", &jit), ("store.img", &store), ("net.txt", &net)].map(|(name, bytes)| scratch.write(name, bytes));
         let out = scratch.path("esp.img");
-        let args = CreateArgs { out: &out, megabytes: 40, efi: &sources[0], kernel: &sources[1], jit: Some(&sources[2]), store: Some(&sources[3]), net: Some(&sources[4]) };
+        let args = CreateArgs { out: &out, megabytes: 40, efi: &sources[0], kernel: &sources[1], kernel_b: None, jit: Some(&sources[2]), store: Some(&sources[3]), net: Some(&sources[4]), subdir: false, compress_lz4: false, ab_slots: false };
         let geo = create(&args).expect("a 40 MiB image");
         assert_eq!(std::fs::metadata(&out).unwrap().len(), 40 << 20, "the image is exactly its size");
         assert!(geo.clusters >= FAT32_MIN_CLUSTERS, "{} clusters would read as FAT16", geo.clusters);
@@ -892,7 +1346,7 @@ mod tests {
         // What cannot become a bootable volume is refused before a file exists.
         let refused = |megabytes: u64, efi: &str, kernel: &str, net: Option<&str>| {
             let out = scratch.path("refused.img");
-            let result = create(&CreateArgs { out: &out, megabytes, efi, kernel, jit: None, store: None, net });
+            let result = create(&CreateArgs { out: &out, megabytes, efi, kernel, kernel_b: None, jit: None, store: None, net, subdir: false, compress_lz4: false, ab_slots: false });
             assert!(!Path::new(&out).exists(), "a refused build left a file");
             result.err().expect("the build is refused")
         };
@@ -904,8 +1358,42 @@ mod tests {
         let big = scratch.path("big.bin");
         File::create(&big).unwrap().set_len(64 << 20).unwrap();
         let out = scratch.path("full.img");
-        let full = create(&CreateArgs { out: &out, megabytes: 40, efi: &sources[0], kernel: &sources[1], jit: None, store: Some(&big), net: None });
+        let full = create(&CreateArgs { out: &out, megabytes: 40, efi: &sources[0], kernel: &sources[1], kernel_b: None, jit: None, store: Some(&big), net: None, subdir: false, compress_lz4: false, ab_slots: false });
         assert!(full.err().is_some_and(|e| e.contains("does not fit")) && !Path::new(&out).exists(), "a store larger than the volume");
+    }
+
+    #[test]
+    fn esp_image_subdir_layout_roundtrip() {
+        let scratch = Scratch::new("subdir");
+        let efi = pattern(b"MZ", 8192, 11);
+        let kernel = pattern(b"\x7FELF", 16384, 12);
+        let jit = pattern(b"\x7FELF", 4096, 13);
+        let store = pattern(b"", 65536, 14);
+        let net = b"ip=192.0.2.10/24 gw=192.0.2.1 watchdog_secs=120\n".to_vec();
+        let sources = [("BOOTX64.EFI", &efi), ("kernel.elf", &kernel), ("jit", &jit), ("store.img", &store), ("net.txt", &net)]
+            .map(|(name, bytes)| scratch.write(name, bytes));
+        let out = scratch.path("subdir.img");
+        let args = CreateArgs { out: &out, megabytes: 40, efi: &sources[0], kernel: &sources[1], kernel_b: None, jit: Some(&sources[2]), store: Some(&sources[3]), net: Some(&sources[4]), subdir: true, compress_lz4: false, ab_slots: false };
+        create(&args).expect("subdir ESP image");
+        let image = Image::open(&out).expect("open subdir ESP");
+        let found = image.list().expect("list subdir ESP");
+        let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "\\EFI",
+                "\\EFI\\BOOT",
+                "\\EFI\\BOOT\\BOOTX64.EFI",
+                "\\EFI\\makepados",
+                "\\EFI\\makepados\\BOOTX64.EFI",
+                "\\EFI\\makepados\\makepados.elf",
+                "\\EFI\\makepados\\makepad-jit",
+                "\\EFI\\makepados\\store.img",
+                "\\EFI\\makepados\\makepados.net",
+            ]
+        );
+        let net_entry = found.iter().find(|f| f.path == "\\EFI\\makepados\\makepados.net").unwrap();
+        assert_eq!(image.read(net_entry).unwrap(), net);
     }
 
     #[test]
@@ -913,7 +1401,7 @@ mod tests {
         let scratch = Scratch::new("refuse");
         let efi = scratch.write("BOOTX64.EFI", &pattern(b"MZ", 4096, 1));
         let kernel = scratch.write("kernel.elf", &pattern(b"\x7FELF", 4096, 2));
-        let args = |out: &str| create(&CreateArgs { out, megabytes: 36, efi: &efi, kernel: &kernel, jit: None, store: None, net: None }).map(|_| ());
+        let args = |out: &str| create(&CreateArgs { out, megabytes: 36, efi: &efi, kernel: &kernel, kernel_b: None, jit: None, store: None, net: None, subdir: false, compress_lz4: false, ab_slots: false }).map(|_| ());
 
         // A file that is there stays exactly as it is, whatever it holds.
         let precious = scratch.write("precious.img", b"somebody's disk image");
@@ -941,5 +1429,248 @@ mod tests {
         assert!(run(&["create", &scratch.path("x.img"), "--size-mb"]).is_err_and(|e| e.contains("missing value")));
         assert!(run(&["erase", &out]).is_err_and(|e| e.starts_with("usage:")));
         assert!(!Path::new(&scratch.path("x.img")).exists());
+    }
+
+    fn compressible_elf(len: usize, tag: u8) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        out[..4].copy_from_slice(b"\x7FELF");
+        let chunk: &[u8] = b"\x55\x48\x89\xe5\x48\x83\xec\x20\x48\x8b\x45\xf8\x48\x89\xc7\xe8\x00\x00\x00\x00\x48\x83\xc4\x20\x5d\xc3\x90\x90\x0f\x1f\x40\x00";
+        let mut i = 64usize;
+        let mut seq = 0u32;
+        while i < len {
+            let rem = len - i;
+            if seq % 9 == 0 {
+                i += rem.min(512);
+            } else {
+                let n = rem.min(chunk.len());
+                out[i..i + n].copy_from_slice(&chunk[..n]);
+                if n > 16 {
+                    out[i + 16] = tag.wrapping_add((seq & 0xFF) as u8);
+                }
+                i += n;
+            }
+            seq = seq.wrapping_add(1);
+        }
+        out
+    }
+
+    #[test]
+    fn esp_lz4_boot_and_fallback_test() {
+        let scratch = Scratch::new("lz4_boot");
+
+        // 1. Cross-verify encode_mkplz4 at both default (level 1 -> makepad-lz4) and HC (level 9)
+        //    against both makepad_os_core::lz4_boot and makepad_lz4::decompress_safe.
+        for &len in &[0usize, 1, 13, 4096, MKPLZ4_DEFAULT_BLOCK_SIZE as usize + 1234] {
+            let payload = if len >= 64 {
+                compressible_elf(len, 0x33)
+            } else {
+                (0..len).map(|i| (i as u8).wrapping_mul(11)).collect()
+            };
+            for &level in &[1i32, 9] {
+                let packed = encode_mkplz4(&payload, MKPLZ4_DEFAULT_BLOCK_SIZE, level);
+                let mut decoded = vec![0u8; len];
+                let (hdr, written) = lz4_boot::decompress_image(&packed, &mut decoded, 64 << 20)
+                    .expect("decode MKPLZ401");
+                assert_eq!(written, len);
+                assert_eq!(decoded, payload);
+                assert_eq!(hdr.payload_sha256, Sha256::digest(&payload));
+
+                // Cross-verify every compressed block with makepad_lz4::decompress_safe.
+                let mut data_pos = MKPLZ4_HEADER_LEN + (hdr.block_count as usize) * MKPLZ4_BLOCK_ENTRY_LEN;
+                let mut raw_pos = 0usize;
+                for idx in 0..hdr.block_count {
+                    let off = MKPLZ4_HEADER_LEN + (idx as usize) * MKPLZ4_BLOCK_ENTRY_LEN;
+                    let comp_field = get32(&packed, off);
+                    let raw_len = get32(&packed, off + 4) as usize;
+                    let stored_len = (comp_field & !MKPLZ4_COMP_RAW_BIT) as usize;
+                    let blk_src = &packed[data_pos..data_pos + stored_len];
+                    data_pos += stored_len;
+                    if comp_field & MKPLZ4_COMP_RAW_BIT == 0 {
+                        let mut ref_out = vec![0u8; raw_len];
+                        let n = makepad_lz4::decompress_safe(blk_src, &mut ref_out)
+                            .expect("makepad_lz4 reference decode");
+                        assert_eq!(n, raw_len);
+                        assert_eq!(ref_out, payload[raw_pos..raw_pos + raw_len]);
+                    }
+                    raw_pos += raw_len;
+                }
+            }
+        }
+
+        // 2. Verify HC strictly beats or matches default on ELF data and shrinks >3x.
+        let efi = pattern(b"MZ", 36_864, 1);
+        let kernel_a = compressible_elf(512 * 1024, 0x11);
+        let kernel_b = compressible_elf(512 * 1024, 0x22);
+        let jit = compressible_elf(2 * 1024 * 1024, 0x44);
+        let mut store = vec![0u8; 4 * 1024 * 1024];
+        store[..8].copy_from_slice(b"MKPSTR01");
+        store[4096..4096 + 65536].copy_from_slice(&compressible_elf(65536, 0x55));
+        let net = b"ip=192.0.2.10/24 gw=192.0.2.1\n".to_vec();
+
+        let default_jit = encode_mkplz4(&jit, MKPLZ4_DEFAULT_BLOCK_SIZE, 1);
+        let hc_jit = encode_mkplz4(&jit, MKPLZ4_DEFAULT_BLOCK_SIZE, 9);
+        assert!(hc_jit.len() <= default_jit.len(), "HC {} should be <= default {}", hc_jit.len(), default_jit.len());
+        assert!(hc_jit.len() * 3 < jit.len(), "expected >3x shrink on synthetic ELF ({} -> {})", jit.len(), hc_jit.len());
+
+        let efi_path = scratch.write("BOOTX64.EFI", &efi);
+        let ka_path = scratch.write("kernel_a.elf", &kernel_a);
+        let kb_path = scratch.write("kernel_b.elf", &kernel_b);
+        let jit_path = scratch.write("makepad-jit", &jit);
+        let store_path = scratch.write("store.img", &store);
+        let net_path = scratch.write("makepados.net", &net);
+
+        // 3. Compressed ESP creation via CLI (--compress-lz4 --subdir).
+        let esp_lz4 = scratch.path("esp_lz4.img");
+        let run = |words: &[&str]| command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        run(&[
+            "create",
+            &esp_lz4,
+            "--size-mb",
+            "48",
+            "--efi",
+            &efi_path,
+            "--kernel",
+            &ka_path,
+            "--jit",
+            &jit_path,
+            "--store",
+            &store_path,
+            "--net",
+            &net_path,
+            "--subdir",
+            "--compress-lz4",
+        ])
+        .expect("compressed ESP create");
+
+        let img = Image::open(&esp_lz4).expect("open compressed ESP");
+        let found = img.list().expect("list compressed ESP");
+        let paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "\\EFI",
+                "\\EFI\\BOOT",
+                "\\EFI\\BOOT\\BOOTX64.EFI",
+                "\\EFI\\makepados",
+                "\\EFI\\makepados\\BOOTX64.EFI",
+                "\\EFI\\makepados\\makepados.elf.lz4",
+                "\\EFI\\makepados\\makepad-jit.lz4",
+                "\\EFI\\makepados\\store.img.lz4",
+                "\\EFI\\makepados\\makepados.net",
+            ]
+        );
+        let mut total_comp = 0u64;
+        for (path, expected_raw) in [
+            ("\\EFI\\makepados\\makepados.elf.lz4", &kernel_a),
+            ("\\EFI\\makepados\\makepad-jit.lz4", &jit),
+            ("\\EFI\\makepados\\store.img.lz4", &store),
+        ] {
+            let entry = found.iter().find(|f| f.path == path).unwrap();
+            total_comp += entry.len;
+            let bytes = img.read(entry).unwrap();
+            assert!(lz4_boot::is_mkplz4(&bytes));
+            let mut dec = vec![0u8; expected_raw.len()];
+            let (_, n) = lz4_boot::decompress_image(&bytes, &mut dec, 64 << 20).unwrap();
+            assert_eq!(n, expected_raw.len());
+            assert_eq!(dec, *expected_raw);
+        }
+        let total_raw = (kernel_a.len() + jit.len() + store.len()) as u64;
+        assert!(total_comp * 4 < total_raw, "compressed payload {total_comp} should be <25% of raw {total_raw}");
+
+        // 4. Uncompressed fallback via CLI (--no-compress-lz4) and pre-compressed MKPLZ401 input.
+        let esp_raw = scratch.path("esp_raw.img");
+        run(&[
+            "create",
+            &esp_raw,
+            "--size-mb",
+            "48",
+            "--efi",
+            &efi_path,
+            "--kernel",
+            &ka_path,
+            "--jit",
+            &jit_path,
+            "--subdir",
+            "--no-compress-lz4",
+        ])
+        .expect("uncompressed ESP create");
+        let img_raw = Image::open(&esp_raw).expect("open uncompressed ESP");
+        let found_raw = img_raw.list().expect("list uncompressed ESP");
+        let raw_k = found_raw.iter().find(|f| f.path == "\\EFI\\makepados\\makepados.elf").unwrap();
+        let raw_k_bytes = img_raw.read(raw_k).unwrap();
+        assert!(!lz4_boot::is_mkplz4(&raw_k_bytes));
+        assert_eq!(raw_k_bytes, kernel_a);
+
+        // 5. A/B slot ESP (--ab-slots --kernel-b --compress-lz4) + bit-flipped Slot A -> Slot B fallback.
+        let esp_ab = scratch.path("esp_ab.img");
+        run(&[
+            "create",
+            &esp_ab,
+            "--size-mb",
+            "48",
+            "--efi",
+            &efi_path,
+            "--kernel",
+            &ka_path,
+            "--kernel-b",
+            &kb_path,
+            "--ab-slots",
+            "--subdir",
+            "--compress-lz4",
+        ])
+        .expect("A/B compressed ESP create");
+        let img_ab = Image::open(&esp_ab).expect("open A/B ESP");
+        let found_ab = img_ab.list().expect("list A/B ESP");
+        let cfg_bytes = img_ab.read(found_ab.iter().find(|f| f.path == "\\EFI\\makepados\\makepados.cfg").unwrap()).unwrap();
+        let cfg = BootSlotConfig::from_bytes(cfg_bytes.as_slice().try_into().unwrap());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.slot_a_digest, Sha256::digest(&kernel_a)[..16]);
+        assert_eq!(cfg.slot_b_digest, Sha256::digest(&kernel_b)[..16]);
+
+        let mut slot_a_lz4 = img_ab.read(found_ab.iter().find(|f| f.path == "\\EFI\\makepados\\makepados_a.elf.lz4").unwrap()).unwrap();
+        let slot_b_lz4 = img_ab.read(found_ab.iter().find(|f| f.path == "\\EFI\\makepados\\makepados_b.elf.lz4").unwrap()).unwrap();
+
+        // Bit-flip Slot A payload -> must fail CRC-32 verification; Slot B fallback succeeds + matches digest.
+        let flip_at = MKPLZ4_HEADER_LEN + 2 * MKPLZ4_BLOCK_ENTRY_LEN + 4;
+        slot_a_lz4[flip_at] ^= 0x40;
+        let mut out_a = vec![0u8; kernel_a.len()];
+        assert_eq!(
+            lz4_boot::decompress_image(&slot_a_lz4, &mut out_a, 64 << 20),
+            Err(lz4_boot::Lz4BootError::BlockCrcMismatch { block: 0 })
+        );
+        let mut out_b = vec![0u8; kernel_b.len()];
+        let (hdr_b, n_b) = lz4_boot::decompress_image(&slot_b_lz4, &mut out_b, 64 << 20).expect("slot B fallback");
+        assert_eq!(n_b, kernel_b.len());
+        assert_eq!(hdr_b.payload_sha256[..16], cfg.slot_b_digest);
+        assert_eq!(out_b, kernel_b);
+
+        // 6. Standalone CLI `disk lz4-pack` and `disk lz4-verify` + pre-packed kernel accepted in `esp create`.
+        let packed_cli = scratch.path("kernel_a.elf.lz4");
+        assert_eq!(lz4_pack_command(&[ka_path.clone(), packed_cli.clone()]).expect("lz4-pack"), 0);
+        assert_eq!(lz4_verify_command(&[packed_cli.clone()]).expect("lz4-verify"), 0);
+
+        let esp_prepacked = scratch.path("esp_prepacked.img");
+        run(&[
+            "create",
+            &esp_prepacked,
+            "--size-mb",
+            "48",
+            "--efi",
+            &efi_path,
+            "--kernel",
+            &packed_cli,
+            "--compress-lz4",
+        ])
+        .expect("ESP accepts pre-packed MKPLZ401 kernel");
+        let img_pre = Image::open(&esp_prepacked).unwrap();
+        let found_pre = img_pre.list().unwrap();
+        let pre_entry = found_pre.iter().find(|f| f.path == "\\makepados.elf.lz4").unwrap();
+        assert_eq!(img_pre.read(pre_entry).unwrap(), std::fs::read(&packed_cli).unwrap());
+
+        // Corrupt the packed CLI file -> lz4-verify must fail.
+        let mut corrupted = std::fs::read(&packed_cli).unwrap();
+        corrupted[10] ^= 0x01;
+        let bad_cli = scratch.write("bad.lz4", &corrupted);
+        assert!(lz4_verify_command(&[bad_cli]).is_err());
     }
 }

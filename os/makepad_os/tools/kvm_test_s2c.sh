@@ -103,7 +103,7 @@ for module in tcp crypto tls13; do
   "$VMM" disk put "$DISK" "/apps/makepad_net/src/$module.rs" "$OS/net/src/$module.rs"
 done
 "$VMM" disk put "$DISK" /apps/makepad_net/src/main.rs "$OS/net/domain/main.rs"
-for module in h264_ipcm wire fleet_auth server; do
+for module in encoder h264_ipcm wire fleet_auth server; do
   "$VMM" disk put "$DISK" "/apps/desklink_srv/src/$module.rs" "$DESK/src/$module.rs"
 done
 "$VMM" disk put "$DISK" /apps/desklink_srv/src/main.rs "$DESK/domain/main.rs"

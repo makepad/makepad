@@ -1,0 +1,10 @@
+[driver]
+name = "intel_hda"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+deps = ["makepad_os_core"]
+pci_class = "04:03"
+allow_unsafe = false
+caps = ["pci", "mmio", "dma", "irq"]
+stage = "both"

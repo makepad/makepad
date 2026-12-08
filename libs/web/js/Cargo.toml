@@ -10,3 +10,7 @@ license = "MIT OR Apache-2.0"
 [[bin]]
 name = "test262"
 path = "src/bin/test262.rs"
+
+[[bin]]
+name = "jsbench"
+path = "src/bin/jsbench.rs"

@@ -55,6 +55,8 @@ struct ExitCall {
 /// cells; `pending` and `state` are what other threads touch.
 pub(crate) struct ThreadRec {
     tid: Cell<u64>,
+    sched_nice: Cell<c_int>,
+    sched_policy: Cell<c_int>,
     start: Cell<Option<StartFn>>,
     arg: Cell<*mut c_void>,
     result: Cell<*mut c_void>,
@@ -88,6 +90,8 @@ impl ThreadRec {
     const fn new() -> Self {
         Self {
             tid: Cell::new(0),
+            sched_nice: Cell::new(0),
+            sched_policy: Cell::new(0),
             start: Cell::new(None),
             arg: Cell::new(core::ptr::null_mut()),
             result: Cell::new(core::ptr::null_mut()),
@@ -141,6 +145,22 @@ unsafe fn set_tcb_word(offset: usize, value: usize) {
 #[inline]
 fn rec() -> *mut ThreadRec {
     tcb_word(JIT_TCB_USER) as *mut ThreadRec
+}
+
+pub(crate) fn current_sched_nice() -> c_int {
+    unsafe { rec().as_ref() }.map_or(0, |t| t.sched_nice.get())
+}
+
+pub(crate) fn set_current_sched_nice(nice: c_int) {
+    if let Some(t) = unsafe { rec().as_ref() } { t.sched_nice.set(nice); }
+}
+
+pub(crate) fn current_sched_policy() -> c_int {
+    unsafe { rec().as_ref() }.map_or(0, |t| t.sched_policy.get())
+}
+
+pub(crate) fn set_current_sched_policy(policy: c_int) {
+    if let Some(t) = unsafe { rec().as_ref() } { t.sched_policy.set(policy); }
 }
 
 /// Holds the calling thread's file calls to the folder `prefix` (an absolute path such as

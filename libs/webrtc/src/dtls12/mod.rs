@@ -1,9 +1,12 @@
 //! DTLS 1.2 for a fingerprint-pinned WebRTC data channel. Input and output
 //! are UDP payloads, and timer deadlines are in the caller's milliseconds.
 
+pub mod auth;
 mod flight;
 mod handshake;
 mod record;
+
+pub use self::auth::{format_sdp_fingerprint, parse_sdp_fingerprint, verify_fingerprint_sha256};
 
 use self::{
     flight::{Flight, Message},
@@ -145,18 +148,58 @@ endpoint!(Client);
 
 impl DtlsServer {
     pub fn new(identity: &ServerIdentity, _now_ms: u64) -> io::Result<Self> {
+        Self::with_mutual_auth_and_cookie(identity, None, None, _now_ms)
+    }
+
+    /// Starts a DTLS 1.2 server requiring mutual client certificate authentication pinned to
+    /// `remote_fingerprint` (SHA-256 of the peer's DER leaf certificate from SDP `a=fingerprint`).
+    pub fn with_remote_fingerprint(
+        identity: &ServerIdentity,
+        remote_fingerprint: [u8; 32],
+        now_ms: u64,
+    ) -> io::Result<Self> {
+        Self::with_mutual_auth_and_cookie(identity, Some(remote_fingerprint), None, now_ms)
+    }
+
+    /// Starts a DTLS 1.2 server with optional mutual client fingerprint pinning and optional
+    /// stateless `HelloVerifyRequest` cookie challenge (RFC 6347 §4.2.1).
+    pub fn with_mutual_auth_and_cookie(
+        identity: &ServerIdentity,
+        remote_fingerprint: Option<[u8; 32]>,
+        cookie: Option<Vec<u8>>,
+        _now_ms: u64,
+    ) -> io::Result<Self> {
         if identity.cert_der.is_empty() || identity.cert_der.len() > hs::MAX_MESSAGE - 6 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DTLS certificate length"));
         }
+        if let Some(c) = &cookie {
+            if c.is_empty() || c.len() > 255 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "DTLS cookie length"));
+            }
+        }
         let identity = ServerIdentity { key: identity.key, cert_der: identity.cert_der.clone() };
-        Ok(Self(Session::new(Role::Server { identity: Some(identity) })))
+        Ok(Self(Session::new(Role::Server {
+            identity: Some(identity),
+            remote_pin: remote_fingerprint,
+            cookie,
+            hvr_sent: false,
+            client_signer: None,
+            client_cert_verified: false,
+        })))
+    }
+
+    /// Pins the expected remote client SHA-256 certificate fingerprint before the handshake starts.
+    pub fn pin_remote_fingerprint(&mut self, fingerprint: [u8; 32]) {
+        if let Role::Server { remote_pin, .. } = &mut self.0.role {
+            *remote_pin = Some(fingerprint);
+        }
     }
 }
 
 impl Client {
     /// Starts a handshake with the SHA-256 fingerprint supplied by the invite.
     pub fn new(fingerprint: [u8; 32], now_ms: u64) -> io::Result<Self> {
-        Self::start(fingerprint, now_ms, |_| {})
+        Self::start(fingerprint, None, now_ms, |_| {})
     }
 
     /// Starts a handshake offering SRTP_AES128_CM_HMAC_SHA1_80 with an empty MKI.
@@ -164,24 +207,70 @@ impl Client {
         Self::offer_srtp(fingerprint, now_ms, hs::SRTP_SELECTION)
     }
 
+    /// Starts a handshake with a client certificate identity for mutual DTLS authentication
+    /// (answering server `CertificateRequest` with `Certificate` + `CertificateVerify`),
+    /// optionally negotiating DTLS-SRTP (`use_srtp`).
+    pub fn with_identity(
+        fingerprint: [u8; 32],
+        identity: &ServerIdentity,
+        srtp: bool,
+        now_ms: u64,
+    ) -> io::Result<Self> {
+        if identity.cert_der.is_empty() || identity.cert_der.len() > hs::MAX_MESSAGE - 6 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DTLS certificate length"));
+        }
+        let cloned = ServerIdentity { key: identity.key, cert_der: identity.cert_der.clone() };
+        let mut client = Self::start(fingerprint, Some(cloned), now_ms, |hello| {
+            if srtp {
+                hs::offer_srtp(hello, hs::SRTP_SELECTION);
+            }
+        })?;
+        client.0.srtp = srtp;
+        Ok(client)
+    }
+
     fn offer_srtp(pin: [u8; 32], now: u64, profiles_and_mki: &[u8]) -> io::Result<Self> {
-        let mut client = Self::start(pin, now, |hello| hs::offer_srtp(hello, profiles_and_mki))?;
+        let mut client = Self::start(pin, None, now, |hello| hs::offer_srtp(hello, profiles_and_mki))?;
         client.0.srtp = true;
         Ok(client)
     }
 
-    fn start(pin: [u8; 32], now: u64, prepare: impl FnOnce(&mut Vec<u8>)) -> io::Result<Self> {
+    fn start(
+        pin: [u8; 32],
+        identity: Option<ServerIdentity>,
+        now: u64,
+        prepare: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<Self> {
         let mut random = [0; 32];
         tls::os_random(&mut random)?;
-        Self::with_random(pin, now, random, prepare)
+        Self::with_random_identity(pin, identity, now, random, prepare)
     }
 
+    #[cfg(test)]
     fn with_random(pin: [u8; 32], now: u64, random: [u8; 32], prepare: impl FnOnce(&mut Vec<u8>)) -> io::Result<Self> {
-        let mut s = Session::new(Role::Client { pin, signer: None, peer_key: None });
+        Self::with_random_identity(pin, None, now, random, prepare)
+    }
+
+    fn with_random_identity(
+        pin: [u8; 32],
+        identity: Option<ServerIdentity>,
+        now: u64,
+        random: [u8; 32],
+        prepare: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<Self> {
+        let mut s = Session::new(Role::Client {
+            pin,
+            identity,
+            signer: None,
+            peer_key: None,
+            cert_requested: false,
+            shd_seen: false,
+            hvr_seen: false,
+        });
         s.client_random = random;
         let mut body = hs::client_hello(&random);
         prepare(&mut body);
-        let hello = s.outgoing(hs::CLIENT_HELLO, 0, body);
+        let hello = s.outgoing(hs::CLIENT_HELLO, body);
         s.flight = Flight::new(vec![hello], now, true);
         s.flight.send(&mut s.records, &mut s.output)?;
         Ok(Self(s))
@@ -189,13 +278,28 @@ impl Client {
 
     #[cfg(test)]
     fn padded(pin: [u8; 32], now: u64) -> io::Result<Self> {
-        Self::start(pin, now, |body| hs::pad_client_hello(body, 1413))
+        Self::start(pin, None, now, |body| hs::pad_client_hello(body, 1413))
     }
 }
 
 enum Role {
-    Server { identity: Option<ServerIdentity> },
-    Client { pin: [u8; 32], signer: Option<[u8; 65]>, peer_key: Option<[u8; 65]> },
+    Server {
+        identity: Option<ServerIdentity>,
+        remote_pin: Option<[u8; 32]>,
+        cookie: Option<Vec<u8>>,
+        hvr_sent: bool,
+        client_signer: Option<[u8; 65]>,
+        client_cert_verified: bool,
+    },
+    Client {
+        pin: [u8; 32],
+        identity: Option<ServerIdentity>,
+        signer: Option<[u8; 65]>,
+        peer_key: Option<[u8; 65]>,
+        cert_requested: bool,
+        shd_seen: bool,
+        hvr_seen: bool,
+    },
 }
 
 struct Session {
@@ -211,6 +315,8 @@ struct Session {
     master: Option<Secret<48>>,
     transcript: Vec<u8>,
     expected: u16,
+    base_peer_seq: u16,
+    write_seq: u16,
     partial: hs::Reassembly,
     write_epoch: u16,
     records: record::Records,
@@ -240,6 +346,8 @@ impl Session {
             master: None,
             transcript: Vec::new(),
             expected: 0,
+            base_peer_seq: 0,
+            write_seq: 0,
             partial: Default::default(),
             write_epoch: 0,
             records: record::Records::new(),
@@ -255,18 +363,49 @@ impl Session {
         matches!(self.role, Role::Server { .. })
     }
     fn peer_finished_seq(&self) -> u16 {
-        if self.server() {
-            2
-        } else {
-            4
+        match &self.role {
+            Role::Server { remote_pin, .. } => {
+                self.base_peer_seq + if remote_pin.is_some() { 4 } else { 2 }
+            }
+            Role::Client { cert_requested, .. } => {
+                self.base_peer_seq + if *cert_requested { 5 } else { 4 }
+            }
+        }
+    }
+    fn max_admitted_peer_seq(&self) -> u16 {
+        match &self.role {
+            Role::Server { cookie, hvr_sent, .. } => {
+                if cookie.is_some() && !*hvr_sent {
+                    0
+                } else {
+                    self.peer_finished_seq()
+                }
+            }
+            Role::Client { shd_seen, hvr_seen, .. } => {
+                if *shd_seen {
+                    self.peer_finished_seq()
+                } else if *hvr_seen {
+                    6
+                } else {
+                    5
+                }
+            }
         }
     }
     fn discard(&mut self) {
         self.dropped = self.dropped.saturating_add(1);
     }
 
-    fn outgoing(&mut self, kind: u8, seq: u16, body: Vec<u8>) -> Message {
+    fn outgoing(&mut self, kind: u8, body: Vec<u8>) -> Message {
+        let seq = self.write_seq;
+        self.write_seq = self.write_seq.saturating_add(1);
         hs::fragment(&mut self.transcript, kind, seq, &body, 0, body.len());
+        Message::Handshake { epoch: self.write_epoch, kind, seq, body }
+    }
+
+    fn outgoing_unrecorded(&mut self, kind: u8, body: Vec<u8>) -> Message {
+        let seq = self.write_seq;
+        self.write_seq = self.write_seq.saturating_add(1);
         Message::Handshake { epoch: self.write_epoch, kind, seq, body }
     }
 
@@ -279,10 +418,11 @@ impl Session {
         if !offer.ems {
             return Err(hs::Failure(40, "extended master secret required"));
         }
-        let Role::Server { identity } = &mut self.role else {
+        let Role::Server { identity, remote_pin, .. } = &mut self.role else {
             return Err(UNEXPECTED);
         };
         let id = identity.take().ok_or(UNEXPECTED)?;
+        let mutual = remote_pin.is_some();
         self.client_random = offer.random;
         self.ems = offer.ems;
         self.srtp = offer.srtp;
@@ -292,12 +432,15 @@ impl Session {
         let signed = [&self.client_random[..], &self.server_random, &params].concat();
         let sig = tls::sign_p256_sha256(&id.key, &signed).map_err(|_| INTERNAL)?;
         self.ephemeral = Some(key);
-        let messages = vec![
-            self.outgoing(hs::SERVER_HELLO, 0, hs::server_hello(&offer, &self.server_random)),
-            self.outgoing(hs::CERTIFICATE, 1, hs::certificate(&id.cert_der)),
-            self.outgoing(hs::SERVER_KEY_EXCHANGE, 2, hs::signed_exchange(params, &sig)),
-            self.outgoing(hs::SERVER_HELLO_DONE, 3, vec![]),
+        let mut messages = vec![
+            self.outgoing(hs::SERVER_HELLO, hs::server_hello(&offer, &self.server_random)),
+            self.outgoing(hs::CERTIFICATE, hs::certificate(&id.cert_der)),
+            self.outgoing(hs::SERVER_KEY_EXCHANGE, hs::signed_exchange(params, &sig)),
         ];
+        if mutual {
+            messages.push(self.outgoing(auth::CERTIFICATE_REQUEST, auth::certificate_request()));
+        }
+        messages.push(self.outgoing(hs::SERVER_HELLO_DONE, vec![]));
         self.start_flight(messages, now, true)
     }
 
@@ -321,30 +464,112 @@ impl Session {
     }
 
     fn send_client_keys(&mut self, now: u64) -> hs::Parsed<()> {
-        let Role::Client { peer_key, .. } = &mut self.role else {
+        let Role::Client { identity, peer_key, cert_requested, .. } = &mut self.role else {
             return Err(UNEXPECTED);
         };
         let point = peer_key.take().ok_or(UNEXPECTED)?;
+        let client_id = if *cert_requested {
+            Some(identity.take().ok_or(hs::UNSUPPORTED)?)
+        } else {
+            None
+        };
         let key = Secret(tls::generate_p256().map_err(|_| INTERNAL)?);
-        let cke = self.outgoing(hs::CLIENT_KEY_EXCHANGE, 1, hs::client_key_exchange(&key.0[..65]));
+        let mut messages = Vec::with_capacity(5);
+        if let Some(id) = &client_id {
+            messages.push(self.outgoing(hs::CERTIFICATE, hs::certificate(&id.cert_der)));
+        }
+        messages.push(self.outgoing(hs::CLIENT_KEY_EXCHANGE, hs::client_key_exchange(&key.0[..65])));
         self.install_keys(key, &point)?;
-        self.send_finished(vec![cke], now, false)
+        if let Some(id) = client_id {
+            let sig = tls::sign_p256_sha256(&id.key, &self.transcript).map_err(|_| INTERNAL)?;
+            let cv = auth::certificate_verify(&sig).ok_or(INTERNAL)?;
+            messages.push(self.outgoing(auth::CERTIFICATE_VERIFY, cv));
+        }
+        self.send_finished(messages, now, false)
     }
 
     fn send_finished(&mut self, mut messages: Vec<Message>, now: u64, server: bool) -> hs::Parsed<()> {
         let verify = finished(self.master.as_ref().ok_or(UNEXPECTED)?, server, &self.transcript);
         messages.push(Message::ChangeCipherSpec);
         self.write_epoch = 1;
-        messages.push(self.outgoing(hs::FINISHED, if server { 4 } else { 2 }, verify.to_vec()));
+        messages.push(self.outgoing(hs::FINISHED, verify.to_vec()));
         self.start_flight(messages, now, !server)
     }
 
     fn complete(&mut self, kind: u8, body: &[u8], now: u64) -> hs::Parsed<()> {
         let seq = self.expected;
         let server = self.server();
-        // Verify this Finished with the transcript *before* appending it.
+
+        // Special-case messages excluded from the handshake transcript (RFC 6347 §4.2.1):
+        // 1. Server receiving an initial ClientHello without the expected HVR cookie.
+        if server && kind == hs::CLIENT_HELLO {
+            let offer = hs::parse_client_hello(body)?;
+            if let Role::Server { cookie: Some(expected_cookie), hvr_sent, .. } = &mut self.role {
+                if !*hvr_sent && offer.cookie.as_slice() != expected_cookie.as_slice() {
+                    if seq != 0 {
+                        return Err(UNEXPECTED);
+                    }
+                    let hvr_body = auth::hello_verify_request(expected_cookie).ok_or(INTERNAL)?;
+                    *hvr_sent = true;
+                    self.expected = 1;
+                    let hvr = self.outgoing_unrecorded(auth::HELLO_VERIFY_REQUEST, hvr_body);
+                    return self.start_flight(vec![hvr], now, false);
+                }
+                if offer.cookie.as_slice() != expected_cookie.as_slice() {
+                    return Err(UNEXPECTED);
+                }
+            } else if seq != 0 {
+                return Err(UNEXPECTED);
+            }
+            self.base_peer_seq = seq;
+            hs::fragment(&mut self.transcript, kind, seq, body, 0, body.len());
+            self.expected = seq.saturating_add(1);
+            return self.send_server_hello(offer, now);
+        }
+
+        // 2. Client receiving HelloVerifyRequest (seq 0, once per handshake).
+        if !server && seq == 0 && kind == auth::HELLO_VERIFY_REQUEST {
+            let cookie = auth::parse_hello_verify_request(body)?.to_vec();
+            let Role::Client { hvr_seen, .. } = &mut self.role else {
+                return Err(UNEXPECTED);
+            };
+            if *hvr_seen {
+                return Err(UNEXPECTED);
+            }
+            *hvr_seen = true;
+            self.transcript.clear();
+            self.expected = 1;
+            let hello_body = auth::client_hello_with_cookie(&self.client_random, &cookie, self.srtp)?;
+            let hello = self.outgoing(hs::CLIENT_HELLO, hello_body);
+            return self.start_flight(vec![hello], now, true);
+        }
+
+        // Verify CertificateVerify against transcript *before* appending it (RFC 5246 §7.4.8).
+        if server && kind == auth::CERTIFICATE_VERIFY {
+            let expected_seq = self.base_peer_seq.saturating_add(3);
+            let Role::Server { remote_pin, client_signer, client_cert_verified, .. } = &mut self.role else {
+                return Err(UNEXPECTED);
+            };
+            if remote_pin.is_none() || seq != expected_seq {
+                return Err(UNEXPECTED);
+            }
+            let sig = auth::parse_certificate_verify(body)?;
+            let signer = client_signer.take().ok_or(UNEXPECTED)?;
+            if !tls::verify_p256_sha256(&signer, &self.transcript, sig) {
+                return Err(BAD_SIGNATURE);
+            }
+            *client_cert_verified = true;
+            hs::fragment(&mut self.transcript, kind, seq, body, 0, body.len());
+            self.expected = seq.saturating_add(1);
+            return Ok(());
+        }
+
+        // Verify Finished with the transcript *before* appending it.
         if kind == hs::FINISHED && seq == self.peer_finished_seq() {
             if self.records.read_epoch != 1 {
+                return Err(UNEXPECTED);
+            }
+            if let Role::Server { remote_pin: Some(_), client_cert_verified: false, .. } = &self.role {
                 return Err(UNEXPECTED);
             }
             if body.len() != 12 {
@@ -356,66 +581,109 @@ impl Session {
             }
             self.peer_finished = Some(verify);
         }
+
         hs::fragment(&mut self.transcript, kind, seq, body, 0, body.len());
-        self.expected += 1;
-        match (server, seq, kind) {
-            (true, 0, hs::CLIENT_HELLO) => self.send_server_hello(hs::parse_client_hello(body)?, now),
-            (true, 1, hs::CLIENT_KEY_EXCHANGE) => {
-                let peer = hs::parse_client_key_exchange(body)?;
-                let key = self.ephemeral.take().ok_or(UNEXPECTED)?;
-                self.install_keys(key, peer)?;
-                self.flight.stop_timer();
-                Ok(())
-            }
-            (false, 0, hs::SERVER_HELLO) => {
-                (self.server_random, self.srtp) = hs::negotiated_server_hello(body, self.srtp)?;
-                Ok(())
-            }
-            (false, 1, hs::CERTIFICATE) => {
-                let der = hs::leaf(body)?;
-                let Role::Client { pin, signer, .. } = &mut self.role else {
-                    return Err(UNEXPECTED);
-                };
-                if !tls::constant_time_eq(pin, &tls::fingerprint(der)) {
-                    self.terminate(DtlsClose::BadPin, None);
-                    return Ok(());
+        self.expected = seq.saturating_add(1);
+
+        if server {
+            let rel = seq.checked_sub(self.base_peer_seq).ok_or(UNEXPECTED)?;
+            let mutual = matches!(self.role, Role::Server { remote_pin: Some(_), .. });
+            match (mutual, rel, kind) {
+                (true, 1, hs::CERTIFICATE) => {
+                    let der = hs::leaf(body)?;
+                    let Role::Server { remote_pin, client_signer, .. } = &mut self.role else {
+                        return Err(UNEXPECTED);
+                    };
+                    let pin = remote_pin.ok_or(UNEXPECTED)?;
+                    if !auth::verify_fingerprint_sha256(der, &pin) {
+                        self.terminate(DtlsClose::BadPin, Some([2, 42]));
+                        return Ok(());
+                    }
+                    *client_signer = Some(tls::x509::leaf_point_and_fleet_identity(der).ok_or(hs::MALFORMED)?.0);
+                    Ok(())
                 }
-                *signer = Some(tls::x509::leaf_point_and_fleet_identity(der).ok_or(hs::MALFORMED)?.0);
-                Ok(())
-            }
-            (false, 2, hs::SERVER_KEY_EXCHANGE) => {
-                let exchange = hs::parse_exchange(body)?;
-                let Role::Client { signer, peer_key, .. } = &mut self.role else {
-                    return Err(UNEXPECTED);
-                };
-                let signed = [&self.client_random[..], &self.server_random, exchange.params].concat();
-                if !tls::verify_p256_sha256(&signer.take().ok_or(UNEXPECTED)?, &signed, exchange.signature) {
-                    return Err(BAD_SIGNATURE);
+                (false, 1, hs::CLIENT_KEY_EXCHANGE) | (true, 2, hs::CLIENT_KEY_EXCHANGE) => {
+                    let peer = hs::parse_client_key_exchange(body)?;
+                    let key = self.ephemeral.take().ok_or(UNEXPECTED)?;
+                    self.install_keys(key, peer)?;
+                    self.flight.stop_timer();
+                    Ok(())
                 }
-                *peer_key = Some(*exchange.point);
-                Ok(())
-            }
-            (false, 3, hs::SERVER_HELLO_DONE) => {
-                if !body.is_empty() {
-                    return Err(hs::MALFORMED);
-                }
-                self.send_client_keys(now)
-            }
-            (true, 2, hs::FINISHED) | (false, 4, hs::FINISHED) => {
-                if server {
+                (false, 2, hs::FINISHED) | (true, 4, hs::FINISHED) => {
                     self.send_finished(Vec::new(), now, true)?;
-                } else {
-                    self.flight = Flight::default();
+                    if self.srtp {
+                        self.srtp_keys = Some(self.export_srtp()?);
+                    }
+                    self.master = None;
+                    self.transcript = Vec::new();
+                    self.state = DtlsEvent::Open;
+                    Ok(())
                 }
-                if self.srtp {
-                    self.srtp_keys = Some(self.export_srtp()?);
-                }
-                self.master = None;
-                self.transcript = Vec::new();
-                self.state = DtlsEvent::Open;
-                Ok(())
+                _ => Err(UNEXPECTED),
             }
-            _ => Err(UNEXPECTED),
+        } else {
+            let hvr_seen = matches!(self.role, Role::Client { hvr_seen: true, .. });
+            let sh_expected = if hvr_seen { 1 } else { 0 };
+            if seq == sh_expected && kind == hs::SERVER_HELLO {
+                self.base_peer_seq = seq;
+                (self.server_random, self.srtp) = hs::negotiated_server_hello(body, self.srtp)?;
+                return Ok(());
+            }
+            let rel = seq.checked_sub(self.base_peer_seq).ok_or(UNEXPECTED)?;
+            let cert_req = matches!(self.role, Role::Client { cert_requested: true, .. });
+            match (cert_req, rel, kind) {
+                (_, 1, hs::CERTIFICATE) => {
+                    let der = hs::leaf(body)?;
+                    let Role::Client { pin, signer, .. } = &mut self.role else {
+                        return Err(UNEXPECTED);
+                    };
+                    if !auth::verify_fingerprint_sha256(der, pin) {
+                        self.terminate(DtlsClose::BadPin, None);
+                        return Ok(());
+                    }
+                    *signer = Some(tls::x509::leaf_point_and_fleet_identity(der).ok_or(hs::MALFORMED)?.0);
+                    Ok(())
+                }
+                (_, 2, hs::SERVER_KEY_EXCHANGE) => {
+                    let exchange = hs::parse_exchange(body)?;
+                    let Role::Client { signer, peer_key, .. } = &mut self.role else {
+                        return Err(UNEXPECTED);
+                    };
+                    let signed = [&self.client_random[..], &self.server_random, exchange.params].concat();
+                    if !tls::verify_p256_sha256(&signer.take().ok_or(UNEXPECTED)?, &signed, exchange.signature) {
+                        return Err(BAD_SIGNATURE);
+                    }
+                    *peer_key = Some(*exchange.point);
+                    Ok(())
+                }
+                (false, 3, auth::CERTIFICATE_REQUEST) => {
+                    auth::parse_certificate_request(body)?;
+                    if let Role::Client { cert_requested, .. } = &mut self.role {
+                        *cert_requested = true;
+                    }
+                    Ok(())
+                }
+                (false, 3, hs::SERVER_HELLO_DONE) | (true, 4, hs::SERVER_HELLO_DONE) => {
+                    if !body.is_empty() {
+                        return Err(hs::MALFORMED);
+                    }
+                    if let Role::Client { shd_seen, .. } = &mut self.role {
+                        *shd_seen = true;
+                    }
+                    self.send_client_keys(now)
+                }
+                (false, 4, hs::FINISHED) | (true, 5, hs::FINISHED) => {
+                    self.flight = Flight::default();
+                    if self.srtp {
+                        self.srtp_keys = Some(self.export_srtp()?);
+                    }
+                    self.master = None;
+                    self.transcript = Vec::new();
+                    self.state = DtlsEvent::Open;
+                    Ok(())
+                }
+                _ => Err(UNEXPECTED),
+            }
         }
     }
 
@@ -426,8 +694,10 @@ impl Session {
                 self.output.push_back(record);
             }
         }
-        if let Role::Server { identity } = &mut self.role {
-            *identity = None;
+        match &mut self.role {
+            Role::Server { identity, .. } | Role::Client { identity, .. } => {
+                *identity = None;
+            }
         }
         self.ephemeral = None;
         self.master = None;
@@ -561,7 +831,7 @@ impl Session {
                 if self.server()
                     && epoch == 1
                     && f.kind == hs::FINISHED
-                    && f.seq == 2
+                    && f.seq == self.peer_finished_seq()
                     && f.total == 12
                     && end == f.total
                     && self.peer_finished.as_ref().is_some_and(|v| v[f.offset..end] == *f.data)
@@ -578,7 +848,7 @@ impl Session {
                 }
                 continue;
             }
-            if f.seq > self.peer_finished_seq()
+            if f.seq > self.max_admitted_peer_seq()
                 || epoch != self.records.read_epoch
                 || (f.kind == hs::FINISHED && epoch != 1)
                 || !self.partial.insert(&f)

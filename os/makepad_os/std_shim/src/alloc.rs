@@ -374,7 +374,11 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
         return MAP_FAILED;
     }
     if file_backed {
-        fs_store::read_at(fd, offset as u64, core::slice::from_raw_parts_mut(base as *mut u8, len));
+        if let Err(e) = fs_store::read_at(fd, offset as u64, core::slice::from_raw_parts_mut(base as *mut u8, len)) {
+            (pal().vm_unmap)(base, len);
+            set_errno(e);
+            return MAP_FAILED;
+        }
         if first_prot != prot {
             (pal().vm_protect)(base, len, prot);
         }

@@ -11,8 +11,13 @@
 
 use crate::arch::x86_64::percpu::{self, cpu};
 use crate::arch::x86_64::time::monotonic_ns;
-use crate::arch::x86_64::{cpuid, halt_forever, hardware_reboot, idt, outb, rdtsc, RacyCell};
-use crate::dev::{console, input, net, pci};
+use crate::arch::x86_64::{cpuid, halt_forever, hardware_reboot, idt, outb, rdtsc, vmm as hv_vmm, RacyCell};
+use crate::dev::{console, input, net, pci, xhci::UsbPlatform};
+use makepad_os_core::abi::{
+    UsbAudioDeviceInfo, UsbAudioStreamCfg, UsbBlkDeviceInfo, UsbDeviceSummary, UsbMidiEvent, UsbMidiPortInfo,
+    UsbSerialConfig, UsbSerialPortInfo, UsbVideoDeviceInfo, UsbVideoFrameMeta, UsbVideoStreamCfg, UsbXferReq,
+};
+use makepad_os_usb_class::raw as usb_raw;
 use crate::mm::{self, phys_to_virt, vmm, PAGE_SIZE};
 use crate::sched::futex::{self, FutexWaitResult};
 use crate::sched::{self, TidError};
@@ -23,17 +28,22 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{
-    BootInfo, CpuTopoEntry, FramebufferInfo, KernelPalTable, RtThreadConfig, PalFaultHandler, PciDeviceDesc, VirtioInputEvent, BOOT_FLAG_KVM, WALL_CLOCK_FALLBACK_SECS, JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE,
-    PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE, VA_JIT_HOST_BASE, VA_JIT_HOST_END, VA_WC_BASE, WX_ALIAS_DELTA,
+    BootInfo, CpuTopoEntry, FramebufferInfo, IrqInject, KernelPalTable, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_KVM,
+    JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
+    VA_JIT_HOST_BASE, VA_JIT_HOST_END, VA_WC_BASE, WALL_CLOCK_FALLBACK_SECS, WX_ALIAS_DELTA,
 };
 use makepad_os_core::elf::{ElfTlsInfo, ParsedElf64, EM_X86_64};
 use makepad_os_core::hal::{CodeProt, CoreRole, HalError, PageFlags};
+use makepad_os_core::lz4_boot;
+use makepad_os_core::{abi::WallClockInfo, wall_clock::*};
+use crate::arch::x86_64::{acpi_reader, rtc, KLock};
 use makepad_os_core::net_proto::{Endpoint, ETH_MAX_FRAME};
 use makepad_os_core::ota::{OtaPatchMeta, OtaStatus};
 use makepad_os_core::rt::RtError;
 use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE};
 
 /// Linux's error numbers, which is what the image's C library layer speaks.
+const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const EINTR: i32 = 4;
@@ -51,6 +61,10 @@ const ETIMEDOUT: i32 = 110;
 
 /// The store key a resident JIT image is loaded from when the loader passed none.
 const IMAGE_KEY: &[u8] = b"/sys/makepad-jit.elf";
+/// Preferred LZ4-compressed store key for the resident JIT image.
+const IMAGE_LZ4_KEY: &[u8] = b"/sys/makepad-jit.elf.lz4";
+/// Upper bound on an uncompressed resident JIT image decoded from `MKPLZ401`.
+const MAX_JIT_IMAGE_BYTES: u64 = 256 << 20;
 /// What the hypervisor's exit port takes (`makepad-kvm` ends its run on it).
 const EXIT_PORT: u16 = 0xF4;
 const EXIT_PASS: u8 = 0x10;
@@ -368,11 +382,25 @@ extern "C" fn futex_wake(addr: *const u32, count: u32) -> u32 {
     futex::futex_wake(unsafe { &*(addr as *const AtomicU32) }, count)
 }
 
+extern "C" fn thread_set_sched(class: u32, core_pref: u32) -> i32 {
+    use makepad_os_core::abi::{CORE_PREF_LITTLE_ONLY, SCHED_CLASS_IDLE};
+    if class > SCHED_CLASS_IDLE || core_pref > CORE_PREF_LITTLE_ONLY { -EINVAL } else { 0 }
+}
+
+extern "C" fn thread_current_cpu() -> u32 { sched::current_core() }
+extern "C" fn thread_cpu_ns() -> u64 { pal_monotonic_ns() }
+
 extern "C" fn pal_monotonic_ns() -> u64 {
     monotonic_ns()
 }
 
 static RANDOM_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+pub(crate) fn mix_tpm_entropy(seed: &[u8; 32]) {
+    let mut digest = makepad_os_core::ota::Sha256::digest(seed);
+    RANDOM_STATE.fetch_xor(u64::from_le_bytes(digest[..8].try_into().unwrap()), Ordering::Relaxed);
+    makepad_os_core::aead::wipe_bytes(&mut digest);
+}
 
 /// 64 random bits: the CPU's generator when it has one (RDRAND, an integer instruction), else
 /// the timestamp counter stirred through SplitMix64. The second is no cryptographic source;
@@ -665,7 +693,7 @@ extern "C" fn net_tx_frame(frame: *const u8, len: usize) -> i32 {
     if frame.is_null() || len > ETH_MAX_FRAME {
         return -EINVAL;
     }
-    if net::send(unsafe { bytes(frame, len) }) {
+    if net_safe::send_from_domain(unsafe { bytes(frame, len) }) {
         0
     } else {
         -EAGAIN
@@ -710,14 +738,130 @@ extern "C" fn pal_net_mac(out_mac: *mut u8) -> i32 {
     0
 }
 
-/// UTC seconds: the second the loader's clock showed when it started this kernel, plus the
-/// seconds this kernel has run. A loader without a clock leaves a fixed date instead.
-extern "C" fn pal_wall_clock_secs() -> u64 {
-    let base = match crate::boot_info().boot_wall_secs {
-        0 => WALL_CLOCK_FALLBACK_SECS,
-        secs => secs,
+static WALL_CLOCK: AtomicWallClock = AtomicWallClock::new_fallback();
+static CLOCK_WRITER: KLock<()> = KLock::new(());
+static CLOCK_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CENTURY_REG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn init_wall_clock(bi: &BootInfo) {
+    if CLOCK_READY.load(Ordering::Acquire) { return; }
+    let _writer = CLOCK_WRITER.lock();
+    if CLOCK_READY.load(Ordering::Relaxed) { return; }
+    let century = if bi.acpi_rsdp_phys == 0 { 0 } else {
+        unsafe { makepad_os_core::acpi::parse_fadt_from_rsdp(bi.acpi_rsdp_phys, acpi_reader()) }
+            .ok().map(|f| f.rtc_century_reg).filter(|r| (0x0e..=0x7f).contains(r)).unwrap_or(0)
     };
-    base + monotonic_ns() / 1_000_000_000
+    CENTURY_REG.store(century, Ordering::Relaxed);
+    let valid = WALL_CLOCK_MIN_VALID_SECS..=WALL_CLOCK_MAX_VALID_SECS;
+    let (secs, mono, source) = if valid.contains(&bi.boot_wall_secs) {
+        (bi.boot_wall_secs, 0, WallClockSource::Uefi)
+    } else if let Some(secs) = rtc::read_utc_secs(century) {
+        (secs, monotonic_ns(), WallClockSource::CmosRtc)
+    } else {
+        (WALL_CLOCK_FALLBACK_SECS, 0, WallClockSource::Fallback)
+    };
+    WALL_CLOCK.seed(secs * NS_PER_SEC, mono, source, rtc::writable());
+    CLOCK_READY.store(true, Ordering::Release);
+}
+
+pub extern "C" fn wall_clock_secs() -> u64 {
+    init_wall_clock(crate::boot_info());
+    wall_clock_ns() / NS_PER_SEC
+}
+
+extern "C" fn wall_clock_ns() -> u64 { WALL_CLOCK.now_ns(monotonic_ns()) }
+
+extern "C" fn wall_clock_info(out: *mut WallClockInfo) -> i32 {
+    if out.is_null() || !out.is_aligned() { return -EINVAL; }
+    unsafe { out.write(WALL_CLOCK.snapshot(monotonic_ns())) };
+    0
+}
+
+extern "C" fn wall_clock_adjust(offset: i64, threshold: u64, flags: u32) -> i32 {
+    if thread_is_rt() != 0 { return -EPERM; }
+    probe_stack();
+    let _writer = CLOCK_WRITER.lock();
+    match WALL_CLOCK.adjust(monotonic_ns(), offset, threshold, flags) {
+        Ok(true) if flags & WALL_ADJ_FLAG_SYNC_RTC != 0 => {
+            let info = WALL_CLOCK.snapshot(monotonic_ns());
+            if info.flags & WALL_INFO_RTC_WRITABLE != 0 && !rtc::write_utc_secs(CENTURY_REG.load(Ordering::Relaxed), info.utc_ns / NS_PER_SEC) {
+                drop(_writer);
+                kprintln!("[time] CMOS RTC writeback failed");
+            }
+        }
+        Err(e) => return -errno(e),
+        _ => {}
+    }
+    0
+}
+
+extern "C" fn tpm_transceive(cmd: *const u8, len: usize, rsp: *mut u8, cap: usize) -> i32 {
+    probe_stack();
+    match crate::dev::tpm2::transceive(cmd, len, rsp, cap) {
+        Ok(n) => n as i32,
+        Err(HalError::NotFound) => -ENODEV,
+        Err(e) => -errno(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Version 8: USB class devices (`makepad_os_usb_class`, driven by the xHCI controller threads)
+// ---------------------------------------------------------------------------------------------
+
+/// Each entry touches its stack first, then hands its pointers to `makepad_os_usb_class::raw`,
+/// which refuses null or misaligned ones; the image owns the memory it passes, as for every
+/// other entry. Waits sleep on the class's futex word; transfers run on the controller thread.
+macro_rules! usb_pal {
+    ($($name:ident($($arg:ident: $t:ty),*) -> $r:ty => $f:ident;)*) => {$(
+        extern "C" fn $name($($arg: $t),*) -> $r {
+            probe_stack();
+            // Safety: the PAL contract, the image passes memory it owns for the counts it gives.
+            unsafe { usb_raw::$f::<UsbPlatform>($($arg),*) }
+        }
+    )*};
+}
+
+macro_rules! usb_pal_list {
+    ($($name:ident: $t:ty => $f:ident;)*) => {$(
+        extern "C" fn $name(out: *mut $t, cap: usize) -> usize {
+            probe_stack();
+            // Safety: the PAL contract, `out` holds `cap` records.
+            unsafe { usb_raw::$f(out, cap) }
+        }
+    )*};
+}
+
+usb_pal_list! {
+    usb_audio_list: UsbAudioDeviceInfo => audio_list;
+    usb_midi_list: UsbMidiPortInfo => midi_list;
+    usb_video_list: UsbVideoDeviceInfo => video_list;
+    usb_blk_list: UsbBlkDeviceInfo => blk_list;
+    usb_serial_list: UsbSerialPortInfo => serial_list;
+    usb_device_list: UsbDeviceSummary => device_list;
+}
+
+usb_pal! {
+    usb_audio_open(dev_id: u32, cfg: *const UsbAudioStreamCfg) -> i32 => audio_open;
+    usb_audio_io(handle: u32, buf: *mut f32, frames: usize, timeout_ns: i64) -> i64 => audio_io;
+    usb_midi_recv(out: *mut UsbMidiEvent, cap: usize, timeout_ns: i64) -> i64 => midi_recv;
+    usb_midi_send(port_id: u32, packets: *const [u8; 4], count: usize) -> i64 => midi_send;
+    usb_video_open(dev_id: u32, cfg: *const UsbVideoStreamCfg) -> i32 => video_open;
+    usb_video_read_frame(handle: u32, meta: *mut UsbVideoFrameMeta, dst: *mut u8, cap: usize, timeout_ns: i64) -> i64 => video_read_frame;
+    usb_blk_read(dev_id: u32, start_block: u64, dst: *mut u8, bytes: usize) -> i32 => blk_read;
+    usb_blk_write(dev_id: u32, start_block: u64, src: *const u8, bytes: usize, flags: u32) -> i32 => blk_write;
+    usb_serial_config(port_id: u32, cfg: *const UsbSerialConfig) -> i32 => serial_config;
+    usb_serial_io(port_id: u32, buf: *mut u8, len: usize, flags: u32, timeout_ns: i64) -> i64 => serial_io;
+    usb_device_xfer(dev_id: u32, req: *mut UsbXferReq) -> i32 => device_xfer;
+}
+
+extern "C" fn usb_audio_close(handle: u32) -> i32 {
+    probe_stack();
+    usb_raw::audio_close::<UsbPlatform>(handle)
+}
+
+extern "C" fn usb_video_close(handle: u32) -> i32 {
+    probe_stack();
+    usb_raw::video_close::<UsbPlatform>(handle)
 }
 
 extern "C" fn rt_core_ipi_count() -> u64 {
@@ -899,6 +1043,110 @@ extern "C" fn pal_dma_free(va: u64) -> i32 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Version 6: hardware hypervisor & writable store extents (slots 61..=67)
+// ---------------------------------------------------------------------------------------------
+
+extern "C" fn pal_vm_create(flags: u32, out_vm_id: *mut u32) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    if out_vm_id.is_null() {
+        return -EFAULT;
+    }
+    match hv_vmm::vm_create(flags) {
+        Ok(id) => {
+            unsafe { out_vm_id.write_unaligned(id) };
+            0
+        }
+        Err(e) => -errno(e),
+    }
+}
+
+extern "C" fn pal_vm_map_mem(vm_id: u32, gpa: u64, len: u64, flags: u32, out_host_va: *mut u64) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    if out_host_va.is_null() {
+        return -EFAULT;
+    }
+    match hv_vmm::vm_map_mem(vm_id, gpa, len, flags) {
+        Ok(va) => {
+            unsafe { out_host_va.write_unaligned(va) };
+            0
+        }
+        Err(e) => -errno(e),
+    }
+}
+
+extern "C" fn pal_vm_vcpu_ctl(vm_id: u32, vcpu_id: u32, op: u32, arg_ptr: *mut u8, arg_len: usize) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    status(hv_vmm::vm_vcpu_ctl(vm_id, vcpu_id, op, arg_ptr, arg_len))
+}
+
+extern "C" fn pal_vm_vcpu_run(vm_id: u32, vcpu_id: u32, run: *mut VcpuRunState) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    if run.is_null() || (run as usize) % core::mem::align_of::<VcpuRunState>() != 0 {
+        return -EFAULT;
+    }
+    let state = unsafe { &mut *run };
+    status(hv_vmm::vm_vcpu_run(vm_id, vcpu_id, state))
+}
+
+extern "C" fn pal_vm_inject_irq(vm_id: u32, vcpu_id: u32, irq: *const IrqInject) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    if irq.is_null() {
+        return -EFAULT;
+    }
+    let irq = unsafe { irq.read_unaligned() };
+    status(hv_vmm::vm_inject_irq(vm_id, vcpu_id, irq))
+}
+
+extern "C" fn pal_vm_destroy(vm_id: u32) -> i32 {
+    probe_stack();
+    if thread_is_rt() != 0 {
+        return -EPERM;
+    }
+    status(hv_vmm::vm_destroy(vm_id))
+}
+
+/// Writes `len` bytes (4 KiB multiple) starting at store block `start_lba` strictly inside a
+/// previously allocated extent, flushing the block device when `flush != 0`.
+extern "C" fn pal_store_write_ext(start_lba: u64, src: *const u8, len: usize, flush: u32) -> i32 {
+    probe_stack();
+    if len % STORE_BLOCK_SIZE != 0 || (len != 0 && src.is_null()) {
+        return -EINVAL;
+    }
+    let data = unsafe { bytes(src, len) };
+    status(store::with(|s| {
+        if !data.is_empty() {
+            let mut found = None;
+            s.for_each_extent(|e| {
+                if start_lba >= e.start_block && start_lba < e.start_block + e.block_count {
+                    found = Some(*e);
+                }
+            })?;
+            let e = found.ok_or(HalError::NotFound)?;
+            s.write_extent(&e, start_lba - e.start_block, data)?;
+        }
+        if flush != 0 {
+            s.flush()?;
+        }
+        Ok(())
+    }))
+}
+
+// ---------------------------------------------------------------------------------------------
 // The table, and the image
 // ---------------------------------------------------------------------------------------------
 
@@ -966,7 +1214,7 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     ota_patch_wait: pal_ota_patch_wait,
     input_poll_events: pal_input_poll_events,
     net_mac: pal_net_mac,
-    wall_clock_secs: pal_wall_clock_secs,
+    wall_clock_secs,
     pci_device_count: pal_pci_device_count,
     pci_device_info: pal_pci_device_info,
     pci_config_read32: pal_pci_config_read32,
@@ -983,6 +1231,25 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     rt_thread_destroy: pal_rt_thread_destroy,
     rt_kick_watchdog: pal_rt_kick_watchdog,
     cpu_topology: pal_cpu_topology,
+    vm_create: pal_vm_create,
+    vm_map_mem: pal_vm_map_mem,
+    vm_vcpu_ctl: pal_vm_vcpu_ctl,
+    vm_vcpu_run: pal_vm_vcpu_run,
+    vm_inject_irq: pal_vm_inject_irq,
+    vm_destroy: pal_vm_destroy,
+    store_write_ext: pal_store_write_ext,
+    wall_clock_ns, wall_clock_adjust, wall_clock_info, tpm_transceive,
+    usb_audio_list, usb_audio_open, usb_audio_io, usb_audio_close,
+    usb_midi_list, usb_midi_recv, usb_midi_send,
+    usb_video_list, usb_video_open, usb_video_read_frame, usb_video_close,
+    usb_blk_list, usb_blk_read, usb_blk_write,
+    usb_serial_list, usb_serial_config, usb_serial_io,
+    usb_device_list, usb_device_xfer,
+    kernel_self_update_stage: crate::self_update::kernel_self_update_stage,
+    kernel_self_update_kexec: crate::self_update::kernel_self_update_kexec,
+    kernel_self_update_commit: crate::self_update::kernel_self_update_commit,
+    kernel_self_update_status: crate::self_update::kernel_self_update_status,
+    thread_set_sched, thread_current_cpu, thread_cpu_ns,
 });
 
 /// The image file read from the store into anonymous memory of its own, which `release`
@@ -994,20 +1261,64 @@ struct StagedImage {
 }
 
 impl StagedImage {
-    fn from_store() -> Option<Self> {
-        let len = store::with(|s| Ok(s.stat_kv(IMAGE_KEY)?.map(|rec| rec.byte_len as usize))).ok()??;
+    fn from_store_key(key: &[u8]) -> Option<Self> {
+        let len = store::with(|s| Ok(s.stat_kv(key)?.map(|rec| rec.byte_len as usize))).ok()??;
+        if len == 0 {
+            return None;
+        }
         let reserve = (len as u64).checked_next_multiple_of(PAGE_SIZE)?;
         let base = vmm::vma_reserve_anon(0, reserve, PageFlags::READ.union(PageFlags::WRITE), false, false).ok()?;
         let staged = Self { base, reserve, len };
         let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) };
-        match store::with(|s| s.get_kv(IMAGE_KEY, buf)) {
+        match store::with(|s| s.get_kv(key, buf)) {
             Ok(_) => Some(staged),
             Err(e) => {
-                kprintln!("[jit] {} cannot be read from the store: {:?}", core::str::from_utf8(IMAGE_KEY).unwrap_or("?"), e);
+                kprintln!("[jit] {} cannot be read from the store: {:?}", core::str::from_utf8(key).unwrap_or("?"), e);
                 staged.release();
                 None
             }
         }
+    }
+
+    fn decompress_mkplz4(src: &[u8], source: &str) -> Option<Self> {
+        let hdr = match lz4_boot::parse_header(src, MAX_JIT_IMAGE_BYTES) {
+            Ok(hdr) => hdr,
+            Err(e) => {
+                kprintln!("[jit] {} has an invalid MKPLZ401 header: {:?}", source, e);
+                return None;
+            }
+        };
+        let out_len = usize::try_from(hdr.uncompressed_len).ok().filter(|&n| n != 0)?;
+        let reserve = (out_len as u64).checked_next_multiple_of(PAGE_SIZE)?;
+        let base = vmm::vma_reserve_anon(0, reserve, PageFlags::READ.union(PageFlags::WRITE), false, false).ok()?;
+        let staged = Self { base, reserve, len: out_len };
+        let dst = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, out_len) };
+        match lz4_boot::decompress_image(src, dst, MAX_JIT_IMAGE_BYTES) {
+            Ok((_, written)) if written == out_len => {
+                kprintln!("[jit] decompressed {} ({} KiB -> {} KiB)", source, src.len() >> 10, out_len >> 10);
+                Some(staged)
+            }
+            Ok(_) => {
+                kprintln!("[jit] {} MKPLZ401 decoded size mismatch", source);
+                staged.release();
+                None
+            }
+            Err(e) => {
+                kprintln!("[jit] {} MKPLZ401 decompress failed: {:?}", source, e);
+                staged.release();
+                None
+            }
+        }
+    }
+
+    fn from_store() -> Option<Self> {
+        let staged = Self::from_store_key(IMAGE_LZ4_KEY).or_else(|| Self::from_store_key(IMAGE_KEY))?;
+        if lz4_boot::is_mkplz4(staged.bytes()) {
+            let decompressed = Self::decompress_mkplz4(staged.bytes(), "the store");
+            staged.release();
+            return decompressed;
+        }
+        Some(staged)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1061,9 +1372,16 @@ fn load_image(elf: &[u8]) -> Result<ParsedElf64, &'static str> {
 /// The loader's copy stays where it is: a kexec hands the same `initrd_*` to the next kernel,
 /// which starts the image from it again.
 pub fn start_jit_host(bi: &BootInfo) -> Option<u64> {
+    init_wall_clock(bi);
     if bi.initrd_phys != 0 && bi.initrd_len != 0 {
-        let elf = unsafe { core::slice::from_raw_parts(phys_to_virt(bi.initrd_phys), bi.initrd_len as usize) };
-        return start_image(elf, "the loader", bi);
+        let raw = unsafe { core::slice::from_raw_parts(phys_to_virt(bi.initrd_phys), bi.initrd_len as usize) };
+        if lz4_boot::is_mkplz4(raw) {
+            let staged = StagedImage::decompress_mkplz4(raw, "the loader")?;
+            let tid = start_image(staged.bytes(), "the loader", bi);
+            staged.release();
+            return tid;
+        }
+        return start_image(raw, "the loader", bi);
     }
     let staged = StagedImage::from_store()?;
     let tid = start_image(staged.bytes(), "the store", bi);

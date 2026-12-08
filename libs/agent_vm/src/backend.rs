@@ -2,6 +2,10 @@
 //! come from, and the driver that stands in when there is no kernel yet.
 
 use crate::supervisor::HostTransport;
+
+/// The driver on MakepadOS's own hypervisor (SVM+NPT, VMX+EPT, EL2): a [`Isolation::HardwareVm`]
+/// guest whose engine its `engine()` / `resources()` name for the status line.
+pub use crate::makepados_vm::MakepadOsVmBackend;
 use makepad_agent_vm_init::{run_guest, GuestConfig, GuestTransport};
 use std::io;
 use std::path::{Path, PathBuf};

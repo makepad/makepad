@@ -87,8 +87,8 @@ fn write_header(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32, 
 }
 
 /// Write an audio packet into reusable storage.
-pub(crate) fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32,
-                           marker: bool, mid: Option<(u8, &[u8])>, payload: &[u8]) -> bool {
+pub fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32,
+                    marker: bool, mid: Option<(u8, &[u8])>, payload: &[u8]) -> bool {
     if !write_header(out, pt, seq, timestamp, ssrc, marker, mid) {
         return false;
     }

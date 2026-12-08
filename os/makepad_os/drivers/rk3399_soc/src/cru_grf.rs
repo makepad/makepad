@@ -8,8 +8,21 @@
 //! * GRF / PMUGRF: pin function (IOMUX, 2 bits per pin), pull (2 bits per pin), IO voltage
 //!   domains. GPIO0 and GPIO1 are in the PMU domain (PMUGRF), GPIO2..4 in the GRF.
 
-use crate::mmio::MmioSpace;
+use crate::mmio::{poll_until, MmioSpace};
 use crate::{SocError, SocResult};
+
+pub const XIN24M_HZ: u64 = 24_000_000;
+/// Auxiliary `PLL_CON3` bits `[7:1] \ {3}` (never written by software; checked against live GPLL).
+pub const PLL_CON3_AUX_MASK: u16 = 0x00F6;
+pub const PLL_CON3_PWRDOWN: u16 = 1 << 0;
+pub const PLL_CON3_DSMPD: u16 = 1 << 3;
+pub const PLL_CON3_WORK_MODE_MASK: u16 = 0x0300;
+pub const PLL_CON3_WORK_MODE_SHIFT: u32 = 8;
+pub const PLL_CON0_FBDIV_MASK: u16 = 0x0FFF;
+/// Exact writable fields of `PLL_CON1`: `[14:12]` POSTDIV2, `[10:8]` POSTDIV1, `[5:0]` REFDIV.
+pub const PLL_CON1_MASK: u16 = 0x773F;
+pub const PLL_CON2_LOCK: u32 = 1 << 31;
+pub const PLL_CON2_FRAC_MASK: u32 = 0x00FF_FFFF;
 
 pub const CRU_BASE: u64 = 0xFF76_0000;
 pub const PMUCRU_BASE: u64 = 0xFF75_0000;
@@ -83,6 +96,78 @@ pub struct ClkSelField {
     pub width: u8,
 }
 
+/// A PLL block in the RK3399 CRU or PMUCRU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PllId {
+    Aplll,
+    Apllb,
+    Cpll,
+    Gpll,
+    Npll,
+    Ppll,
+}
+
+/// Integer-mode PLL divider parameters (`Fout = XIN24M * fbdiv / refdiv / postdiv1 / postdiv2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PllParams {
+    pub refdiv: u8,
+    pub fbdiv: u16,
+    pub postdiv1: u8,
+    pub postdiv2: u8,
+}
+
+impl PllParams {
+    pub const APLLL_1416M: Self = Self { refdiv: 1, fbdiv: 118, postdiv1: 2, postdiv2: 1 };
+    pub const APLLB_1800M: Self = Self { refdiv: 1, fbdiv: 75, postdiv1: 1, postdiv2: 1 };
+    pub const NPLL_600M: Self = Self { refdiv: 1, fbdiv: 100, postdiv1: 4, postdiv2: 1 };
+
+    pub const fn vco_hz(self) -> u64 {
+        if self.refdiv == 0 {
+            return 0;
+        }
+        (XIN24M_HZ * self.fbdiv as u64) / self.refdiv as u64
+    }
+
+    pub const fn out_hz(self) -> u64 {
+        let post = (self.postdiv1 as u64) * (self.postdiv2 as u64);
+        if self.refdiv == 0 || post == 0 {
+            return 0;
+        }
+        self.vco_hz() / post
+    }
+
+    pub const fn validate(self) -> SocResult<()> {
+        if self.refdiv == 0 || self.refdiv > 63 {
+            return Err(SocError::InvalidArg);
+        }
+        if self.fbdiv < 16 || self.fbdiv > 3200 {
+            return Err(SocError::InvalidArg);
+        }
+        if self.postdiv1 == 0 || self.postdiv1 > 7 || self.postdiv2 == 0 || self.postdiv2 > 7 {
+            return Err(SocError::InvalidArg);
+        }
+        let vco = self.vco_hz();
+        if vco < 800_000_000 || vco > 3_200_000_000 {
+            return Err(SocError::InvalidArg);
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of a RK3399 PLL (`CON0..CON3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PllStatus {
+    pub params: PllParams,
+    pub locked: bool,
+    pub work_mode: u8,
+    pub dsmpd: bool,
+    pub pwrdown: bool,
+    pub frac: u32,
+    pub con3_raw: u32,
+    pub con3_aux: u16,
+    pub hz: u64,
+}
+
 /// The CRU and PMUCRU of one SoC.
 pub struct Cru<M: MmioSpace> {
     mmio: M,
@@ -93,6 +178,128 @@ pub struct Cru<M: MmioSpace> {
 impl<M: MmioSpace> Cru<M> {
     pub fn new(mmio: M) -> Self {
         Self { mmio, cru: CRU_BASE, pmucru: PMUCRU_BASE }
+    }
+
+    pub fn mmio(&self) -> &M {
+        &self.mmio
+    }
+
+    fn pll_base(&self, pll: PllId) -> u64 {
+        match pll {
+            PllId::Aplll => self.cru + 0x000,
+            PllId::Apllb => self.cru + 0x020,
+            PllId::Cpll => self.cru + 0x060,
+            PllId::Gpll => self.cru + 0x080,
+            PllId::Npll => self.cru + 0x0A0,
+            PllId::Ppll => self.pmucru + 0x000,
+        }
+    }
+
+    /// Reads raw `PLL_CON0..CON3` registers for telemetry.
+    pub fn pll_raw(&self, pll: PllId) -> [u32; 4] {
+        let base = self.pll_base(pll);
+        [
+            self.mmio.read32(base),
+            self.mmio.read32(base + 0x04),
+            self.mmio.read32(base + 0x08),
+            self.mmio.read32(base + 0x0C),
+        ]
+    }
+
+    /// Reads and decodes a PLL's live `CON0..CON3` status.
+    pub fn pll_status(&self, pll: PllId) -> PllStatus {
+        let [con0, con1, con2, con3] = self.pll_raw(pll);
+        let params = PllParams {
+            fbdiv: (con0 & u32::from(PLL_CON0_FBDIV_MASK)) as u16,
+            refdiv: (con1 & 0x003F) as u8,
+            postdiv1: ((con1 >> 8) & 0x07) as u8,
+            postdiv2: ((con1 >> 12) & 0x07) as u8,
+        };
+        let locked = (con2 & PLL_CON2_LOCK) != 0;
+        let frac = con2 & PLL_CON2_FRAC_MASK;
+        let pwrdown = (con3 & u32::from(PLL_CON3_PWRDOWN)) != 0;
+        let dsmpd = (con3 & u32::from(PLL_CON3_DSMPD)) != 0;
+        let work_mode = ((con3 >> PLL_CON3_WORK_MODE_SHIFT) & 0x03) as u8;
+        let con3_aux = (con3 as u16) & PLL_CON3_AUX_MASK;
+        let hz = match work_mode {
+            0 => XIN24M_HZ,
+            2 => 32_768,
+            1 if !pwrdown && dsmpd => params.out_hz(),
+            _ => 0,
+        };
+        PllStatus { params, locked, work_mode, dsmpd, pwrdown, frac, con3_raw: con3, con3_aux, hz }
+    }
+
+    /// Reprograms `APLLL`, `APLLB`, or `NPLL` in integer mode while callers are parked safely.
+    ///
+    /// Never writes any auxiliary `PLL_CON3` bit in `PLL_CON3_AUX_MASK` (`0x00F6`).
+    pub fn set_pll_integer(&self, pll: PllId, target: PllParams, lock_timeout_us: u64) -> SocResult<u64> {
+        match pll {
+            PllId::Aplll | PllId::Apllb | PllId::Npll => {}
+            PllId::Cpll | PllId::Gpll | PllId::Ppll => return Err(SocError::InvalidArg),
+        }
+        target.validate()?;
+
+        let cur = self.pll_status(pll);
+        if cur.params == target
+            && cur.locked
+            && cur.work_mode == 1
+            && !cur.pwrdown
+            && cur.dsmpd
+            && cur.frac == 0
+        {
+            return Ok(target.out_hz());
+        }
+
+        let base = self.pll_base(pll);
+        let (con0, con1, con2, con3) = (base, base + 0x04, base + 0x08, base + 0x0C);
+
+        // 1. Enter slow mode (24 MHz) so consumers never see an unstable VCO.
+        self.mmio.write32(con3, hiword(PLL_CON3_WORK_MODE_MASK, 0x0000));
+        // 2. Assert PWRDOWN=1 before updating dividers so CON2[31] cannot report a stale lock.
+        self.mmio.write32(con3, hiword(PLL_CON3_PWRDOWN, PLL_CON3_PWRDOWN));
+        // 3. Select integer mode (DSMPD=1, bit 3); never touch bits in 0x00F6.
+        self.mmio.write32(con3, hiword(PLL_CON3_DSMPD, PLL_CON3_DSMPD));
+        // 4. Write FBDIV (CON0) and REFDIV/POSTDIV1/POSTDIV2 (CON1 mask 0x773F).
+        self.mmio.write32(con0, hiword(PLL_CON0_FBDIV_MASK, target.fbdiv));
+        let c1 = (u16::from(target.postdiv2) << 12)
+            | (u16::from(target.postdiv1) << 8)
+            | u16::from(target.refdiv);
+        self.mmio.write32(con1, hiword(PLL_CON1_MASK, c1));
+        // 5. Clear FRACDIV on plain 32-bit CON2 (not hiword), preserving [31:24].
+        let c2 = self.mmio.read32(con2) & !PLL_CON2_FRAC_MASK;
+        self.mmio.write32(con2, c2);
+        // 6. Release PWRDOWN=0, wait 1 us, and poll CON2[31] for lock.
+        self.mmio.write32(con3, hiword(PLL_CON3_PWRDOWN, 0x0000));
+        self.mmio.delay_us(1);
+        poll_until(&self.mmio, lock_timeout_us, || {
+            self.mmio.read32(con2) & PLL_CON2_LOCK != 0
+        })?;
+        // 7. Return to normal PLL output mode.
+        self.mmio.write32(con3, hiword(PLL_CON3_WORK_MODE_MASK, 0x0100));
+        Ok(target.out_hz())
+    }
+
+    /// Reads a raw CRU `CLKSEL_CON<con>` register.
+    pub fn clksel(&self, con: u16) -> SocResult<u32> {
+        Ok(self.mmio.read32(self.reg(CruUnit::Cru, 0, con)?))
+    }
+
+    /// Reads a raw CRU `CLKGATE_CON<con>` register.
+    pub fn clkgate(&self, con: u16) -> SocResult<u32> {
+        Ok(self.mmio.read32(self.reg(CruUnit::Cru, 1, con)?))
+    }
+
+    /// Writes a hiword-masked update to `CLKSEL_CON<con>`.
+    pub fn clksel_write_hiword(&self, unit: CruUnit, con: u16, mask: u16, value: u16) -> SocResult<()> {
+        self.mmio.write32(self.reg(unit, 0, con)?, hiword(mask, value));
+        Ok(())
+    }
+
+    /// Writes a hiword-masked update to `CLKGATE_CON<con>`.
+    pub fn clkgate_write_hiword(&self, unit: CruUnit, con: u16, mask: u16, value: u16) -> SocResult<()> {
+        self.mmio.write32(self.reg(unit, 1, con)?, hiword(mask, value));
+        Ok(())
     }
 
     fn reg(&self, unit: CruUnit, kind: u8, con: u16) -> SocResult<u64> {
@@ -375,5 +582,110 @@ mod tests {
         assert_eq!(m.get(GRF_BASE + GRF_IO_VSEL), 0b1000, "gpio1830 bit 3");
         grf.set_io_domain_1v8(IoDomain::Pmu1830, true);
         assert_eq!(m.writes_to(PMUGRF_BASE + PMUGRF_SOC_CON0), [hiword(1 << 9, 1 << 9)], "PMU domain bit 9");
+    }
+
+    #[test]
+    fn pll_set_integer_enforces_pwrdown_con1_mask_plain_con2_and_aux_invariance() {
+        use crate::mmio::{MockDevice, MockRegs};
+
+        struct PllDev {
+            lock_on_powerup: bool,
+        }
+        impl MockDevice for PllDev {
+            fn write(&mut self, regs: &mut MockRegs, addr: u64, v: u32) -> bool {
+                // PLL_CON2 offsets are plain 32-bit registers (NOT hiword); bit 31 is RO PLL_LOCK.
+                if addr >= CRU_BASE && addr < CRU_BASE + 0xE0 && (addr - CRU_BASE) % 0x20 == 0x08 {
+                    let old_lock = regs.get(addr) & PLL_CON2_LOCK;
+                    regs.set(addr, (v & !PLL_CON2_LOCK) | old_lock);
+                    return true;
+                }
+                // Model PLL_CON3 PWRDOWN clearing/setting PLL_LOCK on CON2.
+                if addr >= CRU_BASE && addr < CRU_BASE + 0xE0 && (addr - CRU_BASE) % 0x20 == 0x0C {
+                    let mask = v >> 16;
+                    let old = regs.get(addr);
+                    let next = (old & !mask) | (v & mask & 0xFFFF);
+                    regs.set(addr, next);
+                    let con2 = addr - 4;
+                    if (mask & u32::from(PLL_CON3_PWRDOWN)) != 0 {
+                        if (next & u32::from(PLL_CON3_PWRDOWN)) != 0 {
+                            regs.set(con2, regs.get(con2) & !PLL_CON2_LOCK);
+                        } else if self.lock_on_powerup {
+                            regs.set(con2, regs.get(con2) | PLL_CON2_LOCK);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+        }
+
+        let m = MockMmio::with_device(PllDev { lock_on_powerup: true });
+        m.hiword_range(CRU_BASE, 0x1000);
+        m.hiword_range(PMUCRU_BASE, 0x1000);
+
+        // Seed APLLL at 816 MHz (fbdiv=68, refdiv=1, postdiv1=2, postdiv2=1) with non-zero frac
+        // and non-zero reserved bits in CON1 and aux bits in CON3 to verify preservation.
+        m.set(CRU_BASE + 0x00, 68);
+        m.set(CRU_BASE + 0x04, 0x88C0 | (1 << 12) | (2 << 8) | 1);
+        m.set(CRU_BASE + 0x08, PLL_CON2_LOCK | 0x0012_3456);
+        m.set(CRU_BASE + 0x0C, 0x0108 | 0x0020); // normal, dsmpd=1, aux bit 5 set
+
+        let cru = Cru::new(&m);
+        // Forbidden PLLs rejected before any writes.
+        assert_eq!(cru.set_pll_integer(PllId::Cpll, PllParams::NPLL_600M, 100), Err(SocError::InvalidArg));
+        assert_eq!(cru.set_pll_integer(PllId::Gpll, PllParams::NPLL_600M, 100), Err(SocError::InvalidArg));
+        assert_eq!(cru.set_pll_integer(PllId::Ppll, PllParams::NPLL_600M, 100), Err(SocError::InvalidArg));
+        assert!(m.writes().is_empty());
+
+        // Invalid params rejected before any writes.
+        assert_eq!(
+            cru.set_pll_integer(PllId::Aplll, PllParams { refdiv: 0, fbdiv: 100, postdiv1: 1, postdiv2: 1 }, 100),
+            Err(SocError::InvalidArg)
+        );
+        assert_eq!(
+            cru.set_pll_integer(PllId::Aplll, PllParams { refdiv: 1, fbdiv: 20, postdiv1: 1, postdiv2: 1 }, 100),
+            Err(SocError::InvalidArg),
+            "VCO 480 MHz below 800 MHz floor"
+        );
+        assert!(m.writes().is_empty());
+
+        // Retune APLLL to 1416 MHz.
+        assert_eq!(cru.set_pll_integer(PllId::Aplll, PllParams::APLLL_1416M, 5_000), Ok(1_416_000_000));
+        let writes = m.writes();
+        let con0_idx = writes.iter().position(|&(a, _)| a == CRU_BASE + 0x00).unwrap();
+        let con1_idx = writes.iter().position(|&(a, _)| a == CRU_BASE + 0x04).unwrap();
+        let con2_idx = writes.iter().position(|&(a, _)| a == CRU_BASE + 0x08).unwrap();
+        let pwr_dn_idx = writes.iter().position(|&(a, v)| a == CRU_BASE + 0x0C && v == hiword(PLL_CON3_PWRDOWN, PLL_CON3_PWRDOWN)).unwrap();
+        let pwr_up_idx = writes.iter().position(|&(a, v)| a == CRU_BASE + 0x0C && v == hiword(PLL_CON3_PWRDOWN, 0)).unwrap();
+        assert!(pwr_dn_idx < con0_idx && con0_idx < con1_idx && con1_idx < con2_idx && con2_idx < pwr_up_idx,
+            "PWRDOWN=1 must precede CON0/1/2 writes and PWRDOWN=0 must follow them");
+
+        // CON1 write uses exact 0x773F mask, preserving reserved bits [15], [11], [7:6].
+        assert_eq!(m.writes_to(CRU_BASE + 0x04), [hiword(0x773F, (1 << 12) | (2 << 8) | 1)]);
+        assert_eq!(m.get(CRU_BASE + 0x04) & !0x773F, 0x88C0, "CON1 reserved bits preserved");
+        // Plain 32-bit CON2 cleared FRACDIV[23:0].
+        assert_eq!(m.get(CRU_BASE + 0x08) & PLL_CON2_FRAC_MASK, 0);
+        // CON3 never wrote any bit in PLL_CON3_AUX_MASK (0x00F6).
+        for w in m.writes_to(CRU_BASE + 0x0C) {
+            let mask = (w >> 16) as u16;
+            assert_eq!(mask & PLL_CON3_AUX_MASK, 0, "must never write PLL_CON3_AUX_MASK bit: {:#010x}", w);
+        }
+        assert_eq!(cru.pll_status(PllId::Aplll).con3_aux, 0x0020);
+        assert_eq!(cru.pll_status(PllId::Aplll).hz, 1_416_000_000);
+
+        // Calling set_pll_integer again with the already-active matching target performs ZERO writes.
+        m.clear_writes();
+        assert_eq!(cru.set_pll_integer(PllId::Aplll, PllParams::APLLL_1416M, 5_000), Ok(1_416_000_000));
+        assert!(m.writes().is_empty(), "already-locked matching PLL must not touch CON*");
+
+        // Status decoding for slow/deep-slow/pwrdown/fractional modes.
+        m.set(CRU_BASE + 0x0C, 0x0008); // work_mode = 0 (slow)
+        assert_eq!(cru.pll_status(PllId::Aplll).hz, XIN24M_HZ);
+        m.set(CRU_BASE + 0x0C, 0x0208); // work_mode = 2 (deep slow)
+        assert_eq!(cru.pll_status(PllId::Aplll).hz, 32_768);
+        m.set(CRU_BASE + 0x0C, 0x0109); // work_mode = 1, pwrdown = 1
+        assert_eq!(cru.pll_status(PllId::Aplll).hz, 0);
+        m.set(CRU_BASE + 0x0C, 0x0100); // work_mode = 1, dsmpd = 0 (fractional)
+        assert_eq!(cru.pll_status(PllId::Aplll).hz, 0);
     }
 }

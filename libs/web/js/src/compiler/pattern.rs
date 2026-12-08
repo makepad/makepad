@@ -39,9 +39,9 @@ impl Compiler<'_> {
             self.emit(Op::Await);
             self.emit(Op::CheckIteratorObject);
             self.emit(Op::Dup);
-            self.emit(Op::GetProp(Atom::DONE));
+            self.emit_get_prop(Atom::DONE);
             let finished = self.emit(Op::JumpIfTrue(0));
-            self.emit(Op::GetProp(Atom::VALUE));
+            self.emit_get_prop(Atom::VALUE);
             self.emit(Op::PushFalse);
             let join = self.emit(Op::Jump(0));
             self.patch(finished);
@@ -84,6 +84,7 @@ impl Compiler<'_> {
                 self.assign_from_local(*target, item)?;
                 self.stmt(body)?;
             }
+            ForInHead::VarInit(..) => return self.err("Invalid for-of loop initializer"),
         }
         self.f().control.pop();
         self.emit(Op::PopTry);
@@ -125,13 +126,30 @@ impl Compiler<'_> {
             Expr::Member(obj, name) => {
                 self.expr(*obj)?;
                 self.emit(Op::GetLocal(slot));
-                self.emit(Op::SetProp(*name));
+                self.emit_set_prop(*name);
             }
             Expr::Index(obj, key) => {
                 self.expr(*obj)?;
                 self.expr(*key)?;
                 self.emit(Op::GetLocal(slot));
                 self.emit(self.element_op(*key, true));
+            }
+            Expr::SuperMember(name) => {
+                self.compile_this();
+                self.emit(Op::GetLocal(slot));
+                self.emit(Op::SetSuperProp(*name));
+            }
+            Expr::SuperIndex(key) => {
+                self.compile_this();
+                self.expr(*key)?;
+                self.emit(Op::GetSuperBase);
+                self.emit(Op::GetLocal(slot));
+                self.emit(Op::SetSuperElem);
+            }
+            Expr::Call(..) if !self.f().strict => {
+                self.expr(target)?;
+                self.emit(Op::Pop);
+                self.emit(Op::ThrowInvalidLhs);
             }
             _ => return self.err("Invalid left-hand side in for-in loop"),
         }
@@ -145,6 +163,8 @@ impl Compiler<'_> {
 enum TargetRef {
     /// `obj.name` or `obj[key]`: the object and the key.
     Member { target: ExprId, obj: u16, key: Option<u16> },
+    /// `super.name` or `super[key]`: `this`, optional key and super base.
+    Super { target: ExprId, this_slot: u16, key: Option<(u16, u16)> },
     /// A name a `with` object or an `eval` may bind: the dynamic variable,
     /// and the environment `ResolveWith` found for it.
     Dynamic { var: u16, env: u16, name: Atom },
@@ -174,6 +194,25 @@ impl Compiler<'_> {
         let (obj, key) = match ast.expr(target) {
             Expr::Member(obj, _) => (*obj, None),
             Expr::Index(obj, key) => (*obj, Some(*key)),
+            Expr::SuperMember(_) => {
+                self.compile_this();
+                let this_slot = self.temp()?;
+                self.save_local(this_slot);
+                return Ok(Some(TargetRef::Super { target, this_slot, key: None }));
+            }
+            Expr::SuperIndex(key) => {
+                let key = *key;
+                self.compile_this();
+                let this_slot = self.temp()?;
+                self.save_local(this_slot);
+                self.expr(key)?;
+                let key_slot = self.temp()?;
+                self.save_local(key_slot);
+                self.emit(Op::GetSuperBase);
+                let base_slot = self.temp()?;
+                self.save_local(base_slot);
+                return Ok(Some(TargetRef::Super { target, this_slot, key: Some((key_slot, base_slot)) }));
+            }
             _ => return Ok(None),
         };
         self.expr(obj)?;
@@ -198,7 +237,7 @@ impl Compiler<'_> {
         if let Pattern::Default(_, e) = p {
             let name = match target {
                 TargetRef::Dynamic { name, .. } => name,
-                TargetRef::Member { .. } => Atom::EMPTY,
+                TargetRef::Member { .. } | TargetRef::Super { .. } => Atom::EMPTY,
             };
             self.emit(Op::Dup);
             let present = self.emit(Op::JumpIfNotUndefined(0));
@@ -208,6 +247,34 @@ impl Compiler<'_> {
         }
         let (target, obj, key) = match target {
             TargetRef::Member { target, obj, key } => (target, obj, key),
+            TargetRef::Super { target, this_slot, key } => {
+                let ast = self.ast;
+                match (ast.expr(target), key) {
+                    (Expr::SuperMember(name), None) => {
+                        self.emit(Op::GetLocal(this_slot));
+                        self.emit(Op::Swap);
+                        self.emit(Op::SetSuperProp(*name));
+                        self.emit(Op::Pop);
+                        self.chain.free_temp(this_slot);
+                    }
+                    (Expr::SuperIndex(_), Some((key_slot, base_slot))) => {
+                        let val = self.temp()?;
+                        self.save_local(val);
+                        self.emit(Op::GetLocal(this_slot));
+                        self.emit(Op::GetLocal(key_slot));
+                        self.emit(Op::GetLocal(base_slot));
+                        self.emit(Op::GetLocal(val));
+                        self.emit(Op::SetSuperElem);
+                        self.emit(Op::Pop);
+                        self.chain.free_temp(val);
+                        self.chain.free_temp(base_slot);
+                        self.chain.free_temp(key_slot);
+                        self.chain.free_temp(this_slot);
+                    }
+                    _ => unreachable!("pattern_target super mismatch"),
+                }
+                return Ok(());
+            }
             TargetRef::Dynamic { var, env, .. } => {
                 self.emit(Op::GetLocal(env));
                 self.emit(Op::Swap);
@@ -227,7 +294,7 @@ impl Compiler<'_> {
                 self.emit(self.element_op(*key_expr, true));
                 self.chain.free_temp(slot);
             }
-            (Expr::Member(_, name), _) => drop(self.emit(Op::SetProp(*name))),
+            (Expr::Member(_, name), _) => drop(self.emit_set_prop(*name)),
             _ => unreachable!("pattern_target takes member targets"),
         }
         self.emit(Op::Pop);
@@ -300,12 +367,13 @@ impl Compiler<'_> {
                     if expr.is_some() {
                         self.emit(Op::GetElem);
                     } else {
-                        self.emit(Op::GetProp(*k));
+                        self.emit_get_prop(*k);
                         exclude.push(Op::PushKey(*k));
                     }
                     self.bind_element(inner, kind, target)?;
                 }
                 if let Some(r) = rest {
+                    let target = self.pattern_target(r, kind)?;
                     self.emit(Op::NewObject);
                     self.emit(Op::GetLocal(obj));
                     let Ok(count) = u16::try_from(exclude.len()) else {
@@ -315,7 +383,7 @@ impl Compiler<'_> {
                         self.emit(op);
                     }
                     self.emit(Op::CopyDataProps(count));
-                    self.bind_pattern(r, kind)?;
+                    self.bind_element(r, kind, target)?;
                 }
                 self.pop_scope();
             }
@@ -473,6 +541,9 @@ impl Compiler<'_> {
         let has_return = self.emit(Op::JumpIfNotNullish(0));
         self.emit(Op::Pop);
         self.emit(Op::GetLocal(arg));
+        if awaiting {
+            self.emit(Op::Await);
+        }
         self.emit_exit(Exit::Return);
         self.patch(has_return);
         let call_return = self.emit(Op::Jump(0));
@@ -499,7 +570,6 @@ impl Compiler<'_> {
         self.patch(yield_result);
         if awaiting {
             self.emit(Op::GetProp(Atom::VALUE));
-            self.emit(Op::Await);
         }
         let result = self.temp()?;
         self.save_local(result);

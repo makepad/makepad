@@ -1,7 +1,9 @@
 use super::chunk::*;
+use super::dcep::PPID_DCEP;
+use super::pr_sctp::{ForwardTsn, SendPolicy};
 use makepad_network::{p2p::seal::hmac_sha256_parts, tls::constant_time_eq};
 
-use super::{SctpEvent, SendError};
+use super::{SctpEvent, SctpRichEvent, SendError};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const RECEIVE_WINDOW: usize = 1 << 20;
@@ -24,21 +26,10 @@ pub(super) struct Cookie {
 impl Cookie {
     pub fn encode(self, key: &[u8; 32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(68);
-        for word in [
-            self.local_tag,
-            self.peer_tag,
-            self.local_tsn,
-            self.peer_tsn,
-            self.peer_window,
-        ] {
+        for word in [self.local_tag, self.peer_tag, self.local_tsn, self.peer_tsn, self.peer_window] {
             out.extend_from_slice(&word.to_be_bytes());
         }
-        for half in [
-            self.outbound,
-            self.peer_outbound,
-            self.local_port,
-            self.peer_port,
-        ] {
+        for half in [self.outbound, self.peer_outbound, self.local_port, self.peer_port] {
             out.extend_from_slice(&half.to_be_bytes());
         }
         out.extend_from_slice(&self.created.to_be_bytes());
@@ -47,9 +38,7 @@ impl Cookie {
     }
 
     pub fn verify(wire: &[u8], key: &[u8; 32], now: u64) -> Option<Self> {
-        if wire.len() != 68
-            || !constant_time_eq(&wire[36..], &hmac_sha256_parts(key, &[&wire[..36]]))
-        {
+        if wire.len() != 68 || !constant_time_eq(&wire[36..], &hmac_sha256_parts(key, &[&wire[..36]])) {
             return None;
         }
         let created = u64::from_be_bytes(wire[28..36].try_into().ok()?);
@@ -57,15 +46,9 @@ impl Cookie {
             return None;
         }
         Some(Self {
-            local_tag: u32_at(wire, 0),
-            peer_tag: u32_at(wire, 4),
-            local_tsn: u32_at(wire, 8),
-            peer_tsn: u32_at(wire, 12),
-            peer_window: u32_at(wire, 16),
-            outbound: u16_at(wire, 20),
-            peer_outbound: u16_at(wire, 22),
-            local_port: u16_at(wire, 24),
-            peer_port: u16_at(wire, 26),
+            local_tag: u32_at(wire, 0), peer_tag: u32_at(wire, 4), local_tsn: u32_at(wire, 8),
+            peer_tsn: u32_at(wire, 12), peer_window: u32_at(wire, 16), outbound: u16_at(wire, 20),
+            peer_outbound: u16_at(wire, 22), local_port: u16_at(wire, 24), peer_port: u16_at(wire, 26),
             created,
         })
     }
@@ -87,9 +70,14 @@ pub(super) struct Association {
 }
 
 impl Association {
+    #[cfg(test)]
     pub fn new(cookie: Cookie, now: u64) -> Self {
+        Self::new_with_ext(cookie, now, false)
+    }
+
+    pub fn new_with_ext(cookie: Cookie, now: u64, webrtc_ext: bool) -> Self {
         Self {
-            rx: Receiver::new(cookie.peer_tsn),
+            rx: Receiver::new(cookie.peer_tsn, webrtc_ext),
             tx: Sender::new(cookie),
             cookie,
             heartbeat_due: now.saturating_add(HEARTBEAT_MS),
@@ -150,15 +138,21 @@ impl Span {
     }
 }
 
+enum Delivered {
+    Legacy(SctpEvent),
+    Rich(SctpRichEvent),
+}
+
 #[derive(Default)]
 struct Stream {
     expected: u16,
     // None consumes the sequence number of a message with an unsupported PPID.
-    ready: BTreeMap<u16, Option<SctpEvent>>,
+    ready: BTreeMap<u16, Option<Delivered>>,
 }
 
 pub(super) struct Receiver {
     pub cum: u64,
+    pub webrtc_ext: bool,
     gaps: BTreeMap<u64, u64>, // maximal inclusive TSN ranges above cum
     gap_chunks: usize,
     spans: BTreeMap<u64, Span>,
@@ -173,20 +167,13 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
-    fn new(tsn: u32) -> Self {
+    fn new(tsn: u32, webrtc_ext: bool) -> Self {
         Self {
-            cum: u64::from(tsn.wrapping_sub(1)),
-            gaps: BTreeMap::new(),
-            gap_chunks: 0,
-            spans: BTreeMap::new(),
-            parts: BTreeMap::new(),
-            streams: BTreeMap::new(),
-            held: 0,
-            duplicates: Vec::new(),
-            last_window: RECEIVE_WINDOW,
-            sack_at: None,
-            packets_since_sack: 0,
-            first: true,
+            cum: u64::from(tsn.wrapping_sub(1)), webrtc_ext,
+            gaps: BTreeMap::new(), gap_chunks: 0, spans: BTreeMap::new(),
+            parts: BTreeMap::new(), streams: BTreeMap::new(), held: 0,
+            duplicates: Vec::new(), last_window: RECEIVE_WINDOW,
+            sack_at: None, packets_since_sack: 0, first: true,
         }
     }
 
@@ -229,6 +216,7 @@ impl Receiver {
         &mut self,
         d: Data<'_>,
         events: &mut VecDeque<SctpEvent>,
+        rich: &mut VecDeque<SctpRichEvent>,
         drops: &mut u64,
         no_room: &mut u64,
     ) -> Result<(), ()> {
@@ -252,11 +240,11 @@ impl Receiver {
             *drops = drops.saturating_add(1);
             return Ok(());
         }
-        let pos = pos.unwrap();
+        let Some(pos) = pos else {
+            return Ok(());
+        };
         let high = self.gaps.last_key_value().map_or(self.cum, |(_, end)| *end);
         if pos > high {
-            // Leave room for *every* gap we commit to acknowledging. An SCTP
-            // chunk length is u16; a peer need not use our outbound PMTU.
             let holes = pos - self.cum - 1 - self.gap_chunks as u64;
             let worst = self.held as u64 + d.bytes.len() as u64 + holes * (u16::MAX as u64 - 16);
             if self.window() < d.bytes.len()
@@ -293,10 +281,11 @@ impl Receiver {
                 .next_back()
                 .filter(|(_, s)| s.last + 1 == pos)
             {
-                let mut left = self.spans.remove(&key).unwrap();
-                left.join(span)?;
-                start = key;
-                span = left;
+                if let Some(mut left) = self.spans.remove(&key) {
+                    left.join(span)?;
+                    start = key;
+                    span = left;
+                }
             }
         }
         if !span.end {
@@ -309,51 +298,116 @@ impl Receiver {
             return Ok(());
         }
 
-        let mut bytes = self.parts.remove(&start).unwrap();
-        bytes.reserve(span.size - bytes.len());
+        let Some(mut bytes) = self.parts.remove(&start) else {
+            return Ok(());
+        };
+        bytes.reserve(span.size.saturating_sub(bytes.len()));
         for n in start + 1..=span.last {
-            bytes.extend(self.parts.remove(&n).unwrap());
+            if let Some(part) = self.parts.remove(&n) {
+                bytes.extend(part);
+            }
         }
-        let valid = span.stream != u16::MAX && matches!(span.ppid, 51 | 53 | 56 | 57);
+        let allow_dcep = self.webrtc_ext && span.ppid == PPID_DCEP;
+        let valid = span.stream != u16::MAX && (allow_dcep || matches!(span.ppid, 51 | 53 | 56 | 57));
         let event = if valid {
             if matches!(span.ppid, 56 | 57) {
-                self.held -= bytes.len() - 1; // Charge one byte until an empty delivery is polled.
+                self.held = self.held.saturating_sub(bytes.len().saturating_sub(1));
                 bytes = Vec::new();
             }
-            Some(SctpEvent::Message {
-                stream: span.stream,
-                binary: matches!(span.ppid, 53 | 57),
-                bytes,
-            })
+            if self.webrtc_ext {
+                if span.ppid == PPID_DCEP {
+                    Some(Delivered::Rich(SctpRichEvent::Dcep { stream: span.stream, bytes }))
+                } else {
+                    Some(Delivered::Rich(SctpRichEvent::Message {
+                        stream: span.stream,
+                        binary: matches!(span.ppid, 53 | 57),
+                        bytes,
+                    }))
+                }
+            } else {
+                Some(Delivered::Legacy(SctpEvent::Message {
+                    stream: span.stream,
+                    binary: matches!(span.ppid, 53 | 57),
+                    bytes,
+                }))
+            }
         } else {
             *drops = drops.saturating_add(1);
-            // Keep one byte of receive credit for an ordered SSN placeholder.
-            self.held -= bytes.len() - 1;
+            self.held = self.held.saturating_sub(bytes.len().saturating_sub(1));
             None
+        };
+        let push_delivery = |del: Delivered, ev: &mut VecDeque<SctpEvent>, rv: &mut VecDeque<SctpRichEvent>| match del {
+            Delivered::Legacy(e) => ev.push_back(e),
+            Delivered::Rich(e) => rv.push_back(e),
         };
         if span.stream == u16::MAX || span.unordered {
             if let Some(e) = event {
-                events.push_back(e);
+                push_delivery(e, events, rich);
             } else {
-                self.held -= 1;
+                self.held = self.held.saturating_sub(1);
             }
             return Ok(());
         }
         let stream = self.streams.entry(span.stream).or_default();
         if stream.ready.contains_key(&span.ssn) {
-            // Distinct TSNs cannot carry the same outstanding ordered SSN.
             return Err(());
         }
         stream.ready.insert(span.ssn, event);
         while let Some(event) = stream.ready.remove(&stream.expected) {
             if let Some(e) = event {
-                events.push_back(e);
+                push_delivery(e, events, rich);
             } else {
-                self.held -= 1;
+                self.held = self.held.saturating_sub(1);
             }
             stream.expected = stream.expected.wrapping_add(1);
         }
         Ok(())
+    }
+
+    pub fn apply_forward_tsn(&mut self, ftsn: &ForwardTsn, events: &mut VecDeque<SctpEvent>, rich: &mut VecDeque<SctpRichEvent>) {
+        if let Some(new_cum) = forward(self.cum, ftsn.new_cum_tsn) {
+            if new_cum > self.cum {
+                self.cum = new_cum;
+                let stale: Vec<u64> = self.parts.range(..=new_cum).map(|(&k, _)| k).collect();
+                for k in stale {
+                    if let Some(b) = self.parts.remove(&k) { self.held = self.held.saturating_sub(b.len()); }
+                }
+                self.spans.retain(|&k, _| k > new_cum);
+                let mut new_gaps = BTreeMap::new();
+                self.gap_chunks = 0;
+                for (&s, &e) in &self.gaps {
+                    if e <= new_cum { continue; }
+                    let ns = s.max(new_cum + 1);
+                    if ns == self.cum + 1 { self.cum = e; }
+                    else { self.gap_chunks += (e - ns + 1) as usize; new_gaps.insert(ns, e); }
+                }
+                self.gaps = new_gaps;
+            }
+        }
+        let emit = |ev: Option<Delivered>, events: &mut VecDeque<SctpEvent>, rich: &mut VecDeque<SctpRichEvent>, held: &mut usize| match ev {
+            Some(Delivered::Legacy(e)) => events.push_back(e),
+            Some(Delivered::Rich(e)) => rich.push_back(e),
+            None => *held = held.saturating_sub(1),
+        };
+        for &(sid, ssn) in &ftsn.streams {
+            let stream = self.streams.entry(sid).or_default();
+            let target = ssn.wrapping_add(1);
+            if target.wrapping_sub(stream.expected) < 0x8000 {
+                while stream.expected != target {
+                    if let Some(ev) = stream.ready.remove(&stream.expected) { emit(ev, events, rich, &mut self.held); }
+                    stream.expected = stream.expected.wrapping_add(1);
+                }
+            }
+            while let Some(ev) = stream.ready.remove(&stream.expected) {
+                emit(ev, events, rich, &mut self.held);
+                stream.expected = stream.expected.wrapping_add(1);
+            }
+        }
+        self.sack_at = Some(0);
+    }
+
+    pub fn reset_stream(&mut self, stream: u16) {
+        self.streams.remove(&stream);
     }
 
     pub fn end_packet(&mut self, now: u64) {
@@ -400,6 +454,10 @@ struct Outbound {
     ssn: u16,
     ppid: u32,
     bytes: Vec<u8>,
+    policy: SendPolicy,
+    created_at: u64,
+    retransmits: u16,
+    abandoned: bool,
     gap_acked: bool,
     sent_at: u64,
     retransmitted: bool,
@@ -413,12 +471,18 @@ impl Outbound {
     fn wire_size(&self) -> usize {
         (self.bytes.len() + 19) & !3
     }
+    fn expired(&self, now: u64) -> bool {
+        self.policy.max_retransmits.is_some_and(|m| self.retransmits >= m)
+            || self.policy.max_packet_life_time_ms.is_some_and(|ms| now.saturating_sub(self.created_at) >= u64::from(ms))
+    }
 }
 
 pub(super) struct Sender {
     pending: VecDeque<Outbound>,
     flight: VecDeque<Outbound>, // one entry per TSN, including gap acknowledgements
     sequences: BTreeMap<u16, u16>,
+    pub stream_buffered: BTreeMap<u16, usize>,
+    pub pending_forward_tsn: Option<ForwardTsn>,
     pub buffered: usize,
     cum: u64,
     window: usize,
@@ -444,72 +508,112 @@ pub(super) struct Sender {
 impl Sender {
     fn new(c: Cookie) -> Self {
         Self {
-            pending: VecDeque::new(),
-            flight: VecDeque::new(),
-            sequences: BTreeMap::new(),
-            buffered: 0,
-            cum: u64::from(c.local_tsn.wrapping_sub(1)),
-            window: c.peer_window as usize,
-            flight_wire: 0,
-            flight_data: 0,
-            retry_from: None,
-            fast_packet: false,
-            recovery_end: None,
-            timeout_packet_sent: false,
-            cwnd: (4 * PMDCS).min((2 * PMDCS).max(4344)),
-            ssthresh: c.peer_window as usize,
-            partial_acked: 0,
-            karn_limit: 0,
-            srtt: None,
-            rttvar: 0.0,
-            rto: 1000,
-            t3: None,
-            errors: 0,
-            probing: false,
-            last_data: None,
+            pending: VecDeque::new(), flight: VecDeque::new(),
+            sequences: BTreeMap::new(), stream_buffered: BTreeMap::new(),
+            pending_forward_tsn: None, buffered: 0,
+            cum: u64::from(c.local_tsn.wrapping_sub(1)), window: c.peer_window as usize,
+            flight_wire: 0, flight_data: 0, retry_from: None,
+            fast_packet: false, recovery_end: None, timeout_packet_sent: false,
+            cwnd: (4 * PMDCS).min((2 * PMDCS).max(4344)), ssthresh: c.peer_window as usize,
+            partial_acked: 0, karn_limit: 0, srtt: None, rttvar: 0.0, rto: 1000,
+            t3: None, errors: 0, probing: false, last_data: None,
         }
     }
 
-    pub fn enqueue(
+    pub fn enqueue(&mut self, stream: u16, outbound: u16, binary: bool, input: &[u8]) -> Result<(), SendError> {
+        let ppid = match (binary, input.is_empty()) {
+            (true, false) => 53, (false, false) => 51, (true, true) => 57, (false, true) => 56,
+        };
+        self.enqueue_with_policy(stream, outbound, ppid, input, SendPolicy::RELIABLE_ORDERED, 0)
+    }
+
+    pub fn enqueue_with_policy(
         &mut self,
         stream: u16,
         outbound: u16,
-        binary: bool,
+        ppid: u32,
         input: &[u8],
+        policy: SendPolicy,
+        now: u64,
     ) -> Result<(), SendError> {
         if stream >= outbound || input.len() > MAX_MESSAGE {
             return Err(SendError::Invalid);
         }
-        if SEND_BUFFER - self.buffered < input.len().max(1) {
+        let bytes = if input.is_empty() && matches!(ppid, 56 | 57) { &[0u8][..] } else { input };
+        if bytes.is_empty() {
+            return Err(SendError::Invalid);
+        }
+        if SEND_BUFFER - self.buffered < bytes.len() {
             return Err(SendError::Full);
         }
-        let ssn = self.sequences.entry(stream).or_default();
-        let (ppid, bytes) = match (binary, input.is_empty()) {
-            (true, false) => (53, input),
-            (false, false) => (51, input),
-            (true, true) => (57, &[0][..]),
-            (false, true) => (56, &[0][..]),
+        let ssn = if policy.unordered {
+            0
+        } else {
+            let entry = self.sequences.entry(stream).or_default();
+            let cur = *entry;
+            *entry = cur.wrapping_add(1);
+            cur
         };
+        let u_bit = if policy.unordered { 4u8 } else { 0u8 };
         for (i, part) in bytes.chunks(DATA_PAYLOAD).enumerate() {
-            let flags = 2 * u8::from(i == 0) + u8::from((i + 1) * DATA_PAYLOAD >= bytes.len());
+            let flags = u_bit | (2 * u8::from(i == 0)) | u8::from((i + 1) * DATA_PAYLOAD >= bytes.len());
             self.pending.push_back(Outbound {
-                flags,
-                stream,
-                ssn: *ssn,
-                ppid,
-                bytes: part.to_vec(),
-                gap_acked: false,
-                sent_at: 0,
-                retransmitted: false,
-                misses: 0,
-                fast_done: false,
-                in_flight: false,
-                needs_retry: false,
+                flags, stream, ssn, ppid, bytes: part.to_vec(), policy, created_at: now,
+                retransmits: 0, abandoned: false, gap_acked: false, sent_at: 0,
+                retransmitted: false, misses: 0, fast_done: false, in_flight: false, needs_retry: false,
             });
         }
-        *ssn = ssn.wrapping_add(1);
         self.buffered += bytes.len();
+        *self.stream_buffered.entry(stream).or_default() += bytes.len();
         Ok(())
+    }
+
+    pub fn buffered_for_stream(&self, stream: u16) -> usize {
+        self.stream_buffered.get(&stream).copied().unwrap_or(0)
+    }
+
+    pub fn last_assigned_tsn(&self) -> u32 {
+        self.highest() as u32
+    }
+
+    pub fn reset_stream(&mut self, stream: u16) {
+        self.sequences.remove(&stream);
+    }
+
+    fn sub_buffered(&mut self, stream: u16, len: usize) {
+        self.buffered = self.buffered.saturating_sub(len);
+        if let Some(entry) = self.stream_buffered.get_mut(&stream) {
+            *entry = entry.saturating_sub(len);
+            if *entry == 0 { self.stream_buffered.remove(&stream); }
+        }
+    }
+
+    fn advance_abandoned(&mut self) {
+        let mut streams = Vec::new();
+        let mut any = false;
+        while self.flight.front().is_some_and(|o| o.abandoned || (any && o.gap_acked)) {
+            let Some(out) = self.flight.pop_front() else { break; };
+            self.cum += 1;
+            if out.abandoned {
+                any = true;
+                if out.flags & 4 == 0 {
+                    if let Some(entry) = streams.iter_mut().find(|(s, _)| *s == out.stream) {
+                        entry.1 = out.ssn;
+                    } else {
+                        streams.push((out.stream, out.ssn));
+                    }
+                }
+            }
+            if out.in_flight {
+                self.flight_wire = self.flight_wire.saturating_sub(out.wire_size());
+                self.flight_data = self.flight_data.saturating_sub(out.bytes.len());
+            }
+            self.sub_buffered(out.stream, out.bytes.len());
+        }
+        if any {
+            self.pending_forward_tsn = Some(ForwardTsn { new_cum_tsn: self.cum as u32, streams });
+            if self.flight.is_empty() { self.t3 = None; }
+        }
     }
 
     fn wire(c: Cookie, tsn: u64, out: &Outbound) -> Vec<u8> {
@@ -545,17 +649,23 @@ impl Sender {
             self.srtt = Some(r);
             self.rttvar = r / 2.0;
         }
-        self.rto = (self.srtt.unwrap() + (4.0 * self.rttvar).max(1.0))
+        self.rto = (self.srtt.unwrap_or(r) + (4.0 * self.rttvar).max(1.0))
             .ceil()
             .clamp(1000.0, 60_000.0) as u64;
     }
 
-    fn retry(&mut self, tsn: u64) {
-        let out = &mut self.flight[(tsn - self.cum - 1) as usize];
+    fn retry(&mut self, tsn: u64, now: u64) {
+        let Some(idx) = tsn.checked_sub(self.cum + 1).map(|d| d as usize) else { return; };
+        let Some(out) = self.flight.get_mut(idx) else { return; };
         if out.in_flight {
-            self.flight_wire -= out.wire_size();
-            self.flight_data -= out.bytes.len();
+            self.flight_wire = self.flight_wire.saturating_sub(out.wire_size());
+            self.flight_data = self.flight_data.saturating_sub(out.bytes.len());
             out.in_flight = false;
+        }
+        if out.expired(now) {
+            out.abandoned = true;
+            out.needs_retry = false;
+            return;
         }
         out.needs_retry = true;
         self.retry_from = Some(self.retry_from.map_or(tsn, |first| first.min(tsn)));
@@ -563,7 +673,6 @@ impl Sender {
 
     fn timeout(&mut self, now: u64) {
         self.probing = self.window == 0;
-        // Waiting one RTO before the first probe is not itself a missed response.
         if !self.probing || !self.flight.is_empty() {
             self.errors += 1;
             self.rto = (self.rto * 2).min(60_000);
@@ -577,19 +686,22 @@ impl Sender {
         self.fast_packet = false;
         self.timeout_packet_sent = false;
         for i in 0..self.flight.len() {
-            if !self.flight[i].gap_acked {
-                self.retry(self.cum + i as u64 + 1);
+            if !self.flight[i].gap_acked && !self.flight[i].abandoned {
+                self.retry(self.cum + i as u64 + 1, now);
             }
         }
-        self.t3 = Some(now.saturating_add(self.rto));
+        self.advance_abandoned();
+        self.t3 = (!self.flight.is_empty()).then(|| now.saturating_add(self.rto));
     }
 
     pub fn transmit(&mut self, c: Cookie, now: u64) -> Option<Vec<u8>> {
+        if let Some(ftsn) = self.pending_forward_tsn.take() {
+            return Some(packet(c.local_port, c.peer_port, c.peer_tag, &[Chunk::ForwardTsn(&ftsn.encode())]));
+        }
         if self.flight.is_empty() && !self.pending.is_empty() {
             if let Some(last) = self.last_data {
                 let idle_rtos = now.saturating_sub(last) / self.rto;
                 if idle_rtos > 0 {
-                    // Window decay during idle RTOs never increases cwnd.
                     self.cwnd = self
                         .cwnd
                         .min((self.cwnd >> idle_rtos.min(usize::BITS as u64 - 1)).max(4 * PMDCS));
@@ -599,17 +711,18 @@ impl Sender {
         let expired = self.t3.is_some_and(|t| t <= now);
         if expired {
             self.timeout(now);
+            if let Some(ftsn) = self.pending_forward_tsn.take() {
+                return Some(packet(c.local_port, c.peer_port, c.peer_tag, &[Chunk::ForwardTsn(&ftsn.encode())]));
+            }
         }
         if self.errors > MAX_RETRANS || self.timeout_packet_sent || (self.probing && !expired) {
             return None;
         }
 
         let retry = self.retry_from.and_then(|first| {
-            // Cumulative and gap ACKs may have removed a marked chunk.
-            // Each consecutive pass resumes at the last position visited.
             let first = first.max(self.cum + 1);
             (first..=self.highest())
-                .find(|tsn| self.flight[(tsn - self.cum - 1) as usize].needs_retry)
+                .find(|tsn| self.flight.get((*tsn - self.cum - 1) as usize).is_some_and(|o| o.needs_retry && !o.abandoned))
         });
         self.retry_from = retry;
         if let Some(tsn) = retry {
@@ -619,9 +732,10 @@ impl Sender {
             self.fast_packet = false;
             self.retry_from = Some(tsn + 1);
             self.karn_limit = self.highest();
-            let out = &mut self.flight[(tsn - self.cum - 1) as usize];
+            let out = self.flight.get_mut((tsn - self.cum - 1) as usize)?;
             out.in_flight = true;
             out.retransmitted = true;
+            out.retransmits = out.retransmits.saturating_add(1);
             out.needs_retry = false;
             out.sent_at = now;
             self.flight_wire += out.wire_size();
@@ -689,14 +803,14 @@ impl Sender {
         let mut sample = None;
         let mut htna = cum;
         for tsn in self.cum + 1..=cum {
-            let out = self.flight.pop_front().unwrap();
-            self.buffered -= out.bytes.len();
+            let Some(out) = self.flight.pop_front() else { break; };
+            self.sub_buffered(out.stream, out.bytes.len());
             if !out.gap_acked {
                 acked += out.wire_size();
             }
             if out.in_flight {
-                self.flight_wire -= out.wire_size();
-                self.flight_data -= out.bytes.len();
+                self.flight_wire = self.flight_wire.saturating_sub(out.wire_size());
+                self.flight_data = self.flight_data.saturating_sub(out.bytes.len());
             }
             if !out.gap_acked && !out.retransmitted && tsn > self.karn_limit {
                 sample.get_or_insert(now.saturating_sub(out.sent_at));
@@ -753,16 +867,19 @@ impl Sender {
         };
         let mut fast = false;
         for tsn in cum + 1..indicate_to {
-            let out = &mut self.flight[(tsn - cum - 1) as usize];
-            if !out.gap_acked && !out.fast_done {
+            let idx = (tsn - cum - 1) as usize;
+            let Some(out) = self.flight.get_mut(idx) else { break; };
+            if !out.gap_acked && !out.abandoned && !out.fast_done {
                 out.misses = out.misses.saturating_add(1);
                 if out.misses == 3 {
                     out.fast_done = true;
-                    self.retry(tsn);
-                    fast = true;
+                    let is_pr = out.expired(now);
+                    self.retry(tsn, now);
+                    if !is_pr { fast = true; }
                 }
             }
         }
+        self.advance_abandoned();
         if fast && !in_recovery {
             self.ssthresh = (self.cwnd / 2).max(4 * PMDCS);
             self.cwnd = self.ssthresh;
@@ -795,7 +912,8 @@ impl Sender {
             && !self.flight.is_empty()
             && !self.flight[0].gap_acked
         {
-            self.retry(cum + 1);
+            self.retry(self.cum + 1, now);
+            self.advance_abandoned();
         }
         self.window = s.window as usize;
         if self.window > 0 || advanced {

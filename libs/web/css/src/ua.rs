@@ -1,6 +1,7 @@
 //! The built-in HTML user-agent style sheet.
 
 pub const UA_STYLESHEET: &str = r#"
+html { color: canvastext }
 html, body, address, blockquote, center, div, figure, figcaption, footer, form,
 header, hr, legend, listing, main, p, plaintext, pre, xmp, article, aside, h1,
 h2, h3, h4, h5, h6, hgroup, nav, section, details, summary, dialog, fieldset,
@@ -33,6 +34,7 @@ dd { margin-left: 40px }
 pre, listing, xmp, plaintext { white-space: pre; font-family: monospace; margin: 1em 0 }
 textarea { white-space: pre-wrap; font-family: monospace }
 code, kbd, samp, tt { font-family: monospace }
+pre, code, kbd, samp, tt { text-autospace: no-autospace }
 nobr { white-space: nowrap }
 b, strong, th { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
@@ -43,7 +45,7 @@ small { font-size: smaller }
 big { font-size: larger }
 sub { vertical-align: sub; font-size: smaller }
 sup { vertical-align: super; font-size: smaller }
-mark { background-color: yellow; color: black }
+mark { background-color: mark; color: marktext }
 center { text-align: center }
 q::before { content: "\201C" }
 q::after { content: "\201D" }
@@ -59,6 +61,8 @@ tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell; padding: 1px }
+thead, tbody, tfoot, table > tr { vertical-align: middle }
+tr, td, th { vertical-align: inherit }
 th { text-align: center }
 caption { display: table-caption; text-align: center }
 colgroup { display: table-column-group }
@@ -71,7 +75,7 @@ input, select, button, textarea {
 }
 textarea { white-space: pre-wrap }
 input, select, textarea { padding: 1px 2px; border: 2px solid buttonborder; background-color: field }
-button, input[type=button i], input[type=submit i], input[type=reset i] {
+button, input[type=button i], input[type=submit i], input[type=reset i], input[type=color i] {
     padding: 1px 6px; border: 2px solid buttonborder; text-align: center; color: buttontext;
     background-color: buttonface
 }

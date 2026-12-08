@@ -13,17 +13,33 @@
 
 pub mod ast;
 pub mod atom;
+pub mod bench;
 pub mod bigint;
 mod builtins;
 pub mod bytecode;
 pub mod compiler;
 pub mod conformance;
 pub mod error;
+pub(crate) mod fast_hash;
 pub mod gc;
+pub(crate) mod gc_sweep;
+pub(crate) mod ic;
+#[cfg(test)]
+mod ic_tests;
+#[cfg(test)]
+mod perf_tests;
+#[cfg(test)]
+mod perf_tests_s6_s7;
+pub(crate) mod js_string;
 pub mod lexer;
 pub mod module;
-pub use module::{ModuleHooks, ModuleId, ModuleType, TypedImportHook};
+pub(crate) mod module_defer;
+pub use module::{
+    AttributedImportHook, DeferredImportHook, ImportPhase, ModuleHooks, ModuleId, ModuleType, SourceImportHook,
+    TypedImportHook,
+};
 pub mod object;
+pub(crate) mod object_slots;
 pub mod parser;
 pub mod regexp;
 pub mod scope;
@@ -31,14 +47,17 @@ pub mod shape;
 pub mod token;
 pub mod value;
 pub mod vm;
+pub(crate) mod wtf16;
 
 pub use atom::Atom;
+pub use builtins::shared_buffer::SharedBlock;
 pub use bytecode::JsBudget;
 pub use error::{ErrorKind, JsException};
 pub use gc::{GcTracer, HeapStats, HostTraceHook};
 pub use object::{HostClassDef, HostClassId, ObjectKind, PropFlags};
 pub use value::{JsValue, ObjId, StrId, SymId};
-pub use vm::{ClockHook, ConsoleHook, JsContext, NativeCallback};
+pub use vm::snapshot::VmTemplate;
+pub use vm::{ClockHook, CompileStringsHook, ConsoleHook, GlobalLexTable, JsContext, NativeCallback};
 
 use vm::Vm;
 
@@ -96,17 +115,71 @@ pub(crate) fn error_name_of(cx: &mut JsContext<'_>, v: JsValue) -> Option<String
 /// Detaches `obj` when it is an `ArrayBuffer`: its bytes are dropped and
 /// every view over it reads as out of bounds.
 pub(crate) fn detach_buffer(vm: &mut Vm, obj: ObjId) -> bool {
-    // An immutable buffer is never detached.
-    if vm.heap.is_immutable(obj) {
+    if vm.heap.is_immutable(obj) || vm.heap.is_shared(obj) || vm.heap.has_detach_key(obj) {
         return false;
     }
     match &mut vm.heap.obj_mut(obj).kind {
         ObjectKind::ArrayBuffer { data, detached } => {
             *data = Vec::new();
             *detached = true;
+            if let Some(state) = vm.heap.resizable.get_mut(&obj.0) { state.views = Vec::new(); }
             true
         }
         _ => false,
+    }
+}
+
+impl Vm {
+    /// Detaches an `ArrayBuffer` (`GPUBuffer.unmap` / `$262.detachArrayBuffer`):
+    /// its bytes are dropped and every view over it reads as detached.
+    pub fn detach_array_buffer(&mut self, obj: ObjId) -> bool {
+        detach_buffer(self, obj)
+    }
+
+    /// Allocates an attached buffer with an embedder-owned detach key.
+    pub fn new_array_buffer_with_detach_key(&mut self, data: Vec<u8>, key: u64) -> ObjId {
+        let obj = self.new_array_buffer(data);
+        self.heap.detach_keys.insert(obj.0, key);
+        obj
+    }
+
+    /// Exchanges the backing allocation with its owner without copying bytes.
+    pub fn swap_array_buffer_with_key(&mut self, obj: ObjId, key: u64, other: &mut Vec<u8>) -> bool {
+        if self.heap.detach_key(obj) != Some(key) { return false; }
+        let ObjectKind::ArrayBuffer { data, detached: false } = &mut self.heap.obj_mut(obj).kind else {
+            return false;
+        };
+        std::mem::swap(data, other);
+        true
+    }
+
+    /// Consumes the matching detach key and returns the attached buffer's allocation.
+    pub fn detach_array_buffer_with_key(&mut self, obj: ObjId, key: u64) -> Option<Vec<u8>> {
+        if self.heap.detach_key(obj) != Some(key) { return None; }
+        let bytes = self.take_attached_buffer(obj)?;
+        self.heap.detach_keys.remove(&obj.0);
+        Some(bytes)
+    }
+
+    /// Whether this buffer can be transferred by ECMAScript, HTML, or Streams.
+    pub fn is_transferable_array_buffer(&self, obj: ObjId) -> bool {
+        matches!(self.heap.obj(obj).kind, ObjectKind::ArrayBuffer { detached: false, .. })
+            && !self.heap.is_shared(obj) && !self.heap.is_immutable(obj) && !self.heap.has_detach_key(obj)
+    }
+
+    /// Transfers eligible bytes and detaches the source in a single operation.
+    pub fn take_transferable_array_buffer(&mut self, obj: ObjId) -> Option<Vec<u8>> {
+        if !self.is_transferable_array_buffer(obj) { return None; }
+        self.take_attached_buffer(obj)
+    }
+
+    fn take_attached_buffer(&mut self, obj: ObjId) -> Option<Vec<u8>> {
+        let ObjectKind::ArrayBuffer { data, detached } = &mut self.heap.obj_mut(obj).kind else { return None; };
+        if *detached { return None; }
+        *detached = true;
+        let bytes = std::mem::take(data);
+        if let Some(state) = self.heap.resizable.get_mut(&obj.0) { state.views = Vec::new(); }
+        Some(bytes)
     }
 }
 
@@ -135,6 +208,16 @@ impl JsRuntime {
     /// gets `budget.ops_remaining` safepoints of fuel.
     pub fn with_budget(budget: JsBudget) -> Self {
         JsRuntime { vm: Vm::new(budget) }
+    }
+
+    /// Captures a pristine snapshot of an idle runtime for fast cloning.
+    pub fn capture_template(&self) -> Option<VmTemplate> {
+        VmTemplate::capture(&self.vm)
+    }
+
+    /// Instantiates a fresh, completely isolated runtime from `template`.
+    pub fn from_template(template: &VmTemplate, budget: JsBudget) -> Self {
+        JsRuntime { vm: template.instantiate(budget) }
     }
 
     /// Runs `source` as a script; the result is its completion value (the
@@ -194,6 +277,31 @@ impl JsRuntime {
         detach_buffer(&mut self.vm, obj)
     }
 
+    /// Whether `obj` is a `SharedArrayBuffer`.
+    pub fn is_shared_buffer(&self, obj: ObjId) -> bool {
+        self.vm.heap.is_shared(obj)
+    }
+
+    /// A worker's termination flag: once set, script stops at its next abort check and `Atomics.wait` returns.
+    pub fn set_abort_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.vm.wait_cancel = flag;
+    }
+
+    /// Configures `[[CanBlock]]` for this agent (`Atomics.wait`). Defaults to `false`.
+    pub fn set_can_block(&mut self, can_block: bool) {
+        self.vm.can_block = can_block;
+    }
+
+    /// Polls pending `Atomics.waitAsync` promises for wakeups or timeouts.
+    pub fn poll_async_waiters(&mut self) -> bool {
+        self.vm.poll_async_waiters()
+    }
+
+    /// Whether this runtime still has unsettled `Atomics.waitAsync` waiters.
+    pub fn has_pending_atomic_waiters(&self) -> bool {
+        !self.vm.atomic_waiters.is_empty()
+    }
+
     /// Compiles a source text module and returns its distinct requests in source order.
     pub fn compile_module(&mut self, source: &str, url: &str) -> Result<(ModuleId, Vec<String>), JsException> {
         let id = compile_module_in(&mut self.vm, source, url)?;
@@ -211,9 +319,20 @@ impl JsRuntime {
     }
 
     /// The `type` attribute of each of `module_requests`: a request for
-    /// text or bytes is met with `text_module` or `bytes_module`.
+    /// JSON, text or bytes is met with `json_module`, `text_module` or `bytes_module`.
     pub fn module_request_types(&self, module: ModuleId) -> &[ModuleType] {
         &self.vm.modules[module.0 as usize].request_types
+    }
+
+    /// The sorted `(key, value)` import attributes of each of `module_requests`.
+    pub fn module_request_attributes(&self, module: ModuleId) -> &[Vec<(std::rc::Rc<str>, std::rc::Rc<str>)>] {
+        &self.vm.modules[module.0 as usize].request_attributes
+    }
+
+    /// A module whose only export, `default`, is the value parsed from `json`
+    /// (ECMA-262 §16.2.1.12 `ParseJSONModule`).
+    pub fn json_module(&mut self, url: &str, json: &str) -> Result<ModuleId, JsException> {
+        self.enter(None, |cx| module::json_module(cx, url, json))
     }
 
     /// A module whose only export, `default`, is the string `text`.
@@ -242,11 +361,28 @@ impl JsRuntime {
         self.enter(None, |cx| module::module_namespace(cx, module))
     }
 
+    pub fn deferred_module_namespace(&mut self, module: ModuleId) -> Result<ObjId, JsException> {
+        self.enter(None, |cx| module::deferred_module_namespace(cx, module))
+    }
+
     pub fn set_module_hooks(&mut self, hooks: Option<ModuleHooks>) { self.vm.module_hooks = hooks; }
 
     /// The hook of `import()` with a `type` attribute; without one such an
-    /// import is a SyntaxError.
+    /// import is a TypeError.
     pub fn set_typed_import_hook(&mut self, hook: Option<TypedImportHook>) { self.vm.typed_import_hook = hook; }
+
+    /// The hook of `import.defer()`.
+    pub fn set_deferred_import_hook(&mut self, hook: Option<DeferredImportHook>) { self.vm.deferred_import_hook = hook; }
+
+    /// The hook of `import.source()`.
+    pub fn set_source_import_hook(&mut self, hook: Option<SourceImportHook>) { self.vm.source_import_hook = hook; }
+
+    /// Full dynamic import hook receiving `(referrer, specifier, phase, attributes)`
+    /// for all `import()` / `import.defer()` / `import.source()` calls, including
+    /// host-defined import attributes such as `{ with: { type: "css" } }`.
+    pub fn set_attributed_import_hook(&mut self, hook: Option<AttributedImportHook>) {
+        self.vm.attributed_import_hook = hook;
+    }
 
     pub fn observe_promise(&mut self, promise: ObjId, on_fulfilled: ObjId, on_rejected: ObjId) -> ObjId {
         JsContext::new(&mut self.vm, None).await_handlers(promise, on_fulfilled, Some(on_rejected)).as_obj().unwrap()
@@ -290,7 +426,11 @@ impl JsRuntime {
                 JsException::Thrown(v) => cx.vm.last_exception = *v,
                 // What the aborted script held is garbage now: the next
                 // entry starts from the live heap, not from the overrun.
-                JsException::BudgetExceeded if frames == 0 => { cx.vm.microtasks.clear(); cx.collect_garbage(); },
+                JsException::BudgetExceeded if frames == 0 => {
+                    cx.vm.microtasks.clear();
+                    cx.collect_garbage();
+                    cx.vm.heap.grant_limit_headroom(cx.vm.budget.max_heap_bytes);
+                }
                 JsException::BudgetExceeded => {}
             }
         }
@@ -387,7 +527,7 @@ impl JsRuntime {
     /// global object. `undefined` when there is none.
     pub fn get_global(&mut self, name: &str) -> JsValue {
         let Some(key) = self.vm.atoms.lookup(name) else { return JsValue::UNDEFINED };
-        if let Some(&(v, _)) = self.vm.global_lex.get(&key) {
+        if let Some((v, _)) = self.vm.global_lex.get(&key) {
             return if v.is_hole() { JsValue::UNDEFINED } else { v };
         }
         let global = self.vm.global;
@@ -431,6 +571,7 @@ impl JsRuntime {
     /// Test mode: collect at every safepoint, so a missing root fails fast.
     pub fn set_stress_gc(&mut self, on: bool) {
         self.vm.stress_gc = on;
+        if on { self.vm.heap.safepoint_threshold.set(u32::MAX); }
     }
 
     pub fn heap_stats(&self) -> HeapStats {
@@ -451,7 +592,25 @@ impl JsRuntime {
         self.vm.clock_hook = hook;
     }
 
+    pub fn set_timezone_iana(&mut self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("UTC") || name.eq_ignore_ascii_case("Etc/UTC") {
+            self.set_timezone_offset(0);
+            return true;
+        }
+        let Some(zone) = crate::builtins::intl::tz_rules::lookup_tz(name) else { return false };
+        self.vm.timezone_iana = Some(zone);
+        let now = self.vm.clock_hook.as_mut().map_or_else(
+            || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |t| t.as_millis() as f64),
+            |clock| clock(),
+        );
+        self.vm.timezone_offset_east_minutes = self.vm.local_offset_east_minutes_at(now);
+        true
+    }
+
+    pub fn set_safari_compat(&mut self, on: bool) { self.vm.safari_compat = on; }
+
     pub fn set_timezone_offset(&mut self, offset_east_minutes: i32) {
+        self.vm.timezone_iana = None;
         self.vm.timezone_offset_east_minutes = offset_east_minutes;
     }
 
@@ -482,5 +641,79 @@ pub(crate) fn compile_module_in(vm: &mut vm::Vm, source: &str, url: &str) -> Res
             if let JsException::Thrown(v) = exc { vm.last_exception = v; }
             Err(exc)
         }
+    }
+}
+
+#[cfg(test)]
+mod slice0_tests {
+    use super::*;
+
+    #[test]
+    fn detach_keyed_array_buffer_blocks_transfer_and_keyless_detach() {
+        let mut rt = JsRuntime::new();
+        let bytes = vec![1, 2];
+        let allocation = bytes.as_ptr();
+        let obj = rt.vm.new_array_buffer_with_detach_key(bytes, 19);
+        rt.set_global("ab", JsValue::from_obj(obj));
+        rt.eval("new Uint8Array(ab)[1] = 3", "key.js").unwrap();
+        for method in ["transfer", "transferToFixedLength", "transferToImmutable"] {
+            let err = rt.eval(&format!("ab.{method}()"), "key.js").unwrap_err();
+            assert_eq!(rt.exception_error_name(&err).as_deref(), Some("TypeError"), "{method}");
+        }
+        assert!(!rt.detach_array_buffer(obj));
+        assert!(!rt.vm.is_transferable_array_buffer(obj));
+        assert!(rt.vm.take_transferable_array_buffer(obj).is_none());
+        let mut parked = Vec::new();
+        assert!(!rt.vm.swap_array_buffer_with_key(obj, 20, &mut parked));
+        assert!(rt.vm.detach_array_buffer_with_key(obj, 20).is_none());
+        assert!(rt.vm.swap_array_buffer_with_key(obj, 19, &mut parked));
+        assert_eq!(parked, [1, 3]);
+        assert_eq!(parked.as_ptr(), allocation);
+        assert!(rt.vm.swap_array_buffer_with_key(obj, 19, &mut parked));
+        let bytes = rt.vm.detach_array_buffer_with_key(obj, 19).unwrap();
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(rt.eval("ab.byteLength", "key.js").unwrap().as_int(), Some(0));
+        let dead = rt.vm.new_array_buffer_with_detach_key(vec![4], 20);
+        rt.collect_garbage(None);
+        assert!(!rt.vm.heap.has_detach_key(dead));
+    }
+
+    #[test]
+    fn js_detach_array_buffer_invalidates_views() {
+        let mut rt = JsRuntime::new();
+        rt.eval(
+            "globalThis.ab = new ArrayBuffer(16);
+             globalThis.u8 = new Uint8Array(ab);
+             u8[0] = 0xAA; u8[1] = 0x55;
+             globalThis.f32 = new Float32Array(ab, 4, 2);
+             globalThis.dv = new DataView(ab, 8, 8);",
+            "detach.js",
+        )
+        .expect("setup buffers");
+
+        let ab = rt.get_global("ab");
+        let u8v = rt.get_global("u8");
+        let f32v = rt.get_global("f32");
+        let dv = rt.get_global("dv");
+        let ab_obj = ab.as_obj().expect("ArrayBuffer object");
+
+        rt.with_context(None, |cx| {
+            assert_eq!(cx.vm.as_bytes_view(ab).map(|b| b.len()), Some(16));
+            assert_eq!(cx.vm.as_bytes_view(u8v).map(|b| &b[..2]), Some(&[0xAA, 0x55][..]));
+            assert_eq!(cx.vm.as_bytes_view(f32v).map(|b| b.len()), Some(8));
+            assert_eq!(cx.vm.as_bytes_view(dv).map(|b| b.len()), Some(8));
+
+            assert!(cx.vm.detach_array_buffer(ab_obj));
+
+            assert!(cx.vm.as_bytes_view(ab).is_none());
+            assert!(cx.vm.as_bytes_view(u8v).is_none());
+            assert!(cx.vm.as_bytes_view(f32v).is_none());
+            assert!(cx.vm.as_bytes_view(dv).is_none());
+            Ok(())
+        })
+        .expect("detach check");
+
+        let byte_len = rt.eval("ab.byteLength", "check.js").expect("byteLength");
+        assert_eq!(byte_len.as_int(), Some(0));
     }
 }

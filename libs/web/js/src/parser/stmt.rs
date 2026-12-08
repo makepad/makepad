@@ -150,6 +150,15 @@ impl Parser<'_> {
         }
         let stmt = match self.tok.tok.clone() {
             Tok::Punct(P::LBrace) => return self.block(),
+            Tok::Punct(P::At) => {
+                if !list {
+                    return self.err("Lexical declaration cannot appear in a single-statement context");
+                }
+                let start = self.tok.start;
+                let decs = self.parse_decorators()?;
+                self.expect_kw(Kw::Class)?;
+                Stmt::ClassDecl(self.class_decorated(true, start, decs)?)
+            }
             Tok::Punct(P::Semi) => {
                 self.advance()?;
                 Stmt::Empty
@@ -420,9 +429,15 @@ impl Parser<'_> {
         }
         self.expect_p(P::LParen)?;
         let mut init = None;
-        // `for (using of ...` is a loop over the variable `using`.
+        // `for (using of ...` is a for-of loop over `using` unless `of` is
+        // followed by `=`, in which case it is a C-style `for (using of = ...)`.
         let using = self.using_decl_start()?
-            && !(self.is_contextual(Atom::USING) && matches!(self.peek()?.tok, Tok::Ident(Atom::OF)));
+            && !(self.is_contextual(Atom::USING)
+                && matches!(self.peek()?.tok, Tok::Ident(Atom::OF))
+                && !{
+                    let mut ahead = self.lx.clone();
+                    ahead.next_token(self.atoms).is_ok_and(|t| t.tok == Tok::Punct(P::Assign))
+                });
         if self.is_kw(Kw::Var) || self.is_kw(Kw::Const) || self.is_let_decl_start()? || using {
             let decl_line = self.tok.line;
             let kind = self.var_kind()?;
@@ -443,9 +458,34 @@ impl Parser<'_> {
                     .add_stmt(Stmt::ForOf { awaiting, head: ForInHead::Decl(kind, name), object, body }, line));
             }
             self.no_in = true;
-            let decl = self.var_decl_rest(kind, name, decl_line);
-            self.no_in = false;
-            init = Some(ForInit::Decl(decl?));
+            if !self.funcs.last().is_some_and(|f| f.strict)
+                && !awaiting
+                && kind == VarKind::Var
+                && name.name().is_some()
+                && self.is_p(P::Assign)
+            {
+                let ident = name.name().unwrap();
+                self.advance()?;
+                let first_init = self.assign();
+                self.no_in = false;
+                let first_init = first_init?;
+                if self.eat_kw(Kw::In)? {
+                    return self.for_in(ForInHead::VarInit(ident, first_init), line);
+                }
+                self.no_in = true;
+                let mut decls = vec![(name, Some(first_init))];
+                while self.eat_p(P::Comma)? {
+                    let next_name = self.binding_name(kind)?;
+                    let next_init = if self.eat_p(P::Assign)? { Some(self.assign()?) } else { None };
+                    decls.push((next_name, next_init));
+                }
+                self.no_in = false;
+                init = Some(ForInit::Decl(self.ast.add_stmt(Stmt::VarDecl(kind, decls), decl_line)));
+            } else {
+                let decl = self.var_decl_rest(kind, name, decl_line);
+                self.no_in = false;
+                init = Some(ForInit::Decl(decl?));
+            }
         } else if !self.is_p(P::Semi) {
             self.no_in = true;
             let e = self.expression();
@@ -459,6 +499,13 @@ impl Parser<'_> {
                 return self.for_in(head, line);
             }
             if self.is_contextual(Atom::OF) {
+                if !awaiting
+                    && matches!(self.ast.expr(e), Expr::Ident(Atom::ASYNC))
+                    && !self.ast.parenthesized.contains(&e.0)
+                    && self.escaped_ident != Some(e)
+                {
+                    return self.err("The left-hand side of a for-of loop may not be 'async'");
+                }
                 self.advance()?;
                 let object = self.assign()?;
                 self.expect_p(P::RParen)?;
@@ -482,14 +529,17 @@ impl Parser<'_> {
 
     pub(super) fn for_target(&self, e: ExprId) -> PResult<ForInHead> {
         match self.ast.expr(e) {
-            Expr::Array(_) | Expr::Object(_) if !self.parenthesized.contains(&e.0) => {
+            Expr::Array(_) | Expr::Object(_) if !self.ast.parenthesized.contains(&e.0) => {
                 Ok(ForInHead::Pattern(self.expr_to_pattern(e, false)?))
             }
             Expr::Ident(n) => {
                 self.check_simple_target(*n)?;
                 Ok(ForInHead::Target(e))
             }
-            Expr::Index(..) | Expr::Member(..) => Ok(ForInHead::Target(e)),
+            Expr::Index(..) | Expr::Member(..) | Expr::SuperIndex(_) | Expr::SuperMember(_) => {
+                Ok(ForInHead::Target(e))
+            }
+            Expr::Call(..) if !self.funcs.last().is_some_and(|f| f.strict) => Ok(ForInHead::Target(e)),
             _ => self.err("Invalid left-hand side in loop"),
         }
     }

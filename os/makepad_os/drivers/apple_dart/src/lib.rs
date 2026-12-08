@@ -3,7 +3,8 @@
 //! Three register generations share one driver: T8020 (M1), T6000 (M1 Pro/Max/Ultra) and
 //! T8110 (M2, M3, M4, M5). Each stream id (SID) is disabled, in bypass, or translating through a
 //! page-table tree of 16 KiB tables of 2048 eight-byte entries (11 index bits per level, 14
-//! offset bits per page): 2 levels on T8020, 3 on T6000 and 4 on T8110.
+//! offset bits per page): 2 levels on T8020, 3 on T6000, and on T8110 2 or 3 levels as its
+//! `PARAMS3` IOVA width needs (4 levels only as the fallback when `PARAMS3` reads 0).
 //!
 //! The logic is written against [`MmioBus`] and core's `DmaAlloc`/`Clock`, so the host tests
 //! run it on a mock register file and walk the page tables in mock DMA memory exactly as the

@@ -1,13 +1,14 @@
-//! `JSON.parse` and `JSON.stringify` (ECMA-262 §25.5).
+//! `JSON.parse` (ECMA-262 §25.5.1) and `JSON` object installation.
 
 use super::json_raw::{self, Source};
+use super::json_stringify::stringify;
 use super::{arg, methods};
 use crate::atom::Atom;
-use crate::error::{ErrorKind, JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags};
-use crate::value::{number_to_string, JsValue, ObjId};
+use crate::error::{ErrorKind, JsResult};
+use crate::object::PropFlags;
+use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-use std::rc::Rc;
+use crate::wtf16::LiteralStr;
 
 pub(super) fn install(vm: &mut Vm) {
     let json = vm.new_object();
@@ -22,7 +23,16 @@ pub(super) fn install(vm: &mut Vm) {
 
 /// Nesting depth `parse` and `stringify` accept before reporting an error
 /// instead of overflowing the native stack.
-const MAX_DEPTH: usize = 400;
+pub(super) const MAX_DEPTH: usize = 400;
+
+const POW10: [f64; 16] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+enum ParsedStr<'a> {
+    Borrowed(&'a str, bool),
+    Owned(LiteralStr),
+}
 
 struct JsonParser<'a, 'b, 'c> {
     cx: &'a mut JsContext<'c>,
@@ -35,17 +45,18 @@ struct JsonParser<'a, 'b, 'c> {
 }
 
 /// The value of `text`, which is one JSON value and nothing else.
-pub(super) fn parse_whole(cx: &mut JsContext<'_>, text: &str) -> JsResult<JsValue> {
+pub(crate) fn parse_whole(cx: &mut JsContext<'_>, text: &str) -> JsResult<JsValue> {
     let mut p = JsonParser { cx, src: text.as_bytes(), text, pos: 0, depth: 0, sources: None };
     p.whole()
 }
 
-impl JsonParser<'_, '_, '_> {
+impl<'b> JsonParser<'_, 'b, '_> {
     fn fail<T>(&mut self, what: &str) -> JsResult<T> {
         let message = format!("{what} in JSON at position {}", self.pos);
         Err(self.cx.vm.throw_error(ErrorKind::SyntaxError, &message))
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
         while matches!(self.src.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
@@ -84,7 +95,7 @@ impl JsonParser<'_, '_, '_> {
         self.skip_ws();
         let start = self.pos;
         let value = self.token()?;
-        if !value.is_object() {
+        if self.sources.is_some() && !value.is_object() {
             let span = start..self.pos;
             self.record(0, |_| Source::Leaf(span));
         }
@@ -95,10 +106,21 @@ impl JsonParser<'_, '_, '_> {
         match self.src.get(self.pos).copied() {
             Some(b'{') => self.object(),
             Some(b'[') => self.array(),
-            Some(b'"') => {
-                let s = self.string()?;
-                Ok(self.cx.vm.new_string(&s))
-            }
+            Some(b'"') => match self.string()? {
+                ParsedStr::Borrowed(s, true) => {
+                    if s.is_empty() {
+                        Ok(JsValue::from_str_id(self.cx.vm.empty_str))
+                    } else if s.len() == 1 {
+                        Ok(JsValue::from_str_id(self.cx.vm.ascii_chars[s.as_bytes()[0] as usize]))
+                    } else {
+                        let id = self.cx.vm.heap.alloc_string_meta(std::rc::Rc::from(s), s.len() as u32, true);
+                        Ok(JsValue::from_str_id(id))
+                    }
+                }
+                ParsedStr::Borrowed(s, false) => Ok(self.cx.vm.new_string(s)),
+                ParsedStr::Owned(LiteralStr::Utf8(s)) => Ok(self.cx.vm.new_string_rc(s)),
+                ParsedStr::Owned(LiteralStr::Utf16(u)) => Ok(self.cx.vm.new_string_utf16(&u)),
+            },
             Some(b't') if self.eat("true") => Ok(JsValue::TRUE),
             Some(b'f') if self.eat("false") => Ok(JsValue::FALSE),
             Some(b'n') if self.eat("null") => Ok(JsValue::NULL),
@@ -110,33 +132,80 @@ impl JsonParser<'_, '_, '_> {
 
     fn number(&mut self) -> JsResult<JsValue> {
         let start = self.pos;
-        if self.src.get(self.pos) == Some(&b'-') {
+        let neg = self.src.get(self.pos) == Some(&b'-');
+        if neg {
             self.pos += 1;
         }
-        let digits = |p: &mut Self| {
-            let from = p.pos;
-            while matches!(p.src.get(p.pos), Some(b'0'..=b'9')) {
-                p.pos += 1;
-            }
-            p.pos - from
-        };
         let int_start = self.pos;
-        let int_digits = digits(self);
+        let mut acc: u64 = 0;
+        while let Some(&b) = self.src.get(self.pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            if self.pos - int_start < 18 {
+                acc = acc * 10 + (b - b'0') as u64;
+            }
+            self.pos += 1;
+        }
+        let int_digits = self.pos - int_start;
         if int_digits == 0 || (int_digits > 1 && self.src[int_start] == b'0') {
             return self.fail("Invalid number");
         }
+        let mut frac_digits = 0usize;
+        let mut has_dot = false;
         if self.src.get(self.pos) == Some(&b'.') {
+            has_dot = true;
             self.pos += 1;
-            if digits(self) == 0 {
+            let frac_start = self.pos;
+            while let Some(&b) = self.src.get(self.pos) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                if int_digits + (self.pos - frac_start) < 16 {
+                    acc = acc * 10 + (b - b'0') as u64;
+                }
+                self.pos += 1;
+            }
+            frac_digits = self.pos - frac_start;
+            if frac_digits == 0 {
                 return self.fail("Invalid number");
             }
         }
-        if matches!(self.src.get(self.pos), Some(b'e' | b'E')) {
+        let has_exp = matches!(self.src.get(self.pos), Some(b'e' | b'E'));
+        if !has_exp {
+            if !has_dot && int_digits <= 18 {
+                if neg {
+                    if acc == 0 {
+                        return Ok(JsValue::from_f64(-0.0));
+                    }
+                    if acc <= (i32::MAX as u64) + 1 {
+                        return Ok(JsValue::from_i32(0i64.wrapping_sub(acc as i64) as i32));
+                    }
+                    return Ok(JsValue::from_f64(-(acc as f64)));
+                }
+                if acc <= i32::MAX as u64 {
+                    return Ok(JsValue::from_i32(acc as i32));
+                }
+                return Ok(JsValue::from_f64(acc as f64));
+            }
+            if has_dot && int_digits + frac_digits <= 15 && frac_digits < POW10.len() {
+                if acc == 0 {
+                    return Ok(if neg { JsValue::from_f64(-0.0) } else { JsValue::ZERO });
+                }
+                let f = (acc as f64) / POW10[frac_digits];
+                return Ok(JsValue::number(if neg { -f } else { f }));
+            }
+        }
+        if has_exp {
             self.pos += 1;
             if matches!(self.src.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if digits(self) == 0 {
+            let exp_start = self.pos;
+            while matches!(self.src.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
                 return self.fail("Invalid number");
             }
         }
@@ -158,46 +227,46 @@ impl JsonParser<'_, '_, '_> {
         }
     }
 
-    fn string(&mut self) -> JsResult<String> {
+    fn string(&mut self) -> JsResult<ParsedStr<'b>> {
         self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while matches!(self.src.get(self.pos), Some(b) if *b != b'"' && *b != b'\\' && *b >= 0x20) {
+        let start = self.pos;
+        let mut or_bits = 0u8;
+        while let Some(&b) = self.src.get(self.pos) {
+            if b == b'"' {
+                let s = &self.text[start..self.pos];
                 self.pos += 1;
+                return Ok(ParsedStr::Borrowed(s, or_bits < 0x80));
             }
-            out.push_str(&self.text[start..self.pos]);
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            or_bits |= b;
+            self.pos += 1;
+        }
+        let mut out = crate::wtf16::Utf16Builder::new();
+        out.push_str(&self.text[start..self.pos]);
+        loop {
             match self.src.get(self.pos).copied() {
                 Some(b'"') => {
                     self.pos += 1;
-                    return Ok(out);
+                    return Ok(ParsedStr::Owned(out.finish()));
                 }
                 Some(b'\\') => {
                     self.pos += 1;
                     let e = self.src.get(self.pos).copied();
                     self.pos += 1;
                     match e {
-                        Some(b'"') => out.push('"'),
-                        Some(b'\\') => out.push('\\'),
-                        Some(b'/') => out.push('/'),
-                        Some(b'b') => out.push('\u{8}'),
-                        Some(b'f') => out.push('\u{C}'),
-                        Some(b'n') => out.push('\n'),
-                        Some(b'r') => out.push('\r'),
-                        Some(b't') => out.push('\t'),
+                        Some(b'"') => out.push_char('"'),
+                        Some(b'\\') => out.push_char('\\'),
+                        Some(b'/') => out.push_char('/'),
+                        Some(b'b') => out.push_char('\u{8}'),
+                        Some(b'f') => out.push_char('\u{C}'),
+                        Some(b'n') => out.push_char('\n'),
+                        Some(b'r') => out.push_char('\r'),
+                        Some(b't') => out.push_char('\t'),
                         Some(b'u') => {
-                            let mut cp = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&cp) && self.text[self.pos..].starts_with("\\u") {
-                                let save = self.pos;
-                                self.pos += 2;
-                                let low = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&low) {
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                                } else {
-                                    self.pos = save;
-                                }
-                            }
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            let cp = self.hex4()?;
+                            out.push_code_unit(cp as u16);
                         }
                         _ => {
                             self.pos -= 1;
@@ -208,6 +277,11 @@ impl JsonParser<'_, '_, '_> {
                 Some(_) => return self.fail("Bad control character in string literal"),
                 None => return self.fail("Unterminated string"),
             }
+            let seg = self.pos;
+            while matches!(self.src.get(self.pos), Some(&b) if b != b'"' && b != b'\\' && b >= 0x20) {
+                self.pos += 1;
+            }
+            out.push_str(&self.text[seg..self.pos]);
         }
     }
 
@@ -241,9 +315,11 @@ impl JsonParser<'_, '_, '_> {
             }
         }
         self.depth -= 1;
+        let count = items.len();
         let array = self.cx.vm.new_array(items);
-        let count = self.cx.vm.dense_elements(array).map_or(0, Vec::len);
-        self.record(count, |items| Source::Array(array, items));
+        if self.sources.is_some() {
+            self.record(count, |items| Source::Array(array, items));
+        }
         Ok(JsValue::from_obj(array))
     }
 
@@ -251,7 +327,7 @@ impl JsonParser<'_, '_, '_> {
         self.nest()?;
         self.pos += 1;
         let obj = self.cx.vm.new_object();
-        let mut keys = Vec::new();
+        let mut keys = self.sources.is_some().then(Vec::new);
         self.skip_ws();
         if self.src.get(self.pos) == Some(&b'}') {
             self.pos += 1;
@@ -262,17 +338,40 @@ impl JsonParser<'_, '_, '_> {
                 if self.src.get(self.pos) != Some(&b'"') {
                     return self.fail("Expected a property name");
                 }
-                let key = self.string()?;
+                let raw_key = self.string()?;
                 self.skip_ws();
                 if self.src.get(self.pos) != Some(&b':') {
                     return self.fail("Expected ':'");
                 }
                 self.pos += 1;
                 let v = self.value()?;
-                let key = self.cx.vm.atoms.intern(&key);
-                self.cx.vm.define_value(obj, key, v, PropFlags::DEFAULT);
-                if self.sources.is_some() {
-                    keys.push(key);
+                let key = if let ParsedStr::Borrowed(s, _) = raw_key {
+                    let cur_shape = self.cx.vm.heap.obj(obj).shape();
+                    if let Some((k, next_shape)) = self.cx.vm.heap.shapes.match_default_transition(cur_shape, s, &self.cx.vm.atoms) {
+                        let slot = self.cx.vm.heap.shapes.prop_count(cur_shape);
+                        let o = self.cx.vm.heap.obj_mut(obj);
+                        o.set_shape(next_shape);
+                        o.push_slot_raw(slot, v);
+                        if slot >= crate::object_slots::INLINE_SLOTS {
+                            self.cx.vm.heap.note_alloc(8);
+                        }
+                        k
+                    } else {
+                        let k = self.cx.vm.atoms.intern(s);
+                        self.cx.vm.define_value(obj, k, v, PropFlags::DEFAULT);
+                        k
+                    }
+                } else {
+                    let k = match raw_key {
+                        ParsedStr::Owned(LiteralStr::Utf8(s)) => self.cx.vm.atoms.intern_rc(&s),
+                        ParsedStr::Owned(LiteralStr::Utf16(u)) => self.cx.vm.atoms.intern_utf16(&u),
+                        ParsedStr::Borrowed(..) => unreachable!(),
+                    };
+                    self.cx.vm.define_value(obj, k, v, PropFlags::DEFAULT);
+                    k
+                };
+                if let Some(list) = &mut keys {
+                    list.push(key);
                 }
                 self.skip_ws();
                 match self.src.get(self.pos) {
@@ -286,7 +385,9 @@ impl JsonParser<'_, '_, '_> {
             }
         }
         self.depth -= 1;
-        self.record(keys.len(), |values| Source::object(obj, keys, values));
+        if let Some(keys) = keys {
+            self.record(keys.len(), |values| Source::object(obj, keys, values));
+        }
         Ok(JsValue::from_obj(obj))
     }
 }
@@ -311,25 +412,19 @@ fn parse(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<J
     revive(cx, root, Atom::EMPTY, reviver, 0, Revived { source: source.as_ref(), text: &text })
 }
 
-/// What the parser recorded for the value a reviver call is about, if
-/// anything, and the text its spans are in.
 #[derive(Clone, Copy)]
 struct Revived<'a> {
     source: Option<&'a Source>,
     text: &'a str,
 }
 
-/// `InternalizeJSONProperty`: revives the children of `holder[key]`, then the
-/// value itself.
 fn revive(cx: &mut JsContext<'_>, holder: ObjId, key: Atom, reviver: JsValue, depth: usize, from: Revived<'_>) -> JsResult<JsValue> {
     let mark = cx.root_mark();
     cx.root_atom(key);
     let holder_val = JsValue::from_obj(holder);
     let value = cx.get_prop(holder, key, holder_val)?;
-    // A value the reviver put there has no source, and neither has anything in it.
     let source = from.source.filter(|source| source.is(cx, from.text, value));
     if let (Some(o), true) = (value.as_obj(), depth < MAX_DEPTH) {
-        // The reviver may detach `value` from its holder while it is walked.
         cx.root(value);
         let child = |cx: &mut JsContext<'_>, k: Atom, source: Option<&Source>| -> JsResult<()> {
             cx.vm.tick()?;
@@ -345,7 +440,6 @@ fn revive(cx: &mut JsContext<'_>, holder: ObjId, key: Atom, reviver: JsValue, de
             Ok(())
         };
         if cx.mop_is_array(value)? {
-            // Index by index: a reviver can give the array any length.
             for i in 0..cx.length_of(value)? {
                 let k = cx.index_key(i);
                 child(cx, k, source.and_then(|s| s.element(i)))?;
@@ -363,237 +457,4 @@ fn revive(cx: &mut JsContext<'_>, holder: ObjId, key: Atom, reviver: JsValue, de
     let result = cx.call(reviver, holder_val, &[name, value, context]);
     cx.root_reset(mark);
     result
-}
-
-fn quote(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-struct Stringifier {
-    replacer: JsValue,
-    /// The property list of an array replacer.
-    allow: Option<Vec<Atom>>,
-    gap: String,
-    indent: String,
-    /// The objects being serialised, outermost first (cycle detection).
-    stack: Vec<ObjId>,
-    out: String,
-}
-
-impl Stringifier {
-    /// `SerializeJSONProperty`: false when the value has no JSON form
-    /// (`undefined`, a function, a symbol) and nothing was written.
-    fn property(&mut self, cx: &mut JsContext<'_>, holder: JsValue, key: Atom, value: JsValue) -> JsResult<bool> {
-        let mark = cx.vm.temp_roots.len();
-        let r = self.property_inner(cx, holder, key, value);
-        cx.vm.temp_roots.truncate(mark);
-        r
-    }
-
-    fn property_inner(&mut self, cx: &mut JsContext<'_>, holder: JsValue, key: Atom, mut value: JsValue) -> JsResult<bool> {
-        cx.root_atom(key);
-        cx.root(value);
-        if value.is_object() || value.is_bigint() {
-            let to_json = cx.get_v(value, Atom::TO_JSON)?;
-            if cx.vm.is_callable(to_json) {
-                let name = cx.vm.atom_to_value(key);
-                cx.root(name);
-                value = cx.call(to_json, value, &[name])?;
-                cx.root(value);
-            }
-        }
-        if cx.vm.is_callable(self.replacer) {
-            let name = cx.vm.atom_to_value(key);
-            cx.root(name);
-            value = cx.call(self.replacer, holder, &[name, value])?;
-            cx.root(value);
-        }
-        if let Some(raw) = json_raw::raw_text(cx, value) {
-            self.out.push_str(&raw);
-            return Ok(true);
-        }
-        if let Some(o) = value.as_obj() {
-            if let ObjectKind::BoxedPrimitive(p) = &cx.vm.heap.obj(o).kind {
-                let p = *p;
-                value = if p.is_number() {
-                    JsValue::number(cx.to_number(value)?)
-                } else if p.is_string() {
-                    cx.to_string_value(value)?
-                } else if p.is_symbol() {
-                    value
-                } else {
-                    p
-                };
-                cx.root(value);
-            }
-        }
-        if value.is_null() {
-            self.out.push_str("null");
-        } else if let Some(b) = value.as_bool() {
-            self.out.push_str(if b { "true" } else { "false" });
-        } else if let Some(s) = value.as_str_id() {
-            let s: Rc<str> = cx.vm.str_of(s).clone();
-            quote(&s, &mut self.out);
-        } else if let Some(n) = value.as_number() {
-            if n.is_finite() {
-                self.out.push_str(&number_to_string(n));
-            } else {
-                self.out.push_str("null");
-            }
-        } else if let Some(o) = value.as_obj().filter(|_| !cx.vm.is_callable(value)) {
-            if self.stack.contains(&o) || self.stack.len() >= MAX_DEPTH {
-                let why = if self.stack.contains(&o) { "Converting circular structure to JSON" } else { "JSON nesting is too deep" };
-                return Err(cx.vm.type_error(why));
-            }
-            self.stack.push(o);
-            let r = if cx.mop_is_array(value)? { self.array(cx, value) } else { self.object(cx, o, value) };
-            self.stack.pop();
-            r?;
-        } else if value.is_bigint() {
-            return Err(cx.vm.type_error("Do not know how to serialize a BigInt"));
-        } else {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    fn open(&mut self, bracket: char) -> String {
-        self.out.push(bracket);
-        let outer = self.indent.clone();
-        self.indent.push_str(&self.gap);
-        outer
-    }
-
-    fn separator(&mut self, first: bool) {
-        if !first {
-            self.out.push(',');
-        }
-        if !self.gap.is_empty() {
-            self.out.push('\n');
-            self.out.push_str(&self.indent);
-        }
-    }
-
-    fn close(&mut self, bracket: char, outer: String, empty: bool) {
-        self.indent = outer;
-        if !empty && !self.gap.is_empty() {
-            self.out.push('\n');
-            self.out.push_str(&self.indent);
-        }
-        self.out.push(bracket);
-    }
-
-    fn array(&mut self, cx: &mut JsContext<'_>, value: JsValue) -> JsResult<()> {
-        let outer = self.open('[');
-        let len = cx.length_of(value)?;
-        for i in 0..len {
-            cx.vm.tick()?;
-            cx.vm.check_string_len(self.out.len())?;
-            self.separator(i == 0);
-            let mark = cx.root_mark();
-            let key = cx.index_key(i);
-            cx.root_atom(key);
-            let item = cx.get_v(value, key)?;
-            if !self.property(cx, value, key, item)? {
-                self.out.push_str("null");
-            }
-            cx.root_reset(mark);
-        }
-        self.close(']', outer, len == 0);
-        Ok(())
-    }
-
-    fn object(&mut self, cx: &mut JsContext<'_>, o: ObjId, value: JsValue) -> JsResult<()> {
-        let outer = self.open('{');
-        let keys = match &self.allow {
-            Some(list) => list.clone(),
-            None => super::object::enumerable_keys_cx(cx, o)?,
-        };
-        let mark = cx.root_mark();
-        if self.allow.is_none() { cx.root_atoms(&keys); }
-        let mut first = true;
-        for key in keys {
-            cx.vm.tick()?;
-            cx.vm.check_string_len(self.out.len())?;
-            let item = cx.get_prop(o, key, value)?;
-            // Written speculatively: a value without a JSON form takes its
-            // key back out.
-            let rollback = self.out.len();
-            self.separator(first);
-            let name = cx.vm.atoms.to_rc(key);
-            quote(&name, &mut self.out);
-            self.out.push(':');
-            if !self.gap.is_empty() {
-                self.out.push(' ');
-            }
-            if self.property(cx, value, key, item)? {
-                first = false;
-            } else {
-                self.out.truncate(rollback);
-            }
-        }
-        cx.root_reset(mark);
-        self.close('}', outer, first);
-        Ok(())
-    }
-}
-
-fn stringify(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
-    let (value, replacer, space) = (arg(args, 0), arg(args, 1), arg(args, 2));
-    let mut allow = None;
-    if !cx.vm.is_callable(replacer) && cx.mop_is_array(replacer)? {
-        let mut list = Vec::new();
-        for item in super::array_like_to_vec(cx, replacer)? {
-            // A String or Number object names the key its string form is.
-            let boxed = item.as_obj().is_some_and(|o| {
-                matches!(&cx.vm.heap.obj(o).kind, ObjectKind::BoxedPrimitive(p) if p.is_string() || p.is_number())
-            });
-            if item.is_string() || item.is_number() || boxed {
-                let item = if boxed { cx.to_string_value(item)? } else { item };
-                let key = cx.to_property_key(item)?;
-                if !list.contains(&key) {
-                    list.push(key);
-                }
-            }
-        }
-        cx.root_atoms(&list);
-        allow = Some(list);
-    }
-    // A Number or String object as `space` is unwrapped first.
-    let space = match space.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
-        Some(ObjectKind::BoxedPrimitive(p)) if p.is_number() => JsValue::number(cx.to_number(space)?),
-        Some(ObjectKind::BoxedPrimitive(p)) if p.is_string() => cx.to_string_value(space)?,
-        _ => space,
-    };
-    let gap = if let Some(n) = space.as_number() {
-        " ".repeat(n.clamp(0.0, 10.0) as usize)
-    } else if let Some(s) = space.as_str_id() {
-        cx.vm.str_of(s).chars().take(10).collect()
-    } else {
-        String::new()
-    };
-    let mut s = Stringifier { replacer, allow, gap, indent: String::new(), stack: Vec::new(), out: String::new() };
-    let wrapper = cx.vm.new_object();
-    let holder = cx.root(JsValue::from_obj(wrapper));
-    cx.vm.define_value(wrapper, Atom::EMPTY, value, PropFlags::DEFAULT);
-    let written: Result<bool, JsException> = s.property(cx, holder, Atom::EMPTY, value);
-    if written? {
-        Ok(cx.vm.new_string(&s.out))
-    } else {
-        Ok(JsValue::UNDEFINED)
-    }
 }

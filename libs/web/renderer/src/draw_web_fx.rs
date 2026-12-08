@@ -195,11 +195,19 @@ pub(crate) struct FxChain {
 }
 
 pub(crate) fn fx_passes(stages: &[FxStage], dpi: f32) -> FxChain {
-    use FxPassKind::*;
     let mut chain = FxChain::default();
+    fx_passes_into(stages, dpi, &mut chain);
+    chain
+}
+
+pub(crate) fn fx_passes_into(stages: &[FxStage], dpi: f32, chain: &mut FxChain) {
+    use FxPassKind::*;
+    chain.passes.clear();
+    chain.composite = None;
+    chain.too_large = false;
     if let [FxStage::Matrix(matrix)] = stages {
         chain.composite = Some(matrix.clone());
-        return chain;
+        return;
     }
     for (index, stage) in stages.iter().enumerate() {
         // A shadow is drawn behind its input texel for texel, so a coarse input is resampled first.
@@ -222,7 +230,7 @@ pub(crate) fn fx_passes(stages: &[FxStage], dpi: f32) -> FxChain {
             FxStage::Blur { sigma } | FxStage::DropShadow { sigma, .. } => {
                 let (sx, x) = down_factor(sigma.width * dpi);
                 let (sy, y) = down_factor(sigma.height * dpi);
-                if sx > 4096.0 || sy > 4096.0 { return FxChain { too_large: true, ..Default::default() }; }
+                if sx > 4096.0 || sy > 4096.0 { chain.passes.clear(); chain.too_large = true; return; }
                 let mut scale = (1.0, 1.0);
                 while scale != (sx, sy) {
                     scale = (sx.min(scale.0 * 4.0), sy.min(scale.1 * 4.0));
@@ -241,7 +249,6 @@ pub(crate) fn fx_passes(stages: &[FxStage], dpi: f32) -> FxChain {
         }
         for pass in &mut chain.passes[first..] { pass.stage = index; }
     }
-    chain
 }
 
 #[cfg(test)]

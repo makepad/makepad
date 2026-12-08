@@ -17,7 +17,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{
-    BootInfo, PhysSpan, Pstore, BOOT_FLAG_KEXEC, BSP_STACK_SIZE, MAX_BOOT_RESERVED, PHYS_AP_PARK_STUB, PHYS_KEXEC_TRAMPOLINE, VA_BSP_STACK_TOP,
+    BootInfo, PhysSpan, Pstore, BOOT_FLAG_AB_CONFIG, BOOT_FLAG_KEXEC, BOOT_FLAG_ROLLED_BACK, BOOT_FLAG_TRIAL_BOOT, BSP_STACK_SIZE, MAX_BOOT_RESERVED, PHYS_AP_PARK_STUB, PHYS_KEXEC_TRAMPOLINE, VA_BSP_STACK_TOP,
     VA_HHDM_BASE, VA_KERNEL_BASE, VA_WC_BASE,
 };
 use makepad_os_core::elf::{load_elf64, ElfError, ElfLoadTarget, ParsedElf64, EM_X86_64};
@@ -247,6 +247,22 @@ fn send_ack(status: OtaStatus, seq: u32, detail: u32) {
 /// `ack(status, seq, detail)` answers the sender on the line the frame came in on; it is called
 /// once, with `Ok`, at the point of no return, and must not sleep.
 pub fn execute_kexec(elf: &[u8], header: &OtaHeader, ack: &mut dyn FnMut(OtaStatus, u32, u32)) -> OtaStatus {
+    let mut at_point_of_no_return = || {
+        if header.flags & OTA_FLAG_EXPECT_ACK != 0 {
+            ack(OtaStatus::Ok, header.seq, elf.len() as u32);
+        }
+    };
+    jump(elf, None, &mut at_point_of_no_return)
+}
+
+/// The self-update's trial jump: like `execute_kexec`, and the next epoch is told it is the
+/// trial boot of store slot `slot` (`BootInfo::boot_slot`, `BOOT_FLAG_TRIAL_BOOT`). Called on
+/// the boot core with the trial journaled and its watchdog armed; returns only on failure.
+pub fn execute_trial_kexec(elf: &[u8], slot: u32) -> OtaStatus {
+    jump(elf, Some(slot), &mut || {})
+}
+
+fn jump(elf: &[u8], trial_slot: Option<u32>, at_point_of_no_return: &mut dyn FnMut()) -> OtaStatus {
     let bi = crate::boot_info();
     // The trampoline runs from a fixed low page; on a machine whose firmware kept that page,
     // there is nowhere to switch kernels from.
@@ -285,9 +301,8 @@ pub fn execute_kexec(elf: &[u8], header: &OtaHeader, ack: &mut dyn FnMut(OtaStat
     }
 
     // Step 4: from here on there is no way back. Acknowledge, park every other core, go quiet.
-    if header.flags & OTA_FLAG_EXPECT_ACK != 0 {
-        ack(OtaStatus::Ok, header.seq, elf.len() as u32);
-    }
+    crate::arch::x86_64::watchdog::system_feed();
+    at_point_of_no_return();
     kprintln!("[kexec] epoch {} -> {}: {} KiB image, entry {:#x}, new tables at {:#x}", bi.boot_epoch, bi.boot_epoch + 1, elf.len() >> 10, next.entry_va, next.pml4);
     NEW_PML4.store(next.pml4, Ordering::Release);
     KEXEC_PARK_REQUESTED.store(true, Ordering::Release);
@@ -319,6 +334,10 @@ pub fn execute_kexec(elf: &[u8], header: &OtaHeader, ack: &mut dyn FnMut(OtaStat
     unsafe {
         (*bim).boot_epoch += 1;
         (*bim).boot_flags |= BOOT_FLAG_KEXEC;
+        if let Some(slot) = trial_slot {
+            (*bim).boot_slot = slot;
+            (*bim).boot_flags = ((*bim).boot_flags | BOOT_FLAG_AB_CONFIG | BOOT_FLAG_TRIAL_BOOT) & !BOOT_FLAG_ROLLED_BACK;
+        }
         (*bim).pml4_phys = next.pml4;
         (*bim).kernel_phys_base = next.image.base;
         (*bim).kernel_phys_end = next.image.end();
@@ -326,9 +345,7 @@ pub fn execute_kexec(elf: &[u8], header: &OtaHeader, ack: &mut dyn FnMut(OtaStat
         (*bim).kernel_elf_len = next.elf_copy.len;
         (*bim).boot_reserved = next.reserved;
         // The next epoch's clock starts at 0 again: its wall clock starts where this one is.
-        if (*bim).boot_wall_secs != 0 {
-            (*bim).boot_wall_secs += monotonic_ns() / 1_000_000_000;
-        }
+        (*bim).boot_wall_secs = crate::pal::wall_clock_secs();
         if bi.pstore_phys != 0 {
             let log = core::slice::from_raw_parts_mut(phys_to_virt(bi.pstore_phys), bi.pstore_len as usize);
             if let Some(mut pstore) = Pstore::open(log) {
@@ -348,7 +365,10 @@ fn handle_frame(header: &OtaHeader, payload: &[u8]) {
         // No verification key is provisioned in this slice, so a frame that claims a signature
         // cannot be checked and is refused, whatever it asks for; unsigned frames are accepted.
         _ if header.flags & OTA_FLAG_SIGNED != 0 => OtaStatus::BadSignature,
-        Some(PushKind::Ping) => OtaStatus::Ok,
+        Some(PushKind::Ping) => {
+            crate::arch::x86_64::watchdog::system_feed();
+            OtaStatus::Ok
+        }
         Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => match ParsedElf64::parse(payload, EM_X86_64) {
             Ok(_) => OtaStatus::Ok,
             Err(e) => status_of(e),
@@ -390,6 +410,10 @@ pub fn serve_ota(idle_timeout_ns: Option<u64>) {
                 last_byte_ns = monotonic_ns();
             } else if !in_frame && idle_timeout_ns.is_some_and(|limit| silent > limit) {
                 return;
+            }
+            if !in_frame {
+                // A self-update's trial jump, asked for through the PAL: this is the boot core.
+                crate::self_update::serve_kexec_request();
             }
             sched::yield_now();
             core::hint::spin_loop();

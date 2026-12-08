@@ -96,13 +96,30 @@ fn string_next(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsResult
     let ObjectKind::StringIterator { string, byte_offset } = cx.vm.heap.obj(iter).kind else {
         return Err(cx.vm.type_error("Incompatible string iterator receiver"));
     };
+    if let Some(units) = cx.vm.heap.ill_formed.get(&string.0).cloned() {
+        let Some(&hi) = units.get(byte_offset) else {
+            return Ok(result(cx.vm, JsValue::UNDEFINED, true));
+        };
+        let step = if crate::wtf16::is_high_surrogate(hi)
+            && units.get(byte_offset + 1).is_some_and(|&lo| crate::wtf16::is_low_surrogate(lo))
+        { 2 } else { 1 };
+        if let ObjectKind::StringIterator { byte_offset, .. } = &mut cx.vm.heap.obj_mut(iter).kind {
+            *byte_offset += step;
+        }
+        let value = cx.vm.new_string_utf16(&units[byte_offset..byte_offset + step]);
+        return Ok(result(cx.vm, value, false));
+    }
     let Some(ch) = cx.vm.str_of(string)[byte_offset..].chars().next() else {
         return Ok(result(cx.vm, JsValue::UNDEFINED, true));
     };
     if let ObjectKind::StringIterator { byte_offset, .. } = &mut cx.vm.heap.obj_mut(iter).kind {
         *byte_offset += ch.len_utf8();
     }
-    let value = cx.vm.new_string(ch.encode_utf8(&mut [0; 4]));
+    let value = if (ch as u32) < 128 {
+        cx.vm.ascii_char_val(ch as u8)
+    } else {
+        cx.vm.new_string(ch.encode_utf8(&mut [0; 4]))
+    };
     Ok(result(cx.vm, value, false))
 }
 

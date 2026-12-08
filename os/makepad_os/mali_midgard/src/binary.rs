@@ -30,11 +30,13 @@ use makepad_shader::shader_types::ShaderTypes;
 use makepad_shader::uniform_packing::UniformPacking;
 
 use crate::isa::{decode_stream, reg, BundleTag, VaryInterp};
-use crate::lower::{collect_varyings, compile_draw, has_vertex_pos, CompiledMidgardDraw};
+use crate::lower::{compile_draw, has_vertex_pos, CompiledMidgardDraw};
 use crate::pack::PackedStage;
 
 pub const MKPMAL_MAGIC: [u8; 8] = *b"MKPMAL1\0";
 pub const MKPMAL_VERSION: u16 = 1;
+/// Shader cache ABI. Version 5 corrects f16 source modifier encoding and varying formats.
+pub const COMPILER_ABI_VERSION: u32 = 5;
 pub const MKPMAL_ARCH_T860: u16 = 0x0860;
 pub const MKPMAL_HEADER_LEN: usize = 64;
 pub const MKPMAL_MAX_CODE_BYTES: usize = 1 << 20;
@@ -42,6 +44,9 @@ pub const MKPMAL_MAX_FIELDS: usize = 128;
 pub const MKPMAL_MAX_UNIFORMS: usize = 256;
 pub const MKPMAL_MAX_TEXTURES: usize = 64;
 pub const MKPMAL_MAX_VARYINGS: usize = 64;
+/// Reserved prefix at `cbuf0[0..32]` holding `[vp_scale.xyzw, vp_offset.xyzw]` (`r23` & `r22`)
+/// for Midgard's vertex-stage NDC -> window-space transform.
+pub const VIEWPORT_PREFIX_BYTES: u32 = 32;
 
 /// Uniform block indices matching Makepad HAL's draw uniform table (`NvDrawBinary::block`).
 pub mod block {
@@ -89,15 +94,17 @@ pub struct MaliField {
     pub words: u16,
 }
 
-/// One generic varying slot passed from vertex `ST_VARY_32` to fragment `LD_VARY_32`.
+/// One generic varying slot passed from vertex `ST_VARY_32`/`ST_VARY_16` to fragment `LD_VARY_32`/`LD_VARY_16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaliVarying {
     /// Varying slot (`1..`; slot 0 is `gl_Position`).
     pub slot: u16,
-    /// Number of 32-bit components (`1..=4`).
+    /// Number of components (`1..=4`).
     pub lanes: u8,
     pub interp: VaryInterp,
-    /// Byte offset inside the generic varying buffer (stride = sum of all varying bytes).
+    /// `true` for 16-bit half-float varying (`MaliFormat::f16_lanes`, `2 B/lane`).
+    pub is_f16: bool,
+    /// Byte offset inside the generic varying buffer.
     pub byte_offset: u32,
 }
 
@@ -244,7 +251,7 @@ impl MaliDrawBinary {
                 .ok_or_else(|| format!("uniform io {} missing from output", u.io))?;
             uniforms.push(MaliUniform {
                 name: name(u.io)?,
-                offset: u.offset,
+                offset: u.offset + VIEWPORT_PREFIX_BYTES,
                 words: u.words,
                 block: from,
                 src_offset,
@@ -253,7 +260,11 @@ impl MaliDrawBinary {
 
         let mut textures = Vec::with_capacity(info.textures.len());
         for (k, t) in info.textures.iter().enumerate() {
-            let size_offset = info.tex_sizes.iter().find(|s| s.0 as usize == k).map(|s| s.1);
+            let size_offset = info
+                .tex_sizes
+                .iter()
+                .find(|s| s.0 as usize == k)
+                .map(|s| s.1 + VIEWPORT_PREFIX_BYTES);
             let (filter, wrap) = match t.sampler {
                 None => (FilterMode::Nearest, WrapMode::ClampToEdge),
                 Some(s_idx) => {
@@ -301,11 +312,31 @@ impl MaliDrawBinary {
                 .collect()
         };
 
-        let mut varyings = Vec::new();
+        // Lay out 4-byte-aligned `f32` varyings first, then 2-byte-aligned `f16` varyings,
+        // while keeping `varyings` in hardware slot order (`slot 1, 2, ...`).
+        let mut varyings: Vec<MaliVarying> = draw
+            .varyings
+            .iter()
+            .map(|&(slot, lanes, interp, is_f16)| MaliVarying {
+                slot,
+                lanes,
+                interp,
+                is_f16,
+                byte_offset: 0,
+            })
+            .collect();
         let mut vary_byte = 0u32;
-        for (slot, lanes, interp) in collect_varyings(info) {
-            varyings.push(MaliVarying { slot, lanes, interp, byte_offset: vary_byte });
-            vary_byte += u32::from(lanes) * 4;
+        for v in &mut varyings {
+            if !v.is_f16 {
+                v.byte_offset = vary_byte;
+                vary_byte += u32::from(v.lanes) * 4;
+            }
+        }
+        for v in &mut varyings {
+            if v.is_f16 {
+                v.byte_offset = vary_byte;
+                vary_byte += u32::from(v.lanes) * 2;
+            }
         }
 
         let bin = Self {
@@ -316,7 +347,7 @@ impl MaliDrawBinary {
             geometry: to_fields(&info.geometry)?,
             instance: to_fields(&info.instance)?,
             varyings,
-            cbuf0_bytes: info.cbuf0_bytes,
+            cbuf0_bytes: info.cbuf0_bytes + VIEWPORT_PREFIX_BYTES,
             uniforms,
             textures,
         };
@@ -324,9 +355,16 @@ impl MaliDrawBinary {
         Ok(bin)
     }
 
-    /// Total generic varying stride per vertex in bytes.
+    /// Total generic varying stride per vertex in bytes (rounded up to 4-byte alignment so
+    /// every vertex's `f32` varyings stay 4-byte aligned).
     pub fn varying_stride_bytes(&self) -> u32 {
-        self.varyings.iter().map(|v| u32::from(v.lanes) * 4).sum()
+        let max_end = self
+            .varyings
+            .iter()
+            .map(|v| v.byte_offset + u32::from(v.lanes) * if v.is_f16 { 2 } else { 4 })
+            .max()
+            .unwrap_or(0);
+        max_end.next_multiple_of(4)
     }
 
     /// Validate all structural, ISA, and bounds invariants before encoding or executing.
@@ -366,6 +404,18 @@ impl MaliDrawBinary {
                 if f.words == 0 || u32::from(f.offset) + u32::from(f.words) > u32::from(total) {
                     return Err("MKPMAL1 field outside its record".into());
                 }
+            }
+        }
+        for v in &self.varyings {
+            if !(1..=4).contains(&v.lanes) {
+                return Err(format!("MKPMAL1 varying slot {} has invalid lanes {}", v.slot, v.lanes));
+            }
+            let align = if v.is_f16 { 2 } else { 4 };
+            if v.byte_offset % align != 0 {
+                return Err(format!(
+                    "MKPMAL1 varying slot {} byte_offset {} not {align}-byte aligned",
+                    v.slot, v.byte_offset
+                ));
             }
         }
         for u in &self.uniforms {
@@ -413,7 +463,21 @@ impl MaliDrawBinary {
         blocks: &[&[u8]; block::COUNT],
         tex_sizes: &[[f32; 2]],
     ) -> Result<Vec<u8>, String> {
-        let mut bank = vec![0u8; self.cbuf0_bytes as usize];
+        let mut bank = vec![0; self.cbuf0_bytes as usize];
+        self.pack_bank_into(copies, blocks, tex_sizes, &mut bank)?;
+        Ok(bank)
+    }
+
+    /// Fill the cbuf0 prefix of caller-owned storage, including zeroed padding.
+    pub fn pack_bank_into(
+        &self,
+        copies: &[BankCopy],
+        blocks: &[&[u8]],
+        tex_sizes: &[[f32; 2]],
+        dst: &mut [u8],
+    ) -> Result<usize, String> {
+        let bank = dst.get_mut(..self.cbuf0_bytes as usize).ok_or("short cbuf0 destination")?;
+        bank.fill(0);
         for c in copies {
             let src = blocks
                 .get(usize::from(c.block))
@@ -434,7 +498,7 @@ impl MaliDrawBinary {
                 }
             }
         }
-        Ok(bank)
+        Ok(bank.len())
     }
 
     /// Encode this container into its CRC-32-protected `MKPMAL1\0` byte stream.
@@ -450,7 +514,7 @@ impl MaliDrawBinary {
         for v in &self.varyings {
             b.extend_from_slice(&v.slot.to_le_bytes());
             b.push(v.lanes);
-            b.push(v.interp as u8);
+            b.push((v.interp as u8) | (u8::from(v.is_f16) << 7));
             b.extend_from_slice(&v.byte_offset.to_le_bytes());
         }
         for u in &self.uniforms {
@@ -586,10 +650,22 @@ impl MaliDrawBinary {
         let mut varyings = Vec::with_capacity(varying_count);
         for _ in 0..varying_count {
             let s = take(&mut at, 8)?;
+            if (s[3] & !0x83) != 0 {
+                return Err(format!("invalid MKPMAL1 varying flags {:#04x}", s[3]));
+            }
+            let raw_interp = s[3] & 0x03;
+            if raw_interp > 2 {
+                return Err(format!("invalid MKPMAL1 varying interp {raw_interp}"));
+            }
+            let lanes = s[2];
+            if !(1..=4).contains(&lanes) {
+                return Err(format!("invalid MKPMAL1 varying lanes {lanes}"));
+            }
             varyings.push(MaliVarying {
                 slot: u16::from_le_bytes([s[0], s[1]]),
-                lanes: s[2],
-                interp: VaryInterp::from_u8(s[3]),
+                lanes,
+                interp: VaryInterp::from_u8(raw_interp),
+                is_f16: (s[3] & 0x80) != 0,
                 byte_offset: u32::from_le_bytes(s[4..8].try_into().unwrap()),
             });
         }

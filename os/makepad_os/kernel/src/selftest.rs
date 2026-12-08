@@ -2102,6 +2102,274 @@ fn iommu_translation_off_ok(_bi: &BootInfo) -> TestResult {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Hardware hypervisor self-tests (AMD-V SVM+NPT / Intel VT-x VMX+EPT)
+// ---------------------------------------------------------------------------------------------
+
+fn hv_guest_ram_vma_unmappable_guard(_bi: &BootInfo) -> TestResult {
+    use crate::arch::x86_64::vmm as hv;
+    use makepad_os_core::hv::{HvBackendKind, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE};
+
+    let caps = hv::query_caps();
+    if caps.backend == HvBackendKind::None as u32 {
+        kprintln!("[hv] hv_guest_ram_vma_unmappable_guard: skip (no SVM/VMX)");
+        return Ok(());
+    }
+    hv::ensure_current_cpu_ready()?;
+    let frames0 = mm::free_frames();
+
+    let vm_id = hv::vm_create(0)?;
+    let mem_len = 2u64 << 20;
+    let host_va = match hv::vm_map_mem(vm_id, 0, mem_len, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC) {
+        Ok(va) => va,
+        Err(e) => {
+            let _ = hv::vm_destroy(vm_id);
+            return Err(e.into());
+        }
+    };
+
+    // Host mapping must sit in the dedicated GuestRam window and be RW-accessible.
+    let mut verdict = Ok(());
+    if host_va < vmm::VA_GUEST_RAM_BASE {
+        verdict = Err(Reason::new(format_args!("host_va {:#x} below VA_GUEST_RAM_BASE", host_va)));
+    } else {
+        unsafe {
+            (host_va as *mut u64).write_volatile(0x1122_3344_5566_7788);
+            if (host_va as *const u64).read_volatile() != 0x1122_3344_5566_7788 {
+                verdict = Err(Reason::new(format_args!("GuestRam host_va readback mismatch")));
+            }
+        }
+    }
+    if verdict.is_ok() && vmm::vma_unmap(host_va, mem_len) != Err(HalError::InvalidArg) {
+        verdict = Err(Reason::new(format_args!("vma_unmap did not refuse GuestRam VMA")));
+    }
+    if verdict.is_ok() && vmm::vma_protect(host_va, mem_len, PageFlags::READ) != Err(HalError::InvalidArg) {
+        verdict = Err(Reason::new(format_args!("vma_protect did not refuse GuestRam VMA")));
+    }
+    if verdict.is_ok() && vmm::vma_decommit_range(host_va, mm::PAGE_SIZE) != Err(HalError::InvalidArg) {
+        verdict = Err(Reason::new(format_args!("vma_decommit_range did not refuse GuestRam VMA")));
+    }
+
+    hv::vm_destroy(vm_id)?;
+    verdict?;
+
+    let frames1 = mm::free_frames();
+    check!(frames1 == frames0, "GuestRam lifecycle leaked {} frames ({} -> {})", frames0 as i64 - frames1 as i64, frames0, frames1);
+    Ok(())
+}
+
+fn hv_selftest_microguest_svm_or_vmx(_bi: &BootInfo) -> TestResult {
+    use crate::arch::x86_64::context::{fpu_restore, fpu_save, FpuState};
+    use crate::arch::x86_64::vmm as hv;
+    use makepad_os_core::hv::{
+        HvBackendKind, IrqInject, VcpuDtable, VcpuExitReason, VcpuRegs, VcpuRunState, VcpuSegment, VcpuSregs, GUEST_DEFAULT_APIC_BASE, GUEST_DEFAULT_PAT, IRQ_KIND_INTR,
+        VCPU_CTL_CREATE, VCPU_CTL_GET_REGS, VCPU_CTL_SET_REGS, VCPU_CTL_SET_SREGS, VM_MEM_EXEC, VM_MEM_READ, VM_MEM_WRITE,
+    };
+
+    let caps = hv::query_caps();
+    if caps.backend == HvBackendKind::None as u32 {
+        kprintln!("[hv] hv_selftest_microguest_svm_or_vmx: skip (no SVM/VMX)");
+        return Ok(());
+    }
+    hv::ensure_current_cpu_ready()?;
+    let frames0 = mm::free_frames();
+    let rt_ipis0 = rt::rt_core_ipi_count();
+
+    let vm_id = hv::vm_create(0)?;
+    let mem_len = 2u64 << 20;
+    let host_va = match hv::vm_map_mem(vm_id, 0, mem_len, VM_MEM_READ | VM_MEM_WRITE | VM_MEM_EXEC) {
+        Ok(va) => va,
+        Err(e) => {
+            let _ = hv::vm_destroy(vm_id);
+            return Err(e.into());
+        }
+    };
+
+    let run_microguest = || -> TestResult {
+        let mem = unsafe { core::slice::from_raw_parts_mut(host_va as *mut u8, mem_len as usize) };
+        let wr_u64 = |m: &mut [u8], off: usize, v: u64| m[off..off + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Guest 4-level identity page tables:
+        // PML4 @ 0x1000, PDPT @ 0x2000, PD0 (0..1 GiB) @ 0x3000, PD3 (3..4 GiB) @ 0x7000
+        wr_u64(mem, 0x1000, 0x2000 | 0x03);
+        wr_u64(mem, 0x2000, 0x3000 | 0x03);
+        wr_u64(mem, 0x2000 + 3 * 8, 0x7000 | 0x03);
+        wr_u64(mem, 0x3000, 0x0000_0000 | 0x83); // 2 MiB identity RAM [0..2 MiB)
+        wr_u64(mem, 0x7000 + 128 * 8, 0xD000_0000 | 0x83); // 2 MiB MMIO hole [0xD000_0000..)
+
+        // Guest GDT @ 0x5000: null, 0x08 64-bit CS, 0x10 DS, 0x18 64-bit busy TSS (@ 0x5100)
+        wr_u64(mem, 0x5000, 0);
+        wr_u64(mem, 0x5008, 0x00AF_9B00_0000_FFFF);
+        wr_u64(mem, 0x5010, 0x00CF_9300_0000_FFFF);
+        let tss_base: u64 = 0x5100;
+        let tss_lim: u64 = 0x67;
+        wr_u64(mem, 0x5018, tss_lim | ((tss_base & 0xFF_FFFF) << 16) | (0x8B << 40) | (((tss_base >> 24) & 0xFF) << 56));
+        wr_u64(mem, 0x5020, tss_base >> 32);
+
+        // Guest IDT @ 0x4000: vector 0x40 -> 64-bit interrupt gate at 0x6000
+        let idt_entry = 0x4000 + 0x40 * 16;
+        let isr_addr: u64 = 0x6000;
+        mem[idt_entry..idt_entry + 2].copy_from_slice(&(isr_addr as u16).to_le_bytes());
+        mem[idt_entry + 2..idt_entry + 4].copy_from_slice(&0x0008u16.to_le_bytes());
+        mem[idt_entry + 4] = 0; // IST 0
+        mem[idt_entry + 5] = 0x8E; // present, DPL 0, 64-bit interrupt gate
+        mem[idt_entry + 6..idt_entry + 8].copy_from_slice(&((isr_addr >> 16) as u16).to_le_bytes());
+        mem[idt_entry + 8..idt_entry + 12].copy_from_slice(&((isr_addr >> 32) as u32).to_le_bytes());
+
+        // Guest IRQ 0x40 ISR @ 0x6000: `mov ecx, 0xCAFE_BABE; iretq`
+        const ISR_BLOB: [u8; 7] = [0xB9, 0xBE, 0xBA, 0xFE, 0xCA, 0x48, 0xCF];
+        mem[0x6000..0x6000 + ISR_BLOB.len()].copy_from_slice(&ISR_BLOB);
+
+        // Flat 64-bit micro-guest @ 0x1_0000 (41 bytes):
+        //   mov eax, 1; xor ecx, ecx; cpuid
+        //   mov dx, 0x3F8; mov al, 0x41; out dx, al
+        //   mov r8d, 0xD000_0000; mov eax, 0x1234_5678; mov [r8], eax
+        //   mov ebx, [r8 + 4]
+        //   pxor xmm0, xmm0   (guest SSE clobber — proves host FPU canary survives!)
+        //   sti; hlt
+        //   hlt
+        const GUEST_BLOB: [u8; 41] = [
+            0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x31, 0xC9, // xor ecx, ecx
+            0x0F, 0xA2, // cpuid
+            0x66, 0xBA, 0xF8, 0x03, // mov dx, 0x3F8
+            0xB0, 0x41, // mov al, 0x41
+            0xEE, // out dx, al
+            0x41, 0xB8, 0x00, 0x00, 0x00, 0xD0, // mov r8d, 0xD000_0000
+            0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x1234_5678
+            0x41, 0x89, 0x00, // mov dword ptr [r8], eax
+            0x41, 0x8B, 0x58, 0x04, // mov ebx, dword ptr [r8 + 4]
+            0x66, 0x0F, 0xEF, 0xC0, // pxor xmm0, xmm0
+            0xFB, // sti
+            0xF4, // hlt
+            0xF4, // hlt
+        ];
+        mem[0x1_0000..0x1_0000 + GUEST_BLOB.len()].copy_from_slice(&GUEST_BLOB);
+
+        hv::vm_vcpu_ctl(vm_id, 0, VCPU_CTL_CREATE, core::ptr::null_mut(), 0)?;
+
+        let mut sregs = VcpuSregs {
+            cs: VcpuSegment { base: 0, limit: 0xFFFF_FFFF, selector: 0x08, attrib: 0x0A9B },
+            ds: VcpuSegment { base: 0, limit: 0xFFFF_FFFF, selector: 0x10, attrib: 0x0C93 },
+            es: VcpuSegment { base: 0, limit: 0xFFFF_FFFF, selector: 0x10, attrib: 0x0C93 },
+            ss: VcpuSegment { base: 0, limit: 0xFFFF_FFFF, selector: 0x10, attrib: 0x0C93 },
+            fs: VcpuSegment::default(),
+            gs: VcpuSegment::default(),
+            tr: VcpuSegment { base: 0x5100, limit: 0x67, selector: 0x18, attrib: 0x008B },
+            ldt: VcpuSegment::default(),
+            gdt: VcpuDtable { base: 0x5000, limit: 39, _pad: [0; 3] },
+            idt: VcpuDtable { base: 0x4000, limit: 4095, _pad: [0; 3] },
+            cr0: 0x8005_0033,
+            cr2: 0,
+            cr3: 0x1000,
+            cr4: 0x0000_0620, // PAE | OSFXSR | OSXMMEXCPT
+            cr8: 0,
+            efer: 0x0000_0D00, // LME | LMA | NXE
+            apic_base: GUEST_DEFAULT_APIC_BASE,
+            pat: GUEST_DEFAULT_PAT,
+            ..VcpuSregs::default()
+        };
+        hv::vm_vcpu_ctl(vm_id, 0, VCPU_CTL_SET_SREGS, (&raw mut sregs).cast::<u8>(), core::mem::size_of::<VcpuSregs>())?;
+
+        let mut regs = VcpuRegs { rip: 0x1_0000, rsp: 0x2_0000, rflags: 0x2, ..VcpuRegs::default() };
+        hv::vm_vcpu_ctl(vm_id, 0, VCPU_CTL_SET_REGS, (&raw mut regs).cast::<u8>(), core::mem::size_of::<VcpuRegs>())?;
+
+        // Plant an XMM0 canary in host FPU state using strictly whitelisted fpu_save/fpu_restore.
+        let mut orig_fpu = FpuState::INIT;
+        let mut canary_fpu = FpuState::INIT;
+        canary_fpu.0[160..176].fill(0x5A); // XMM0 slot in FXSAVE64 image
+        let mut after_fpu = FpuState::INIT;
+        unsafe {
+            fpu_save(&mut orig_fpu);
+            fpu_restore(&canary_fpu);
+        }
+
+        let mut run = VcpuRunState::default();
+        let step_result = (|| -> TestResult {
+            // 1. CPUID leaf 1
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(run.exit_reason == VcpuExitReason::Cpuid as u32 && run.gpa_or_port == 1, "expected CPUID leaf 1, got reason={} leaf={:#x}", run.exit_reason, run.gpa_or_port);
+            let cpuid_ecx = run.data_hi as u32;
+            check!(cpuid_ecx & (1 << 31) != 0, "CPUID leaf 1 missing HYPERVISOR bit");
+            check!(cpuid_ecx & ((1 << 26) | (1 << 27) | (1 << 28)) == 0, "CPUID leaf 1 leaked XSAVE/AVX: {:#x}", cpuid_ecx);
+            run.complete_pending = 1;
+
+            // 2. OUT 0x3F8, al ('A' = 0x41)
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(
+                run.exit_reason == VcpuExitReason::IoOut as u32 && run.gpa_or_port == 0x3F8 && run.access_size == 1 && run.data == 0x41,
+                "expected IoOut 0x3F8 'A', got reason={} port={:#x} sz={} data={:#x}",
+                run.exit_reason,
+                run.gpa_or_port,
+                run.access_size,
+                run.data
+            );
+
+            // 3. MMIO write [0xD000_0000] = 0x1234_5678
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(
+                run.exit_reason == VcpuExitReason::MmioWrite as u32 && run.gpa_or_port == 0xD000_0000 && run.access_size == 4 && run.data == 0x1234_5678,
+                "expected MmioWrite 0xD0000000=0x12345678, got reason={} gpa={:#x} sz={} data={:#x}",
+                run.exit_reason,
+                run.gpa_or_port,
+                run.access_size,
+                run.data
+            );
+
+            // 4. MMIO read [0xD000_0004] -> reply 0xDEAD_BEEF
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(
+                run.exit_reason == VcpuExitReason::MmioRead as u32 && run.gpa_or_port == 0xD000_0004 && run.access_size == 4,
+                "expected MmioRead 0xD0000004, got reason={} gpa={:#x} sz={}",
+                run.exit_reason,
+                run.gpa_or_port,
+                run.access_size
+            );
+            run.data = 0xDEAD_BEEF;
+            run.complete_pending = 1;
+
+            // 5. Guest executes `pxor xmm0, xmm0; sti; hlt`
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(run.exit_reason == VcpuExitReason::Hlt as u32 && run.ready_for_irq == 1, "expected Hlt with ready_for_irq=1, got reason={} ready={}", run.exit_reason, run.ready_for_irq);
+
+            // 6. Inject IRQ 0x40 -> guest runs ISR (`mov ecx, 0xCAFE_BABE; iretq`), then hits final `hlt`
+            hv::vm_inject_irq(vm_id, 0, IrqInject { vector: 0x40, kind: IRQ_KIND_INTR, has_error_code: 0, _pad: 0, error_code: 0 })?;
+            hv::vm_vcpu_run(vm_id, 0, &mut run)?;
+            check!(run.exit_reason == VcpuExitReason::Hlt as u32, "expected second Hlt after IRQ 0x40, got reason={}", run.exit_reason);
+
+            let mut out_regs = VcpuRegs::default();
+            hv::vm_vcpu_ctl(vm_id, 0, VCPU_CTL_GET_REGS, (&raw mut out_regs).cast::<u8>(), core::mem::size_of::<VcpuRegs>())?;
+            check!(out_regs.rbx == 0xDEAD_BEEF, "guest ebx={:#x}, expected 0xDEAD_BEEF", out_regs.rbx);
+            check!(out_regs.rcx == 0xCAFE_BABE, "guest ecx={:#x}, expected 0xCAFE_BABE (IRQ 0x40 ISR)", out_regs.rcx);
+            Ok(())
+        })();
+
+        unsafe {
+            fpu_save(&mut after_fpu);
+            fpu_restore(&orig_fpu);
+        }
+        step_result?;
+        check!(after_fpu.0[160..176].iter().all(|&b| b == 0x5A), "host XMM0 canary corrupted across VMRUN/VMRESUME");
+        Ok(())
+    };
+
+    let res = run_microguest();
+    hv::vm_destroy(vm_id)?;
+    res?;
+
+    let frames1 = mm::free_frames();
+    check!(frames1 == frames0, "microguest leaked {} frames ({} -> {})", frames0 as i64 - frames1 as i64, frames0, frames1);
+    check!(rt::rt_core_ipi_count() == rt_ipis0, "hypervisor sent {} IPIs to Hard-RT cores", rt::rt_core_ipi_count() - rt_ipis0);
+    kprintln!("[hv] microguest ok via backend={} leaked_frames=0 rt_ipis=0", caps.backend);
+    Ok(())
+}
+
+/// Runs the in-kernel hypervisor self-test suite (skips cleanly when CPUID lacks SVM/VMX).
+pub fn hv_smoke_test(bi: &BootInfo) -> bool {
+    run_one("hv_guest_ram_vma_unmappable_guard", hv_guest_ram_vma_unmappable_guard, bi)
+        && run_one("hv_selftest_microguest_svm_or_vmx", hv_selftest_microguest_svm_or_vmx, bi)
+}
+
 /// Hard-RT threads created and destroyed at run time, under each SMT policy (Gate A).
 const RT_TESTS: [(&str, fn(&BootInfo) -> TestResult); 3] = [
     ("rt_dynamic_park_sibling_lifecycle_ok", rt_dynamic_park_sibling_lifecycle_ok),
@@ -2207,6 +2475,7 @@ pub fn run(bi: &BootInfo) -> bool {
         && run_one("dma_coherent_alloc_free_zero_leak_ok", dma_coherent_alloc_free_zero_leak_ok, bi)
         && run_one("pci_mmio_huge_and_msix_bounds_ok", pci_mmio_huge_and_msix_bounds_ok, bi)
         && PLATFORM_TESTS.iter().all(|&(name, test)| run_one(name, test, bi))
+        && hv_smoke_test(bi)
         && run_devices(bi)
 }
 

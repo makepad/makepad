@@ -76,14 +76,14 @@ fn serve_h2(listener: &TcpListener) {
                     [
                         b":method" as &[u8],
                         b":scheme",
-                        b":authority",
                         b":path",
+                        b":authority",
                         b"x-test"
                     ]
                 );
                 assert_eq!(fields[1].1, b"https");
-                assert_eq!(fields[2].1, b"example.test");
-                ids.insert(String::from_utf8(fields[3].1.clone()).unwrap(), id);
+                assert_eq!(fields[3].1, b"example.test");
+                ids.insert(String::from_utf8(fields[2].1.clone()).unwrap(), id);
             }
             _ => panic!("unexpected frame {kind}"),
         }
@@ -133,7 +133,7 @@ fn shared_h2_streams_flow_control_goaway_and_http1_fallback() {
     // The test connector supplies the negotiated protocol. Every byte after
     // ALPN, including the fallback exchanges, runs through the production pool.
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
+    let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
         serve_h2(&listener);
         let mut reader = BufReader::new(accept(&listener));
@@ -162,13 +162,7 @@ fn shared_h2_streams_flow_control_goaway_and_http1_fallback() {
     let connect = || {
         let number = connections.fetch_add(1, Ordering::SeqCst);
         assert!(number < 2, "unexpected extra origin connection");
-        let socket = SocketStream::connect_timeout(
-            "127.0.0.1",
-            &port,
-            false,
-            false,
-            Duration::from_secs(5),
-        )?;
+        let socket = BrowserStream::connect_plain("127.0.0.1", port, Duration::from_secs(5))?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         if number == 0 {
             Ok(Fresh::Http2(h2::Client::start(socket)?))

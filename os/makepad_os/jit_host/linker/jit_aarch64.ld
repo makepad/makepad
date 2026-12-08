@@ -41,6 +41,11 @@ SECTIONS {
     } :data
     .fini_array : { KEEP(*(.fini_array .fini_array.*)) } :data
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
+    relax_api ALIGN(8) : {
+        __start_relax_api = .;
+        KEEP(*(relax_api relax_api.*))
+        __stop_relax_api = .;
+    } :data
     .got : { *(.got .got.*) } :data
     .got.plt : { *(.got.plt .got.plt.*) } :data
     .data : { *(.data .data.*) } :data

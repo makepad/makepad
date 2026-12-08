@@ -1,15 +1,25 @@
+#![forbid(unsafe_code)]
+
 use crate::{
-    client::{accept_encoding, compute_referrer, is_potentially_trustworthy, mode_token},
+    client::{compute_referrer, BrowserHeaders},
     cors::{check_origin, filter_response, Preflights},
     decode::decode_body,
-    http::{check_headers, remove, single, token, values},
+    http::{check_headers, parse_content_length, remove, single, split_header_values, token, values},
     schemes::fetch_local,
-    BlobRegistry, ClientProfile, CookieJar, CredentialsMode, Headers, NetError, NetLimits,
-    NetTransport, Origin, RawHttpRequest, RawHttpResponse, ReferrerPolicy, RequestDestination,
+    BlobRegistry, ClientProfile, CookieJar, CredentialsMode, Headers, HttpProtocol, NetError, NetLimits,
+    NetTiming, NetTransport, Origin, RawHttpRequest, RawHttpResponse, ReferrerPolicy, RequestDestination,
     RequestMode, SharedCookieJar, SocketTransport, Url,
 };
 
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    #[default]
+    Follow,
+    Error,
+    Manual,
+}
 
 #[derive(Clone, Debug)]
 pub struct FetchRequest {
@@ -20,6 +30,7 @@ pub struct FetchRequest {
     pub origin: Option<Origin>,
     pub mode: RequestMode,
     pub credentials: CredentialsMode,
+    pub redirect: RedirectMode,
 }
 impl FetchRequest {
     /// Browser navigation. Script fetches use the calling document's origin.
@@ -32,6 +43,7 @@ impl FetchRequest {
             origin: None,
             mode: RequestMode::Navigate,
             credentials: CredentialsMode::Include,
+            redirect: RedirectMode::Follow,
         }
     }
     pub fn cors(url: Url, origin: Origin) -> Self {
@@ -39,6 +51,15 @@ impl FetchRequest {
             origin: Some(origin),
             mode: RequestMode::Cors,
             credentials: CredentialsMode::SameOrigin,
+            ..Self::get(url)
+        }
+    }
+    /// The navigation of an `<iframe>` (or `<frame>`) whose parent document is at
+    /// `parent_origin`: a navigate-mode, credentialed load that is never browser-initiated.
+    /// Pair it with `RequestDestination::Iframe` metadata.
+    pub fn iframe_navigate(url: Url, parent_origin: Origin) -> Self {
+        Self {
+            origin: Some(parent_origin),
             ..Self::get(url)
         }
     }
@@ -87,7 +108,25 @@ pub struct FetchResponse {
     pub headers: Headers,
     pub body: Vec<u8>,
     pub redirected: bool,
+    pub manual_redirect: bool,
+    /// Every URL visited during the fetch, from the initial request through
+    /// each redirect hop (`url_list.last() == Some(&url)`).
+    pub url_list: Vec<Url>,
+    /// True when the initial request or any redirect hop crossed origins
+    /// relative to the initiating document origin.
+    pub cross_origin_chain: bool,
 }
+
+#[derive(Clone, Debug)]
+pub struct DetailedFetchResponse {
+    pub response: FetchResponse,
+    pub timing: NetTiming,
+    pub request_headers: Headers,
+    /// Unfiltered response headers as received on the wire (for DevTools).
+    pub raw_response_headers: Headers,
+    pub redirect_count: u8,
+}
+
 impl FetchResponse {
     /// The first value of the header `name`, matched without case.
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -96,6 +135,15 @@ impl FetchResponse {
     }
     pub fn content_type(&self) -> Option<&str> {
         self.header("content-type")
+    }
+    /// Every URL visited during the fetch, including redirect hops.
+    pub fn url_list(&self) -> &[Url] {
+        &self.url_list
+    }
+    /// True when every URL in the fetch and redirect chain is same-origin
+    /// with the request's origin (or a direct `data:` URL).
+    pub fn is_same_origin_chain(&self) -> bool {
+        !self.cross_origin_chain
     }
 }
 pub struct FetchClient<T: NetTransport = SocketTransport> {
@@ -132,7 +180,7 @@ impl<T: NetTransport> FetchClient<T> {
         Fetch {
             transport: &self.transport, limits: &self.limits, profile: &self.profile,
             cookies: CookieStore::Exclusive(&mut self.cookies), blobs: Table::Exclusive(&mut self.blobs),
-            preflights: Table::Exclusive(&mut self.preflights),
+            preflights: Table::Exclusive(&mut self.preflights), detail: None,
         }.execute(req, meta)
     }
 }
@@ -167,12 +215,32 @@ impl<T: NetTransport> SharedFetchClient<T> {
         self.fetch_with_meta(req, meta)
     }
 
+    /// Fetch under the usual policy, also reporting what went over the wire: the timing of
+    /// every hop added up, and the last hop's request head and unfiltered response head (the
+    /// fields CORS filtering and `Set-Cookie` removal take out of `response`). Costs one clone
+    /// of both header lists per hop.
+    pub fn fetch_with_meta_detailed(
+        &self,
+        req: FetchRequest,
+        meta: FetchMetadata,
+    ) -> Result<DetailedFetchResponse, NetError> {
+        let mut detail = WireDetail::default();
+        let response = self.run(Some(&mut detail)).execute(req, meta)?;
+        let redirect_count = response.url_list.len().saturating_sub(1).min(u8::MAX as usize) as u8;
+        let WireDetail { timing, request_headers, raw_response_headers } = detail;
+        Ok(DetailedFetchResponse { response, timing, request_headers, raw_response_headers, redirect_count })
+    }
+
     pub fn fetch_with_meta(&self, req: FetchRequest, meta: FetchMetadata) -> Result<FetchResponse, NetError> {
+        self.run(None).execute(req, meta)
+    }
+
+    fn run<'a>(&'a self, detail: Option<&'a mut WireDetail>) -> Fetch<'a, T> {
         Fetch {
             transport: &self.transport, limits: &self.limits, profile: &self.profile,
             cookies: CookieStore::Shared(&self.cookies), blobs: Table::Shared(&self.blobs),
-            preflights: Table::Shared(&self.preflights),
-        }.execute(req, meta)
+            preflights: Table::Shared(&self.preflights), detail,
+        }
     }
 }
 
@@ -219,14 +287,130 @@ struct Fetch<'a, T> {
     cookies: CookieStore<'a>,
     blobs: Table<'a, BlobRegistry>,
     preflights: Table<'a, Preflights>,
+    /// Where a detailed fetch records its wire exchange; `None` reads no clock.
+    detail: Option<&'a mut WireDetail>,
+}
+
+#[derive(Default)]
+struct WireDetail {
+    timing: NetTiming,
+    request_headers: Headers,
+    raw_response_headers: Headers,
+}
+
+impl WireDetail {
+    fn hop(&mut self, timing: NetTiming, request: &Headers, response: &Headers) {
+        self.timing.add_hop(timing);
+        self.request_headers.clone_from(request);
+        self.raw_response_headers.clone_from(response);
+    }
+}
+
+/// WHATWG Fetch §2.9 bad-port list (sorted for binary search).
+const BAD_PORTS: [u16; 83] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+    102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427,
+    465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+    6668, 6669, 6679, 6697, 10080,
+];
+
+/// True when `(scheme, port)` is blocked by WHATWG Fetch §2.9 port blocking.
+/// Port 21 is allowed only for `ftp`; all other entries in the Fetch bad-port
+/// table are blocked.
+pub fn is_bad_port(scheme: &str, port: u16) -> bool {
+    if scheme.eq_ignore_ascii_case("ftp") && port == 21 {
+        return false;
+    }
+    BAD_PORTS.binary_search(&port).is_ok()
+}
+
+/// True when `url` targets a port blocked by WHATWG Fetch §2.9.
+pub fn is_blocked_port(url: &Url) -> bool {
+    url.effective_port()
+        .is_some_and(|port| is_bad_port(url.scheme(), port))
+}
+
+/// True if `method` is a WHATWG Fetch §2.2.1 forbidden method (`CONNECT`, `TRACE`, `TRACK`).
+pub fn is_forbidden_method(method: &str) -> bool {
+    ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m))
+}
+
+/// Normalizes an HTTP method per WHATWG Fetch §2.2.1 (valid token, rejects
+/// forbidden methods, uppercases `DELETE`/`GET`/`HEAD`/`OPTIONS`/`POST`/`PUT`).
+pub fn normalize_method(method: &str) -> Result<String, NetError> {
+    if !token(method) {
+        return Err(NetError::InvalidHttp("invalid method"));
+    }
+    if is_forbidden_method(method) {
+        return Err(NetError::InvalidHttp("forbidden fetch method"));
+    }
+    let upper = method.to_ascii_uppercase();
+    if matches!(upper.as_str(), "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") {
+        Ok(upper)
+    } else {
+        Ok(method.to_owned())
+    }
+}
+
+/// True if `name` is a WHATWG Fetch §2.2.2 forbidden response-header name
+/// (`Set-Cookie`, `Set-Cookie2`).
+pub fn is_forbidden_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
+}
+
+/// True if `(name, value)` is a WHATWG Fetch §2.2.2 forbidden request-header.
+pub fn is_forbidden_request_header(name: &str, value: &str) -> bool {
+    let k = name.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "host"
+            | "accept-charset"
+            | "available-dictionary"
+            | "date"
+            | "dictionary-id"
+            | "dnt"
+            | "keep-alive"
+            | "referer"
+            | "set-cookie"
+            | "via"
+            | "connection"
+            | "transfer-encoding"
+            | "content-length"
+            | "origin"
+            | "upgrade"
+            | "trailer"
+            | "expect"
+            | "te"
+            | "accept-encoding"
+            | "access-control-request-method"
+            | "access-control-request-headers"
+            | "cookie"
+            | "cookie2"
+    ) || k.starts_with("sec-")
+        || k.starts_with("proxy-")
+        || (matches!(
+            k.as_str(),
+            "x-http-method" | "x-http-method-override" | "x-method-override"
+        ) && split_header_values(value)
+            .iter()
+            .any(|m| is_forbidden_method(m)))
 }
 
 fn forbidden_method(method: &str) -> bool {
-    ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m))
+    is_forbidden_method(method)
 }
 
 impl<T: NetTransport> Fetch<'_, T> {
     fn execute(&mut self, req: FetchRequest, meta: FetchMetadata) -> Result<FetchResponse, NetError> {
+        if !crate::diag::diag_enabled() { return self.execute_inner(req, meta, None); }
+        let mut hop = crate::diag::Hop::new(&req, &meta);
+        let result = self.execute_inner(req, meta, Some(&mut hop));
+        match &result { Ok(_) => hop.success(), Err(e) => hop.error(e) }
+        result
+    }
+
+    fn execute_inner(&mut self, req: FetchRequest, meta: FetchMetadata, mut diag: Option<&mut crate::diag::Hop>) -> Result<FetchResponse, NetError> {
         let FetchRequest {
             url,
             mut method,
@@ -235,6 +419,7 @@ impl<T: NetTransport> Fetch<'_, T> {
             origin,
             mode,
             credentials,
+            redirect,
         } = req;
         if !token(&method) {
             return Err(NetError::InvalidHttp("invalid method"));
@@ -254,39 +439,19 @@ impl<T: NetTransport> Fetch<'_, T> {
         }
         check_headers(&author, self.limits)?;
         for (k, v) in &author {
-            let k = k.to_ascii_lowercase();
-            if matches!(
-                k.as_str(),
-                "host"
-                    | "accept-charset"
-                    | "date"
-                    | "dnt"
-                    | "keep-alive"
-                    | "referer"
-                    | "set-cookie"
-                    | "via"
-                    | "connection"
-                    | "transfer-encoding"
-                    | "content-length"
-                    | "origin"
-                    | "upgrade"
-                    | "trailer"
-                    | "expect"
-                    | "te"
-                    | "accept-encoding"
-                    | "access-control-request-method"
-                    | "access-control-request-headers"
-            ) || k.starts_with("sec-")
-                || k.starts_with("proxy-")
-                || (mode != RequestMode::Navigate && matches!(k.as_str(), "cookie" | "cookie2"))
-                || (matches!(k.as_str(), "x-http-method" | "x-http-method-override" | "x-method-override")
-                    && v.split(',').any(|m| forbidden_method(m.trim_matches([' ', '\t']))))
-            {
+            let allow_nav_cookie = mode == RequestMode::Navigate
+                && (k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("cookie2"));
+            if !allow_nav_cookie && is_forbidden_request_header(k, v) {
                 return Err(NetError::InvalidHttp("forbidden fetch header"));
             }
         }
         let FetchMetadata { destination, mut referrer, mut referrer_policy, user_activated } = meta;
-        let browser_initiated = origin.is_none() && referrer.is_none() && mode == RequestMode::Navigate;
+        // RFC 6265bis' "top-level navigation": cross-site SameSite=Lax cookies are sent and
+        // SameSite cookies stored only for it.
+        let top_level_navigation = mode == RequestMode::Navigate && destination == RequestDestination::Document;
+        // Only a top-level load can be the user's own (`Sec-Fetch-Site: none`); a frame whose
+        // referrer was withheld (`no-referrer`) still has a parent document.
+        let browser_initiated = origin.is_none() && referrer.is_none() && top_level_navigation;
         let document = match origin {
             Some(origin) => origin,
             None if mode == RequestMode::Navigate => referrer.as_ref().unwrap_or(&url).origin(),
@@ -299,6 +464,7 @@ impl<T: NetTransport> Fetch<'_, T> {
             headers: vec![],
             body,
         };
+        let mut url_list = vec![wire.url.clone()];
         let mut redirects = 0;
         let mut cors_chain = false;
         let mut origin_chain = true;
@@ -307,11 +473,18 @@ impl<T: NetTransport> Fetch<'_, T> {
             let target = wire.url.origin();
             let cross = !document.same_origin(&target);
             let http = matches!(wire.url.scheme(), "http" | "https");
-            if mode == RequestMode::SameOrigin && cross {
+            let is_direct_data = wire.url.scheme() == "data" && redirects == 0;
+            if mode == RequestMode::SameOrigin && cross && !is_direct_data {
+                return Err(NetError::Cors);
+            }
+            if http
+                && mode == RequestMode::Cors
+                && (!wire.url.username().is_empty() || !wire.url.password().is_empty())
+            {
                 return Err(NetError::Cors);
             }
             cors_chain |= http && mode == RequestMode::Cors && cross;
-            origin_chain &= !cross;
+            origin_chain &= !cross || is_direct_data;
             site_chain &= self.cookies.with(|jar| jar.same_site(&document, &target));
             // Fetch Metadata §2.1: a user-started navigation stays "none".
             let sec_fetch_site = if browser_initiated {
@@ -327,29 +500,35 @@ impl<T: NetTransport> Fetch<'_, T> {
                 || (credentials == CredentialsMode::SameOrigin && origin_chain);
             wire.headers.clone_from(&author);
             let res = if http {
+                // WHATWG Fetch §2.9: block requests to bad ports before preflight or transport.
+                if is_blocked_port(&wire.url) {
+                    return Err(NetError::InvalidHttp("blocked port"));
+                }
+                // Referrer Policy §8.3 runs again on every hop and also feeds
+                // any CORS-preflight request (WHATWG Fetch §4.9 step 1).
+                let referer =
+                    referrer.as_ref().and_then(|r| compute_referrer(r, &wire.url, referrer_policy));
                 // Only author headers decide the preflight: run it before any
                 // browser-managed header joins the request.
                 if cors_chain {
-                    let missing = self.preflights.with(|cache| cache.missing(&wire, &wire_origin, credentials));
-                    if let Some(key) = missing {
-                        if let Some(expiry) = key.request(
-                            self.transport, &wire, &wire_origin, credentials, self.limits,
-                            self.profile, sec_fetch_site,
-                        )? {
-                            self.preflights.with(|cache| cache.record(key, expiry));
-                        }
+                    let missing = self
+                        .preflights
+                        .with(|cache| cache.missing(&wire, &wire_origin, credentials));
+                    if let Some(plan) = missing {
+                        let result = plan.request(
+                            self.transport,
+                            &wire,
+                            &wire_origin,
+                            credentials,
+                            self.limits,
+                            self.profile,
+                            sec_fetch_site,
+                            referer.as_deref(),
+                        )?;
+                        self.preflights.with(|cache| cache.record(result));
                     }
                 }
-                // Referrer Policy §8.3 runs again on every hop.
-                let referer = referrer.as_ref().and_then(|r| compute_referrer(r, &wire.url, referrer_policy));
-                self.push_browser_headers(&mut wire, BrowserHeaders {
-                    destination,
-                    mode,
-                    sec_fetch_site,
-                    user_activated,
-                    referer,
-                });
-                if cors_chain || !matches!(wire.method.as_str(), "GET" | "HEAD") {
+                let origin = if cors_chain || !matches!(wire.method.as_str(), "GET" | "HEAD") {
                     let withhold = mode != RequestMode::Cors && match referrer_policy {
                         ReferrerPolicy::NoReferrer => true,
                         ReferrerPolicy::SameOrigin => cross,
@@ -360,60 +539,118 @@ impl<T: NetTransport> Fetch<'_, T> {
                         }
                         _ => false,
                     };
-                    let value = if withhold { "null".into() } else { wire_origin.to_string() };
-                    wire.headers.push(("Origin".into(), value));
-                }
-                if send_credentials {
-                    let lax_navigation = mode == RequestMode::Navigate
+                    Some(if withhold { "null".into() } else { wire_origin.to_string() })
+                } else {
+                    None
+                };
+                let log_nav = diag.is_some() && mode == RequestMode::Navigate;
+                let mut jar_names = (log_nav && values(&wire.headers, "cookie").next().is_none()).then(String::new);
+                let jar_cookie = if send_credentials {
+                    // RFC 6265bis §5.8.3.2: SameSite=Lax rides along cross-site only on a safe
+                    // top-level navigation; a nested one (an iframe) sends SameSite=None only.
+                    let lax_navigation = top_level_navigation
                         && matches!(wire.method.as_str(), "GET" | "HEAD" | "OPTIONS");
                     let cookies = self.cookies.with(|jar| jar.select_mut(
                         &wire.url,
                         true,
                         site_chain,
                         lax_navigation,
-                        makepad_civil_time::now_secs(),
+                        makepad_civil_time::now_secs(), jar_names.as_mut(),
                     ));
-                    if !cookies.is_empty() && values(&wire.headers, "cookie").next().is_none() {
-                        wire.headers.push(("Cookie".into(), cookies));
-                    }
+                    (!cookies.is_empty()).then_some(cookies)
                 } else {
                     remove(&mut wire.headers, "cookie");
                     remove(&mut wire.headers, "cookie2");
+                    None
+                };
+                self.profile.assemble_headers(&mut wire, BrowserHeaders {
+                    destination, mode, sec_fetch_site, user_activated,
+                    referer: referer.as_deref(), origin: origin.as_deref(), jar_cookie: jar_cookie.as_deref(),
+                });
+                if log_nav {
+                    crate::diag::nav_headers(&wire, jar_names.as_deref(), destination, self.profile.wire_profile);
                 }
-                let res = self.transport.round_trip(&wire, self.limits)?;
-                check_headers(&res.headers, self.limits)?;
-                if res.body.len() > self.limits.max_body_bytes {
-                    return Err(NetError::ResponseTooLarge);
-                }
-                if send_credentials {
-                    let mut stored = false;
-                    for field in values(&res.headers, "set-cookie") {
-                        stored |= self.cookies.with(|jar| jar.set_from_response(
-                            &wire.url,
-                            field,
-                            site_chain || mode == RequestMode::Navigate,
-                        ));
+                let round_trip_res = (|| -> Result<RawHttpResponse, NetError> {
+                    let res = if self.detail.is_some() || diag.is_some() {
+                        let (res, timing) = self.transport.round_trip_timed(&wire, self.limits)?;
+                        if let Some(detail) = self.detail.as_deref_mut() { detail.hop(timing, &wire.headers, &res.headers); }
+                        if let Some(hop) = diag.as_deref_mut() { hop.received(&wire, &res, timing); }
+                        res
+                    } else { self.transport.round_trip(&wire, self.limits)? };
+                    check_headers(&res.headers, self.limits)?;
+                    if res.body.len() > self.limits.max_body_bytes {
+                        return Err(NetError::ResponseTooLarge);
                     }
-                    if stored {
-                        self.cookies.flush();
+                    if send_credentials {
+                        let mut stored = false;
+                        for field in values(&res.headers, "set-cookie") {
+                            let same_site = site_chain || top_level_navigation;
+                            stored |= if diag.is_some() {
+                                let outcome = self.cookies.with(|jar| jar.set_from_response_detailed(&wire.url, field, same_site));
+                                crate::diag::set_cookie(&wire.url, &outcome);
+                                outcome.accepted
+                            } else {
+                                self.cookies.with(|jar| jar.set_from_response(&wire.url, field, same_site))
+                            };
+                        }
+                        if stored {
+                            self.cookies.flush();
+                        }
+                    } else if diag.is_some() {
+                        let count = values(&res.headers, "set-cookie").count();
+                        if count > 0 { crate::diag::emit(format_args!("set-cookie-skipped {} count={count} reason=credentials_omitted", crate::diag::sanitize_url(&wire.url))); }
+                    }
+                    if cors_chain {
+                        check_origin(&res.headers, &wire_origin, credentials)?;
+                    }
+                    Ok(res)
+                })();
+                match round_trip_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if cors_chain {
+                            let url_key = wire.url.without_fragment();
+                            self.preflights
+                                .with(|cache| cache.clear(&wire_origin, &url_key));
+                        }
+                        return Err(err);
                     }
                 }
-                if cors_chain {
-                    check_origin(&res.headers, &wire_origin, credentials)?;
-                }
-                res
             } else {
-                if !matches!(wire.method.as_str(), "GET" | "HEAD") {
-                    return Err(NetError::UnsupportedScheme);
-                }
-                if wire.url.scheme() == "blob" {
-                    self.blobs.with(|blobs| fetch_local(&wire.url, &document, blobs, self.limits))?
-                } else {
-                    fetch_local(&wire.url, &document, &BlobRegistry::default(), self.limits)?
-                }
+                let res = match wire.url.scheme() {
+                    "data" => fetch_local(&wire.url, &document, &BlobRegistry::default(), self.limits)?,
+                    "blob" => {
+                        if wire.method != "GET" {
+                            return Err(NetError::UnsupportedScheme);
+                        }
+                        self.blobs.with(|blobs| fetch_local(&wire.url, &document, blobs, self.limits))?
+                    }
+                    "about" => {
+                        if mode != RequestMode::Navigate
+                            || !matches!(wire.method.as_str(), "GET" | "HEAD")
+                        {
+                            return Err(NetError::UnsupportedScheme);
+                        }
+                        fetch_local(&wire.url, &document, &BlobRegistry::default(), self.limits)?
+                    }
+                    _ => return Err(NetError::UnsupportedScheme),
+                };
+                let local = NetTiming { protocol: HttpProtocol::Local, transfer_bytes: res.body.len(), ..NetTiming::default() };
+                if let Some(detail) = self.detail.as_deref_mut() { detail.hop(local, &wire.headers, &res.headers); }
+                if let Some(hop) = diag.as_deref_mut() { hop.received(&wire, &res, local); }
+                res
             };
+            let mut manual_redirect = false;
             if matches!(res.status, 301 | 302 | 303 | 307 | 308) {
-                if let Some(location) = single(&res.headers, "location")? {
+                let location = match redirect {
+                    RedirectMode::Error => return Err(NetError::InvalidHttp("redirect disallowed")),
+                    RedirectMode::Manual => {
+                        manual_redirect = true;
+                        None
+                    }
+                    RedirectMode::Follow => single(&res.headers, "location")?,
+                };
+                if let Some(location) = location {
                     if redirects == self.limits.max_redirects {
                         return Err(NetError::TooManyRedirects);
                     }
@@ -459,6 +696,11 @@ impl<T: NetTransport> Fetch<'_, T> {
                             remove(&mut author, name);
                         }
                     }
+                    if let Some(hop) = diag.as_deref_mut() {
+                        hop.success();
+                        hop.advance(&wire.method, &next);
+                    }
+                    url_list.push(next.clone());
                     wire.url = next;
                     redirects += 1;
                     continue;
@@ -467,11 +709,18 @@ impl<T: NetTransport> Fetch<'_, T> {
             let RawHttpResponse {
                 status,
                 mut headers,
-                body,
+                mut body,
             } = res;
-            let body = if wire.method == "HEAD" || matches!(status, 204 | 205 | 304) {
+            let body = if manual_redirect || wire.method == "HEAD" || matches!(status, 204 | 205 | 304) {
                 vec![]
             } else {
+                if values(&headers, "transfer-encoding").next().is_none() {
+                    if let Some(len) = parse_content_length(&headers)? {
+                        if body.len() > len {
+                            body.truncate(len);
+                        }
+                    }
+                }
                 let coding = values(&headers, "content-encoding").collect::<Vec<_>>().join(",");
                 decode_body(body, &coding, self.limits.max_decompressed_bytes)?
             };
@@ -482,55 +731,10 @@ impl<T: NetTransport> Fetch<'_, T> {
                 headers,
                 body,
                 redirected: redirects > 0,
+                manual_redirect,
+                url_list,
+                cross_origin_chain: !origin_chain,
             });
-        }
-    }
-}
-
-struct BrowserHeaders<'a> {
-    destination: RequestDestination,
-    mode: RequestMode,
-    sec_fetch_site: &'a str,
-    user_activated: bool,
-    referer: Option<String>,
-}
-
-impl<T: NetTransport> Fetch<'_, T> {
-    /// Safari's browser-managed request headers. An author-set field of the
-    /// same name wins; `Accept-Encoding` and `Sec-` names are browser-only.
-    fn push_browser_headers(&self, wire: &mut RawHttpRequest, h: BrowserHeaders) {
-        let profile = self.profile;
-        let mut push = |name: &str, value: &str| {
-            if values(&wire.headers, name).next().is_none() {
-                wire.headers.push((name.into(), value.into()));
-            }
-        };
-        if !profile.user_agent.is_empty() {
-            push("User-Agent", &profile.user_agent);
-        }
-        push("Accept", h.destination.accept());
-        if !profile.accept_language.is_empty() {
-            push("Accept-Language", &profile.accept_language);
-        }
-        if h.destination == RequestDestination::Document {
-            push("Upgrade-Insecure-Requests", "1");
-        }
-        if let Some(referer) = &h.referer {
-            push("Referer", referer);
-        }
-        let encoding = if values(&wire.headers, "range").next().is_some() {
-            "identity"
-        } else {
-            accept_encoding(&wire.url)
-        };
-        wire.headers.push(("Accept-Encoding".into(), encoding.into()));
-        if profile.send_fetch_metadata && is_potentially_trustworthy(&wire.url) {
-            wire.headers.push(("Sec-Fetch-Dest".into(), h.destination.as_str().into()));
-            wire.headers.push(("Sec-Fetch-Mode".into(), mode_token(h.mode).into()));
-            wire.headers.push(("Sec-Fetch-Site".into(), h.sec_fetch_site.into()));
-            if h.mode == RequestMode::Navigate && h.user_activated {
-                wire.headers.push(("Sec-Fetch-User".into(), "?1".into()));
-            }
         }
     }
 }

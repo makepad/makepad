@@ -321,3 +321,59 @@ fn nested_filter_order_restoration_and_fallbacks() {
     assert!(folded[2].matrix.is_none());
     assert_eq!((plan.stats.unsupported_effects, fallback.stats.unsupported_effects), (0, 1));
 }
+
+#[test]
+fn backdrop_host_plans_root_crop_and_handles_folded_opacity() {
+    let r = wt::Rect::new(20., 20., 40., 40.);
+    let host = PushGroup { blend: wt::BlendMode::Normal, isolate: false };
+    let blur = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::Blur(2.)] };
+    let tint = BackdropFilter { rect: r, radii: wt::BorderRadii::ZERO, ops: vec![wt::FilterOp::ColorMatrix([0.5; 20])] };
+    let ellipse = wt::ClipShape::Ellipse { center: wt::Point::new(40., 40.), radii: wt::Size::new(20., 20.) };
+
+    // Opacity + backdrop-filter under PushBackdropHost.
+    let list1 = page(vec![fill(V), host.clone(), PushOpacity(0.5), blur.clone(), fill(r), PopOpacity, PopGroup]);
+    let p = plan_paint(&list1);
+    assert_eq!((p.stats.layers, p.layers[0].kind, p.layers[1].kind), (2, LayerKind::Root, LayerKind::Opacity));
+    assert!(p.layers[1].backdrops[0].host_region.is_some());
+
+    // Single-child Opacity folds into ClipShape; host crop routes directly to ClipShape.
+    let list2 = page(vec![fill(V), host.clone(), PushOpacity(0.5), PushClipShape(ellipse), blur, fill(r), PopClip, PopOpacity, PopGroup]);
+    let p2 = plan_paint(&list2);
+    assert_eq!((p2.stats.layers, p2.layers[0].kind, p2.layers[1].kind), (2, LayerKind::Root, LayerKind::ClipShape));
+    assert!(p2.layers[1].backdrops[0].host_region.is_some());
+
+    // Backdrop root isolation: own backdrop reads Root host crop; descendant backdrop reads Isolate layer.
+    let list3 = page(vec![fill(V), host, PushGroup { blend: wt::BlendMode::Normal, isolate: true }, tint.clone(), fill(r), tint, PopGroup, PopGroup]);
+    let p3 = plan_paint(&list3);
+    assert_eq!((p3.stats.layers, p3.layers[0].kind, p3.layers[1].kind), (2, LayerKind::Root, LayerKind::Isolate));
+    assert_eq!(p3.layers[1].backdrops.len(), 2);
+    assert!(p3.layers[1].backdrops[0].host_region.is_some() && p3.layers[1].backdrops[1].host_region.is_none());
+}
+
+#[test]
+fn paint_plan_scratch_reuse_produces_identical_plan_across_100_frames() {
+    use crate::{plan_windowed_into, DisplayListSpatialIndex};
+    let list = page(vec![
+        PushClip { rect: V, radii: Default::default() },
+        PushClipShape(wt::ClipShape::Ellipse { center: wt::Point::new(40., 35.), radii: wt::Size::new(20., 25.) }),
+        PushOpacity(0.6), fill(V), fill(V), PopOpacity,
+        BackdropFilter { rect: V, radii: Default::default(), ops: vec![wt::FilterOp::Blur(1.)] }, PopClip, PopClip,
+    ]);
+    let plain = page(vec![fill(V)]);
+    let indices = [DisplayListSpatialIndex::build(&list), DisplayListSpatialIndex::build(&plain)];
+    let lists = [&list, &plain];
+    let expected = lists.map(plan_paint);
+    let mut scratch = PaintPlanScratch::default();
+    let mut buffers = None;
+    for frame in 0..100 {
+        let i = frame % 2;
+        plan_windowed_into(lists[i], &indices[i], V, PlanEnv::default(), &mut scratch);
+        let ops: Vec<_> = scratch.ops.iter().cloned().map(|op| op.into_borrowed(lists[i])).collect();
+        let layers: Vec<_> = scratch.layers.iter().cloned().map(|l| l.into_borrowed(lists[i])).collect();
+        assert_eq!(ops, expected[i].ops, "frame {frame}");
+        assert_eq!(layers, expected[i].layers);
+        assert_eq!(scratch.stats, expected[i].stats);
+        let current = (scratch.ops.as_ptr(), scratch.layers.as_ptr(), scratch.stack.as_ptr(), scratch.clips.as_ptr());
+        assert_eq!(*buffers.get_or_insert(current), current, "warmed buffers moved at frame {frame}");
+    }
+}

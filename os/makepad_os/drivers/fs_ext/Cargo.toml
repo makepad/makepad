@@ -1,0 +1,15 @@
+[package]
+name = "makepad-os-fs-ext"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "fs_ext"
+
+[dependencies]
+makepad-os-fs-common = { path = "../fs_common" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../core", features = ["alloc"] }

@@ -261,10 +261,12 @@ fn combinators_and_nth_child_not_is_where() {
         "[data-k~='two']",
         "[lang|='en']",
         "[lang='EN-us' i]",
+        // HTML §4.16.2: `lang` is one of the attributes whose values select ASCII case-insensitively.
+        "[lang='EN-us']",
     ] {
         assert!(m(sel, a), "{sel} must match");
     }
-    for sel in ["[lang='EN-us']", "a[href='nope']", "[data-k~='tw']", "[title]", "[lang|='e']"] {
+    for sel in ["[data-k~='TWO']", "[lang='EN-us' s]", "a[href='nope']", "[data-k~='tw']", "[title]", "[lang|='e']"] {
         assert!(!m(sel, a), "{sel} must not match");
     }
 
@@ -591,7 +593,7 @@ fn nesting_overflow_clip_outline_and_background_layers() {
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Clip, Overflow::Visible), "visible beside clip stays visible");
     assert!(!b.is_scroll_container() && b.clips_overflow() && b.clip_axes() == (true, false));
     let b = s("overflow-x: clip; overflow-y: scroll");
-    assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Scroll), "clip beside a scroller computes to hidden");
+    assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Scroll), "clip beside a scroller becomes hidden");
     let b = s("overflow-inline: hidden");
     assert_eq!((b.overflow_x, b.overflow_y), (Overflow::Hidden, Overflow::Auto), "a logical alias");
 
@@ -758,4 +760,121 @@ fn slot_ua_display_contents() {
     let root = engine.compute_style(doc.el(html), None, &[], ViewportCtx::default());
     let style = engine.compute_style(doc.el(slot), Some(&root), &[], ViewportCtx::default());
     assert_eq!(style.box_style.display, Display::Contents);
+}
+
+#[test]
+fn pseudo_early_out_matches_full_cascade() {
+    use makepad_web_css::{AncestorBloom, ContainerScope, StyleScratch};
+    use PseudoElement::{After, Before, Marker};
+    let (doc, host, item, slot) = shadow_doc();
+    let vp = ViewportCtx::default();
+    let parent = ComputedStyle::default();
+    let content = "content:'generated'; color:red";
+    let reference = engine("").compute_style(doc.el(item), Some(&parent), &parse_inline_style(content), vp);
+    let mut scratch = StyleScratch::new();
+    for (selector, matches) in [("", false), (".missing", false), ("*", true), (".big > .item", true)] {
+        let css = if selector.is_empty() { String::new() } else {
+            format!("{selector}::before,{selector}::after,{selector}::marker{{{content}}}")
+        };
+        let e = engine(&css);
+        let bloom = AncestorBloom::from_ancestors(doc.el(item));
+        for pseudo in [Before, After, Marker] {
+            let got = e.compute_pseudo_style_scoped_cq_bloom_with_scratch(doc.el(item), pseudo, &parent,
+                vp, Default::default(), ContainerScope::EMPTY, Some(&bloom), &mut scratch);
+            assert_eq!(got.as_ref(), matches.then_some(&reference), "{selector:?} {pseudo:?}");
+        }
+    }
+    let outer = engine("");
+    let inner = engine(":host::before { color:red } :host::marker { color:blue }
+                        slot::slotted(.item)::marker { color:lime } :host::first-letter { color:red }");
+    let hosted = || ShadowStyleCtx { host_engine: Some((&inner, doc.el(host))), slotted_engine: None };
+    for (pseudo, expected) in [(Before, RED), (Marker, BLUE)] {
+        let got = outer.compute_pseudo_style_scoped(doc.el(host), pseudo, &parent, vp, hosted()).unwrap();
+        assert_eq!(got.inherited.color, expected, "host-only {pseudo:?}");
+    }
+    let first = outer.compute_style_scoped(doc.el(host), Some(&parent), &[], vp, None, hosted());
+    assert_eq!(first.box_style.first_letter.unwrap().inherited.color, RED);
+    let slotted = ShadowStyleCtx { host_engine: None, slotted_engine: Some((&inner, doc.el(slot))) };
+    let got = outer.compute_pseudo_style_scoped(doc.el(item), Marker, &parent, vp, slotted).unwrap();
+    assert_eq!(got.inherited.color, LIME, "slot-only marker");
+    let mut pseudos = engine("span::placeholder,span::selection,span::backdrop,span::first-line { color:red }");
+    for pseudo in [PseudoElement::Placeholder, PseudoElement::Selection, PseudoElement::Backdrop, PseudoElement::FirstLine] {
+        assert!(pseudos.has_pseudo_rules(pseudo), "{pseudo:?} is indexed");
+        assert_eq!(pseudos.compute_pseudo_style(doc.el(item), pseudo, &parent, vp).unwrap().inherited.color, RED);
+    }
+    pseudos.clear_author_sheets();
+    assert!(!pseudos.has_pseudo_rules(PseudoElement::Backdrop), "sheet reset drops author pseudo bits");
+    assert!(pseudos.has_pseudo_rules(Before), "UA quote pseudo rules survive reset");
+}
+
+#[test]
+fn attr_tag_bucketing_matches_untagged_and_tagged_selectors() {
+    let mut doc = Doc::default();
+    let root = doc.add(None, "main", &[]);
+    let e = engine("[data-state] { color: red } input[type=text] { opacity: .25 }
+                    button[disabled] { opacity: .5 } [*|disabled] { font-weight: 700 }");
+    let vp = ViewportCtx::default();
+    for (tag, attrs, red, opacity, weight) in [
+        ("INPUT", vec![("type", "TEXT"), ("data-state", "")], true, 0.25, 400),
+        ("input", vec![("type", "radio")], false, 1.0, 400),
+        ("button", vec![("disabled", "")], false, 0.5, 700),
+        ("div", vec![("disabled", ""), ("data-state", ""), ("type", "text")], true, 1.0, 700),
+    ] {
+        let i = doc.add(Some(root), tag, &attrs);
+        let style = style_of(&e, &doc, i, "", vp);
+        assert_eq!((style.inherited.color == RED, style.box_style.opacity, style.inherited.font_weight),
+            (red, opacity, weight), "{tag} {attrs:?}");
+    }
+}
+
+#[test]
+fn media_cache_updates_on_viewport_change() {
+    use makepad_web_css::{ContainerScope, StyleScratch};
+    let mut doc = Doc::default();
+    let el = doc.add(None, "span", &[]);
+    let mut e = engine("");
+    let mut css = String::new();
+    for width in 1..=69 {
+        css.push_str(&format!("@media (min-width:{width}px) {{ span {{ font-size:{width}px }} }}"));
+    }
+    css.push_str("@media (min-width:60px) { @media (prefers-color-scheme:dark) { span { color: red } } }
+                  @media (min-width:60px) { span { opacity:.5 } }");
+    e.add_author_stylesheet(parse_stylesheet(&css));
+    let mut scratch = StyleScratch::new();
+    let mut style = |engine: &StyleEngine, width, dark_mode| engine.compute_style_scoped_cq_bloom_with_scratch(
+        doc.el(el), None, &[], ViewportCtx { width, dark_mode, ..Default::default() }, None,
+        Default::default(), ContainerScope::EMPTY, None, &mut scratch);
+    for (width, dark) in [(70., true), (63., true), (50., true), (68., false), (70., true)] {
+        let s = style(&e, width, dark);
+        assert_eq!(s.inherited.font_size, width.min(69.), "width {width}");
+        assert_eq!(s.inherited.color == RED, width >= 60. && dark);
+        assert_eq!(s.box_style.opacity, if width >= 60. { 0.5 } else { 1.0 });
+    }
+    e.add_author_stylesheet(parse_stylesheet("@media (min-width:70px) { span { color:lime } }"));
+    assert_eq!(style(&e, 70., true).inherited.color, LIME, "new chain in a cached viewport");
+    e.clear_author_stylesheets();
+    e.add_author_stylesheet(parse_stylesheet("@media (max-width:1px) { span { color:red } }"));
+    assert_ne!(style(&e, 70., true).inherited.color, RED, "new sheet reusing an old ID");
+}
+
+#[test]
+fn ahem_precompute_matches_declared_font_face_ranges() {
+    let mut doc = Doc::default();
+    let el = doc.add(None, "span", &[]);
+    let mut e = engine(r#"
+        @font-face { font-family: Fixture; src:url(FONTS/AHEM.woff); font-weight:100 700 }
+        @font-face { font-family: Fixture; src:local(Other); font-weight:600 900 }
+        @font-face { font-family: Alternative; src:local(aHeM) }
+    "#);
+    let ahem = |e: &StyleEngine, families: &str, weight| style_of(e, &doc, el,
+        &format!("font-family:{families};font-weight:{weight}"), ViewportCtx::default()).inherited.root_font_ahem;
+    for (families, weight, expected) in [
+        ("fixture", 400, true), ("FIXTURE", 600, false), ("fixture", 950, false),
+        ("unknown, Alternative", 400, true), ("serif, Ahem", 400, false),
+        ("Fixture, Ahem", 800, false), ("aHeM", 400, true),
+    ] {
+        assert_eq!(ahem(&e, families, weight), expected, "{families} {weight}");
+    }
+    e.clear_author_stylesheets();
+    assert!(!ahem(&e, "Fixture", 400), "stylesheet reset removes the alias");
 }

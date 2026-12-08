@@ -64,7 +64,8 @@ fn install_function_kinds(vm: &mut Vm, gen_proto: ObjId, async_gen_proto: ObjId)
             _ => vm.realm.async_gen_fn_proto = fn_proto,
         }
         let ctor = vm.new_native_fn(name, 1, f, true);
-        vm.heap.obj_mut(ctor).proto = Some(vm.realm.function_ctor);
+        let fn_ctor = vm.realm.function_ctor;
+        vm.set_object_proto(ctor, Some(fn_ctor));
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(fn_proto), PropFlags::NONE);
         vm.define_value(fn_proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), configurable);
         let tag = vm.new_string(name);

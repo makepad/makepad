@@ -150,11 +150,50 @@ pub enum FbFormat {
     X8B8G8R8,
     A8B8G8R8,
     X2R10G10B10,
+    /// 16 bpp.
+    R5G6B5,
+    /// 64 bpp half floats, R in the low 16 bits, alpha 1.0.
+    Rgba16F,
+}
+/// `v / 255` as an IEEE half float.
+fn unorm8_to_f16(v: u8) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let bits = (f32::from(v) / 255.0).to_bits();
+    let exp = ((bits >> 23) & 0xff) as u64 + 15 - 127;
+    exp << 10 | u64::from(bits >> 13 & 0x3ff)
 }
 impl FbFormat {
+    pub fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::R5G6B5 => 2,
+            Self::Rgba16F => 8,
+            _ => 4,
+        }
+    }
+    /// One pixel as stored, low bytes first; [`Self::pack`] for the formats of 4 bytes or less.
+    pub fn pack_u64(self, r: u8, g: u8, b: u8) -> u64 {
+        match self {
+            Self::Rgba16F => unorm8_to_f16(r) | unorm8_to_f16(g) << 16 | unorm8_to_f16(b) << 32 | 0x3c00 << 48,
+            _ => u64::from(self.pack(r, g, b)),
+        }
+    }
+    /// Sets full alpha for firmware display layers that blend the unused high bits.
+    pub fn pack_opaque_u64(self, r: u8, g: u8, b: u8) -> u64 {
+        let pixel = self.pack_u64(r, g, b);
+        match self {
+            Self::X8R8G8B8 | Self::X8B8G8R8 => pixel | 0xff00_0000,
+            Self::X2R10G10B10 => pixel | 0xc000_0000,
+            _ => pixel,
+        }
+    }
+    /// The pixel value of a format of 4 bytes or less (`Rgba16F`: its low 32 bits).
     pub fn pack(self, r: u8, g: u8, b: u8) -> u32 {
         let (r, g, b) = (u32::from(r), u32::from(g), u32::from(b));
         match self {
+            Self::R5G6B5 => (r >> 3) << 11 | (g >> 2) << 5 | b >> 3,
+            Self::Rgba16F => self.pack_u64(r as u8, g as u8, b as u8) as u32,
             Self::X8R8G8B8 => r << 16 | g << 8 | b,
             Self::A8R8G8B8 => 0xff00_0000 | r << 16 | g << 8 | b,
             Self::X8B8G8R8 => b << 16 | g << 8 | r,
@@ -214,12 +253,12 @@ pub struct AicNode {
 }
 
 impl AicGen {
-    fn from_compatible(c: &str) -> Option<Self> {
+    pub(crate) fn from_compatible(c: &str) -> Option<Self> {
         match c {
-            "apple,aic" => Some(Self::V1),
-            "apple,aic2" => Some(Self::V2),
-            "apple,aic3" | "apple,t8122-aic" | "apple,t8132-aic" | "apple,t8142-aic" | "apple,t8122-aic3" | "apple,t8132-aic3"
-            | "apple,t8142-aic3" => Some(Self::V3),
+            "apple,aic" | "aic,1" => Some(Self::V1),
+            "apple,aic2" | "aic,2" => Some(Self::V2),
+            "aic,3" | "apple,aic3" | "apple,t8122-aic" | "apple,t8132-aic" | "apple,t8142-aic" | "apple,t8122-aic3" | "apple,t8132-aic3"
+            | "apple,t8142-aic3" | "apple,t6050-aic3" | "apple,t8140-aic3" | "apple,t8152-aic3" => Some(Self::V3),
             _ => None,
         }
     }
@@ -287,6 +326,32 @@ fn physical_reg(n: &DtbNode, buses: &[Option<DtbNode>], index: usize) -> Option<
     Some(DtbMemRegion { base, size })
 }
 
+#[derive(Clone, Copy)]
+enum CpuKind { Performance, Middle, Efficiency, Unknown }
+
+impl CpuKind {
+    fn from_node(n: &DtbNode, t6050: bool) -> Self {
+        match n.prop("apple,cluster-type").and_then(|p| p.as_str()) {
+            Some("P") => return Self::Performance,
+            Some("M") => return Self::Middle,
+            Some("E") => return Self::Efficiency,
+            _ => {}
+        }
+        let Some(compat) = n.prop("compatible") else { return Self::Unknown };
+        for s in compat.strings() {
+            if s.strip_prefix("apple,").is_some_and(|cpu| cpu.ends_with("-m")) || (t6050 && s == "apple,sawtooth") {
+                return Self::Middle;
+            }
+            match cpu_class(s) {
+                Some(CoreClass::Big) => return Self::Performance,
+                Some(CoreClass::Little) => return Self::Efficiency,
+                _ => {}
+            }
+        }
+        Self::Unknown
+    }
+}
+
 pub struct ApplePlatformInfo<'a> {
     pub soc: Option<&'static AppleSocSpec>,
     pub simplefb: Option<SimpleFramebuffer>,
@@ -294,6 +359,7 @@ pub struct ApplePlatformInfo<'a> {
     pub aic: Option<AicNode>,
     pub p_cores: usize,
     pub e_cores: usize,
+    pub m_cores: usize,
     pub other_cores: usize,
     pub memory: DtbRegionList,
     pub reserved_memory: DtbRegionList,
@@ -324,6 +390,7 @@ impl<'a> ApplePlatformInfo<'a> {
             aic: None,
             p_cores: 0,
             e_cores: 0,
+            m_cores: 0,
             other_cores: 0,
             memory: dtb.memory_regions(),
             reserved_memory: dtb.reserved_regions(),
@@ -363,18 +430,31 @@ impl<'a> ApplePlatformInfo<'a> {
             }
             false
         });
-        let (mut p, mut e, mut unknown) = (0, 0, 0);
-        info.visit_cpus(|_, class| match class {
-            CoreClass::Big => p += 1,
-            CoreClass::Little => e += 1,
-            CoreClass::Any => unknown += 1,
+        if soc.is_some_and(|s| s.compatible == "apple,t6050") && info.aic.is_some_and(|a| a.die_count == 2) {
+            static T6050_ULTRA: AppleSocSpec = self::soc("apple,t6050", M5, Ultra);
+            info.soc = Some(&T6050_ULTRA);
+        }
+        let (mut p, mut e, mut m, mut unknown) = (0, 0, 0, 0);
+        info.visit_cpu_nodes(|_, kind| match kind {
+            CpuKind::Performance => p += 1,
+            CpuKind::Middle => m += 1,
+            CpuKind::Efficiency => e += 1,
+            CpuKind::Unknown => unknown += 1,
         });
-        (info.p_cores, info.e_cores, info.other_cores) = (p, e, unknown);
+        (info.p_cores, info.e_cores, info.m_cores, info.other_cores) = (p, e, m, unknown);
         Some(info)
     }
 
     /// Enumerate firmware CPU slots without imposing a topology size on multi-die machines.
     pub fn visit_cpus(&self, mut visit: impl FnMut(u64, CoreClass)) {
+        self.visit_cpu_nodes(|id, kind| visit(id, match kind {
+            CpuKind::Performance => CoreClass::Big,
+            CpuKind::Efficiency => CoreClass::Little,
+            CpuKind::Middle | CpuKind::Unknown => CoreClass::Any, // Scheduler ABI has no middle-core affinity.
+        }));
+    }
+
+    fn visit_cpu_nodes(&self, mut visit: impl FnMut(u64, CpuKind)) {
         if !self.dtb.top_level("cpus").is_some_and(|node| node.is_enabled()) {
             return;
         }
@@ -387,8 +467,8 @@ impl<'a> ApplePlatformInfo<'a> {
                 && n.size_cells == 0
             {
                 if let Some((mpidr, _)) = n.reg(0) {
-                    let class = n.prop("compatible").and_then(|p| p.strings().find_map(cpu_class));
-                    visit(mpidr, class.unwrap_or(CoreClass::Any));
+                    let t6050 = self.soc.is_some_and(|s| s.compatible == "apple,t6050");
+                    visit(mpidr, CpuKind::from_node(n, t6050));
                 }
             }
             false
@@ -454,6 +534,52 @@ pub fn fast_ipi_target(current: u64, dest: u64) -> (bool, u64) {
 
 pub const fn timer_fiq_pending(ctl: u64) -> bool {
     ctl & 7 == 5
+}
+
+/// How a secondary CPU is started, from its `/cpus/cpu@N` node in the boot FDT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeMethod {
+    /// A spin table: the entry point goes to `release_pa`, then `sev`.
+    SpinTable { release_pa: u64 },
+    /// Native: RVBAR (offset 0 of the CPU's implementation registers), then bit `bit` of the
+    /// PMGR `CPU_START` register at `pmgr_start_pa`.
+    ApplePmgr { impl_reg_pa: u64, pmgr_start_pa: u64, bit: u8 },
+    None,
+}
+
+impl WakeMethod {
+    /// A spin table (`cpu-release-addr`, with `enable-method` absent or `spin-table`) wins over
+    /// the native registers (`apple,cpu-impl-reg` and `apple,pmgr-cpu-start = <hi lo bit>`);
+    /// anything incomplete or misaligned is `None`, and the CPU stays where firmware left it.
+    pub fn from_cpu_node(n: &DtbNode) -> Self {
+        let spin = n.prop("enable-method").and_then(|p| p.as_str()).is_none_or(|m| m == "spin-table");
+        if let Some(release_pa) = n.prop("cpu-release-addr").and_then(|p| p.as_u64()).filter(|&pa| spin && pa != 0 && pa % 8 == 0) {
+            return Self::SpinTable { release_pa };
+        }
+        let be = |v: &[u8], i: usize| v.get(4 * i..4 * i + 4).map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+        let pair = |v: &[u8]| Some(u64::from(be(v, 0)?) << 32 | u64::from(be(v, 1)?));
+        let impl_reg = n.prop("apple,cpu-impl-reg").and_then(|p| pair(p.value)).filter(|&pa| pa != 0 && pa % 8 == 0);
+        let start = n.prop("apple,pmgr-cpu-start").filter(|p| p.value.len() == 12).and_then(|p| Some((pair(p.value)?, be(p.value, 2)?)));
+        match (impl_reg, start) {
+            (Some(impl_reg_pa), Some((pmgr_start_pa, bit))) if pmgr_start_pa % 4 == 0 && bit < 32 => Self::ApplePmgr { impl_reg_pa, pmgr_start_pa, bit: bit as u8 },
+            _ => Self::None,
+        }
+    }
+}
+
+impl ApplePlatformInfo<'_> {
+    /// Every enabled CPU but `boot_mpidr`, in FDT order (the kernel's slot order after slot 0),
+    /// with how to wake it.
+    pub fn visit_secondary_cpus(&self, boot_mpidr: u64, mut visit: impl FnMut(u64, WakeMethod)) {
+        self.dtb.find_node(|n| {
+            if n.depth == 2 && n.parent_name() == "cpus" && n.name == "cpu" && n.is_enabled() {
+                if let Some((mpidr, _)) = n.reg(0).filter(|&(m, _)| m & 0xff_00ff_ffff != boot_mpidr) {
+                    visit(mpidr & 0xff_00ff_ffff, WakeMethod::from_cpu_node(n));
+                }
+            }
+            false
+        });
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +728,9 @@ mod tests {
             }
         }
         assert!(lookup_soc("apple,t9999").is_none());
+        for compatible in ["apple,t6050-aic3", "apple,t8140-aic3", "apple,t8152-aic3"] {
+            assert_eq!(AicGen::from_compatible(compatible), Some(AicGen::V3));
+        }
     }
 
     #[test]
@@ -686,6 +815,21 @@ mod tests {
         assert_eq!(FbFormat::A8R8G8B8.pack(0x12, 0x34, 0x56), 0xff12_3456);
         assert_eq!(FbFormat::X2R10G10B10.pack(255, 128, 64), 0x3ff0_0000 | (514 << 10) | 257);
         assert_eq!(FbFormat::X2R10G10B10.pack(255, 255, 255), 0x3fff_ffff);
+        assert_eq!((FbFormat::R5G6B5.pack(255, 128, 8), FbFormat::R5G6B5.bytes_per_pixel()), (0xfc01, 2));
+        assert_eq!(FbFormat::Rgba16F.pack_u64(255, 0, 255), 0x3c00_3c00_0000_3c00, "1.0 = 0x3c00, alpha 1.0");
+        assert_eq!((FbFormat::Rgba16F.pack_u64(51, 0, 0), FbFormat::Rgba16F.bytes_per_pixel()), (0x3c00 << 48 | 0x3266, 8), "0.2 rounds down to 0x3266");
+    }
+
+    #[test]
+    fn pack_opaque_u64_sets_full_alpha_on_x8_and_x2r10g10b10() {
+        use FbFormat::*;
+        assert_eq!(X8R8G8B8.pack_opaque_u64(0, 0, 0), 0xff00_0000);
+        assert_eq!(X8R8G8B8.pack_opaque_u64(0x12, 0x34, 0x56), 0xff12_3456);
+        assert_eq!(X8B8G8R8.pack_opaque_u64(0x12, 0x34, 0x56), 0xff56_3412);
+        assert_eq!(X2R10G10B10.pack_opaque_u64(0, 0, 0), 0xc000_0000);
+        assert_eq!(X2R10G10B10.pack_opaque_u64(255, 0, 0), 0xfff0_0000);
+        assert_eq!(R5G6B5.pack_opaque_u64(255, 128, 8), 0xfc01);
+        assert_eq!(Rgba16F.pack_opaque_u64(0, 0, 0), 0x3c00 << 48);
     }
 
     #[test]
@@ -711,5 +855,65 @@ mod tests {
         for ctl in 0..8 {
             assert_eq!(timer_fiq_pending(ctl), ctl == 5);
         }
+    }
+    #[test]
+    fn smp_wake_method_selection_and_fast_ipi_multi_die() {
+        // CPU 0x1: spin table; 0x2: native registers; 0x3: native but no CPU_START; 0x4: a spin
+        // table under another enable method falls through to native; 0x5 disabled.
+        let mut t = Tree::default();
+        t.node("", |t| {
+            t.string("compatible", "apple,j773g\0apple,t8132");
+            t.cells("#address-cells", &[2]);
+            t.cells("#size-cells", &[2]);
+            t.node("cpus", |t| {
+                t.cells("#address-cells", &[1]);
+                t.cells("#size-cells", &[0]);
+                for id in 0..6u32 {
+                    t.node(&std::format!("cpu@{id:x}"), |t| {
+                        t.string("device_type", "cpu");
+                        t.cells("reg", &[id]);
+                        if matches!(id, 1 | 4) {
+                            t.cells("cpu-release-addr", &[0x8, 0x0000_1000 + 8 * id]);
+                        }
+                        if id == 4 {
+                            t.string("enable-method", "psci");
+                        }
+                        if matches!(id, 1..=4) {
+                            t.cells("apple,cpu-impl-reg", &[0x2, 0x1000_0000 + 0x10_0000 * id, 0, 0x4_0000]);
+                        }
+                        if matches!(id, 2 | 4) {
+                            t.cells("apple,pmgr-cpu-start", &[0x2, 0x2_8000, id]);
+                        }
+                        if id == 5 {
+                            t.string("status", "disabled");
+                        }
+                    });
+                }
+            });
+        });
+        let bytes = t.finish();
+        let dtb = DtbView::parse(&bytes).unwrap();
+        let info = ApplePlatformInfo::from_dtb(&dtb).unwrap();
+        let mut seen = Vec::new();
+        info.visit_secondary_cpus(0, |m, w| seen.push((m, w)));
+        assert_eq!(
+            seen,
+            [
+                (1, WakeMethod::SpinTable { release_pa: 0x8_0000_1008 }),
+                (2, WakeMethod::ApplePmgr { impl_reg_pa: 0x2_1020_0000, pmgr_start_pa: 0x2_0002_8000, bit: 2 }),
+                (3, WakeMethod::None),
+                (4, WakeMethod::ApplePmgr { impl_reg_pa: 0x2_1040_0000, pmgr_start_pa: 0x2_0002_8000, bit: 4 }),
+            ],
+            "the boot CPU and disabled CPUs are skipped; spin table first, then native, else None"
+        );
+
+        // M4: P cores in cluster 0 (Aff1 0), E cores in cluster 1. Same cluster: the local
+        // register with the core number; another: the global one with the cluster in 23:16.
+        assert_eq!(fast_ipi_target(0x000, 0x003), (true, 3));
+        assert_eq!(fast_ipi_target(0x000, 0x105), (false, 0x01_0005));
+        assert_eq!(fast_ipi_target(0x102, 0x000), (false, 0));
+        // Two-die t6051: the die in Aff2; a core in cluster 4 of the second die.
+        assert_eq!(fast_ipi_target(0x0_0001, 0x1_0402), (false, 0x04_0002));
+        assert_eq!(fast_ipi_target(0x1_0400, 0x1_0403), (true, 3));
     }
 }

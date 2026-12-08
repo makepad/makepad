@@ -453,6 +453,85 @@ impl CanvasSurface {
     }
     pub fn fill_rect(&mut self,x:f32,y:f32,w:f32,h:f32) {self.draw_rect(x,y,w,h,false,false);}
     pub fn clear_rect(&mut self,x:f32,y:f32,w:f32,h:f32) {self.draw_rect(x,y,w,h,false,true);}
+
+    pub fn draw_image_rgba(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        src_rgba: &[u8],
+        mut sx: f32,
+        mut sy: f32,
+        mut sw: f32,
+        mut sh: f32,
+        mut dx: f32,
+        mut dy: f32,
+        mut dw: f32,
+        mut dh: f32,
+    ) {
+        if sw == 0. || sh == 0. || dw == 0. || dh == 0. || self.width == 0 || self.height == 0 {
+            return;
+        }
+        if sw < 0. { sx += sw; sw = -sw; }
+        if sh < 0. { sy += sh; sh = -sh; }
+        if dw < 0. { dx += dw; dw = -dw; }
+        if dh < 0. { dy += dh; dh = -dh; }
+        let m = self.state.transform;
+        let Some(inv) = inverse(m) else { return };
+        let corners = [
+            map(m, (dx, dy)),
+            map(m, (dx + dw, dy)),
+            map(m, (dx + dw, dy + dh)),
+            map(m, (dx, dy + dh)),
+        ];
+        let min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min).floor().max(0.0) as u32;
+        let max_x = corners.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, self.width as f32) as u32;
+        let min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor().max(0.0) as u32;
+        let max_y = corners.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, self.height as f32) as u32;
+        let alpha_scale = self.state.global_alpha.clamp(0.0, 1.0);
+        if alpha_scale <= 0.0 || min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        let dst_w = self.width as usize;
+        let src_w_us = src_w as usize;
+        for py in min_y..max_y {
+            for px in min_x..max_x {
+                let clip_cov = self.state.clip_mask.as_ref().map_or(255, |mask| mask.coverage_at(px as i32, py as i32));
+                if clip_cov == 0 { continue; }
+                let (lx, ly) = map(inv, (px as f32 + 0.5, py as f32 + 0.5));
+                if lx < dx || lx >= dx + dw || ly < dy || ly >= dy + dh { continue; }
+                let u = sx + ((lx - dx) / dw) * sw;
+                let v = sy + ((ly - dy) / dh) * sh;
+                if u < 0.0 || v < 0.0 || u >= src_w as f32 || v >= src_h as f32 { continue; }
+                let ix = (u.floor() as usize).min(src_w_us - 1);
+                let iy = (v.floor() as usize).min(src_h as usize - 1);
+                let si = (iy * src_w_us + ix) * 4;
+                if si + 3 >= src_rgba.len() { continue; }
+                let sr = src_rgba[si] as f32;
+                let sg = src_rgba[si + 1] as f32;
+                let sb = src_rgba[si + 2] as f32;
+                let sa = (src_rgba[si + 3] as f32 / 255.0) * alpha_scale * (clip_cov as f32 / 255.0);
+                if sa <= 0.0 { continue; }
+                let di = (py as usize * dst_w + px as usize) * 4;
+                if sa >= 1.0 {
+                    self.rgba[di] = sr as u8;
+                    self.rgba[di + 1] = sg as u8;
+                    self.rgba[di + 2] = sb as u8;
+                    self.rgba[di + 3] = 255;
+                } else {
+                    let da = self.rgba[di + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.0 {
+                        let mix = |s: f32, d: u8| ((s * sa + d as f32 * da * (1.0 - sa)) / out_a).round().clamp(0.0, 255.0) as u8;
+                        self.rgba[di] = mix(sr, self.rgba[di]);
+                        self.rgba[di + 1] = mix(sg, self.rgba[di + 1]);
+                        self.rgba[di + 2] = mix(sb, self.rgba[di + 2]);
+                        self.rgba[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
     pub fn stroke_rect(&mut self,x:f32,y:f32,w:f32,h:f32) {self.draw_rect(x,y,w,h,true,false);}
 }
 

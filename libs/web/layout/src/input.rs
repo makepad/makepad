@@ -2,7 +2,7 @@
 //! this crate never depends on the DOM.
 
 use makepad_web_css::ComputedStyle;
-use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, Size, SvgHandle};
+use makepad_web_types::{CanvasHandle, FormControlKind, ImageHandle, Size, SvgHandle, VideoHandle};
 
 /// The caller's key for a node; it comes back in the layout output and in
 /// hit-test results.
@@ -53,6 +53,7 @@ pub enum LayoutInputNode {
         image: Option<ImageHandle>,
         svg: Option<SvgHandle>,
         canvas: Option<CanvasHandle>,
+        video: Option<VideoHandle>,
         /// A form control drawn by the renderer; its children are not laid out.
         form: Option<FormControlKind>,
         /// The marker of a `display: list-item` element; `None` draws none.
@@ -80,6 +81,7 @@ impl LayoutInputNode {
             image: None,
             svg: None,
             canvas: None,
+            video: None,
             form: None,
             marker: None,
         }

@@ -1,19 +1,47 @@
 //! Store entrypoint for the Desk Link server domain.
 #![forbid(unsafe_code)]
+pub mod encoder;
 pub mod fleet_auth;
 pub mod h264_ipcm;
 pub mod server;
 pub mod wire;
 
+use encoder::{NvencH264Encoder, NvencSubmitBackend, VideoEncoder};
+use h264_ipcm::H264IpcmEncoder;
 use host::surface::{abs_to_px, WmFrameSnapshot, WmInputEvent, WM_EV_KEY, WM_EV_POINTER_BUTTON, WM_EV_POINTER_MOVE, WM_EV_SCROLL};
 use makepados_host_api as host;
 use server::{DeskLinkServer, DesktopBackend, FrameReady};
 use std::fs;
 use std::sync::Arc;
 
+struct HostNvencBackend;
+
+impl NvencSubmitBackend for HostNvencBackend {
+    fn name(&self) -> &str {
+        "NVIDIA NVENC H.264"
+    }
+
+    fn kbps(&self) -> u32 {
+        12_000
+    }
+
+    fn encode_rgbx(
+        &mut self,
+        rgbx: &[u32],
+        width: u32,
+        height: u32,
+        force_key: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(bool, usize), String> {
+        host::nvenc_encode_frame(rgbx, width, height, force_key, out)
+            .map_err(|errno| format!("mkp_nvenc_encode_frame errno {errno}"))
+    }
+}
+
 struct Desktop {
     width: u32,
     height: u32,
+    server_name: String,
 }
 
 impl Desktop {
@@ -76,15 +104,29 @@ impl DesktopBackend for Desktop {
     fn should_stop(&self) -> bool {
         host::should_stop()
     }
+    fn server_name(&self) -> &str {
+        &self.server_name
+    }
+    fn create_encoder(&self, width: u32, height: u32) -> Result<Box<dyn VideoEncoder>, String> {
+        if host::nvenc_available() {
+            Ok(Box::new(NvencH264Encoder::new(width, height, HostNvencBackend).map_err(str::to_string)?))
+        } else {
+            Ok(Box::new(H264IpcmEncoder::new(width, height).map_err(str::to_string)?))
+        }
+    }
 }
 
 fn run() -> Result<(), String> {
     let read = |file: &str| fs::read_to_string(format!("/etc/fleet/{file}")).map_err(|e| format!("reading {file}: {e}"));
+    let key_hex = read("id.key")?;
+    let cred_text = read("id.cred")?;
+    let root_pub = read("root.pub")?;
+    let common_name = fleet_auth::credential_name(&cred_text).unwrap_or("makepados");
     let mut auth = fleet_auth::FleetServerAuth::load_from_store_paths(
-        &read("id.key")?,
-        &read("id.cred")?,
-        &read("root.pub")?,
-        "makepados",
+        &key_hex,
+        &cred_text,
+        &root_pub,
+        common_name,
         Some([10, 0, 2, 2]),
         false,
     )?;
@@ -93,8 +135,9 @@ fn run() -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("reading revoked: {e}")),
     }
+    let server_name = auth.node_name().to_string();
     let (width, height) = host::screen_info();
-    DeskLinkServer::new(Arc::new(Desktop { width, height }), auth).serve().map_err(|e| e.to_string())
+    DeskLinkServer::new(Arc::new(Desktop { width, height, server_name }), auth).serve().map_err(|e| e.to_string())
 }
 
 pub fn main() {

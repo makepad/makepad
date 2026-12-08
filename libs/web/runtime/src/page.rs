@@ -1,29 +1,19 @@
-use crate::fetch_worker::{measure_svg, NavFetchJob, ResourceKind};
+#![forbid(unsafe_code)]
+use crate::fetch_worker::{NavFetchJob, ResourceKind};
 use crate::js_host::{HostAction, WebHost};
 use crate::session::about_blank;
-use crate::tree_build::{build_input, compute_styles, layout_id, presentational_hints, BuildContext, CssTraits, ImageState, Pictures, Sheets};
-use crate::{ResourceOp, RuntimeEvent};
-use makepad_web_css::{parse_media_query_list, parse_stylesheet, tokenizer::tokenize, BackgroundImage, Stylesheet, ViewportCtx};
+use crate::style_parallel::compute_styles_with_table_hints;
+use crate::tree_build::{build_input, layout_id, presentational_hints, table_hints, BuildContext, CssTraits, ImageState, Pictures, Sheets};
+use makepad_web_css::{BackgroundImage, RuleOriginKind, RuleSet, Stylesheet, ViewportCtx};
 use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeId};
-use makepad_web_layout::{compute_layout, LayoutNodeId, PaintableTree};
-use makepad_web_net::{compute_referrer, Origin, ReferrerPolicy, Url};
-use makepad_web_types::{FixedTextMeasurer, FontMetrics, FontSpec, PageEvent, Point, Size, SvgHandle, TextMeasurer};
+use makepad_web_layout::{compute_layout_profiled, LayoutNodeId, LayoutProfile, PaintableTree};
+use makepad_web_net::{compute_referrer, NetTiming, Origin, ReferrerPolicy, Url};
+use makepad_web_types::{FixedTextMeasurer, FontMetrics, FontSpec, Point, Size, TextMeasurer};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Clone)]
-enum Source { Inline(String), Link(Url) }
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Inline(a), Self::Inline(b)) => a == b,
-            (Self::Link(a), Self::Link(b)) => a.to_string() == b.to_string(),
-            _ => false,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct SheetSpec { source: Source, media: Option<String> }
+#[path = "page_reconcile.rs"]
+mod page_reconcile;
+use page_reconcile::SheetSpec;
 
 /// A form submission asked for by script (`form.submit()`, `requestSubmit()`,
 /// `click()`), carried out once the script's turn is over.
@@ -37,9 +27,12 @@ pub(crate) struct PendingFormSubmit {
 /// What the response of a document says about the document it makes.
 #[derive(Default)]
 pub(crate) struct DocMeta {
+    pub nav_timing: Option<(NetTiming, u8)>,
     pub referrer: Option<String>,
     pub referrer_policy: ReferrerPolicy,
     pub charset_name: &'static str,
+    /// `Content-Security-Policy` `require-trusted-types-for` / `trusted-types`.
+    pub trusted_types: crate::trusted_types_js::TrustedTypesCsp,
 }
 
 impl DocMeta {
@@ -58,44 +51,39 @@ impl DocMeta {
         use crate::charset::Charset::*;
         let charset = match bytes {
             [0xEF, 0xBB, 0xBF, ..] => Utf8, [0xFE, 0xFF, ..] => Utf16Be, [0xFF, 0xFE, ..] => Utf16Le,
-            _ => declared().unwrap_or(Utf8),
+            _ => declared().or_else(|| crate::charset::meta_prescan(bytes)).unwrap_or(Utf8),
         };
-        let charset_name = match charset { Utf8 => "UTF-8", Utf16Le => "UTF-16LE", Utf16Be => "UTF-16BE", Windows1252 => "windows-1252" };
-        Self { referrer: referrer.and_then(|r| compute_referrer(r, url, referring_policy)), referrer_policy, charset_name }
+        let charset_name = charset.name();
+        Self { nav_timing: None, referrer: referrer.and_then(|r| compute_referrer(r, url, referring_policy)), referrer_policy, charset_name,
+            trusted_types: crate::trusted_types_js::parse_csp(headers) }
     }
 }
 
-/// The URL of a `<meta http-equiv="refresh">` that redirects at once: `0`,
-/// optionally followed by `;url=...`. A delay, another scheme or the page's own
-/// address gives `None`.
-fn refresh_target(content: &str, page: &Page) -> Option<Url> {
-    let content = content.trim_start();
-    let digits = content.find(|c: char| !c.is_ascii_digit()).unwrap_or(content.len());
-    if digits == 0 || content[..digits].trim_start_matches('0') != "" { return None; }
-    let rest = content[digits..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-    // The delay ends the content or is followed by whitespace, `;` or `,`.
-    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ';' || c == ',') { return None; }
-    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let rest = rest.strip_prefix([';', ',']).unwrap_or(rest).trim_start_matches(|c: char| c.is_ascii_whitespace());
-    // `url` is a keyword only when `=` follows it.
-    let rest = match rest.get(..3).filter(|u| u.eq_ignore_ascii_case("url")) {
-        Some(_) => rest[3..].trim_start_matches(|c: char| c.is_ascii_whitespace()).strip_prefix('=')
-            .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_whitespace())),
-        None => rest,
-    };
-    let target = match rest.chars().next() {
-        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
-        _ => rest.trim_end(),
-    };
-    if target.is_empty() { return None; }
-    let url = Url::parse_with_base(target, &page.base).ok()?;
-    let allowed = matches!(url.scheme(), "http" | "https") || (url.scheme() == "file" && page.is_file);
-    let same = crate::session::document_part(&url.to_string()) == crate::session::document_part(&page.url.to_string());
-    (allowed && !same).then_some(url)
+/// Network durations and page-clock offsets for this document's navigation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NavTimingMarks {
+    pub net_timing: Option<NetTiming>,
+    pub redirect_count: u8,
+    pub dom_interactive_ms: Option<f64>,
+    pub dcl_start_ms: Option<f64>,
+    pub dcl_end_ms: Option<f64>,
+    pub dom_complete_ms: Option<f64>,
+    pub load_start_ms: Option<f64>,
+    pub load_end_ms: Option<f64>,
+}
+
+impl NavTimingMarks {
+    pub fn interactive(&mut self, ms: f64) { self.dom_interactive_ms = Some(ms); }
+    pub fn dcl_start(&mut self, ms: f64) { self.dcl_start_ms = Some(ms); }
+    pub fn dcl_end(&mut self, ms: f64) { self.dcl_end_ms = Some(ms); }
+    pub fn complete(&mut self, ms: f64) { self.dom_complete_ms = Some(ms); }
+    pub fn load_start(&mut self, ms: f64) { self.load_start_ms = Some(ms); }
+    pub fn load_end(&mut self, ms: f64) { self.load_end_ms = Some(ms); }
 }
 
 /// The document being shown and everything read out of it.
 pub(crate) struct Page {
+    pub timing: NavTimingMarks,
     pub dom: Dom,
     pub doc: NodeId,
     pub url: Url,
@@ -113,9 +101,12 @@ pub(crate) struct Page {
     pub async_scripts: HashMap<u64, NodeId>,
     pub ordered_scripts: VecDeque<crate::modules_js::DeferItem>,
     pub written_scripts: VecDeque<crate::scripts::ScriptOptions>,
+    pub pending_writes: HashMap<NodeId, String>,
     pub draining_ordered: bool,
     pub non_force_async: HashSet<NodeId>,
-    pub script_sources: HashMap<u64, Result<String, String>>,
+    pub script_sources: HashMap<u64, Result<(String, String), String>>,
+    pub script_integrity: HashMap<u64, String>,
+    pub script_charset: HashMap<u64, String>,
     pub blocking_script: Option<NodeId>,
     pub pending_script_errors: VecDeque<NodeId>,
     pub doc_write_depth: u8,
@@ -124,11 +115,17 @@ pub(crate) struct Page {
     pub dom_content_loaded: bool,
     pub generation: Option<u64>,
     pub sheets_changed: bool,
+    /// The table presentational hints, rebuilt when a mutation touched a hint attribute.
+    pub table_hints: Option<RuleSet>,
+    /// Full reconciliation walks so far (the O(1) skips are not counted).
+    pub reconcile_walks: u64,
     sheet_specs: Vec<SheetSpec>,
+    scope_roots: Vec<(NodeId, Vec<i32>)>,
     pub sheet_cache: HashMap<String, (String, Url)>,
-    requested_css: HashSet<String>,
-    image_urls: HashMap<String, usize>,
-    svg_sources: HashMap<NodeId, String>,
+    pub(crate) requested_css: HashSet<String>,
+    pub(crate) image_urls: HashMap<String, usize>,
+    pub svg_sources: HashMap<NodeId, String>,
+    pub inline_svg_nodes: Vec<NodeId>,
     /// `document.referrer`.
     pub referrer: Option<String>,
     pub referrer_policy: ReferrerPolicy,
@@ -136,6 +133,8 @@ pub(crate) struct Page {
     pub pending_form_submit: Option<PendingFormSubmit>,
     pub pending_refresh: Option<Url>,
     pub meta_refresh_checked: bool,
+    /// The markup the document was parsed from, for the DevTools Sources panel.
+    pub raw_document_html: Option<std::sync::Arc<str>>,
     last_layout_passes: usize,
     warned_container_limit: bool,
 }
@@ -150,6 +149,7 @@ impl Page {
             .unwrap_or_else(|| url.clone());
         let hints = presentational_hints(&dom, doc);
         Page {
+            timing: NavTimingMarks::default(),
             origin: url.origin(),
             is_file: url.scheme() == "file",
             base,
@@ -159,19 +159,19 @@ impl Page {
             traits: CssTraits::default(),
             pictures: Pictures::default(),
             parser: None, parser_blocked_on: None, blocking_script: None, pending_script_errors: VecDeque::new(),
-            defer_queue: VecDeque::new(), async_scripts: HashMap::new(), ordered_scripts: VecDeque::new(), written_scripts: VecDeque::new(), draining_ordered: false, non_force_async: HashSet::new(), script_sources: HashMap::new(),
+            defer_queue: VecDeque::new(), async_scripts: HashMap::new(), ordered_scripts: VecDeque::new(), written_scripts: VecDeque::new(), pending_writes: HashMap::new(), draining_ordered: false, non_force_async: HashSet::new(), script_sources: HashMap::new(), script_integrity: HashMap::new(), script_charset: HashMap::new(),
             doc_write_depth: 0, doc_write_bytes: 0, write_truncated: false, dom_content_loaded: false,
-            generation: None, sheets_changed: true, sheet_specs: vec![], sheet_cache: HashMap::new(),
-            requested_css: HashSet::new(), image_urls: HashMap::new(), svg_sources: HashMap::new(),
+            generation: None, sheets_changed: true, table_hints: None, reconcile_walks: 0, sheet_specs: vec![], scope_roots: vec![], sheet_cache: HashMap::new(),
+            requested_css: HashSet::new(), image_urls: HashMap::new(), svg_sources: HashMap::new(), inline_svg_nodes: Vec::new(),
             referrer: None, referrer_policy: ReferrerPolicy::default(), charset_name: "UTF-8",
             pending_form_submit: None, pending_refresh: None, meta_refresh_checked: false,
-            last_layout_passes: 0, warned_container_limit: false,
+            raw_document_html: None, last_layout_passes: 0, warned_container_limit: false,
             dom,
             doc,
         }
     }
 
-    fn request_image(&mut self, url: Url, actions: &mut Vec<HostAction>) -> usize {
+    pub(crate) fn request_image(&mut self, url: Url, actions: &mut Vec<HostAction>) -> usize {
         *self.image_urls.entry(url.to_string()).or_insert_with(|| {
             let index = self.pictures.states.len();
             self.pictures.states.push(ImageState::Pending);
@@ -196,17 +196,36 @@ impl WebHost {
     /// worker's referrer at it.
     pub(crate) fn adopt(&mut self, meta: Option<DocMeta>) {
         let meta = meta.unwrap_or_default();
+        if let Some((timing, redirects)) = meta.nav_timing {
+            self.page.timing.net_timing = Some(timing);
+            self.page.timing.redirect_count = redirects;
+        }
         self.page.referrer = meta.referrer;
         self.page.referrer_policy = meta.referrer_policy;
         if !meta.charset_name.is_empty() { self.page.charset_name = meta.charset_name; }
+        self.sub.wiz.tt.csp = meta.trusted_types;
         self.worker.set_document_context(Some(self.page.url.clone()), meta.referrer_policy);
+    }
+
+    pub(crate) fn has_user_activation(&self) -> bool {
+        self.input.user_activation || self.input.has_transient_activation(self.clock.now())
+    }
+
+    pub(crate) fn consume_user_activation(&mut self) -> bool {
+        let active = self.has_user_activation();
+        self.input.consume_transient_activation();
+        active
     }
 
     /// A GET of `url` started by this document.
     pub(crate) fn page_nav(&self, url: Url) -> NavFetchJob {
+        self.doc_nav(self.page.doc, url)
+    }
+
+    pub(crate) fn doc_nav(&self, doc: NodeId, url: Url) -> NavFetchJob {
         NavFetchJob {
-            origin: Some(self.page.origin.clone()), referrer: Some(self.page.url.clone()),
-            referrer_policy: self.page.referrer_policy, user_activated: self.event_dispatch_depth > 0,
+            origin: Some(self.document_origin(doc)), referrer: self.document_referrer_url(doc),
+            referrer_policy: self.document_referrer_policy(doc), user_activated: self.has_user_activation(),
             allow_file: self.page.is_file, ..NavFetchJob::browser(url)
         }
     }
@@ -224,19 +243,24 @@ impl WebHost {
     }
 
     fn layout_pass(&mut self, measurer: &mut dyn TextMeasurer) {
+        let timed = self.sub.devtools.start();
         let built = build_input(
             self.page.doc,
             BuildContext {
                 dom: &self.page.dom,
                 styles: &self.styles,
                 pictures: &self.page.pictures,
+                shadow: &self.shadow,
                 focus: self.input.focus,
                 caret: self.input.caret,
                 measurer: &mut *measurer,
             },
         );
+        self.sub.devtools.lap(timed, |p| &mut p.layout_build_us);
+        // A recording splits the pass by formatting context; without one this is `compute_layout`.
+        let mut profile = self.sub.devtools.recording.then(LayoutProfile::default);
         self.paint_tree = match &built.root {
-            Some(root) => compute_layout(root, self.viewport, measurer),
+            Some(root) => compute_layout_profiled(root, self.viewport, measurer, profile.as_mut()),
             None => {
                 let mut empty = PaintableTree::default();
                 empty.viewport = self.viewport;
@@ -244,10 +268,12 @@ impl WebHost {
             }
         };
         self.owners = built.owners;
+        if let Some(profile) = profile { self.devtools_layout_profiled(profile); }
     }
 
     fn layout(&mut self, measurer: &mut dyn TextMeasurer) {
         // Intermediate container sizes must not clamp away the user's scroll.
+        let timed = self.sub.devtools.start();
         let viewport_scroll = self.paint_tree.viewport_scroll;
         let scrolled: Vec<(LayoutNodeId, Point)> = self.paint_tree.nodes.iter()
             .filter(|n| n.scroll_offset != Point::ZERO)
@@ -273,17 +299,34 @@ impl WebHost {
                 break;
             }
             // Intermediate query results belong to the same style change.
-            self.restyle(self.clock.now(), false);
+            self.restyle(self.clock.anim_now(), false);
         }
         for (id, offset) in scrolled {
-            self.paint_tree.set_scroll_offset(id, offset);
+            if let Some(clamped) = self.paint_tree.set_scroll_offset(id, offset) {
+                if clamped != offset {
+                    self.smooth_scrolls.queue_scroll(Some(id), true);
+                }
+            }
         }
-        self.paint_tree.set_viewport_scroll(viewport_scroll);
+        let clamped_vp = self.paint_tree.set_viewport_scroll(viewport_scroll);
+        if clamped_vp != viewport_scroll {
+            self.smooth_scrolls.queue_scroll(None, true);
+        }
+        // Child documents lay out at the content boxes the pass above gave their iframes.
+        let frames = self.sub.devtools.start();
+        self.layout_subframes(measurer);
+        self.sub.devtools.lap(frames, |p| &mut p.layout_subframes_us);
+        self.paint_cache.invalidate_layout();
+        if timed.is_some() {
+            let accum = &mut self.sub.devtools.frame_accum;
+            accum.layout_passes = accum.layout_passes.saturating_add(self.page.last_layout_passes as u16);
+            self.sub.devtools.lap(timed, |p| &mut p.layout_total_us);
+        }
     }
 
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 struct MeasureKey {
     families: Vec<String>,
     size: u32,
@@ -298,32 +341,87 @@ impl MeasureKey {
         Self { families: font.families.clone(), size: font.size_px.to_bits(), weight: font.weight,
             italic: font.italic, spacing: [font.letter_spacing.to_bits(), font.word_spacing.to_bits()], text: text.map(str::to_owned) }
     }
+
+    #[inline]
+    fn matches(&self, font: &FontSpec, text: Option<&str>) -> bool {
+        self.size == font.size_px.to_bits()
+            && self.weight == font.weight
+            && self.italic == font.italic
+            && self.spacing == [font.letter_spacing.to_bits(), font.word_spacing.to_bits()]
+            && self.text.as_deref() == text
+            && self.families == font.families
+    }
+}
+
+#[inline]
+fn hash_measure(font: &FontSpec, text: Option<&str>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &font.size_px.to_bits().to_le_bytes());
+    mix(&mut h, &font.weight.to_le_bytes());
+    mix(&mut h, &[u8::from(font.italic)]);
+    mix(&mut h, &font.letter_spacing.to_bits().to_le_bytes());
+    mix(&mut h, &font.word_spacing.to_bits().to_le_bytes());
+    for f in &font.families {
+        mix(&mut h, f.as_bytes());
+        mix(&mut h, &[0xff]);
+    }
+    if let Some(t) = text {
+        mix(&mut h, &[1]);
+        mix(&mut h, t.as_bytes());
+    } else {
+        mix(&mut h, &[0]);
+    }
+    h
 }
 
 #[derive(Clone, Copy)]
 enum Measure { Metrics(FontMetrics), Width(f32) }
 
+/// Two-generation borrowed-lookup text measurement cache (zero allocation on hits).
 #[derive(Default)]
 pub(crate) struct TextMeasureCache {
-    entries: HashMap<MeasureKey, (u64, Measure)>,
-    order: std::collections::BTreeMap<u64, MeasureKey>,
-    serial: u64,
+    current: HashMap<u64, (MeasureKey, Measure)>,
+    prev: HashMap<u64, (MeasureKey, Measure)>,
 }
 
 impl TextMeasureCache {
-    fn store(&mut self, key: MeasureKey, value: Measure) {
-        self.serial += 1;
-        if let Some((old, _)) = self.entries.insert(key.clone(), (self.serial, value)) { self.order.remove(&old); }
-        self.order.insert(self.serial, key);
-        if self.entries.len() > 4096 {
-            if let Some((_, oldest)) = self.order.pop_first() { self.entries.remove(&oldest); }
+    fn store(&mut self, font: &FontSpec, text: Option<&str>, value: Measure) {
+        let h = hash_measure(font, text);
+        if let Some((k, v)) = self.current.get_mut(&h) {
+            if k.matches(font, text) {
+                *v = value;
+                return;
+            }
         }
+        if self.current.len() >= 4096 {
+            self.prev = std::mem::take(&mut self.current);
+        }
+        self.current.insert(h, (MeasureKey::new(font, text), value));
     }
 
-    fn lookup(&mut self, key: MeasureKey) -> Option<Measure> {
-        let (_, value) = *self.entries.get(&key)?;
-        self.store(key, value);
-        Some(value)
+    fn lookup(&mut self, font: &FontSpec, text: Option<&str>) -> Option<Measure> {
+        let h = hash_measure(font, text);
+        if let Some((k, v)) = self.current.get(&h) {
+            if k.matches(font, text) {
+                return Some(*v);
+            }
+        }
+        if let Some((k, v)) = self.prev.get(&h) {
+            if k.matches(font, text) {
+                let val = *v;
+                if self.current.len() < 4096 {
+                    self.current.insert(h, (k.clone(), val));
+                }
+                return Some(val);
+            }
+        }
+        None
     }
 }
 
@@ -331,30 +429,32 @@ struct RecordingMeasurer<'a> { cache: &'a mut TextMeasureCache, inner: &'a mut d
 impl TextMeasurer for RecordingMeasurer<'_> {
     fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
         let width = self.inner.measure_width(font, text);
-        self.cache.store(MeasureKey::new(font, Some(text)), Measure::Width(width));
+        self.cache.store(font, Some(text), Measure::Width(width));
         width
     }
     fn font_metrics(&mut self, font: &FontSpec) -> FontMetrics {
         let metrics = self.inner.font_metrics(font);
-        self.cache.store(MeasureKey::new(font, None), Measure::Metrics(metrics));
+        self.cache.store(font, None, Measure::Metrics(metrics));
         metrics
     }
 }
-/// Measures from the cache; a miss is approximated (or exact for Ahem when `ahem`).
+/// Measures from the cache; a miss is approximated (or exact when `ahem`,
+/// where `AhemTextMeasurer` is the rig's deterministic stand-in for all fonts).
 struct CachedMeasurer<'a> { cache: &'a mut TextMeasureCache, approximate: bool, ahem: bool }
-impl CachedMeasurer<'_> {
-    fn exact(&self, font: &FontSpec) -> bool { self.ahem && makepad_web_paint::is_ahem_font(font) }
-}
 impl TextMeasurer for CachedMeasurer<'_> {
     fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
-        if self.exact(font) { return makepad_web_paint::AhemTextMeasurer.measure_width(font, text); }
-        if let Some(Measure::Width(w)) = self.cache.lookup(MeasureKey::new(font, Some(text))) { return w; }
+        if self.ahem { return makepad_web_paint::AhemTextMeasurer.measure_width(font, text); }
+        if let Some(Measure::Width(w)) = self.cache.lookup(font, Some(text)) { return w; }
         self.approximate = true;
-        FixedTextMeasurer.measure_width(font, text)
+        if makepad_web_paint::is_ahem_font(font) {
+            FixedTextMeasurer.measure_width(font, text)
+        } else {
+            makepad_web_paint::AhemTextMeasurer.measure_width(font, text)
+        }
     }
     fn font_metrics(&mut self, font: &FontSpec) -> FontMetrics {
-        if self.exact(font) { return makepad_web_paint::AhemTextMeasurer.font_metrics(font); }
-        if let Some(Measure::Metrics(m)) = self.cache.lookup(MeasureKey::new(font, None)) { return m; }
+        if self.ahem { return makepad_web_paint::AhemTextMeasurer.font_metrics(font); }
+        if let Some(Measure::Metrics(m)) = self.cache.lookup(font, None) { return m; }
         self.approximate = true;
         FixedTextMeasurer.font_metrics(font)
     }
@@ -362,20 +462,27 @@ impl TextMeasurer for CachedMeasurer<'_> {
 
 impl WebHost {
     pub(crate) fn update_animated_styles(&mut self) {
+        let timed = self.sub.devtools.start();
         self.reconcile_dom();
+        self.sub.devtools.lap(timed, |p| &mut p.dom_reconcile_us);
         if std::mem::take(&mut self.dirty.hints) {
             self.page.hints = presentational_hints(&self.page.dom, self.page.doc);
             self.dirty.engine = true;
         }
         let mut rebuilt = false;
         if std::mem::take(&mut self.dirty.engine) {
+            let timed = self.sub.devtools.start();
             let mut engine = self.page.sheets.engine(&self.page.hints);
             // `CSS.registerProperty` registrations outlive the sheets and win over `@property`.
             engine.adopt_registry(self.engine.registry(), true);
+            self.devtools_engine_replaced(&mut engine);
             self.engine = engine;
-            for &(_, id) in &self.shadow.document_adopted {
-                if let Some(sheet) = self.shadow.sheets.get(&id) { self.engine.add_author_stylesheet(sheet.parsed.clone()); }
+            for (i, &(_, id)) in self.shadow.document_adopted.iter().enumerate() {
+                if let Some(sheet) = self.shadow.sheets.get(&id) {
+                    self.engine.add_author_stylesheet_with_source(sheet.parsed.clone(), RuleOriginKind::AdoptedStylesheet(i + 1));
+                }
             }
+            self.sub.devtools.lap(timed, |p| &mut p.style_engine_us);
             (self.dirty.style, rebuilt) = (true, true);
         }
         if self.shadow.engines_dirty {
@@ -383,30 +490,46 @@ impl WebHost {
             (self.dirty.style, rebuilt) = (true, true);
         }
         if rebuilt {
+            self.paint_cache.invalidate_hover_filter();
             // Registered custom properties are the document's, in every shadow tree too.
             for engine in self.shadow.shadow_engines.values_mut() {
                 engine.adopt_registry(self.engine.registry(), false);
             }
         }
-        let now = self.clock.now();
+        let now = self.clock.anim_now();
         if std::mem::take(&mut self.dirty.style) {
             self.restyle(now, true);
             self.dirty.layout = true;
         } else if self.animations.needs_sample(now) {
-            self.dirty.layout |= self.sample_animations(now);
+            let prev_animated = if !self.page.inline_svg_nodes.is_empty() {
+                self.animations.animated_nodes.clone()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let changed = self.sample_animations(now);
+            self.dirty.layout |= changed;
+            if changed && !self.page.inline_svg_nodes.is_empty() {
+                crate::svg_embed::sync_inline_svgs_for_animations(self, &prev_animated);
+            }
         }
     }
 
     fn restyle(&mut self, now: f64, reconcile_animations: bool) {
+        let timed = self.sub.devtools.start();
         let vp = self.media_ctx();
-        let base = compute_styles(&self.page.dom, self.page.doc, &self.engine, &self.shadow.shadow_engines,
-            vp, &self.styles.containers);
+        // Mutations a turn kept from reconciliation still count.
+        if self.page.table_hints.is_none() || self.page.dom.dirty_flags().contains(makepad_web_dom::DomDirtyFlags::TABLE_HINT) {
+            self.page.table_hints = Some(table_hints(&self.page.dom, self.page.doc));
+        }
+        let hints = self.page.table_hints.as_ref().expect("table hints computed above");
+        let base = compute_styles_with_table_hints(&self.page.dom, self.page.doc, &self.engine, &self.shadow,
+            vp, &self.styles.containers, hints);
         if reconcile_animations {
             if self.animations.needs_sample(now) {
-                self.animations.sample(&self.page.dom,&self.base_styles,&mut self.styles,now);
+                self.animations.sample(&self.page.dom,&self.base_styles,&mut self.styles,&self.engine,vp,now);
             }
             let prior = if self.base_styles.elements.is_empty() { &self.styles } else { &self.base_styles };
-            self.animations.reconcile(&self.page.dom,prior,&base,&self.styles,&self.engine,vp,
+            self.animations.reconcile(&self.page.dom,prior,&base,&self.styles,&self.engine,&self.shadow.shadow_engines,vp,
                 now,self.has_rendered_once,self.config.max_animations);
         }
         // Static pages use a single style map. Only element styles receive
@@ -423,10 +546,16 @@ impl WebHost {
         if self.animations.has_effects() || self.animations.needs_sample(now) {
             self.sample_animations(now);
         }
+        crate::svg_embed::sync_inline_svgs(self);
+        self.sub.devtools.lap(timed, |p| &mut p.style_recalc_us);
+        if timed.is_some() {
+            self.sub.devtools.frame_accum.style_dirty_count = self.styles.elements.len() as u32;
+        }
     }
 
     fn sample_animations(&mut self, now: f64) -> bool {
-        let changed = self.animations.sample(&self.page.dom, &self.base_styles, &mut self.styles, now);
+        let vp = self.media_ctx();
+        let changed = self.animations.sample(&self.page.dom, &self.base_styles, &mut self.styles, &self.engine, vp, now);
         if !self.animations.has_effects() {
             self.base_styles = Default::default();
         }
@@ -439,13 +568,17 @@ impl WebHost {
     }
 
     pub(crate) fn ensure_layout_for_js(&mut self) {
+        // Script read geometry after a change: the restyle and layout it forces are timed as such.
+        let forced = self.sub.devtools.start();
         if !self.prepare_layout() { return; }
         let mut cache = std::mem::take(&mut self.text_cache);
         let mut measurer = CachedMeasurer { cache: &mut cache, approximate: false, ahem: self.config.enable_ahem_font };
         self.layout(&mut measurer);
         self.dirty.layout_approx = measurer.approximate;
+        if !self.styles.elements.is_empty() { self.has_rendered_once = true; }
         self.dirty.paint = true;
         self.text_cache = cache;
+        self.sub.devtools.forced_layout(forced);
     }
 
     pub(crate) fn flush_layout(&mut self, inner: &mut dyn TextMeasurer) -> bool {
@@ -460,91 +593,6 @@ impl WebHost {
         true
     }
 
-    pub(crate) fn reconcile_dom(&mut self) {
-        let page = &mut self.page;
-        let generation = page.dom.generation();
-        if page.generation != Some(generation) {
-            let initial = page.generation.replace(generation).is_none();
-            let dom = &page.dom;
-            let base = dom.descendants(page.doc)
-                .find(|&n| dom.is_element(n, Namespace::Html, "base") && dom.has_attr(n, "href"))
-                .and_then(|n| Url::parse_with_base(dom.get_attr(n, "href")?, &page.url).ok())
-                .unwrap_or_else(|| page.url.clone());
-            if base.to_string() != page.base.to_string() {
-                page.sheets_changed = true;
-                page.pictures.background_urls.clear();
-            }
-            page.base = base;
-            let mut sheets = Vec::new();
-            let mut title = None;
-            let mut pics = Vec::new();
-            let (mut policy, mut refresh) = (None, None);
-            let scan_refresh = !page.meta_refresh_checked && page.pending_refresh.is_none();
-            for node in dom.descendants(page.doc) {
-                let Some(e) = dom.element_data(node) else { continue };
-                if e.is_html("meta") {
-                    let is = |attr: &str, value: &str| e.attr(attr).is_some_and(|a| a.trim().eq_ignore_ascii_case(value));
-                    if is("name", "referrer") {
-                        policy = e.attr("content").and_then(ReferrerPolicy::parse_token).or(policy);
-                    } else if scan_refresh && refresh.is_none() && is("http-equiv", "refresh") {
-                        refresh = e.attr("content").and_then(|c| refresh_target(c, page));
-                    }
-                }
-                if e.is_html("title") && title.is_none() {
-                    title = Some(crate::tree_build::collapsed(&dom.text_content(node)));
-                }
-                if let Some(style) = e.attr("style") { page.traits.scan(style); }
-                let source = if e.is_html("style") {
-                    Some(Source::Inline(dom.text_content(node)))
-                } else if e.is_html("link") && e.attr("disabled").is_none()
-                    && e.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"))) {
-                    e.attr("href").filter(|h| !h.trim().is_empty())
-                        .and_then(|h| Url::parse_with_base(h, &page.base).ok()).map(Source::Link)
-                } else { None };
-                if let Some(source) = source {
-                    let media = e.attr("media").filter(|m| !m.trim().is_empty()).map(str::to_owned);
-                    page.traits.viewport |= media.is_some();
-                    sheets.push(SheetSpec { source, media });
-                }
-                if e.is_html("img") || (e.ns == Namespace::Svg && e.tag == "svg") { pics.push(node); }
-            }
-            let (mut images, mut svgs) = (HashMap::new(), HashMap::new());
-            for node in pics { self.register_picture(node, &mut images, &mut svgs); }
-            self.reconcile_shadow_trees(&mut images, &mut svgs);
-            let page = &mut self.page;
-            if let Some(policy) = policy.filter(|&p| p != page.referrer_policy) {
-                page.referrer_policy = policy;
-                self.worker.set_referrer_policy(policy);
-            }
-            if scan_refresh {
-                // Before `</head>` is parsed a later `<meta>` may still come.
-                page.meta_refresh_checked = refresh.is_some() || page.parser.is_none();
-                page.pending_refresh = refresh;
-            }
-            page.pictures.images = images;
-            page.pictures.svgs.retain(|n,_| svgs.contains_key(n));
-            page.svg_sources = svgs;
-            let title = title.unwrap_or_default();
-            if initial || self.title != title {
-                self.title = title.clone();
-                self.events_out.push(RuntimeEvent::Page(PageEvent::TitleChanged(title)));
-            }
-            if sheets != page.sheet_specs { page.sheet_specs = sheets; page.sheets_changed = true; }
-            self.dirty.style = true;
-        }
-        if std::mem::take(&mut self.page.sheets_changed) {
-            self.fonts.css_viewport = None;
-            self.page.sheets = Sheets::default();
-            let specs = self.page.sheet_specs.clone();
-            for spec in specs {
-                let media = spec.media.map(|m| parse_media_query_list(&tokenize(&m)));
-                let slot = self.page.sheets.add(None, media, self.page.base.clone());
-                self.add_sheet(slot, 0, spec.source, &mut HashSet::new());
-            }
-            self.dirty.engine = true;
-        }
-    }
-
     fn register_background_images(&mut self) {
         let page = &mut self.page;
         let styles = &self.styles;
@@ -552,7 +600,7 @@ impl WebHost {
             let bs = &style.box_style;
             for image in bs.background_images.iter().chain(bs.mask.iter().flat_map(|mask| &mask.images)) {
                 let BackgroundImage::Url(raw) = image else { continue };
-                if page.pictures.background_urls.contains_key(raw) { continue; }
+                if raw.trim().is_empty() || page.pictures.background_urls.contains_key(raw) { continue; }
                 if let Ok(url) = Url::parse_with_base(raw, &page.base) {
                     let index = page.request_image(url, &mut self.actions);
                     page.pictures.background_urls.insert(raw.clone(), index);
@@ -561,92 +609,56 @@ impl WebHost {
         }
     }
 
-    /// Reads an `<img>` or outermost inline `<svg>` into the picture tables.
-    fn register_picture(&mut self, node: NodeId, images: &mut HashMap<NodeId, usize>, svgs: &mut HashMap<NodeId, String>) {
-        let page = &mut self.page;
-        let dom = &page.dom;
-        let Some(e) = dom.element_data(node) else { return };
-        if e.is_html("img") {
-            if let Some(url) = e.attr("src").filter(|s| !s.trim().is_empty()).and_then(|s| Url::parse_with_base(s, &page.base).ok()) {
-                images.insert(node, page.request_image(url, &mut self.actions));
-            }
-        } else if !dom.ancestors(node).any(|p| dom.element_data(p).is_some_and(|p| p.ns == Namespace::Svg)) {
-            let source = dom.serialize_html(node);
-            if page.svg_sources.get(&node) != Some(&source) {
-                if let Ok((w,h)) = measure_svg(&source) {
-                    self.next_id += 1;
-                    const INLINE_SVG_HANDLE_BIT: u64 = 1 << 63;
-                    let handle = SvgHandle(INLINE_SVG_HANDLE_BIT | self.next_id);
-                    self.events_out.push(RuntimeEvent::Resource(ResourceOp::PutSvg { handle, source: source.clone() }));
-                    page.pictures.svgs.insert(node, (handle, Size::new(w,h)));
-                } else { page.pictures.svgs.remove(&node); }
-            }
-            svgs.insert(node, source);
-        }
-    }
+}
 
-    /// Walks every connected shadow tree: records each root's `<style>`
-    /// texts (an empty list too), scans their CSS for traits and reads the
-    /// pictures inside. Marks the shadow engines stale when a source changed.
-    fn reconcile_shadow_trees(&mut self, images: &mut HashMap<NodeId, usize>, svgs: &mut HashMap<NodeId, String>) {
-        let page = &mut self.page;
-        let dom = &page.dom;
-        let mut roots: Vec<NodeId> = dom.descendants(page.doc).filter_map(|n| dom.shadow_root(n)).collect();
-        let (mut sources, mut pics) = (HashMap::new(), Vec::new());
-        while let Some(sr) = roots.pop() {
-            let mut texts = Vec::new();
-            for node in dom.descendants(sr) {
-                let Some(e) = dom.element_data(node) else { continue };
-                roots.extend(e.shadow_root);
-                if let Some(style) = e.attr("style") { page.traits.scan(style); }
-                if e.is_html("style") {
-                    let css = dom.text_content(node);
-                    page.traits.scan(&css);
-                    texts.push(css);
-                } else if e.is_html("img") || (e.ns == Namespace::Svg && e.tag == "svg") { pics.push(node); }
-            }
-            sources.insert(sr, texts);
-        }
-        if sources != self.shadow.shadow_style_sources {
-            self.shadow.shadow_style_sources = sources;
-            self.shadow.engines_dirty = true;
-        }
-        for node in pics { self.register_picture(node, images, svgs); }
-    }
+#[cfg(test)]
+mod tests {
+    use crate::{PageSession, RuntimeConfig, RuntimeEvent};
+    use makepad_web_net::{MockTransport, RawHttpResponse, Url};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
+    use std::time::Duration;
 
-    fn add_sheet(&mut self, slot: usize, depth: u8, source: Source, path: &mut HashSet<String>) {
-        let mut path_entry = None;
-        let (css, base) = match source {
-            Source::Inline(css) => (css, self.page.base.clone()),
-            Source::Link(url) => {
-                let key = url.to_string();
-                if !path.insert(key.clone()) { return; }
-                let Some(cached) = self.page.sheet_cache.get(&key) else {
-                    if self.page.requested_css.insert(key.clone()) {
-                        self.actions.push(HostAction::Resource(ResourceKind::Stylesheet { slot, depth }, url));
-                    }
-                    path.remove(&key);
-                    return;
-                };
-                path_entry = Some(key);
-                cached.clone()
-            }
-        };
-        self.page.traits.scan(&css);
-        let mut sheet = parse_stylesheet(&css);
-        if path_entry.is_some() {
-            sheet.rebase_urls(&mut |raw| Url::parse_with_base(raw, &base).ok().map(|u| u.to_string()));
+    #[test]
+    fn nested_imports_share_their_layer_and_preserve_rollback_order() {
+        let base = Url::parse("https://example.test/").unwrap();
+        let mut transport = MockTransport::default();
+        for (path, css) in [
+            ("outer.css", "@import 'inner.css'; #target { --winner: outer !important; }"),
+            ("inner.css", "#target { --winner: inner !important; color: red; }"),
+            ("named.css", "#target { animation-composition: add; transition-behavior: allow-discrete; }"),
+        ] {
+            let mut r = RawHttpResponse::new(200, css.as_bytes().to_vec());
+            r.headers.push(("Content-Type".into(), "text/css".into()));
+            transport.insert("GET", &Url::parse_with_base(path, &base).unwrap(), r);
         }
-        for import in sheet.imports() {
-            if depth >= self.config.max_import_depth { continue; }
-            let Ok(url) = Url::parse_with_base(&import.url, &base) else { continue };
-            let media = (!import.media.queries.is_empty()).then(|| import.media.clone());
-            self.page.traits.viewport |= media.is_some();
-            let child = self.page.sheets.add(Some(slot), media, self.page.base.clone());
-            self.add_sheet(child, depth + 1, Source::Link(url), path);
-        }
-        self.page.sheets.slots[slot].base = base.clone();
-        self.page.sheets.slots[slot].sheet = Some(sheet);
-        if let Some(key) = path_entry { path.remove(&key); }
+        let mut page = PageSession::with_transport(Size::new(300., 200.), RuntimeConfig::default(), transport);
+        page.handle_command(PageCommand::LoadHtml { base_url: base.to_string(), html: r#"<!doctype html>
+            <style>
+                @layer named, rollback;
+                @import "outer.css" layer;
+                @import "named.css" layer(named);
+                #target { --winner: unlayered; color: green; }
+                @layer named { #target { width: 23px; } }
+                @layer rollback { #target { all: revert-layer !important; } }
+            </style><div id="target" style="width: 99px"></div>"#.into() }, &mut FixedTextMeasurer);
+        page.poll_until_idle(&mut FixedTextMeasurer, Duration::from_secs(2));
+        let result = page.handle_command(PageCommand::EvalJs { id: 1, source: r#"
+            const s = getComputedStyle(target);
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('@layer foo { @scope (.a) { b { width: 1px; } } }');
+            const scope = sheet.cssRules[0].cssRules[0], rules = scope.cssRules;
+            const held = rules[0], decl = held.style;
+            scope.insertRule('i {}', 0);
+            decl.width = '5px';
+            const moved = rules[1] === held && held.parentRule === scope && held.style.width === '5px';
+            scope.deleteRule(0);
+            [s.getPropertyValue('--winner'), s.width, s.animationComposition, s.transitionBehavior,
+             moved && rules[0] === held && decl.width === '5px'].join('|')
+        "#.into() }, &mut FixedTextMeasurer);
+        let value = result.into_iter().find_map(|e| match e {
+            RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) => Some(value),
+            _ => None,
+        });
+        assert_eq!(value.as_deref(), Some("outer|23px|add|allow-discrete|true"));
     }
 }

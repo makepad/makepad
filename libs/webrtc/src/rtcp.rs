@@ -44,7 +44,7 @@ fn append_block(body: &mut Vec<u8>, report: &Report) {
 }
 
 /// Counts on the wire since the start of this RTP stream.
-pub(crate) struct SenderInfo {
+pub struct SenderInfo {
     pub ntp: u64,
     pub timestamp: u32,
     pub packets: u32,
@@ -52,7 +52,7 @@ pub(crate) struct SenderInfo {
 }
 
 /// A compound SR or RR with an optional reception block, followed by SDES.
-pub(crate) fn audio_report(ssrc: u32, sender: Option<SenderInfo>, block: Option<Report>) -> Vec<u8> {
+pub fn audio_report(ssrc: u32, sender: Option<SenderInfo>, block: Option<Report>) -> Vec<u8> {
     let mut body = ssrc.to_be_bytes().to_vec();
     let kind = if let Some(sender) = sender {
         body.extend_from_slice(&sender.ntp.to_be_bytes());
@@ -74,7 +74,7 @@ pub(crate) fn audio_report(ssrc: u32, sender: Option<SenderInfo>, block: Option<
 }
 
 /// The fraction lost in a reception block naming our source, in an SR or RR.
-pub(crate) fn reported_loss(mut packet: &[u8], source: u32) -> Option<u8> {
+pub fn reported_loss(mut packet: &[u8], source: u32) -> Option<u8> {
     while packet.len() >= 4 && packet[0] >> 6 == 2 {
         let len = (usize::from(u16::from_be_bytes([packet[2], packet[3]])) + 1) * 4;
         let one = packet.get(..len)?;

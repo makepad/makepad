@@ -8,24 +8,167 @@
 
 use crate::effects::filter_bounds;
 use crate::painter::visible;
-use makepad_web_css::TextShadow;
+use crate::AhemTextMeasurer;
+use makepad_web_css::{Display, Float, Position, TextShadow};
 use makepad_web_layout::{LineItem, PaintableTree, TextFragment};
-use makepad_web_types::{DisplayItem, FilterOp, Point, Rect};
+use makepad_web_types::{Color, DisplayItem, FilterOp, FontSpec, Point, Rect, TextDecoration, TextMeasurer};
 use std::collections::HashMap;
 
-fn run(t: &TextFragment) -> DisplayItem {
+fn run_with_color(tree: &PaintableTree, t: &TextFragment, mask: bool) -> DisplayItem {
+    let mut decoration = t.decoration;
+    if mask && (decoration.underline || decoration.overline || decoration.line_through) {
+        decoration.color = Color::BLACK;
+    }
     DisplayItem::TextRun {
         pos: Point::new(t.rect.x, t.rect.y),
         max_width: t.rect.width,
         text: t.text.clone(),
-        font: t.font.clone(),
-        color: t.color,
-        decoration: t.decoration,
+        font: tree.fragment_font(t).clone(),
+        color: if mask { Color::BLACK } else { t.color },
+        decoration,
+    }
+}
+
+fn run(tree: &PaintableTree, t: &TextFragment) -> DisplayItem {
+    run_with_color(tree, t, false)
+}
+
+fn blocks_decoration_propagation(node: &makepad_web_layout::PaintNode) -> bool {
+    let bs = &node.style.box_style;
+    matches!(bs.position, Position::Absolute | Position::Fixed)
+        || bs.float != Float::None
+        || matches!(bs.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+}
+
+/// Emits an opaque black text + decoration run for `background-clip: text` masks.
+pub(crate) fn emit_mask_run(tree: &PaintableTree, block: usize, line: usize, t: &TextFragment, out: &mut Vec<DisplayItem>) {
+    emit_decorated_run_inner(tree, block, line, t, true, out);
+}
+
+/// Resolves ancestor-propagated text decorations (CSS 2.1 §16.3.1 / Text Decoration 3 §3.1)
+/// onto each decorating ancestor's baseline and font metrics so descendant `vertical-align`
+/// and `font-size` changes do not shift or break the ancestor's decoration line.
+fn emit_decorated_run(tree: &PaintableTree, block: usize, line: usize, t: &TextFragment, out: &mut Vec<DisplayItem>) {
+    emit_decorated_run_inner(tree, block, line, t, false, out);
+}
+
+fn emit_decorated_run_inner(
+    tree: &PaintableTree,
+    block: usize,
+    line: usize,
+    t: &TextFragment,
+    mask: bool,
+    out: &mut Vec<DisplayItem>,
+) {
+    let d = t.decoration;
+    if !(d.underline || d.overline || d.line_through) || t.rect.width <= 0.0 {
+        out.push(run_with_color(tree, t, mask));
+        return;
+    }
+    let own = tree.nodes[t.owner].style.box_style.text_decoration_line;
+    if (!d.underline || own.underline) && (!d.overline || own.overline) && (!d.line_through || own.line_through) {
+        out.push(run_with_color(tree, t, mask));
+        return;
+    }
+    let mut rem_u = d.underline && !own.underline;
+    let mut rem_o = d.overline && !own.overline;
+    let mut rem_l = d.line_through && !own.line_through;
+    let line_box = &tree.nodes[block].lines[line];
+    let mut anc_runs: Vec<(f32, FontSpec, TextDecoration)> = Vec::new();
+    let mut cur = t.owner;
+    while (rem_u || rem_o || rem_l) && !blocks_decoration_propagation(&tree.nodes[cur]) {
+        let Some(p) = tree.nodes[cur].parent else { break };
+        cur = p;
+        let node = &tree.nodes[cur];
+        let bs = &node.style.box_style;
+        let ln = bs.text_decoration_line;
+        let u = rem_u && ln.underline;
+        let o = rem_o && ln.overline;
+        let l = rem_l && ln.line_through;
+        if u || o || l {
+            let font = FontSpec {
+                size_px: node.style.inherited.font_size,
+                families: node.style.inherited.font_family.clone(),
+                ..FontSpec::default()
+            };
+            let ascent = AhemTextMeasurer.font_metrics(&font).ascent;
+            let inline_top = line_box.items.iter().find_map(|it| match it {
+                LineItem::InlineBox { node: n, rect } if *n == cur && rect.x <= t.rect.x + 0.5 && rect.right() >= t.rect.x - 0.5 => {
+                    Some(rect.y + (node.content_box.y - node.border_box.y))
+                }
+                _ => None,
+            });
+            let em_top = inline_top.unwrap_or(line_box.baseline - ascent);
+            let deco = TextDecoration {
+                underline: u,
+                overline: o,
+                line_through: l,
+                color: if mask { Color::BLACK } else { bs.text_decoration_color.unwrap_or(node.style.inherited.color) },
+                style: bs.text_decoration_style,
+                thickness: bs.text_decoration_thickness.as_ref().map(|th| th.resolve(font.size_px)),
+                underline_offset: bs.text_underline_offset,
+            };
+            anc_runs.push((em_top, font, deco));
+            rem_u &= !u;
+            rem_o &= !o;
+            rem_l &= !l;
+        }
+    }
+    let needs_split = anc_runs.iter().any(|(y, f, _)| (y - t.rect.y).abs() > 1e-3 || (f.size_px - tree.fragment_font(t).size_px).abs() > 1e-3)
+        || anc_runs.len() > 1
+        || (!own.is_none() && !anc_runs.is_empty());
+    if !needs_split {
+        out.push(run_with_color(tree, t, mask));
+        return;
+    }
+    // Paint ancestor underlines and overlines beneath the glyphs (outermost first).
+    for (em_top, font, deco) in anc_runs.iter().rev() {
+        if deco.underline || deco.overline {
+            out.push(DisplayItem::TextRun {
+                pos: Point::new(t.rect.x, *em_top),
+                max_width: t.rect.width,
+                text: " ".into(),
+                font: font.clone(),
+                color: Color::TRANSPARENT,
+                decoration: TextDecoration { line_through: false, ..*deco },
+            });
+        }
+    }
+    // Paint the text fragment with only its own (or unresolved) decorations.
+    let mut own_deco = t.decoration;
+    for (_, _, deco) in &anc_runs {
+        if deco.underline { own_deco.underline = false; }
+        if deco.overline { own_deco.overline = false; }
+        if deco.line_through { own_deco.line_through = false; }
+    }
+    if mask && (own_deco.underline || own_deco.overline || own_deco.line_through) {
+        own_deco.color = Color::BLACK;
+    }
+    out.push(DisplayItem::TextRun {
+        pos: Point::new(t.rect.x, t.rect.y),
+        max_width: t.rect.width,
+        text: t.text.clone(),
+        font: tree.fragment_font(t).clone(),
+        color: if mask { Color::BLACK } else { t.color },
+        decoration: own_deco,
+    });
+    // Paint ancestor line-throughs over the glyphs.
+    for (em_top, font, deco) in anc_runs.iter().rev() {
+        if deco.line_through {
+            out.push(DisplayItem::TextRun {
+                pos: Point::new(t.rect.x, *em_top),
+                max_width: t.rect.width,
+                text: " ".into(),
+                font: font.clone(),
+                color: Color::TRANSPARENT,
+                decoration: TextDecoration { underline: false, overline: false, ..*deco },
+            });
+        }
     }
 }
 
 /// The shadows of `fragments`, which share a style. Cost: shadows × fragments items.
-fn shadows(list: &[TextShadow], fragments: &[&TextFragment], out: &mut Vec<DisplayItem>) {
+fn shadows(tree: &PaintableTree, list: &[TextShadow], fragments: &[&TextFragment], out: &mut Vec<DisplayItem>) {
     for shadow in list.iter().rev() {
         let start = out.len();
         let mut ink: Option<Rect> = None;
@@ -42,7 +185,7 @@ fn shadows(list: &[TextShadow], fragments: &[&TextFragment], out: &mut Vec<Displ
             let mut decoration = t.decoration;
             decoration.color = color;
             out.push(DisplayItem::TextRun { pos: Point::new(rect.x, rect.y), max_width: rect.width, text: t.text.clone(),
-                font: t.font.clone(), color, decoration });
+                font: tree.fragment_font(t).clone(), color, decoration });
         }
         if let (Some(ink), true) = (ink, shadow.blur > 0.0) {
             let ops = vec![FilterOp::Blur(shadow.blur / 2.0)];
@@ -86,10 +229,10 @@ impl<'t> TextPainter<'t> {
         if !list.is_empty() {
             let pending = self.shadowed.entry(block).or_insert_with(|| shadowed_text(tree, block));
             if let Some(fragments) = pending.remove(&t.owner) {
-                shadows(list, &fragments, out);
+                shadows(tree, list, &fragments, out);
             }
         }
-        out.push(run(t));
+        emit_decorated_run(tree, block, line, t, out);
     }
 
     /// A list marker, which is a line of its own.
@@ -98,8 +241,8 @@ impl<'t> TextPainter<'t> {
         if t.text.is_empty() || !visible(style) {
             return;
         }
-        shadows(&style.inherited.text_shadow, &[t], out);
-        out.push(run(t));
+        shadows(tree, &style.inherited.text_shadow, &[t], out);
+        out.push(run(tree, t));
     }
 }
 
@@ -183,5 +326,38 @@ mod tests {
         }
         assert_eq!((layers, copies, runs), (2, 22, 22), "one layer for the paragraph's twenty lines and one for the span's two");
         assert!(tall >= 19.0 * 10.0, "the paragraph's layer spans its lines: {tall}");
+    }
+
+    #[test]
+    fn ancestor_decoration_stays_on_decorating_baseline_across_vertical_align() {
+        use makepad_web_css::{TextDecorationLine, VerticalAlign};
+        let mut div_style = ComputedStyle {
+            box_style: BoxStyle {
+                display: Display::Block,
+                text_decoration_line: TextDecorationLine { overline: true, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Arc::make_mut(&mut div_style.inherited).font_size = 60.0;
+        let span = |id, va: f32, txt| {
+            let mut s = ComputedStyle {
+                box_style: BoxStyle { display: Display::Inline, vertical_align: VerticalAlign::Length(va), ..Default::default() },
+                ..Default::default()
+            };
+            Arc::make_mut(&mut s.inherited).font_size = 24.0;
+            LayoutInputNode::element(id, "span", s, vec![LayoutInputNode::text(id + 10, txt)])
+        };
+        let root = LayoutInputNode::element(1, "div", div_style, vec![span(2, 12.0, "abc"), span(3, -12.0, "def")]);
+        let tree = compute_layout(&root, Size::new(400.0, 200.0), &mut FixedTextMeasurer);
+        let overline_ys: Vec<f32> = build_display_list(&tree, tree.viewport).items.iter().filter_map(|item| match item {
+            DisplayItem::TextRun { pos, decoration, font, .. } if decoration.overline => {
+                assert_eq!(font.size_px, 60.0, "ancestor overline uses decorating box font size");
+                Some(pos.y)
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(overline_ys.len(), 2);
+        assert!((overline_ys[0] - overline_ys[1]).abs() < 1e-3, "vertical-align does not shift ancestor overline: {overline_ys:?}");
     }
 }

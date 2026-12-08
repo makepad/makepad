@@ -28,7 +28,7 @@ Original specifications, tables and tooling are licensed under **MIT OR Apache-2
 |---|---|
 | [VERIFIED-HW] | A physical MakepadOS observation or an identifiable hardware dump establishes the specific value or transition. Record board, configuration and observed result. |
 | [DT-VERIFIED] | A named public DTS, DTSI or Apple Device Tree (ADT) shows the property. Its interpretation is limited to that node and tree. |
-| [COMMUNITY-RE] | A public reverse-engineering reference establishes the protocol or register semantics. Asahi, Aurora Silicon, m1n1, aura and Mesa Borealis are relevant baselines. |
+| [COMMUNITY-RE] | A public reverse-engineering reference establishes the protocol or register semantics. Public Apple Silicon hardware documentation and clean-room probing baselines. |
 | [PROVISIONAL] | A concrete observation or design hypothesis awaits confirmation across a named hardware or firmware boundary. |
 | [UNKNOWN] | Evidence is absent or conflicting. State which measurement or record would settle it. |
 

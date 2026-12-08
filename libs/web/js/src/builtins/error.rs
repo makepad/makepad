@@ -20,7 +20,7 @@ pub(super) fn install(vm: &mut Vm) {
         vm.define_value(proto, Atom::MESSAGE, empty, PropFlags::HIDDEN);
         match base {
             // `TypeError.__proto__ === Error`, so statics are inherited.
-            Some(b) => vm.heap.obj_mut(ctor).proto = Some(b),
+            Some(b) => vm.set_object_proto(ctor, Some(b)),
             None => base = Some(ctor),
         }
     }
@@ -66,8 +66,10 @@ fn construct(cx: &mut JsContext<'_>, kind: ErrorKind, args: &[JsValue]) -> JsRes
     let message = arg(args, 0);
     let message = if message.is_undefined() { String::new() } else { cx.to_string(message)?.to_string() };
     // A subclass shows its own name in the stack header.
-    let name = cx.get_prop(proto, Atom::NAME, JsValue::from_obj(proto))?;
-    let name = if name.is_string() { cx.to_string(name)?.to_string() } else { kind.name().to_string() };
+    let name = if cx.vm.safari_compat { kind.name().to_string() } else {
+        let name = cx.get_prop(proto, Atom::NAME, JsValue::from_obj(proto))?;
+        if name.is_string() { cx.to_string(name)?.to_string() } else { kind.name().to_string() }
+    };
     let obj = cx.vm.new_error_with_proto(proto, &name, &message);
     if arg(args, 0).is_undefined() {
         cx.vm.delete_own(obj, Atom::MESSAGE);

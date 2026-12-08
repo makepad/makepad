@@ -10,7 +10,7 @@
 //! A page that makes no immutable buffer keeps the set empty and pays one
 //! `is_empty` test per check.
 
-use super::array_buffer::require_buffer;
+use super::array_buffer::require_unshared_buffer;
 use super::{arg, getter, methods, relative_index};
 use crate::error::JsResult;
 use crate::gc::GcHeap;
@@ -19,6 +19,11 @@ use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
 impl GcHeap {
+    pub(crate) fn make_immutable(&mut self, buffer: ObjId) {
+        self.immutable.insert(buffer.0);
+        self.buffer_flags |= crate::gc::HAS_IMMUTABLE;
+    }
+
     #[inline]
     pub(crate) fn is_immutable(&self, buffer: ObjId) -> bool {
         !self.immutable.is_empty() && self.immutable.contains(&buffer.0)
@@ -32,7 +37,7 @@ impl Vm {
         self.check_alloc(len.saturating_add(2 * crate::gc::OBJECT_BYTES))?;
         self.heap.note_alloc(len);
         let buffer = self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::ArrayBuffer { data: bytes, detached: false });
-        self.heap.immutable.insert(buffer.0);
+        self.heap.make_immutable(buffer);
         let (kind, proto) = (crate::builtins::typed_array::KINDS[1], self.realm.typed_protos[1]);
         Ok(JsValue::from_obj(self.alloc_object(Some(proto), ObjectKind::TypedArray { kind, buffer, byte_offset: 0, len })))
     }
@@ -68,11 +73,11 @@ pub(super) fn require_mutable(cx: &mut JsContext, buffer: ObjId) -> JsResult<()>
 /// `ArrayBuffer.prototype.sliceToImmutable(start, end)`: a new immutable
 /// buffer with a copy of the bytes. `this` may be immutable itself.
 fn slice_to_immutable(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (b, len) = require_buffer(cx, t)?;
+    let (b, len) = require_unshared_buffer(cx, t)?;
     let first = relative_index(cx, arg(a, 0), len, 0)?;
     let last = relative_index(cx, arg(a, 1), len, len)?;
     // The conversions ran script, which may have detached or shrunk `this`.
-    let (_, now) = require_buffer(cx, t)?;
+    let (_, now) = require_unshared_buffer(cx, t)?;
     if now < last {
         return Err(cx.vm.range_error("The ArrayBuffer shrank below the end of the slice"));
     }
@@ -81,13 +86,15 @@ fn slice_to_immutable(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult
     cx.vm.charge_fuel(n as u64 / 64 + 1)?;
     let bytes = cx.vm.bytes(b)[first..first + n].to_vec();
     let out = cx.vm.new_array_buffer(bytes);
-    cx.vm.heap.immutable.insert(out.0);
+    cx.vm.heap.make_immutable(out);
     Ok(JsValue::from_obj(out))
 }
 
 fn immutable(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     match t.as_obj() {
-        Some(b) if matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => Ok(JsValue::from_bool(cx.vm.heap.is_immutable(b))),
+        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => {
+            Ok(JsValue::from_bool(cx.vm.heap.is_immutable(b)))
+        }
         _ => Err(cx.vm.type_error("Expected an ArrayBuffer")),
     }
 }

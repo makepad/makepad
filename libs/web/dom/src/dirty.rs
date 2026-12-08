@@ -1,0 +1,416 @@
+//! Dirty-aspect tracking and the lazily rebuilt "in document" cache.
+//!
+//! Every mutation records, in O(1) (or O(inserted subtree) bounded by a
+//! budget), which aspects of the document it can have changed, so the
+//! runtime's reconciliation walks the tree only when a style sheet, a
+//! `<head>` element, a picture, a frame or a shadow root may have changed.
+//! The cache answers "does this node's host-including root equal the
+//! document" in O(1) between tree mutations; one DFS rebuilds it after one.
+
+use std::ops::{BitOr, BitOrAssign};
+
+use crate::node::{AttrNamespace, ElementData, Namespace, NodeData, NodeId};
+use crate::tree::Dom;
+
+/// What a run of DOM mutations may have changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomDirtyFlags(pub u16);
+
+impl DomDirtyFlags {
+    pub const NONE: Self = Self(0);
+    /// A node was inserted, removed or moved.
+    pub const TREE: Self = Self(1 << 0);
+    /// An attribute or element state changed.
+    pub const ATTR: Self = Self(1 << 1);
+    /// Character data changed.
+    pub const TEXT: Self = Self(1 << 2);
+    /// A `<style>` or `<link>` (or the text inside a `<style>`) changed.
+    pub const STYLE_SHEET: Self = Self(1 << 3);
+    /// A `<title>`, `<base>` or `<meta>` (or the text inside a `<title>`) changed.
+    pub const META_HEAD: Self = Self(1 << 4);
+    /// An `<img>`, `<picture>`, `<source>`, `<svg>`, `<video>`, `<audio>`,
+    /// `<embed>`, `<object>` or `<canvas>` changed.
+    pub const MEDIA_IMG: Self = Self(1 << 5);
+    /// An `<iframe>`/`<frame>` or a shadow root (or a shadow host) changed.
+    pub const FRAME_SHADOW: Self = Self(1 << 6);
+    /// A table presentational attribute (`bgcolor`, `border`, `align`, ...) changed.
+    pub const TABLE_HINT: Self = Self(1 << 7);
+    /// An inline `style` attribute changed (its text feeds the page's CSS traits).
+    pub const INLINE_STYLE: Self = Self(1 << 8);
+    pub const ALL: Self = Self(0x01FF);
+    /// The aspects only a walk over the whole document can bring up to date.
+    pub const RECONCILE_WALK: Self =
+        Self(Self::STYLE_SHEET.0 | Self::META_HEAD.0 | Self::MEDIA_IMG.0 | Self::FRAME_SHADOW.0);
+    /// Every aspect a subtree can carry, for a subtree too big to classify.
+    const SUBTREE_ASPECTS: Self = Self(Self::RECONCILE_WALK.0 | Self::TABLE_HINT.0 | Self::INLINE_STYLE.0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl BitOr for DomDirtyFlags {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for DomDirtyFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Nodes classified one by one when a subtree is linked or unlinked; a larger
+/// subtree counts as carrying every aspect (one extra reconcile walk, never a
+/// missed `<style>` or `<img>`).
+const SUBTREE_SCAN_BUDGET: usize = 256;
+
+/// The presentational attributes the runtime's table hints read.
+const TABLE_HINT_ATTRS: [&str; 6] = ["bgcolor", "cellspacing", "cellpadding", "border", "align", "valign"];
+
+/// The aspect an element's tag stands for.
+fn tag_flags(e: &ElementData) -> DomDirtyFlags {
+    match (e.ns, e.tag.as_str()) {
+        (_, "style" | "link") => DomDirtyFlags::STYLE_SHEET,
+        (_, "base" | "meta" | "title") => DomDirtyFlags::META_HEAD,
+        (Namespace::Svg, "svg") => DomDirtyFlags::MEDIA_IMG,
+        (Namespace::Html, "img" | "picture" | "source" | "video" | "audio" | "embed" | "object" | "canvas") => {
+            DomDirtyFlags::MEDIA_IMG
+        }
+        (Namespace::Html, "iframe" | "frame") => DomDirtyFlags::FRAME_SHADOW,
+        _ => DomDirtyFlags::NONE,
+    }
+}
+
+/// Attributes no reconciliation reads off any element.
+fn is_generic_attr(name: &str) -> bool {
+    matches!(name, "class" | "id" | "style" | "tabindex" | "hidden" | "dir" | "lang" | "role")
+        || name.starts_with("aria-")
+        || name.starts_with("data-")
+}
+
+/// The aspects one element carries into or out of the document.
+fn element_flags(e: &ElementData) -> DomDirtyFlags {
+    let mut flags = tag_flags(e);
+    if e.shadow_root.is_some() {
+        flags |= DomDirtyFlags::FRAME_SHADOW;
+    }
+    for attr in e.attrs.iter().filter(|a| a.ns == AttrNamespace::None) {
+        if attr.name == "style" {
+            flags |= DomDirtyFlags::INLINE_STYLE;
+        } else if TABLE_HINT_ATTRS.contains(&attr.name.as_str()) {
+            flags |= DomDirtyFlags::TABLE_HINT;
+        }
+    }
+    flags
+}
+
+/// The aspects an attribute change on `e` touches.
+pub(crate) fn attr_flags(e: &ElementData, ns: AttrNamespace, name: &str) -> DomDirtyFlags {
+    let mut flags = DomDirtyFlags::ATTR;
+    if ns == AttrNamespace::None {
+        if name == "style" {
+            flags |= DomDirtyFlags::INLINE_STYLE;
+        } else if TABLE_HINT_ATTRS.contains(&name) {
+            flags |= DomDirtyFlags::TABLE_HINT;
+        }
+    }
+    if !is_generic_attr(name) {
+        flags |= tag_flags(e);
+    }
+    flags
+}
+
+/// Which nodes are in the tree of one document, host-including: through
+/// shadow roots to their hosts and template contents to their templates.
+#[derive(Debug, Default)]
+pub(crate) struct InDocCache {
+    /// The document the marks were built for; `None` when stale.
+    root: Option<NodeId>,
+    marks: Vec<bool>,
+}
+
+impl InDocCache {
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.root = None;
+    }
+
+    /// A freshly allocated slot holds a detached node.
+    #[inline]
+    pub(crate) fn forget_slot(&mut self, index: usize) {
+        if let Some(mark) = self.marks.get_mut(index) {
+            *mark = false;
+        }
+    }
+}
+
+impl Dom {
+    /// The aspects changed since the last [`Self::take_dirty_flags`].
+    pub fn dirty_flags(&self) -> DomDirtyFlags {
+        self.dirty_flags
+    }
+
+    /// Returns and clears the aspects changed since the last call.
+    pub fn take_dirty_flags(&mut self) -> DomDirtyFlags {
+        std::mem::take(&mut self.dirty_flags)
+    }
+
+    /// Counts one mutation and records what it touched.
+    #[inline]
+    pub(crate) fn bump(&mut self, flags: DomDirtyFlags) {
+        self.generation += 1;
+        self.dirty_flags |= flags;
+        if flags.intersects(DomDirtyFlags::TREE | DomDirtyFlags::FRAME_SHADOW) {
+            self.in_doc.invalidate();
+        }
+    }
+
+    /// Records the link or unlink of `child` under `parent`: its subtree's
+    /// aspects, and the `<style>`/`<title>` whose text it changes.
+    pub(crate) fn note_tree_change(&mut self, parent: NodeId, child: NodeId) {
+        let (mut flags, has_text) = self.subtree_flags(child);
+        if has_text {
+            flags |= self.text_container_flags(Some(parent));
+        }
+        self.dirty_flags |= flags | DomDirtyFlags::TREE;
+        self.in_doc.invalidate();
+    }
+
+    /// The aspects of a character data change of `node`.
+    pub(crate) fn text_change_flags(&self, node: NodeId) -> DomDirtyFlags {
+        match self.node(node).map(|n| &n.data) {
+            Some(NodeData::Text(_)) => DomDirtyFlags::TEXT | self.text_container_flags(self.parent(node)),
+            _ => DomDirtyFlags::TEXT,
+        }
+    }
+
+    /// `<style>` and `<title>` read the text of all their descendants.
+    fn text_container_flags(&self, mut at: Option<NodeId>) -> DomDirtyFlags {
+        let mut flags = DomDirtyFlags::NONE;
+        while let Some(id) = at {
+            if let Some(e) = self.element_data(id) {
+                match e.tag.as_str() {
+                    "style" => flags |= DomDirtyFlags::STYLE_SHEET,
+                    "title" => flags |= DomDirtyFlags::META_HEAD,
+                    _ => {}
+                }
+            }
+            at = self.parent(id);
+        }
+        flags
+    }
+
+    /// The aspects of the elements in a subtree and whether it holds text.
+    fn subtree_flags(&self, root: NodeId) -> (DomDirtyFlags, bool) {
+        let (mut flags, mut has_text) = (DomDirtyFlags::NONE, false);
+        let mut n = Some(root);
+        let mut seen = 0usize;
+        while let Some(id) = n {
+            seen += 1;
+            if seen > SUBTREE_SCAN_BUDGET {
+                return (DomDirtyFlags::SUBTREE_ASPECTS, true);
+            }
+            match self.node(id).map(|n| &n.data) {
+                Some(NodeData::Element(e)) => flags |= element_flags(e),
+                Some(NodeData::Text(_)) => has_text = true,
+                _ => {}
+            }
+            n = self.next_in_tree_order(root, id);
+        }
+        (flags, has_text)
+    }
+
+    /// The topmost node reached through parents, shadow hosts and template
+    /// hosts: the document for every node in it, its shadow trees and its
+    /// templates' contents.
+    pub fn host_including_root(&self, mut n: NodeId) -> NodeId {
+        loop {
+            if let Some(parent) = self.parent(n) {
+                n = parent;
+                continue;
+            }
+            match self.node(n).map(|n| &n.data) {
+                Some(NodeData::Fragment { host: Some(el) } | NodeData::ShadowRoot { host: el, .. }) => n = *el,
+                _ => return n,
+            }
+        }
+    }
+
+    /// Builds the "in document" marks for `doc` unless they are current:
+    /// one DFS over the document, its shadow trees and template contents.
+    pub fn refresh_in_document_cache(&mut self, doc: NodeId) {
+        if self.in_doc.root == Some(doc) {
+            return;
+        }
+        let mut marks = std::mem::take(&mut self.in_doc.marks);
+        marks.clear();
+        marks.resize(self.slot_count(), false);
+        let mut stack = vec![doc];
+        while let Some(n) = stack.pop() {
+            let Some(mark) = marks.get_mut(n.index()) else { continue };
+            *mark = true;
+            stack.extend(self.children(n));
+            stack.extend(self.template_content(n));
+            stack.extend(self.shadow_root(n));
+        }
+        self.in_doc = InDocCache { root: Some(doc), marks };
+    }
+
+    /// True when `node`'s host-including root is `doc` (see
+    /// [`Self::host_including_root`]): O(1) after
+    /// [`Self::refresh_in_document_cache`] for `doc`, a walk otherwise.
+    pub fn is_in_document(&self, doc: NodeId, node: NodeId) -> bool {
+        if self.in_doc.root == Some(doc) {
+            return self.in_doc.marks.get(node.index()).copied().unwrap_or(false);
+        }
+        self.host_including_root(node) == doc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DomDirtyFlags as F;
+    use crate::node::{Namespace, ShadowMode};
+    use crate::tree::Dom;
+    use crate::HtmlParser;
+
+    fn parsed(html: &str) -> (Dom, crate::NodeId) {
+        let (mut dom, doc) = HtmlParser::parse_document(html);
+        dom.take_dirty_flags();
+        (dom, doc)
+    }
+
+    fn by_id(dom: &Dom, doc: crate::NodeId, id: &str) -> crate::NodeId {
+        dom.get_element_by_id(doc, id).expect(id)
+    }
+
+    #[test]
+    fn dom_dirty_flags_skip_reconcile_walk_on_class_and_text_mutations() {
+        let (mut dom, doc) = parsed("<title>T</title><div id=a class=x><span id=s>one</span></div><table id=t></table>");
+        let (a, s) = (by_id(&dom, doc, "a"), by_id(&dom, doc, "s"));
+        dom.set_attr(a, "class", "x hot");
+        assert_eq!(dom.take_dirty_flags(), F::ATTR, "class toggle is a plain attribute change");
+        let text = dom.first_child(s).unwrap();
+        dom.set_character_data(text, "two");
+        assert_eq!(dom.take_dirty_flags(), F::TEXT, "text outside <style>/<title> needs no walk");
+        dom.set_attr(a, "style", "width:10px");
+        let f = dom.take_dirty_flags();
+        assert!(f.contains(F::INLINE_STYLE) && !f.intersects(F::RECONCILE_WALK), "inline style: {f:?}");
+        let leaf = dom.create_element(Namespace::Html, "b");
+        dom.append_child(a, leaf).unwrap();
+        assert_eq!(dom.take_dirty_flags(), F::TREE, "an empty <b> carries no aspect");
+        dom.remove_child(a, leaf).unwrap();
+        assert_eq!(dom.take_dirty_flags(), F::TREE);
+        let t = by_id(&dom, doc, "t");
+        dom.set_attr(t, "border", "1");
+        let f = dom.take_dirty_flags();
+        assert!(f.contains(F::TABLE_HINT) && !f.intersects(F::RECONCILE_WALK), "table border: {f:?}");
+        assert_eq!(dom.dirty_flags(), F::NONE, "take clears the flags");
+    }
+
+    #[test]
+    fn dom_dirty_flags_trigger_reconcile_on_style_title_img_iframe_mutations() {
+        let (mut dom, doc) = parsed("<head><title>T</title><style id=st>p{}</style></head><body><div id=a></div><img id=i src=x.png></body>");
+        let (a, st, img) = (by_id(&dom, doc, "a"), by_id(&dom, doc, "st"), by_id(&dom, doc, "i"));
+        let st_text = dom.first_child(st).unwrap();
+        dom.set_character_data(st_text, "p{color:red}");
+        assert!(dom.take_dirty_flags().contains(F::STYLE_SHEET), "<style> text");
+        let title = dom.descendants(doc).find(|&n| dom.is_element(n, Namespace::Html, "title")).unwrap();
+        dom.set_text_content(title, "New");
+        assert!(dom.take_dirty_flags().contains(F::META_HEAD), "<title> text");
+        dom.set_attr(img, "src", "y.png");
+        assert!(dom.take_dirty_flags().contains(F::MEDIA_IMG), "<img src>");
+        dom.set_attr(img, "class", "lazy");
+        assert!(!dom.take_dirty_flags().intersects(F::RECONCILE_WALK), "<img class> needs no walk");
+        // A wrapper holding a <style>, an <img> and an <iframe>, inserted and removed in one piece.
+        let wrapper = dom.create_element(Namespace::Html, "div");
+        for tag in ["style", "img", "iframe"] {
+            let el = dom.create_element(Namespace::Html, tag);
+            dom.append_child(wrapper, el).unwrap();
+        }
+        dom.take_dirty_flags();
+        dom.append_child(a, wrapper).unwrap();
+        let f = dom.take_dirty_flags();
+        assert!(f.contains(F::TREE | F::STYLE_SHEET | F::MEDIA_IMG | F::FRAME_SHADOW), "wrapper insert: {f:?}");
+        dom.remove_child(a, wrapper).unwrap();
+        let f = dom.take_dirty_flags();
+        assert!(f.contains(F::TREE | F::STYLE_SHEET | F::MEDIA_IMG | F::FRAME_SHADOW), "wrapper removal: {f:?}");
+        // Text inserted below an element nested in a <style>.
+        let span = dom.create_element(Namespace::Html, "span");
+        dom.append_child(st, span).unwrap();
+        dom.take_dirty_flags();
+        let t = dom.create_text("q{}");
+        dom.append_child(span, t).unwrap();
+        assert!(dom.take_dirty_flags().contains(F::STYLE_SHEET), "text nested in <style>");
+        // A big subtree is classified conservatively.
+        let big = dom.create_element(Namespace::Html, "div");
+        for _ in 0..300 {
+            let el = dom.create_element(Namespace::Html, "p");
+            dom.append_child(big, el).unwrap();
+        }
+        dom.take_dirty_flags();
+        dom.append_child(a, big).unwrap();
+        assert!(dom.take_dirty_flags().contains(F::RECONCILE_WALK), "over-budget subtree");
+        dom.attach_shadow(a, ShadowMode::Open, false).unwrap();
+        assert!(dom.take_dirty_flags().contains(F::FRAME_SHADOW), "attach_shadow");
+    }
+
+    #[test]
+    fn gc_in_document_cache_matches_arena_root_after_reparent_and_shadow_attach() {
+        let (mut dom, doc) = parsed("<div id=a><span id=s>x</span></div><div id=b></div><template id=t><i>in</i></template>");
+        let (a, s, b) = (by_id(&dom, doc, "a"), by_id(&dom, doc, "s"), by_id(&dom, doc, "b"));
+        let detached = dom.create_element(Namespace::Html, "section");
+        let inner = dom.create_text("detached");
+        dom.append_child(detached, inner).unwrap();
+        let check = |dom: &mut Dom, what: &str| {
+            dom.refresh_in_document_cache(doc);
+            for n in 1..dom.slot_count() {
+                let Some(id) = crate::NodeId::from_index(n) else { continue };
+                assert_eq!(dom.is_in_document(doc, id), dom.host_including_root(id) == doc, "{what}: node {n}");
+            }
+        };
+        check(&mut dom, "parsed");
+        let tpl = by_id(&dom, doc, "t");
+        let content = dom.template_content(tpl).unwrap();
+        assert!(dom.is_in_document(doc, dom.first_child(content).unwrap()), "template content follows its host");
+        dom.append_child(b, s).unwrap();
+        check(&mut dom, "reparented within the document");
+        dom.append_child(detached, a).unwrap();
+        check(&mut dom, "moved out to a detached tree");
+        assert!(!dom.is_in_document(doc, a));
+        let sr = dom.attach_shadow(b, ShadowMode::Open, false).unwrap();
+        let in_shadow = dom.create_element(Namespace::Html, "p");
+        dom.append_child(sr, in_shadow).unwrap();
+        check(&mut dom, "shadow attach");
+        assert!(dom.is_in_document(doc, in_shadow), "shadow tree of a connected host");
+        dom.append_child(b, detached).unwrap();
+        check(&mut dom, "detached tree reinserted");
+        assert!(dom.is_in_document(doc, a));
+        dom.free_subtree(detached);
+        dom.refresh_in_document_cache(doc);
+        let reused = dom.create_element(Namespace::Html, "em");
+        assert!(!dom.is_in_document(doc, reused), "a reused slot starts detached");
+        check(&mut dom, "after free and reuse");
+    }
+}

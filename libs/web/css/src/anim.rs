@@ -17,9 +17,8 @@ use anim_transform::transform;
 use anim_transform as xf;
 
 pub const MAX_ANIM_LAYERS: usize = 64;
-pub const MAX_ANIM_DURATION_SECS: f32 = 86400.;
-pub(crate) const TRANSITION: [P; 4] =
-    [P::TransitionProperty, P::TransitionDuration, P::TransitionTimingFunction, P::TransitionDelay];
+pub(crate) const TRANSITION: [P; 5] =
+    [P::TransitionProperty, P::TransitionDuration, P::TransitionTimingFunction, P::TransitionDelay, P::TransitionBehavior];
 pub(crate) const ANIMATION: [P; 8] = [
     P::AnimationName,
     P::AnimationDuration,
@@ -51,6 +50,8 @@ keywords!(
     AlternateReverse = "alternate-reverse"
 );
 keywords!(AnimationFillMode, None = "none", Forwards = "forwards", Backwards = "backwards", Both = "both");
+keywords!(TransitionBehavior, Normal = "normal", AllowDiscrete = "allow-discrete");
+keywords!(AnimationComposition, Replace = "replace", Add = "add", Accumulate = "accumulate");
 keywords!(AnimationPlayState, Running = "running", Paused = "paused");
 keywords!(StepPosition, JumpEnd = "jump-end", JumpStart = "jump-start", JumpNone = "jump-none", JumpBoth = "jump-both");
 
@@ -119,6 +120,8 @@ pub struct AnimProps {
     pub transition_duration: Vec<f32>,
     pub transition_timing: Vec<TimingFunction>,
     pub transition_delay: Vec<f32>,
+    pub transition_behavior: Vec<TransitionBehavior>,
+    pub animation_composition: Vec<AnimationComposition>,
     pub animation_name: Vec<String>,
     pub animation_duration: Vec<f32>,
     pub animation_timing: Vec<TimingFunction>,
@@ -137,7 +140,8 @@ fn cycle<T: Copy>(v: &[T], i: usize, default: T) -> T {
 }
 // Convert in the tokenizer's precision before widening to the timeline clock.
 fn milliseconds(seconds: f32) -> f64 {
-    f64::from(seconds * 1000.)
+    let ms = seconds * 1000.;
+    if ms.is_finite() { f64::from(ms) } else { f64::from(seconds) * 1000. }
 }
 impl AnimProps {
     pub fn resolved_transitions(&self) -> Vec<TransitionSpec> {
@@ -168,37 +172,37 @@ impl AnimProps {
             .collect()
     }
 }
-fn number(v: &[Token]) -> Option<f32> {
-    match trim(v) {
-        [Token::Number { value, .. }] if value.is_finite() => Some(*value),
-        _ => None,
-    }
-}
-fn time(v: &[Token]) -> Option<f32> {
+fn number_ctx(v: &[Token], ctx: &crate::LengthCtx) -> Option<f32> {
+    let v = trim(v);
     match v {
-        [Token::Dimension { value, unit, .. }] if value.is_finite() => {
-            let s = if unit.eq_ignore_ascii_case("ms") {
-                *value / 1000.
-            } else if unit.eq_ignore_ascii_case("s") {
-                *value
-            } else {
-                return None;
-            };
-            Some(s.clamp(-MAX_ANIM_DURATION_SECS, MAX_ANIM_DURATION_SECS))
-        }
+        [Token::Number { value, .. }] if value.is_finite() => Some(*value),
+        [Token::Function(_), ..] => crate::calc::parse_number(v, ctx),
         _ => None,
     }
 }
-fn duration(v: &[Token]) -> Option<f32> {
-    time(v).filter(|v| *v >= 0.)
+fn time_ctx(v: &[Token], ctx: &crate::LengthCtx) -> Option<f32> {
+    let s = crate::calc::parse_time(v, ctx)?;
+    let s = if s.is_nan() { 0.0 } else { s };
+    Some(s.clamp(f32::MIN, f32::MAX))
 }
-fn iterations(v: &[Token]) -> Option<AnimationIterationCount> {
+fn duration_ctx(v: &[Token], ctx: &crate::LengthCtx) -> Option<f32> {
+    if matches!(v, [Token::Dimension { value, .. }] if *value < 0.0) {
+        return None;
+    }
+    time_ctx(v, ctx).map(|s| s.max(0.0))
+}
+fn iterations_ctx(v: &[Token], ctx: &crate::LengthCtx) -> Option<AnimationIterationCount> {
     if comp_ident(v).is_some_and(|s| s.eq_ignore_ascii_case("infinite")) {
         Some(AnimationIterationCount::Infinite)
+    } else if matches!(v, [Token::Number { value, .. }] if *value < 0.0) {
+        None
     } else {
-        number(v).filter(|v| *v >= 0.).map(AnimationIterationCount::Finite)
+        number_ctx(v, ctx).map(|n| AnimationIterationCount::Finite(if n.is_nan() { 0.0 } else { n.max(0.0) }))
     }
 }
+fn time(v: &[Token]) -> Option<f32> { time_ctx(v, &crate::LengthCtx::default()) }
+fn duration(v: &[Token]) -> Option<f32> { duration_ctx(v, &crate::LengthCtx::default()) }
+fn iterations(v: &[Token]) -> Option<AnimationIterationCount> { iterations_ctx(v, &crate::LengthCtx::default()) }
 fn property(v: &[Token]) -> Option<TransitionProp> {
     let name = comp_ident(v)?.to_ascii_lowercase();
     match name.as_str() {
@@ -230,7 +234,7 @@ fn name(v: &[Token]) -> Option<String> {
         _ => None,
     }
 }
-fn easing(v: &[Token]) -> Option<TimingFunction> {
+fn easing_ctx(v: &[Token], ctx: &crate::LengthCtx) -> Option<TimingFunction> {
     use TimingFunction::*;
     if let Some(word) = comp_ident(v) {
         return Some(match word.to_ascii_lowercase().as_str() {
@@ -248,14 +252,15 @@ fn easing(v: &[Token]) -> Option<TimingFunction> {
     let args = split_commas(body);
     match (func.to_ascii_lowercase().as_str(), args.as_slice()) {
         ("cubic-bezier", [a, b, c, d]) => {
-            let (x1, y1, x2, y2) = (number(a)?, number(b)?, number(c)?, number(d)?);
+            let (x1, y1, x2, y2) = (number_ctx(a, ctx)?, number_ctx(b, ctx)?, number_ctx(c, ctx)?, number_ctx(d, ctx)?);
             ((0.0..=1.).contains(&x1) && (0.0..=1.).contains(&x2)).then_some(CubicBezier(x1, y1, x2, y2))
         }
         ("steps", [count, ..]) if args.len() <= 2 => {
-            let [Token::Number { value, is_integer: true, .. }] = trim(count) else { return None };
-            if !value.is_finite() || *value < 1. || *value as f64 > u32::MAX as f64 {
+            let count = trim(count);
+            if matches!(count, [Token::Number { value, .. }] if *value < 1.0) {
                 return None;
             }
+            let n = crate::calc::parse_integer(count, ctx)?;
             let pos = if let Some(p) = args.get(1) {
                 let p = trim(p);
                 match comp_ident(p)?.to_ascii_lowercase().as_str() {
@@ -266,11 +271,16 @@ fn easing(v: &[Token]) -> Option<TimingFunction> {
             } else {
                 StepPosition::JumpEnd
             };
-            (*value > 1. || pos != StepPosition::JumpNone).then_some(Steps(*value as u32, pos))
+            let min_steps = if pos == StepPosition::JumpNone { 2 } else { 1 };
+            if matches!(count, [Token::Number { .. }]) && n < min_steps {
+                return None;
+            }
+            Some(Steps(n.max(min_steps) as u32, pos))
         }
         _ => None,
     }
 }
+fn easing(v: &[Token]) -> Option<TimingFunction> { easing_ctx(v, &crate::LengthCtx::default()) }
 
 pub fn parse_timing_function(v: &[Token]) -> Option<TimingFunction> {
     easing(trim(v))
@@ -370,11 +380,12 @@ impl Builder<'_> {
     }
 }
 macro_rules! properties {
-    ($( $id:ident : $field:ident, $parser:path, $format:expr, $default:literal; )*)=>{
+    ($( $id:ident : $field:ident, $parser:expr, $format:expr, $default:literal; )*)=>{
         impl Builder<'_> {
             pub(crate) fn apply_anim_property(&mut self,id:P,v:&[Token]){
+                let ctx = self.ctx;
                 match id {P::TransitionProperty=>self.apply_transition_properties(v),$(
-                    P::$id=>if let Some(values)=list(v,$parser){self.bx.anim.get_or_insert_with(Default::default).$field=values;},
+                    P::$id=>if let Some(values)=list(v, |toks| ($parser)(toks, &ctx)){self.bx.anim.get_or_insert_with(Default::default).$field=values;},
                 )* _=>unreachable!()}
             }
             pub(crate) fn copy_anim(&mut self,id:P,src:&BoxStyle) {
@@ -441,11 +452,12 @@ impl AnimProps {
                 .enumerate()
                 .map(|(i, t)| {
                     format!(
-                        "{} {}s {} {}s",
+                        "{} {}s {} {}s{}",
                         self.prop_css(i),
                         t.duration_ms / 1000.,
                         timing_css(&t.timing),
-                        t.delay_ms / 1000.
+                        t.delay_ms / 1000.,
+                        if cycle(&self.transition_behavior, i, Default::default()) == TransitionBehavior::AllowDiscrete { " allow-discrete" } else { "" }
                     )
                 })
                 .collect::<Vec<_>>()
@@ -471,17 +483,19 @@ impl AnimProps {
     }
 }
 properties! {
-    TransitionDuration:transition_duration,duration,|v|format!("{v}s"),"0s";
-    TransitionTimingFunction:transition_timing,easing,timing_css,"ease";
-    TransitionDelay:transition_delay,time,|v|format!("{v}s"),"0s";
-    AnimationName:animation_name,name,Clone::clone,"none";
-    AnimationDuration:animation_duration,duration,|v|format!("{v}s"),"0s";
-    AnimationTimingFunction:animation_timing,easing,timing_css,"ease";
-    AnimationDelay:animation_delay,time,|v|format!("{v}s"),"0s";
-    AnimationIterationCount:animation_iteration_count,iterations,count_css,"1";
-    AnimationDirection:animation_direction,AnimationDirection::parse,|v|v.css().into(),"normal";
-    AnimationFillMode:animation_fill_mode,AnimationFillMode::parse,|v|v.css().into(),"none";
-    AnimationPlayState:animation_play_state,AnimationPlayState::parse,|v|v.css().into(),"running";
+    TransitionDuration:transition_duration,duration_ctx,|v|format!("{v}s"),"0s";
+    TransitionTimingFunction:transition_timing,easing_ctx,timing_css,"ease";
+    TransitionDelay:transition_delay,time_ctx,|v|format!("{v}s"),"0s";
+    TransitionBehavior:transition_behavior,|t, _| TransitionBehavior::parse(t),|v|v.css().into(),"normal";
+    AnimationComposition:animation_composition,|t, _| AnimationComposition::parse(t),|v|v.css().into(),"replace";
+    AnimationName:animation_name,|t, _| name(t),Clone::clone,"none";
+    AnimationDuration:animation_duration,duration_ctx,|v|format!("{v}s"),"0s";
+    AnimationTimingFunction:animation_timing,easing_ctx,timing_css,"ease";
+    AnimationDelay:animation_delay,time_ctx,|v|format!("{v}s"),"0s";
+    AnimationIterationCount:animation_iteration_count,iterations_ctx,count_css,"1";
+    AnimationDirection:animation_direction,|t, _| AnimationDirection::parse(t),|v|v.css().into(),"normal";
+    AnimationFillMode:animation_fill_mode,|t, _| AnimationFillMode::parse(t),|v|v.css().into(),"none";
+    AnimationPlayState:animation_play_state,|t, _| AnimationPlayState::parse(t),|v|v.css().into(),"running";
 }
 
 fn expand_layers<const N: usize>(
@@ -510,6 +524,8 @@ fn expand_layers<const N: usize>(
                 3
             } else if slots[2].is_none() && easing(c).is_some() {
                 2
+            } else if N == 5 && slots[4].is_none() && TransitionBehavior::parse(c).is_some() {
+                4
             } else if N == 8 && slots[4].is_none() && iterations(c).is_some() {
                 4
             } else if N == 8 && slots[5].is_none() && AnimationDirection::parse(c).is_some() {
@@ -540,7 +556,7 @@ fn expand_layers<const N: usize>(
     true
 }
 pub(crate) fn expand_transition(v: &[Token], out: &mut Vec<(P, Vec<Token>)>) -> bool {
-    expand_layers(v, &TRANSITION, ["all", "0s", "ease", "0s"], out)
+    expand_layers(v, &TRANSITION, ["all", "0s", "ease", "0s", "normal"], out)
 }
 pub(crate) fn expand_animation(v: &[Token], out: &mut Vec<(P, Vec<Token>)>) -> bool {
     expand_layers(v, &ANIMATION, ["none", "0s", "ease", "0s", "1", "normal", "none", "running"], out)
@@ -552,24 +568,92 @@ pub(crate) fn compute_keyframe_style(
     parent: Option<&ComputedStyle>,
     decls: &[Declaration],
     vp: ViewportCtx,
+    registry: &crate::registered::Registry,
 ) -> (ComputedStyle, Vec<P>) {
+    let sib = base.box_style.ext.as_ref().and_then(|e| e.sibling_info);
+    let _extras_guard = crate::values::UnitExtrasGuard::push(crate::values::UnitExtras {
+        ahem: base.inherited.font_family.first().is_some_and(|f| f.eq_ignore_ascii_case("ahem")),
+        root_ahem: base.inherited.root_font_ahem,
+        root_line_height: Some(base.inherited.root_line_height),
+        cq_width: None,
+        cq_height: None,
+        sibling_index: sib.map(|(i, _)| i),
+        sibling_count: sib.map(|(_, c)| c),
+        vertical: base.inherited.writing_mode().is_vertical(),
+    });
     let mut b = Builder::from_base(base, parent.unwrap_or(initial), initial, vp);
+    let is_imp = |id: P| base.box_style.ext.as_ref().is_some_and(|e| e.is_important(id));
+    let mut custom = base.custom_properties.clone();
+    let has_kf_custom = decls.iter().any(|d| !d.important && d.name.starts_with("--"));
+    if has_kf_custom {
+        let map = Arc::make_mut(&mut custom);
+        let mut anim_tainted: Vec<String> = b.inherited.ext.as_deref().map_or_else(Vec::new, |e| e.anim_taint.clone());
+        for d in decls.iter().filter(|d| !d.important && d.name.starts_with("--")) {
+            if matches!(
+                comp_ident(trim(&d.value)).map(str::to_ascii_lowercase).as_deref(),
+                Some("revert" | "revert-layer" | "revert-rule")
+            ) {
+                match base.custom_properties.get(&d.name) {
+                    Some(v) => { map.insert(d.name.clone(), v.clone()); }
+                    None => { map.remove(&d.name); }
+                }
+                continue;
+            }
+            let v = if crate::values::contains_var(&d.value) {
+                substitute_vars(&d.value, &mut |k| map.get(k).cloned(), 0)
+            } else {
+                Some(d.value.clone())
+            };
+            match v {
+                Some(toks) => {
+                    if let Some(rule) = registry.get(&d.name) {
+                        if crate::registered::matches_syntax(&rule.syntax, &toks) {
+                            let computed = crate::values_fn::compute_registered_tokens(rule, &toks, &b.ctx, b.dark_mode);
+                            map.insert(d.name.clone(), Arc::new(computed));
+                            if !anim_tainted.iter().any(|n| n == &d.name) { anim_tainted.push(d.name.clone()); }
+                        }
+                    } else {
+                        map.insert(d.name.clone(), Arc::new(toks));
+                        if !anim_tainted.iter().any(|n| n == &d.name) { anim_tainted.push(d.name.clone()); }
+                    }
+                }
+                None => { map.remove(&d.name); }
+            }
+        }
+        if !anim_tainted.is_empty() {
+            let mut e = b.inherited.ext.as_deref().cloned().unwrap_or_default();
+            e.anim_taint = anim_tainted;
+            Arc::make_mut(&mut b.inherited).ext = Some(Arc::new(e));
+        }
+    }
     let mut longhands = Vec::new();
-    for d in decls.iter().filter(|d| !d.important) {
-        if let Some(v) = substitute_vars(&d.value, &mut |k| base.custom_properties.get(k).cloned(), 0) {
+    for d in decls.iter().filter(|d| !d.important && !d.name.starts_with("--")) {
+        if let Some(v) = substitute_vars(&d.value, &mut |k| custom.get(k).cloned(), 0) {
             expand(&d.name, trim(&v), &mut longhands);
         }
     }
+    longhands.retain(|(id, _)| !is_imp(*id));
+    let apply_kf = |b: &mut Builder<'_>, id: P, v: &[Token]| {
+        if matches!(
+            comp_ident(trim(v)).map(str::to_ascii_lowercase).as_deref(),
+            Some("revert" | "revert-layer" | "revert-rule")
+        ) {
+            // Reverting from the Animation origin restores the Author origin's base value.
+            b.copy_from(id, base, false);
+        } else {
+            b.apply(id, v);
+        }
+    };
     for (id, v) in longhands.iter().filter(|(p, _)| *p == P::ColorScheme) {
-        b.apply(*id, v);
+        apply_kf(&mut b, *id, v);
     }
     let early = |p: P| matches!(p, P::FontSize | P::Color | P::ColorScheme);
     for (id, v) in longhands.iter().filter(|(p, _)| early(*p) && *p != P::ColorScheme) {
-        b.apply(*id, v);
+        apply_kf(&mut b, *id, v);
     }
     b.ctx.font_size = b.inherited.font_size;
     for (id, v) in longhands.iter().filter(|(p, _)| !early(*p)) {
-        b.apply(*id, v);
+        apply_kf(&mut b, *id, v);
     }
     let mut props = Vec::new();
     for (id, _) in longhands {
@@ -577,7 +661,7 @@ pub(crate) fn compute_keyframe_style(
             props.push(id)
         }
     }
-    (b.finish(base.custom_properties.clone(), parent.is_none()), props)
+    (b.finish(custom, parent.is_none()), props)
 }
 
 fn lerp(a: f32, b: f32, p: f32) -> f32 {
@@ -717,7 +801,7 @@ fn decoration(s: &ComputedStyle) -> Color {
     s.box_style.text_decoration_color.unwrap_or(s.inherited.color)
 }
 fn integer(a: &i32, b: &i32, p: f32) -> i32 {
-    lerp(*a as f32, *b as f32, p).round() as i32
+    (lerp(*a as f32, *b as f32, p) + 0.5).floor() as i32
 }
 animatable! {
     Color: inherited [color] => |a,b,p|color(*a,*b,p);
@@ -788,6 +872,12 @@ mod tests {
         let decls=crate::parse_inline_style("-webkit-transition:opacity .2s linear, width 100ms steps(2) -1s;transition-duration:.5s;animation:2 foo, 1s ease-in both paused bar");
         let (s, _) = engine.compute_keyframe_style(&base, None, &decls, Default::default());
         let a = s.box_style.anim.unwrap();
+        let ctx = crate::LengthCtx::default();
+        for (css, expected) in [("1000000s", 1_000_000.), ("-500000s", -500_000.), ("calc(NaN * 1s)", 0.)] {
+            assert_eq!(time_ctx(&crate::tokenize(css), &ctx), Some(expected), "{css}");
+        }
+        assert!(milliseconds(time_ctx(&crate::tokenize("calc(infinity * 1s)"), &ctx).unwrap()).is_finite());
+        assert_eq!(duration_ctx(&crate::tokenize("-1s"), &ctx), None);
         let t = a.resolved_transitions();
         assert_eq!((t.len(), t[0].duration_ms, t[1].duration_ms, t[1].delay_ms), (2, 500., 500., -1000.));
         assert_eq!(t[1].property, TransitionProp::Property(P::Width));

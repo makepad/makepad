@@ -1,0 +1,11 @@
+[driver]
+name = "fs_fat"
+version = "0.1.0"
+root = "src/driver_entry.rs"
+probe = "driver_probe"
+remove = "driver_remove"
+deps = ["makepados_driver_api", "fs_common", "makepados_fs_api"]
+fs = ["fat12", "fat16", "fat32"]
+allow_unsafe = false
+caps = ["storage"]
+stage = "hotplug"

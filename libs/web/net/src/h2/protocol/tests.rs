@@ -136,3 +136,47 @@ fn protocol_errors_end_connection_and_message_errors_reset_stream() {
     );
     assert!(matches!(second.try_recv(), Ok(Err(Failure::Error(_)))));
 }
+
+#[test]
+fn headers_priority_self_dependency_is_protocol_error() {
+    let mut p = Protocol::new();
+    let mut output = vec![];
+    p.frame(&mut output, SETTINGS, 0, 0, &[]).unwrap();
+    let first = open(&mut p, &[], NetLimits::default());
+    output.clear();
+    // PRIORITY_FLAG payload: 4-byte stream dependency (stream 1 -> self!) + 1-byte weight + `:status 200` (0x88).
+    let payload = [0, 0, 0, 1, 16, 0x88];
+    assert!(p
+        .frame(&mut output, HEADERS, PRIORITY_FLAG | END_HEADERS | END_STREAM, 1, &payload)
+        .is_err());
+    assert_eq!(output[3], GOAWAY, "HEADERS self-dependency must emit GOAWAY");
+    assert!(matches!(first.try_recv(), Ok(Err(Failure::Error(_)))));
+}
+
+#[test]
+fn header_limit_byte_overflow_resets_stream_without_underflow() {
+    let mut p = Protocol::new();
+    let mut output = vec![];
+    p.frame(&mut output, SETTINGS, 0, 0, &[]).unwrap();
+    let first = open(
+        &mut p,
+        &[],
+        NetLimits {
+            max_head_bytes: 12,
+            ..NetLimits::default()
+        },
+    );
+    // `:status 200` (10 bytes) + literal `x-long: 12345` (> 12 bytes total).
+    p.frame(
+        &mut output,
+        HEADERS,
+        END_HEADERS,
+        1,
+        b"\x88\x00\x06x-long\x0512345",
+    )
+    .unwrap();
+    assert!(matches!(
+        first.try_recv(),
+        Ok(Err(Failure::Error(NetError::HeadersTooLarge)))
+    ));
+}

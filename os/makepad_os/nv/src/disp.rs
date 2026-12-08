@@ -25,6 +25,7 @@
 //! semaphore's place in its page (offset 0), the composition values and the wake event. Layer
 //! B locks each one on silicon.
 
+use crate::disp_multi::{disp_event_handle, disp_window_handle};
 use crate::gsp_rpc::{le32, le64, put32, put64, GspRpcChannel};
 use crate::regs::*;
 use crate::surface::{Surface3d, SurfaceFormat, SurfaceLayout};
@@ -113,8 +114,9 @@ pub const WINDOW_PUSHBUF_BYTES: usize = 4096;
 /// A flip that has not latched this many refresh periods after it was sent is late.
 pub const LATCH_BOUND_PERIODS: u64 = 3;
 
-/// The RM handles of the display objects.
-pub const H_DISP_COMMON: u32 = 0xC1D0_000B;
+/// The RM handles of the display objects (head 0's window and event; `disp_multi` has the
+/// other heads').
+pub const H_DISP_COMMON: u32 = 0xC1D0_0020;
 pub const H_DISP: u32 = 0xC1D0_000C;
 pub const H_DISP_WINDOW: u32 = 0xC1D0_000D;
 pub const H_DISP_EVENT: u32 = 0xC1D0_000E;
@@ -281,11 +283,13 @@ impl FwScanout {
     }
 }
 
-/// The firmware's active boot window. The caller owns H_DISP_COMMON and has already
-/// checked this firmware profile's display layout.
-pub(crate) fn firmware_scanout<T: NvTransport>(rpc: &mut GspRpcChannel<'_, T>) -> Result<FwScanout, NvError> {
+/// The firmware's active boot window on `head` (the request's first word). The caller owns
+/// H_DISP_COMMON and has already checked this firmware profile's display layout.
+pub(crate) fn firmware_scanout_head<T: NvTransport>(rpc: &mut GspRpcChannel<'_, T>, head: u32) -> Result<FwScanout, NvError> {
+    let mut params = [0; FwScanout::LEN];
+    params[..4].copy_from_slice(&head.to_le_bytes());
     let ctrl = rpc.abi().disp_ctrl_fw_scanout;
-    FwScanout::from_bytes(&rpc.rm_control(H_CLIENT, H_DISP_COMMON, ctrl, &[0; FwScanout::LEN])?)
+    FwScanout::from_bytes(&rpc.rm_control(H_CLIENT, H_DISP_COMMON, ctrl, &params)?)
 }
 
 /// The window channel's allocation parameters (working layout, revision
@@ -437,8 +441,15 @@ impl<T: NvTransport> WinChannel<'_, T> {
     }
 }
 
-/// The device's scanout: the refusal or the window channel, and the display's fence.
+/// The display roots (`H_DISP_COMMON`, `H_DISP`) and the head count `H_DISP` reported. `own`: made
+/// and freed with this channel; else `MultiScanout` holds them for every head and query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DispRoots { pub(crate) num_heads: u32, pub(crate) own: bool }
+
+/// One head's scanout: the refusal or the window channel, and the display's fence.
 pub(crate) struct Scanout<'a, T: NvTransport> {
+    pub(crate) head: u8,
+    pub(crate) roots: Option<DispRoots>,
     refusal: Option<ScanoutRefusal>,
     chan: Option<WinChannel<'a, T>>,
     /// An unknown first flip stays unknown. A delayed live channel can recover.
@@ -459,8 +470,10 @@ const NO_FLIPS: NvError = NvError::InvalidArg("the display takes no more flips i
 
 impl<'a, T: NvTransport> Scanout<'a, T> {
     pub(crate) fn new() -> Self {
-        Scanout { refusal: None, chan: None, phase: Cell::new(Phase::Firmware), submitted: 0, completed: 0, wake_hints: 0, hung: Vec::new() }
+        Scanout { head: 0, roots: None, refusal: None, chan: None, phase: Cell::new(Phase::Firmware), submitted: 0, completed: 0, wake_hints: 0, hung: Vec::new() }
     }
+    pub(crate) fn for_head(head: u8) -> Self { Scanout { head, ..Self::new() } }
+    pub(crate) fn has_channel(&self) -> bool { self.chan.is_some() }
 
     /// An UPDATE may be consumed but never latch. Only its semaphore establishes completion.
     fn settle(&self, tx: &T) -> (Phase, u64) {
@@ -536,17 +549,20 @@ impl<'a, T: NvTransport> Scanout<'a, T> {
         // The fence goes on from where the last channel left it.
         sem.write_u64(0, self.submitted)?;
         let mut made: Vec<(u32, u32)> = Vec::new();
-        let built = (|| -> Result<(FwScanout, u32), (Option<ScanoutRefusal>, NvError)> {
+        let (roots, head, h_window) = (self.roots, self.head, disp_window_handle(self.head));
+        let built = (|| -> Result<(FwScanout, u32, u32), (Option<ScanoutRefusal>, NvError)> {
             let rm = |e: NvError| match e {
                 NvError::GspRpc { status, .. } => (Some(ScanoutRefusal::RmRefused(status)), e),
                 e => (None, e),
             };
-            rpc.rm_alloc(H_CLIENT, H_DEVICE, H_DISP_COMMON, NV04_DISPLAY_COMMON, &[]).map_err(rm)?;
-            made.push((H_DEVICE, H_DISP_COMMON));
-            let heads = rpc.rm_alloc(H_CLIENT, H_DEVICE, H_DISP, set.root, &[0u8; 12]).map_err(rm)?;
-            made.push((H_DEVICE, H_DISP));
-            let fw = firmware_scanout(rpc).map_err(rm)?;
-            let num_heads = if heads.len() >= 4 { le32(&heads, 0) } else { 0 };
+            let num_heads = if let Some(r) = roots { r.num_heads } else {
+                rpc.rm_alloc(H_CLIENT, H_DEVICE, H_DISP_COMMON, NV04_DISPLAY_COMMON, &[]).map_err(rm)?;
+                made.push((H_DEVICE, H_DISP_COMMON));
+                let heads = rpc.rm_alloc(H_CLIENT, H_DEVICE, H_DISP, set.root, &[0u8; 12]).map_err(rm)?;
+                made.push((H_DEVICE, H_DISP));
+                if heads.len() >= 4 { le32(&heads, 0) } else { 0 }
+            };
+            let fw = firmware_scanout_head(rpc, u32::from(head)).map_err(rm)?;
             if fw.head >= num_heads || fw.window >= 32 || (fw.w, fw.h) != (mode.w, mode.h) || !same_rgb_order(fw.format, window_format(mode.format).unwrap_or(0)) ||
                 fw.pitch < fw.w * 4 || fw.pitch % abi.disp_pitch_unit != 0 || fw.pitch / abi.disp_pitch_unit > WINDOW_PITCH_MAX ||
                 fw.address & 15 != 0 || !matches!(fw.target, SURFACE_TARGET_PHYSICAL_PCI | SURFACE_TARGET_PHYSICAL_NVM) ||
@@ -554,17 +570,18 @@ impl<'a, T: NvTransport> Scanout<'a, T> {
                 return Err((Some(ScanoutRefusal::ModeMismatch), NvError::InvalidArg("the firmware's scanout is not the mode asked for")));
             }
             let params = window_alloc_params(fw.window as u8, abi, pb.dma(), pb.len() as u32);
-            rpc.rm_alloc(H_CLIENT, H_DISP, H_DISP_WINDOW, set.window, &params).map_err(rm)?;
-            made.push((H_DISP, H_DISP_WINDOW));
+            rpc.rm_alloc(H_CLIENT, H_DISP, h_window, set.window, &params).map_err(rm)?;
+            made.push((H_DISP, h_window));
             // The wake event is a hint: a firmware that refuses it still flips.
             let mut h_event = 0;
-            if wake_hint && abi.disp_ev_win_sem != 0 && rpc.rm_alloc(H_CLIENT, H_DISP, H_DISP_EVENT, NV01_EVENT, &event_alloc_params(H_CLIENT, H_DISP_WINDOW, NVC370_NOTIFIERS_WIN_SEM_NOTIFICATION)).is_ok() {
-                h_event = H_DISP_EVENT;
+            if wake_hint && abi.disp_ev_win_sem != 0 && rpc.rm_alloc(H_CLIENT, H_DISP, disp_event_handle(head), NV01_EVENT, &event_alloc_params(H_CLIENT, h_window, NVC370_NOTIFIERS_WIN_SEM_NOTIFICATION)).is_ok() {
+                h_event = disp_event_handle(head);
             }
-            Ok((fw, h_event))
+            Ok((fw, h_event, num_heads))
         })();
         match built {
-            Ok((fw, h_event)) => {
+            Ok((fw, h_event, num_heads)) => {
+                self.roots.get_or_insert(DispRoots { num_heads, own: true });
                 let pb_words = ((pb.len() / 4) as u32).min(1 << set.put_ptr_bits);
                 let first_words = 2 * (WINDOW_STATE_METHODS.len() as u32 + 1);
                 let flip_wrap = first_words + (pb_words - first_words - 1) / 10 * 10;
@@ -682,7 +699,9 @@ impl<'a, T: NvTransport> Scanout<'a, T> {
         let c = self.chan.take().expect("display channel was present");
         self.completed = self.completed.max(c.done());
         let mut first = None;
-        let handles = [(c.h_event != 0).then_some((H_DISP, H_DISP_EVENT)), Some((H_DISP, H_DISP_WINDOW)), Some((H_DEVICE, H_DISP)), Some((H_DEVICE, H_DISP_COMMON))];
+        let own = self.roots.is_some_and(|r| r.own);
+        if own { self.roots = None; }
+        let handles = [(c.h_event != 0).then_some((H_DISP, c.h_event)), Some((H_DISP, disp_window_handle(self.head))), own.then_some((H_DEVICE, H_DISP)), own.then_some((H_DEVICE, H_DISP_COMMON))];
         for (parent, h) in handles.into_iter().flatten() {
             if let Err(e) = rpc.rm_free(H_CLIENT, parent, h) {
                 first.get_or_insert(e);

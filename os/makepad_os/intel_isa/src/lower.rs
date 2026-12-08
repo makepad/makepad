@@ -1833,6 +1833,7 @@ impl<'a> Lower<'a> {
             SampleKind::Grad => (TexSampleKind::Grad, None),
             SampleKind::CompareLevel0 => (TexSampleKind::Shadow, Some(self.eval(s.reference)?[0])),
             SampleKind::Video => return Err("video textures are not supported on Intel EU ISA".into()),
+            SampleKind::Bias => return Err("LOD bias sampling is not supported on Intel EU ISA".into()),
         };
 
         self.prog.uses_textures = true;

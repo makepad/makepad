@@ -171,6 +171,8 @@ pub enum MediaValue {
     None,
     /// A length in CSS pixels.
     Length(f32),
+    /// A length/number/ratio/resolution expression that depends on live viewport dimensions.
+    Dynamic(Vec<Token>),
     Number(f32),
     Ratio(f32),
     /// A resolution in `dppx`.
@@ -261,24 +263,52 @@ pub(crate) fn parse_feature_condition(tokens: &[Token]) -> Condition<MediaFeatur
     })
 }
 
-fn media_value(tokens: &[Token]) -> Option<MediaValue> {
-    let ctx = LengthCtx::default();
-    let t: Vec<&Token> = tokens.iter().filter(|t| **t != Token::Whitespace).collect();
-    match t.as_slice() {
-        [Token::Number { value: a, .. }, Token::Delim('/'), Token::Number { value: b, .. }] => {
-            Some(MediaValue::Ratio(if *b != 0.0 { a / b } else { f32::INFINITY }))
+fn has_viewport_unit(tokens: &[Token]) -> bool {
+    const VP: [&str; 24] = [
+        "vw", "vh", "vi", "vb", "vmin", "vmax",
+        "svw", "svh", "svi", "svb", "svmin", "svmax",
+        "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
+        "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
+    ];
+    tokens.iter().any(|t| matches!(t, Token::Dimension { unit, .. } if VP.iter().any(|u| unit.eq_ignore_ascii_case(u))))
+}
+
+fn eval_media_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
+    let comps = crate::values::split_components(trim_ws(tokens));
+    match comps.as_slice() {
+        [a, [Token::Delim('/')], b] => {
+            let na = crate::calc::parse_number(a, ctx)?;
+            let nb = crate::calc::parse_number(b, ctx)?;
+            Some(MediaValue::Ratio(if nb != 0.0 { na / nb } else { f32::INFINITY }))
         }
-        [Token::Number { value, .. }] => Some(MediaValue::Number(*value)),
-        [Token::Dimension { value, unit, .. }] => {
-            match unit.to_ascii_lowercase().as_str() {
+        [one] => match *one {
+            [Token::Number { value, .. }] => Some(MediaValue::Number(*value)),
+            [Token::Dimension { value, unit, .. }] => match unit.to_ascii_lowercase().as_str() {
                 "dppx" | "x" => Some(MediaValue::Resolution(*value)),
                 "dpi" => Some(MediaValue::Resolution(*value / 96.0)),
                 "dpcm" => Some(MediaValue::Resolution(*value * 2.54 / 96.0)),
-                _ => unit_to_px(*value, unit, &ctx).map(MediaValue::Length),
-            }
-        }
-        [Token::Ident(v)] => Some(MediaValue::Ident(v.to_ascii_lowercase())),
+                _ => unit_to_px(*value, unit, ctx).map(MediaValue::Length),
+            },
+            [Token::Ident(v)] => Some(MediaValue::Ident(v.to_ascii_lowercase())),
+            [Token::Function(_), ..] => match crate::calc::parse_calc(one, ctx)? {
+                crate::calc::CalcVal::Lin { val, unit: crate::calc::CalcUnit::Length, pct_used: false, .. } => Some(MediaValue::Length(val)),
+                crate::calc::CalcVal::Lin { val, unit: crate::calc::CalcUnit::Number, pct_used: false, .. } => Some(MediaValue::Number(val)),
+                crate::calc::CalcVal::Lin { val, unit: crate::calc::CalcUnit::Resolution, pct_used: false, .. } => Some(MediaValue::Resolution(val)),
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+fn media_value(tokens: &[Token]) -> Option<MediaValue> {
+    let ctx = LengthCtx { viewport_width: 800.0, viewport_height: 600.0, ..LengthCtx::default() };
+    let val = eval_media_value(tokens, &ctx)?;
+    if has_viewport_unit(tokens) {
+        Some(MediaValue::Dynamic(trim_ws(tokens).to_vec()))
+    } else {
+        Some(val)
     }
 }
 
@@ -305,6 +335,26 @@ fn flip(cmp: MediaCmp) -> MediaCmp {
     }
 }
 
+/// Top-level non-whitespace token indices (skipping inside function/paren blocks).
+fn top_tokens(inner: &[Token]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i] {
+            Token::Whitespace => i += 1,
+            Token::Function(_) | Token::LeftParen => {
+                out.push(i);
+                i = (block_end(inner, i) + 1).min(inner.len());
+            }
+            _ => {
+                out.push(i);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// One parenthesised media feature, or a Media Queries 4 double-sided
 /// range `(400px <= width < 800px)`: both operators point the same way and
 /// it desugars to two single-sided features joined by `and`.
@@ -312,7 +362,8 @@ fn parse_media_range(inner: &[Token]) -> Option<Condition<MediaFeature>> {
     if let Some(f) = parse_media_feature(inner) {
         return Some(Condition::Leaf(f));
     }
-    let t: Vec<&Token> = inner.iter().filter(|t| **t != Token::Whitespace).collect();
+    let idx = top_tokens(inner);
+    let t: Vec<&Token> = idx.iter().map(|&i| &inner[i]).collect();
     let name_at = t.iter().position(|t| matches!(t, Token::Ident(_)))?;
     let Token::Ident(raw) = t[name_at] else { return None };
     let op_at = t[..name_at].iter().position(|t| matches!(t, Token::Delim('<' | '>' | '=')))?;
@@ -326,16 +377,16 @@ fn parse_media_range(inner: &[Token]) -> Option<Condition<MediaFeature>> {
     if !(less(left) && less(right) || more(left) && more(right)) {
         return None;
     }
-    let owned = |range: &[&Token]| -> Vec<Token> { range.iter().map(|t| (*t).clone()).collect() };
     let name = raw.to_ascii_lowercase();
-    let low = MediaFeature { name: name.clone(), cmp: flip(left), value: media_value(&owned(&t[..op_at]))? };
-    let high = MediaFeature { name, cmp: right, value: media_value(&owned(&t[name_at + 1 + n2..]))? };
+    let low = MediaFeature { name: name.clone(), cmp: flip(left), value: media_value(&inner[..idx[op_at]])? };
+    let hi_start = *idx.get(name_at + 1 + n2)?;
+    let high = MediaFeature { name, cmp: right, value: media_value(&inner[hi_start..])? };
     Some(Condition::And(vec![Condition::Leaf(low), Condition::Leaf(high)]))
 }
 
 fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
-    let t: Vec<&Token> = inner.iter().filter(|t| **t != Token::Whitespace).collect();
-    let owned = |range: &[&Token]| -> Vec<Token> { range.iter().map(|t| (*t).clone()).collect() };
+    let idx = top_tokens(inner);
+    let t: Vec<&Token> = idx.iter().map(|&i| &inner[i]).collect();
     // `name`, `name: value` or `name <op> value`.
     if let Some(Token::Ident(raw)) = t.first().copied() {
         let lower = raw.to_ascii_lowercase();
@@ -350,13 +401,15 @@ fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
             } else {
                 (lower, MediaCmp::Eq)
             };
-            return Some(MediaFeature { name, cmp, value: media_value(&owned(&t[2..]))? });
+            let val_start = *idx.get(2)?;
+            return Some(MediaFeature { name, cmp, value: media_value(&inner[val_start..])? });
         }
         if let Some((cmp, n)) = media_op(&t[1..]) {
+            let val_start = *idx.get(1 + n)?;
             return Some(MediaFeature {
                 name: lower,
                 cmp,
-                value: media_value(&owned(&t[1 + n..]))?,
+                value: media_value(&inner[val_start..])?,
             });
         }
         return None;
@@ -376,7 +429,7 @@ fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
     Some(MediaFeature {
         name: raw.to_ascii_lowercase(),
         cmp: flip(cmp),
-        value: media_value(&owned(&t[..op_at]))?,
+        value: media_value(&inner[..idx[op_at]])?,
     })
 }
 
@@ -394,15 +447,22 @@ pub(crate) fn compare(actual: f32, cmp: MediaCmp, wanted: f32) -> bool {
 impl MediaFeature {
     /// `None` for a feature this engine does not know (the query is then false).
     pub fn matches(&self, vp: &ViewportCtx) -> Option<bool> {
+        let resolved = match &self.value {
+            MediaValue::Dynamic(toks) => {
+                let ctx = LengthCtx { viewport_width: vp.width, viewport_height: vp.height, ..LengthCtx::default() };
+                eval_media_value(toks, &ctx)?
+            }
+            other => other.clone(),
+        };
         let ident = |wanted: &str, default: bool| -> Option<bool> {
-            match (&self.cmp, &self.value) {
+            match (&self.cmp, &resolved) {
                 (MediaCmp::Bool, _) => Some(default),
-                (_, MediaValue::Ident(v)) => Some(v == wanted),
+                (MediaCmp::Eq, MediaValue::Ident(v)) => Some(v == wanted),
                 _ => None,
             }
         };
         let numeric = |actual: f32| -> Option<bool> {
-            match (&self.cmp, &self.value) {
+            match (&self.cmp, &resolved) {
                 (MediaCmp::Bool, _) => Some(actual != 0.0),
                 (cmp, MediaValue::Length(v))
                 | (cmp, MediaValue::Number(v))
@@ -432,6 +492,8 @@ impl MediaFeature {
             "pointer" | "any-pointer" => ident("fine", true),
             "color" => numeric(8.0),
             "monochrome" => numeric(0.0),
+            "color-gamut" => ident("srgb", true),
+            "update" => ident("fast", true),
             "scripting" => ident("enabled", true),
             "display-mode" => ident("browser", true),
             _ => None,

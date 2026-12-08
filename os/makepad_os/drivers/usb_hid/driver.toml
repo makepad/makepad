@@ -1,0 +1,8 @@
+name = "usb_hid"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+usb_class = "03:*:*"
+caps = ["usb", "input"]
+stage = "hotplug"
+allow_unsafe = false

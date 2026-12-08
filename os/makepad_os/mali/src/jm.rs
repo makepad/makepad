@@ -1,5 +1,6 @@
 //! Mali-T860 Job Manager (`JS0..JS2`), power bring-up, cache maintenance, and `WRITE_VALUE` probe.
 
+use alloc::vec::Vec;
 use makepad_os_core::drv::{Clock, Mmio};
 
 use crate::desc::{JobHeader, WriteValueJob};
@@ -77,6 +78,19 @@ pub struct MaliFaultInfo {
     pub job_fault_pointer: u64,
 }
 
+/// Persistent GPU scratch buffers reused across `submit_frame` calls (zero per-frame DMA alloc/MMU churn).
+#[derive(Default)]
+pub(crate) struct FrameScratch {
+    pub poly_buf: Option<GpuBuf>,
+    pub heap_buf: Option<GpuBuf>,
+    pub vary_buf: Option<GpuBuf>,
+    pub desc_buf: Option<GpuBuf>,
+    pub clear_buf: Option<GpuBuf>,
+    pub desc_shadow: Vec<u8>,
+    pub descriptors: crate::draw::MaliFrameDescScratch,
+    pub mapped_fbs: Vec<(u64, usize)>,
+}
+
 /// Live Mali-T860 MP4 hardware device owning MMIO, AS0 LPAE page tables, and its DMA allocator.
 pub struct MaliDevice<M: Mmio, A: GpuAlloc> {
     pub mmio: M,
@@ -84,6 +98,14 @@ pub struct MaliDevice<M: Mmio, A: GpuAlloc> {
     pub info: GpuInfo,
     pub mmu: MaliMmu,
     pub as_nr: u32,
+    pub(crate) scratch: FrameScratch,
+    /// Last `submit_frame` hardware execution timings (nanoseconds) and GPU cycle counts.
+    pub last_js1_ns: u64,
+    pub last_js0_ns: u64,
+    pub last_flush_ns: u64,
+    pub last_desc_ns: u64,
+    pub last_js1_cycles: u64,
+    pub last_js0_cycles: u64,
 }
 
 impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
@@ -125,6 +147,10 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
             "shader",
         )?;
 
+        // 2b. Apply Midgard Mali-T860 silicon quirks (`panfrost_gpu_init_quirks`: SC_LS_ALLOW_ATTR_TYPES).
+        let sc_before = mmio.r32(gpu::SHADER_CONFIG);
+        mmio.w32(gpu::SHADER_CONFIG, sc_before | (1 << 16));
+
         // 3. Build and activate AS0 4-level LPAE MMU.
         let as_nr = 0;
         let mmu = MaliMmu::new(&mut alloc)?;
@@ -133,15 +159,29 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         // 4. Clean + invalidate GPU caches.
         clean_inv_caches_raw(&mmio, clock)?;
 
-        // 5. Clear and unmask GPU, Job Manager, and MMU interrupts.
+        // 5. Clear and unmask GPU, Job Manager, and MMU interrupts, and enable GPU cycle counter.
         mmio.w32(gpu::GPU_IRQ_CLEAR, !0);
         mmio.w32(job::JOB_IRQ_CLEAR, !0);
         mmio.w32(mmu_reg::MMU_IRQ_CLEAR, !0);
         mmio.w32(gpu::GPU_IRQ_MASK, gpu::IRQ_DEFAULT);
         mmio.w32(job::JOB_IRQ_MASK, !0);
         mmio.w32(mmu_reg::MMU_IRQ_MASK, !0);
+        mmio.w32(gpu::GPU_COMMAND, gpu::CMD_CYCLE_COUNT_START);
 
-        Ok(Self { mmio, alloc, info, mmu, as_nr })
+        Ok(Self {
+            mmio,
+            alloc,
+            info,
+            mmu,
+            as_nr,
+            scratch: FrameScratch::default(),
+            last_js1_ns: 0,
+            last_js0_ns: 0,
+            last_flush_ns: 0,
+            last_desc_ns: 0,
+            last_js1_cycles: 0,
+            last_js0_cycles: 0,
+        })
     }
 
     /// Clean and invalidate all GPU caches (`GPU_COMMAND = CLEAN_INV_CACHES`).
@@ -212,18 +252,55 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         self.mmio.w32(job::JOB_IRQ_CLEAR, irq_mask);
 
         // Program NEXT registers and trigger START.
-        let affinity = if self.info.shader_present != 0 { self.info.shader_present } else { 0xF };
+        let affinity = if self.info.shader_present != 0 {
+            self.info.shader_present
+        } else {
+            0xF
+        };
         self.mmio.w64(job::js_reg(slot, job::JS_HEAD_NEXT_LO), head_gpu_va);
         self.mmio.w64(job::js_reg(slot, job::JS_AFFINITY_NEXT_LO), affinity);
         self.mmio.w32(job::js_reg(slot, job::JS_CONFIG_NEXT), job::cfg_default(self.as_nr));
         self.mmio.w32(job::js_reg(slot, job::JS_COMMAND_NEXT), job::CMD_START);
 
-        // Wait up to 500 ms for DONE or FAILED interrupt bit.
-        let completed = poll(clock, 500 * MS, 5_000, || {
-            self.mmio.r32(job::JOB_IRQ_RAWSTAT) & irq_mask != 0
+        // Wait up to 1000 ms for DONE, FAILED, or MMU fault interrupt bit.
+        let mmu_mask = mmu_reg::irq_page_fault(self.as_nr) | mmu_reg::irq_bus_error(self.as_nr);
+        let completed = crate::poll_backoff(clock, 1000 * MS, 100_000, 5_000, 200_000, || {
+            (self.mmio.r32(job::JOB_IRQ_RAWSTAT) & irq_mask != 0)
+                || (self.mmio.r32(mmu_reg::MMU_IRQ_RAWSTAT) & mmu_mask != 0)
         });
         if !completed {
-            return Err(MaliError::Timeout("Job Manager slot completion"));
+            let fault = self.capture_fault(slot, head_buf);
+            let err = self.quiesce_slot_or_reset(clock, fault);
+            self.mmio.w32(job::JOB_IRQ_CLEAR, irq_mask);
+            return Err(err);
+        }
+
+        let mmu_irq = self.mmio.r32(mmu_reg::MMU_IRQ_RAWSTAT);
+        if mmu_irq & mmu_mask != 0 {
+            let fault = self.capture_fault(slot, head_buf);
+            // Midgard MMU page-fault recovery:
+            // 1. Switch AS to UNMAPPED (`CMD_UPDATE`) so the stalled faulting bus transaction
+            //    terminates cleanly instead of holding the MMU pipeline wedged forever.
+            self.mmio.w64(mmu_reg::as_reg(self.as_nr, mmu_reg::AS_TRANSTAB_LO), 0);
+            self.mmio.w32(
+                mmu_reg::as_reg(self.as_nr, mmu_reg::AS_COMMAND),
+                mmu_reg::CMD_UPDATE,
+            );
+            let _ = poll(clock, 10 * MS, 500, || {
+                self.mmio.r32(mmu_reg::as_reg(self.as_nr, mmu_reg::AS_STATUS))
+                    & mmu_reg::AS_STATUS_ACTIVE
+                    == 0
+            });
+            // 2. Hard-stop the faulting job slot and wait for it to stop.
+            let err = self.quiesce_slot_or_reset(clock, fault);
+            if matches!(err, MaliError::GpuHung(_)) {
+                return Err(err);
+            }
+            // 3. Clear latched MMU and Job IRQs, then restore AS page tables.
+            self.mmio.w32(mmu_reg::MMU_IRQ_CLEAR, !0);
+            self.mmio.w32(job::JOB_IRQ_CLEAR, !0);
+            let _ = self.mmu.activate_as(&self.mmio, clock, self.as_nr);
+            return Err(err);
         }
 
         let raw_irq = self.mmio.r32(job::JOB_IRQ_RAWSTAT);
@@ -232,18 +309,51 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         let js_raw = self.mmio.r32(job::js_reg(slot, job::JS_STATUS));
         let js_status = JsStatus::from_raw(js_raw);
 
-        if raw_irq & fail_bit != 0 || js_status != JsStatus::Done {
-            return Err(MaliError::JobFault(self.capture_fault(slot, head_buf)));
+        if raw_irq & fail_bit != 0
+            || (js_status != JsStatus::Done && js_status != JsStatus::NotStarted)
+        {
+            let fault = self.capture_fault(slot, head_buf);
+            return Err(if js_status == JsStatus::Active || fault.js_status == JsStatus::Active {
+                self.quiesce_slot_or_reset(clock, fault)
+            } else {
+                MaliError::JobFault(fault)
+            });
         }
 
         // Also check the head job's written-back exception_status when available.
         if let Some((buf, off)) = head_buf {
             let exc = self.alloc.read_u32(buf, off);
             if exc != 0 && JsStatus::from_raw(exc) != JsStatus::Done {
-                return Err(MaliError::JobFault(self.capture_fault(slot, Some((buf, off)))));
+                let fault = self.capture_fault(slot, Some((buf, off)));
+                return Err(if fault.js_status == JsStatus::Active {
+                    self.quiesce_slot_or_reset(clock, fault)
+                } else {
+                    MaliError::JobFault(fault)
+                });
             }
         }
         Ok(())
+    }
+
+    fn quiesce_slot_or_reset(&self, clock: &impl Clock, fault: MaliFaultInfo) -> MaliError {
+        let slot = fault.slot;
+        self.mmio.w32(job::js_reg(slot, job::JS_COMMAND), job::CMD_HARD_STOP);
+        if poll(clock, 20 * MS, 1_000, || {
+            JsStatus::from_raw(self.mmio.r32(job::js_reg(slot, job::JS_STATUS))) != JsStatus::Active
+        }) {
+            return MaliError::JobFault(fault);
+        }
+
+        for command in [gpu::CMD_SOFT_RESET, gpu::CMD_HARD_RESET] {
+            self.mmio.w32(gpu::GPU_IRQ_CLEAR, gpu::IRQ_RESET_COMPLETED);
+            self.mmio.w32(gpu::GPU_COMMAND, command);
+            if poll(clock, 100 * MS, 10_000, || {
+                self.mmio.r32(gpu::GPU_IRQ_RAWSTAT) & gpu::IRQ_RESET_COMPLETED != 0
+            }) {
+                break;
+            }
+        }
+        MaliError::GpuHung(fault)
     }
 
     /// Minimal 1 ms hardware silicon smoke test: submits a 64-byte `JOB_TYPE_WRITE_VALUE`
@@ -273,6 +383,9 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         };
 
         let run_res = self.submit_chain(clock, slot, buf.pa, Some((&buf, 0)));
+        if matches!(run_res, Err(MaliError::GpuHung(_))) {
+            return run_res;
+        }
         let observed = self.alloc.read_u64(&buf, SENTINEL_OFF);
         self.alloc.free_gpu(buf);
 
@@ -283,15 +396,27 @@ impl<M: Mmio, A: GpuAlloc> MaliDevice<M, A> {
         Ok(())
     }
 
-    /// Power down shader cores, tiler, and L2, and release MMU tables.
+    /// Power down shader cores, tiler, and L2, and release MMU tables and frame scratch buffers.
     pub fn shutdown(self) {
-        let Self { mmio, mut alloc, info, mmu, .. } = self;
+        let Self { mmio, mut alloc, info, mmu, scratch, .. } = self;
         mmio.w32(gpu::GPU_IRQ_MASK, 0);
         mmio.w32(job::JOB_IRQ_MASK, 0);
         mmio.w32(mmu_reg::MMU_IRQ_MASK, 0);
         mmio.w64(gpu::SHADER_PWROFF_LO, info.shader_present);
         mmio.w64(gpu::TILER_PWROFF_LO, info.tiler_present);
         mmio.w64(gpu::L2_PWROFF_LO, info.l2_present);
+        for b in [
+            scratch.poly_buf,
+            scratch.heap_buf,
+            scratch.vary_buf,
+            scratch.desc_buf,
+            scratch.clear_buf,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            alloc.free_gpu(b);
+        }
         mmu.destroy(&mut alloc);
     }
 }
@@ -325,4 +450,46 @@ fn clean_inv_caches_raw(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), Mali
     }
     mmio.w32(gpu::GPU_IRQ_CLEAR, gpu::IRQ_CLEAN_CACHES_COMPLETED);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn jm_poll_backoff_sleeps_after_100us_spin() {
+    #[derive(Default)]
+    struct RecordingClock {
+        now: std::cell::Cell<u64>,
+        waits: std::cell::RefCell<Vec<u64>>,
+    }
+    impl Clock for RecordingClock {
+        fn now_ns(&self) -> u64 { self.now.get() }
+        fn wait(&self, ns: u64) {
+            self.waits.borrow_mut().push(ns);
+            self.now.set(self.now.get() + ns);
+        }
+    }
+
+    // Hold the real job's completion bit low for 1 ms. The caller follows submit_chain,
+    // including the normal command submission, fault checks and DMA result validation.
+    struct DelayedCompletion<'a> {
+        hw: crate::mock::MockMaliHw,
+        clock: &'a RecordingClock,
+    }
+    impl Mmio for DelayedCompletion<'_> {
+        fn r8(&self, off: u32) -> u8 { self.hw.r8(off) }
+        fn r16(&self, off: u32) -> u16 { self.hw.r16(off) }
+        fn r32(&self, off: u32) -> u32 {
+            if off == job::JOB_IRQ_RAWSTAT && self.clock.now_ns() < MS { 0 } else { self.hw.r32(off) }
+        }
+        fn w8(&self, off: u32, v: u8) { self.hw.w8(off, v); }
+        fn w16(&self, off: u32, v: u16) { self.hw.w16(off, v); }
+        fn w32(&self, off: u32, v: u32) { self.hw.w32(off, v); }
+    }
+
+    let (hw, alloc) = crate::mock::MockMaliHw::new(1 << 20);
+    let clock = RecordingClock::default();
+    let mut device = MaliDevice::init(DelayedCompletion { hw, clock: &clock }, &crate::mock::FakeClock::default(), alloc).unwrap();
+    device.probe_write_value(&clock).unwrap();
+    let waits = clock.waits.borrow();
+    assert_eq!(waits[..20], [5_000; 20]);
+    assert_eq!(waits[20..], [200_000; 5]);
 }

@@ -42,6 +42,7 @@ use makepad_os_nv::launch::{
     FB_MARKERS, WM_KERNEL_WG,
 };
 use makepad_os_nv::mmu::{GmmuAperture, GpuPageSize};
+use makepad_os_nv::nvenc::{NvencConfig, NvencSession};
 use makepad_os_nv::pushbuf::PushBuf;
 use makepad_os_nv::regs::{FirmwareAbiKind, NV_PMC_BOOT_0, NV_PMC_BOOT_42, NV_USERMODE_NOTIFY_CHANNEL_PENDING, THREED_CLASSES};
 use makepad_os_nv::surface::{Surface3d, SurfaceFormat, SwapChain, MAX_SURFACE_DIM};
@@ -688,6 +689,8 @@ pub(crate) struct GpuBridgeState {
     /// The window manager's GPU compositor (Slice 4A), when the image set one up.
     compositor: Option<GpuCompositor>,
     screen: Option<ScreenPresenter>,
+    /// Lazy hardware NVENC H.264 encoder session used by Desk Link when an NVIDIA GPU is active.
+    nvenc_sess: Option<NvencSession>,
     /// Each domain's channel, by its static block's base (Slice 4B).
     domains: BTreeMap<u64, DomainCtx>,
     // Serializes multi-step raw syscalls only with the same owner. Never lock
@@ -770,6 +773,7 @@ impl GpuBridgeState {
             refused_enomem: 0,
             compositor: None,
             screen: None,
+            nvenc_sess: None,
             domains: BTreeMap::new(),
             raw_calls: BTreeMap::new(),
             pending_dma: BTreeMap::new(),
@@ -1056,6 +1060,10 @@ impl GpuBridgeState {
     /// then the device.
     fn shutdown(mut self) -> Result<(), String> {
         let screen = ScreenDevice::Owned(&mut self).close().map_err(e);
+        let nvenc = match self.nvenc_sess.take() {
+            Some(sess) => self.dev.destroy_nvenc_session(sess).map_err(e),
+            None => Ok(()),
+        };
         let composed = self.shutdown_compositor();
         for owner in self.hal_sessions.keys().copied().collect::<Vec<_>>() {
             if let Err(err) = self.release_hal_session(owner) {
@@ -1074,7 +1082,7 @@ impl GpuBridgeState {
         // The device goes down whatever failed before: its shutdown halts the GSP, and only
         // then is the quarantined VRAM (it goes with the heap) no channel's to write.
         let down = self.dev.shutdown().map_err(e);
-        screen.and(composed).and(staged).and(down)
+        screen.and(nvenc).and(composed).and(staged).and(down)
     }
 
     /// Reclaims every domain that still holds a buffer, a kernel or a channel; returns how many
@@ -1205,6 +1213,13 @@ impl GpuBridgeState {
 // Never hold this mutex while waiting for the GPU or while taking GPU_BRIDGE.
 static GOP_PIXEL_WRITER: Mutex<()> = Mutex::new(());
 
+/// Serialize boot splash writes with presenter snapshots and firmware framebuffer writes.
+/// This leaf lock must never span a GPU wait or acquisition of GPU_BRIDGE.
+pub(crate) fn with_gop_pixel_writer<R>(f: impl FnOnce() -> R) -> R {
+    let _writer = GOP_PIXEL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 #[derive(Clone, Copy)]
 enum PresentSource {
     Buffer { owner: u64, handle: u32, pitch: u32, w: u32, h: u32 },
@@ -1314,6 +1329,7 @@ fn present_region(source: PresentSource, x: u32, y: u32) -> Result<bool, i32> {
             pages.buf.read(r * row_bytes, row)?;
         }
         fence(Ordering::SeqCst);
+        crate::wm_bridge::mirror_gop_if_active();
         Ok(())
     });
     let mut guard = bridge();
@@ -1397,8 +1413,24 @@ impl FirmwarePresenter {
             write_row(y * row_bytes, row)?;
         }
         fence(Ordering::SeqCst);
+        crate::wm_bridge::mirror_gop_if_active();
         Ok(())
     }
+}
+
+/// Surfaces and retiring scratch buffers carried over from a previous `DirectWindow` owner
+/// until the new owner's first display flip actually latches on hardware.
+#[derive(Default)]
+struct WindowHandoff {
+    /// Previously submitted/latched swap allocations (`display_held == true`) from the prior
+    /// owner. Released ONLY after `latch_seq` completes (`dev.flip_completed() >= latch_seq`).
+    held: Vec<(u32, Surface3d)>,
+    /// Display flip sequence of the new owner's first accepted flip (`None` until
+    /// `dev.poll_scanout(Some(...))` returns `Some(seq)`).
+    latch_seq: Option<u64>,
+    /// Prior owner scratch allocations waiting for their origin channel (and `s.copy_fence`)
+    /// to finish before `retire_hal_alloc`.
+    retiring_scratches: Vec<(u64, u32, DomainChannelId, u64)>,
 }
 
 /// A selected full-screen window lends its own completed surfaces to the display.
@@ -1415,13 +1447,17 @@ struct DirectWindow {
     frames: VecDeque<WindowFlip>,
     submitted: u64,
     beat_ns: u64,
+    /// Present after `transfer_screen_window*` until prior owner buffers & scratches retire.
+    handoff: Option<WindowHandoff>,
 }
 
 #[derive(Default)]
 struct WindowHandback {
     held: Vec<u32>,
     handback_seq: Option<u64>,
-    retiring_scratch: Option<(u64, u32, DomainChannelId, u64)>,
+    /// Generalized from `Option<...>` to `Vec<...>` so a `deselect_screen_window` occurring
+    /// before a prior handoff's scratch retires never overwrites or leaks it.
+    retiring_scratches: Vec<(u64, u32, DomainChannelId, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1497,8 +1533,86 @@ pub(crate) fn select_screen_window(owner: u64, window: makepad_hal::Id, beat_ns:
         st.screen.as_mut().unwrap().window = Some(DirectWindow {
             owner, window, scratch_handle, scratch, scratch_acquired: false, scratch_pending: None,
             scratch_copying: false, copying_handle: None, logged_mismatch: false,
-            frames: VecDeque::with_capacity(2), submitted: 0, beat_ns,
+            frames: VecDeque::with_capacity(2), submitted: 0, beat_ns, handoff: None,
         });
+        Ok(())
+    }).map_err(e)
+}
+
+/// Locks `SCREEN_LIFECYCLE`, allocates & zeroes `to_owner`'s scratch outside `GPU_BRIDGE`
+/// (`WAITS_UNDER_BRIDGE == 0`), then commits via `transfer_screen_window_with_scratch`.
+#[allow(dead_code)]
+pub(crate) fn transfer_screen_window(
+    from_owner: u64,
+    to_owner: u64,
+    to_window: makepad_hal::Id,
+    to_swap: Option<u32>,
+    beat_ns: u64,
+) -> Result<(), String> {
+    let _lifecycle = SCREEN_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut device = ScreenDevice::Published;
+    let (ptr, len, mode, ch) = device.section(|st| {
+        if from_owner == to_owner {
+            return Err(NvError::InvalidArg("direct window transfer requires distinct owners"));
+        }
+        let mode = st.transfer_window_mode(from_owner)?;
+        let len = Surface3d::color_bytes(mode.w, mode.h, mode.format).max(QUOTA_GRAIN)
+            .checked_next_power_of_two().ok_or(NvError::VramOutOfMemory)?;
+        let sess = st.hal_sessions.get_mut(&to_owner)
+            .ok_or(NvError::InvalidArg("direct window transfer target has no open GPU session"))?;
+        if len > sess.quota - sess.used { return Err(NvError::VramOutOfMemory) }
+        let ptr = st.dev.alloc_vram(len, QUOTA_GRAIN)?;
+        sess.used += len;
+        Ok((ptr, len, mode, sess.ch))
+    }).map_err(e)?;
+    let zero = loop {
+        let step = device.section(|st| {
+            let mut methods = PushBuf::new();
+            zero_hal_block(&mut methods, ptr, len);
+            Ok((st.dev.try_kernel_copy(methods)?, st.dev.last_fence()))
+        });
+        match step {
+            Ok((Some(f), _)) => break Ok(f),
+            Ok((None, busy)) => if let Err(err) = device.wait(None, busy) { break Err(err) },
+            Err(err) => break Err(err),
+        }
+    };
+    let zero_issued = zero.as_ref().ok().copied();
+    let cleared = zero.and_then(|f| device.wait(None, f).map(|()| f));
+    device.section(|st| {
+        let setup = cleared.and_then(|zero_fence| {
+            let cur_mode = st.transfer_window_mode(from_owner)?;
+            if (cur_mode.w, cur_mode.h, cur_mode.format) != (mode.w, mode.h, mode.format) {
+                return Err(NvError::InvalidArg("display mode changed during transfer"));
+            }
+            if st.hal_channel(to_owner)? != ch {
+                return Err(NvError::InvalidArg("direct window transfer target closed before completion"));
+            }
+            st.dev.map_domain_vram(ch, ptr, len, true)?;
+            Ok(zero_fence)
+        });
+        let zero_fence = match setup {
+            Ok(f) => f,
+            Err(err) => {
+                let can_free = zero_issued.is_none_or(|f| st.dev.completed_fence() >= f || st.dev.fault_va().is_some());
+                if can_free {
+                    st.dev.free_vram(ptr)?;
+                    if let Some(s) = st.hal_sessions.get_mut(&to_owner).filter(|s| s.ch == ch) { s.used -= len; }
+                } else {
+                    st.quarantined_vram.push((ptr, len));
+                }
+                return Err(err);
+            }
+        };
+        let scratch_handle = st.handle();
+        st.hal_allocs.insert(scratch_handle, HalAllocation {
+            owner: to_owner, kind: AllocKind::Buffer, ptr, len, origin: ch, owned: true, quarantined: false,
+            kernel_fence: zero_fence, display_held: false, readers: BTreeSet::new(),
+        });
+        if let Err(err) = st.transfer_screen_window_with_scratch(from_owner, to_owner, to_window, to_swap, scratch_handle, beat_ns) {
+            let _ = st.retire_hal_alloc(to_owner, scratch_handle);
+            return Err(err);
+        }
         Ok(())
     }).map_err(e)
 }
@@ -1835,6 +1949,7 @@ impl ScreenDevice<'_> {
             // Dropping the lifecycle lock's bridge sections lets the guest close.
             // Only a display-held swap surface is guaranteed to survive that close.
             w.frames.iter().rev().find(|f| f.sequence.is_some()).map(|f| f.surface)
+                .or_else(|| w.handoff.as_ref().and_then(|ho| ho.held.last().map(|&(_, surf)| surf)))
                 .or_else(|| screen.chain.front().copied()).unwrap_or(screen.chain.buffers()[0])
         } else {
             screen.pending.filter(|(_, fence)| *fence <= done).map_or(screen.last_frame, |p| p.0)
@@ -1842,7 +1957,8 @@ impl ScreenDevice<'_> {
         // A latched guest flip superseded every compositor scanout. Until a
         // hand-back is submitted, only the guest targets may still be scanned.
         let guest_latched = screen.window.as_ref().is_some_and(|w|
-            w.frames.iter().any(|f| f.sequence.is_some_and(|n| n <= screen.reader_done)));
+            w.frames.iter().any(|f| f.sequence.is_some_and(|n| n <= screen.reader_done))
+                || w.handoff.as_ref().is_some_and(|ho| !ho.held.is_empty()));
         let mut copy_fence = screen.copy_fence;
         let copied = (|| {
             loop {
@@ -1867,22 +1983,32 @@ impl ScreenDevice<'_> {
             let render_safe = retired.is_ok() && copy_safe;
             let display_safe = matches!(restored, Ok(true));
             let mut result = copied.and(restored.map(|_| ())).and(retired);
-            let mut scratch = None;
+            let mut scratches: Vec<(u64, u32)> = Vec::new();
             if let Some(window) = screen.window {
-                scratch = Some((window.owner, window.scratch_handle));
+                scratches.push((window.owner, window.scratch_handle));
                 if let Some(h) = window.copying_handle {
                     result = result.and(st.release_display_alloc(h, false));
                 }
                 for frame in window.frames {
                     result = result.and(st.release_display_alloc(frame.handle, frame.sequence.is_some() && !display_safe));
                 }
+                if let Some(ho) = window.handoff {
+                    for (h, _) in ho.held {
+                        result = result.and(st.release_display_alloc(h, !display_safe));
+                    }
+                    for (old_owner, h, _, _) in ho.retiring_scratches {
+                        scratches.push((old_owner, h));
+                    }
+                }
             }
             if let Some(hb) = screen.handback {
                 for h in hb.held { result = result.and(st.release_display_alloc(h, !display_safe)); }
-                scratch = hb.retiring_scratch.map(|(owner, h, _, _)| (owner, h));
+                for (old_owner, h, _, _) in hb.retiring_scratches {
+                    scratches.push((old_owner, h));
+                }
             }
-            if let Some((owner, h)) = scratch {
-                if let Some(a) = st.hal_allocs.get(&h).filter(|a| a.owned) {
+            for (owner, h) in scratches {
+                if let Some(a) = st.hal_allocs.get(&h).filter(|a| a.owned && a.owner == owner) {
                     let ch = a.origin;
                     let outstanding = st.dev.domain_last_fence(ch).unwrap_or(0);
                     if st.dev.domain_fault_va(ch).is_some() || st.dev.domain_completed_fence(ch).is_ok_and(|done| done >= outstanding) {
@@ -2546,6 +2672,21 @@ impl GpuBridgeState {
         flips
     }
 
+    /// Current direct-scanout mode `(w, h, format)` if a live `ScreenPresenter` is open.
+    pub(crate) fn screen_mode(&self) -> Option<(u32, u32, SurfaceFormat)> {
+        let s = self.screen.as_ref()?;
+        if s.state != ScanoutState::Live || self.dev.scanout_state() != ScanoutState::Live {
+            return None;
+        }
+        let mode = s.chain.buffers()[0];
+        Some((mode.w, mode.h, mode.format))
+    }
+
+    /// Owner currently holding `ScreenPresenter.window`, if any.
+    pub(crate) fn screen_window_owner(&self) -> Option<u64> {
+        self.screen.as_ref()?.window.as_ref().map(|w| w.owner)
+    }
+
     fn direct_window_mode(&self) -> Result<Surface3d, NvError> {
         let s = self.screen.as_ref().ok_or(NvError::NoDevice)?;
         if s.state != ScanoutState::Live || self.dev.scanout_state() != ScanoutState::Live ||
@@ -2554,6 +2695,268 @@ impl GpuBridgeState {
             return Err(NvError::InvalidArg("display unavailable for direct window scanout"));
         }
         Ok(s.chain.buffers()[0])
+    }
+
+    fn transfer_window_mode(&self, from_owner: u64) -> Result<Surface3d, NvError> {
+        let s = self.screen.as_ref().ok_or(NvError::NoDevice)?;
+        if s.state != ScanoutState::Live || self.dev.scanout_state() != ScanoutState::Live ||
+            s.handback.is_some() || s.pending.is_some() || s.acquired.is_some() ||
+            s.copy_fence != 0 || s.gop_queued || s.gop_ready {
+            return Err(NvError::InvalidArg("display unavailable for direct window transfer"));
+        }
+        let Some(prev) = s.window.as_ref() else {
+            return Err(NvError::InvalidArg("no active direct window to transfer"));
+        };
+        if prev.owner != from_owner || prev.scratch_acquired || prev.scratch_pending.is_some() ||
+            prev.scratch_copying || prev.copying_handle.is_some() {
+            return Err(NvError::InvalidArg("current direct window is not eligible for transfer"));
+        }
+        Ok(s.chain.buffers()[0])
+    }
+
+    fn validate_scratch(
+        &self,
+        owner: u64,
+        ch: DomainChannelId,
+        scratch_handle: u32,
+        mode: Surface3d,
+    ) -> Result<Surface3d, NvError> {
+        let sa = self.hal_owned(owner, scratch_handle)?;
+        if sa.origin != ch || sa.kind != AllocKind::Buffer {
+            return Err(NvError::InvalidArg("direct window scratch must be an owned buffer allocation"));
+        }
+        if sa.len < Surface3d::color_bytes(mode.w, mode.h, mode.format) {
+            return Err(NvError::InvalidArg("direct window scratch smaller than display mode"));
+        }
+        if sa.display_held || sa.quarantined || !sa.readers.is_empty() {
+            return Err(NvError::InvalidArg("direct window scratch is busy or quarantined"));
+        }
+        if sa.kernel_fence > self.dev.completed_fence() && self.dev.fault_va().is_none() {
+            return Err(NvError::InvalidArg("direct window scratch zeroing has not completed"));
+        }
+        if self.swaps.values().any(|sw| sw.bufs.contains(&scratch_handle)) {
+            return Err(NvError::InvalidArg("direct window scratch aliases a swap buffer"));
+        }
+        Surface3d::color(sa.ptr, mode.w, mode.h, mode.format)
+    }
+
+    fn validate_initial_swap(
+        &self,
+        owner: u64,
+        ch: DomainChannelId,
+        swap_h: u32,
+        mode: Surface3d,
+    ) -> Result<(u64, u32), NvError> {
+        let sw = self.swaps.get(&swap_h).filter(|sw| sw.owner == owner)
+            .ok_or(NvError::InvalidArg("direct window swap not owned by session"))?;
+        let sm = sw.chain.buffers()[0];
+        if (sm.w, sm.h, sm.format) != (mode.w, mode.h, mode.format) {
+            return Err(NvError::InvalidArg("direct window swap does not match display mode"));
+        }
+        let done = self.dev.domain_completed_fence(ch)?;
+        let will_advance = sw.chain.pending().is_some_and(|f| done >= f);
+        let front = if will_advance {
+            match sw.chain.front() {
+                Some(cur) => {
+                    let bufs = sw.chain.buffers();
+                    if bufs[0].ptr == cur.ptr { bufs[1] } else { bufs[0] }
+                }
+                None => sw.chain.buffers()[0],
+            }
+        } else if let Some(cur) = sw.chain.front() {
+            *cur
+        } else {
+            return Err(NvError::InvalidArg("direct window swap has no completed front"));
+        };
+        let front_h = sw.bufs.into_iter().find(|h| {
+            self.hal_allocs.get(h).is_some_and(|a| {
+                a.ptr == front.ptr && a.owner == owner && a.origin == ch && a.owned && !a.display_held && !a.quarantined
+            })
+        }).ok_or(NvError::InvalidArg("direct window swap front allocation unavailable"))?;
+        Ok((done, front_h))
+    }
+
+    /// Non-blocking initial direct-window selection using a pre-allocated, pre-zeroed
+    /// `scratch_handle` owned by `owner` (from `HalOp::Alloc`). If `initial_swap` is
+    /// `Some(swap)` with a completed front matching the display mode, queues & polls it
+    /// immediately. Never waits.
+    pub(crate) fn select_screen_window_with_scratch(
+        &mut self,
+        owner: u64,
+        window: makepad_hal::Id,
+        initial_swap: Option<u32>,
+        scratch_handle: u32,
+        beat_ns: u64,
+    ) -> Result<(), NvError> {
+        // Phase 1: Fail-closed validation (zero mutation before all checks pass).
+        let mode = self.direct_window_mode()?;
+        let ch = self.hal_channel(owner)?;
+        if self.dev.domain_fault_va(ch).is_some() {
+            return Err(NvError::InvalidArg("direct window owner channel faulted"));
+        }
+        let scratch = self.validate_scratch(owner, ch, scratch_handle, mode)?;
+        let initial = match initial_swap {
+            Some(sw_h) => Some((sw_h, self.validate_initial_swap(owner, ch, sw_h, mode)?)),
+            None => None,
+        };
+
+        // Phase 2: Atomic installation.
+        let mut frames = VecDeque::with_capacity(2);
+        if let Some((sw_h, (done, front_h))) = initial {
+            let sw = self.swaps.get_mut(&sw_h).unwrap();
+            sw.chain.poll(done);
+            let front = sw.chain.front().copied().unwrap();
+            self.hal_allocs.get_mut(&front_h).unwrap().display_held = true;
+            frames.push_back(WindowFlip {
+                handle: front_h,
+                channel: ch,
+                render_fence: done,
+                surface: front,
+                sequence: None,
+            });
+        }
+        let has_initial = !frames.is_empty();
+        self.screen.as_mut().unwrap().window = Some(DirectWindow {
+            owner,
+            window,
+            scratch_handle,
+            scratch,
+            scratch_acquired: false,
+            scratch_pending: None,
+            scratch_copying: false,
+            copying_handle: None,
+            logged_mismatch: false,
+            frames,
+            submitted: 0,
+            beat_ns,
+            handoff: None,
+        });
+        if has_initial {
+            self.poll_window_flip()?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking atomic handoff of direct scanout from `from_owner` to `(to_owner, to_window)`
+    /// using a pre-allocated, pre-zeroed `scratch_handle` owned by `to_owner`.
+    /// Never waits and never flips `s.chain.front()`.
+    pub(crate) fn transfer_screen_window_with_scratch(
+        &mut self,
+        from_owner: u64,
+        to_owner: u64,
+        to_window: makepad_hal::Id,
+        to_swap: Option<u32>,
+        scratch_handle: u32,
+        beat_ns: u64,
+    ) -> Result<(), NvError> {
+        // Phase 1: Fail-closed validation (zero mutation before all checks pass).
+        if from_owner == to_owner {
+            return Err(NvError::InvalidArg("direct window transfer requires distinct owners"));
+        }
+        let mode = self.transfer_window_mode(from_owner)?;
+        let to_ch = self.hal_channel(to_owner)?;
+        if self.dev.domain_fault_va(to_ch).is_some() {
+            return Err(NvError::InvalidArg("direct window transfer target channel faulted"));
+        }
+        let scratch = self.validate_scratch(to_owner, to_ch, scratch_handle, mode)?;
+        let initial = match to_swap {
+            Some(sw_h) => Some((sw_h, self.validate_initial_swap(to_owner, to_ch, sw_h, mode)?)),
+            None => None,
+        };
+
+        // Phase 2: Atomic swap & retirement setup (infallible under GPU_BRIDGE).
+        let prev = self.screen.as_mut().unwrap().window.take().unwrap();
+        let mut held: Vec<(u32, Surface3d)> = Vec::new();
+        let mut retiring_scratches: Vec<(u64, u32, DomainChannelId, u64)> = Vec::new();
+        if let Some(prev_ho) = prev.handoff {
+            held.extend(prev_ho.held);
+            retiring_scratches.extend(prev_ho.retiring_scratches);
+        }
+        let mut unsent: Vec<u32> = Vec::new();
+        for f in prev.frames {
+            if f.sequence.is_some() {
+                held.push((f.handle, f.surface));
+            } else {
+                unsent.push(f.handle);
+            }
+        }
+        if let Some(a) = self.hal_allocs.get(&prev.scratch_handle) {
+            let fence = self.dev.domain_last_fence(a.origin).unwrap_or(0);
+            retiring_scratches.push((prev.owner, prev.scratch_handle, a.origin, fence));
+        }
+        if let Some(&(_, surf)) = held.last() {
+            self.screen.as_mut().unwrap().last_frame = surf;
+        }
+        let handoff = (!held.is_empty() || !retiring_scratches.is_empty()).then_some(WindowHandoff {
+            held,
+            latch_seq: None,
+            retiring_scratches,
+        });
+
+        let mut new_frames = VecDeque::with_capacity(2);
+        if let Some((sw_h, (to_done, front_h))) = initial {
+            let sw = self.swaps.get_mut(&sw_h).unwrap();
+            sw.chain.poll(to_done);
+            let front = sw.chain.front().copied().unwrap();
+            self.hal_allocs.get_mut(&front_h).unwrap().display_held = true;
+            new_frames.push_back(WindowFlip {
+                handle: front_h,
+                channel: to_ch,
+                render_fence: to_done,
+                surface: front,
+                sequence: None,
+            });
+        }
+
+        self.screen.as_mut().unwrap().window = Some(DirectWindow {
+            owner: to_owner,
+            window: to_window,
+            scratch_handle,
+            scratch,
+            scratch_acquired: false,
+            scratch_pending: None,
+            scratch_copying: false,
+            copying_handle: None,
+            logged_mismatch: false,
+            frames: new_frames,
+            submitted: 0,
+            beat_ns,
+            handoff,
+        });
+
+        for h in unsent {
+            self.release_display_alloc(h, false)?;
+        }
+        self.poll_window_flip()
+    }
+
+    fn take_ready_scratches(
+        dev: &mut NvDevice<'static, PalNvTransport>,
+        hal_allocs: &BTreeMap<u32, HalAllocation>,
+        copy_fence: u64,
+        scratches: &mut Vec<(u64, u32, DomainChannelId, u64)>,
+    ) -> Vec<(u64, u32, DomainChannelId)> {
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < scratches.len() {
+            let (old_owner, h, old_ch, fence) = scratches[i];
+            let gone_or_unowned = hal_allocs
+                .get(&h)
+                .is_none_or(|a| !a.owned || a.owner != old_owner || a.origin != old_ch);
+            let done = gone_or_unowned
+                || ((dev.domain_completed_fence(old_ch).is_ok_and(|d| d >= fence)
+                    || dev.domain_fault_va(old_ch).is_some())
+                    && (dev.completed_fence() >= copy_fence || dev.fault_va().is_some()));
+            if done {
+                scratches.swap_remove(i);
+                if !gone_or_unowned {
+                    ready.push((old_owner, h, old_ch));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        ready
     }
 
     pub(crate) fn acquire_window_target(&mut self, owner: u64, window: makepad_hal::Id, swap: u32) -> Result<Option<Surface3d>, i32> {
@@ -2623,14 +3026,19 @@ impl GpuBridgeState {
         let w = s.window.take().unwrap();
         // last_frame must remain readable even if the guest closes before the next tick.
         s.last_frame = w.frames.iter().rev().find(|f| f.sequence.is_some()).map(|f| f.surface)
+            .or_else(|| w.handoff.as_ref().and_then(|ho| ho.held.last().map(|&(_, surf)| surf)))
             .or_else(|| s.chain.front().copied()).unwrap_or(s.chain.buffers()[0]);
         let hb = s.handback.get_or_insert_with(WindowHandback::default);
+        if let Some(ho) = w.handoff {
+            hb.held.extend(ho.held.into_iter().map(|(h, _)| h));
+            hb.retiring_scratches.extend(ho.retiring_scratches);
+        }
         hb.held.extend(w.frames.iter().filter(|f| f.sequence.is_some()).map(|f| f.handle));
         if let Some(a) = self.hal_allocs.get(&w.scratch_handle) {
             // Includes work issued before a partial frame was cancelled. A resumed
             // submit checks window_target_active before touching a revoked target.
             let fence = self.dev.domain_last_fence(a.origin).unwrap_or(0);
-            hb.retiring_scratch = Some((owner, w.scratch_handle, a.origin, fence));
+            hb.retiring_scratches.push((owner, w.scratch_handle, a.origin, fence));
         }
         for h in w.copying_handle.into_iter().chain(w.frames.into_iter().filter(|f| f.sequence.is_none()).map(|f| f.handle)) {
             self.release_display_alloc(h, false)?;
@@ -2660,17 +3068,15 @@ impl GpuBridgeState {
             s.update_state(state);
         }
         let s = self.screen.as_mut().unwrap();
+        let copy_fence = s.copy_fence;
         let hb = s.handback.as_mut().unwrap();
-        let retire = hb.retiring_scratch.filter(|&(_, h, ch, fence)| {
-            self.hal_allocs.get(&h).is_none_or(|a| !a.owned) ||
-                ((self.dev.domain_completed_fence(ch).is_ok_and(|done| done >= fence) || self.dev.domain_fault_va(ch).is_some())
-                && (self.dev.completed_fence() >= s.copy_fence || self.dev.fault_va().is_some()))
-        });
-        if retire.is_some() { hb.retiring_scratch = None; }
-        if hb.held.is_empty() && hb.retiring_scratch.is_none() { s.handback = None; }
+        let retire = Self::take_ready_scratches(&mut self.dev, &self.hal_allocs, copy_fence, &mut hb.retiring_scratches);
+        if hb.held.is_empty() && hb.retiring_scratches.is_empty() { s.handback = None; }
         for h in release { self.release_display_alloc(h, false)?; }
-        if let Some((owner, h, _, _)) = retire {
-            if self.hal_allocs.get(&h).is_some_and(|a| a.owned) { self.retire_hal_alloc(owner, h)?; }
+        for (old_owner, h, old_ch) in retire {
+            if self.hal_allocs.get(&h).is_some_and(|a| a.owned && a.owner == old_owner && a.origin == old_ch) {
+                self.retire_hal_alloc(old_owner, h)?;
+            }
         }
         Ok(())
     }
@@ -2693,7 +3099,8 @@ impl GpuBridgeState {
         let s = self.screen.as_ref()?;
         let w = s.window.as_ref().filter(|w| w.owner == owner)?;
         let pending = w.scratch_pending.is_some() || w.scratch_copying || s.copy_fence != 0 ||
-            w.frames.len() > 1 || w.frames.front().is_some_and(|f| f.sequence.is_none_or(|n| n > self.dev.flip_completed()));
+            w.handoff.is_some() || w.frames.len() > 1 ||
+            w.frames.front().is_some_and(|f| f.sequence.is_none_or(|n| n > self.dev.flip_completed()));
         pending.then_some(w.beat_ns)
     }
 
@@ -2721,6 +3128,30 @@ impl GpuBridgeState {
             s.gop_ready |= std::mem::take(&mut s.gop_queued);
             if let Some(h) = w.copying_handle.take() { return self.release_display_alloc(h, false) }
         }
+        // Retire carried-over buffers and scratches from a prior direct-window owner once
+        // the new owner's first accepted flip has latched (and s.copy_fence == 0).
+        let mut release_handoff = Vec::new();
+        let mut retire_scratches = Vec::new();
+        if let Some(ho) = w.handoff.as_mut() {
+            if (s.state == ScanoutState::Live || recovering) && ho.latch_seq.is_some_and(|n| done >= n) {
+                release_handoff = std::mem::take(&mut ho.held);
+                ho.latch_seq = None;
+            }
+            retire_scratches = Self::take_ready_scratches(&mut self.dev, &self.hal_allocs, s.copy_fence, &mut ho.retiring_scratches);
+            if ho.held.is_empty() && ho.retiring_scratches.is_empty() {
+                w.handoff = None;
+            }
+        }
+        for (h, _) in release_handoff {
+            self.release_display_alloc(h, false)?;
+        }
+        for (old_owner, h, old_ch) in retire_scratches {
+            if self.hal_allocs.get(&h).is_some_and(|a| a.owned && a.owner == old_owner && a.origin == old_ch) {
+                self.retire_hal_alloc(old_owner, h)?;
+            }
+        }
+        let s = self.screen.as_mut().unwrap();
+        let w = s.window.as_mut().unwrap();
         let can_flip = s.state == ScanoutState::Live ||
             (recovering && !w.scratch_acquired && w.scratch_pending.is_none());
         if can_flip && w.frames.get(1).and_then(|f| f.sequence).is_some_and(|n| done >= n) {
@@ -2740,6 +3171,9 @@ impl GpuBridgeState {
                 frame.sequence = Some(seq);
                 s.front_sent = seq;
                 s.last_frame = frame.surface;
+                if let Some(ho) = w.handoff.as_mut() {
+                    ho.latch_seq.get_or_insert(seq);
+                }
             }
             s.update_state(state);
             if state == ScanoutState::Live { return Ok(()) }
@@ -2760,6 +3194,9 @@ impl GpuBridgeState {
         };
         for frame in w.frames.iter().filter(|f| f.sequence.is_some() && f.surface.ptr != src.ptr) {
             copy(frame.surface.ptr.0, frame.surface.pitch)?;
+        }
+        for (_, surf) in w.handoff.iter().flat_map(|ho| ho.held.iter()).filter(|(_, surf)| surf.ptr != src.ptr) {
+            copy(surf.ptr.0, surf.pitch)?;
         }
         let gop = s.state == ScanoutState::Unknown;
         if gop { copy(s.staging.gpu_va.0, src.w * 4)?; }
@@ -2783,7 +3220,10 @@ impl GpuBridgeState {
             s.gop_queued = gop;
             s.last_frame = src;
             s.copied_bytes += u64::from(src.w) * u64::from(src.h) * 4 * copies;
-            for h in w.frames.iter().filter(|dst| dst.sequence.is_some()).map(|dst| dst.handle).chain([handle]) {
+            for h in w.frames.iter().filter(|dst| dst.sequence.is_some()).map(|dst| dst.handle)
+                .chain(w.handoff.iter().flat_map(|ho| ho.held.iter().map(|&(h, _)| h)))
+                .chain([handle])
+            {
                 if let Some(a) = self.hal_allocs.get_mut(&h) { a.kernel_fence = f; }
             }
         }
@@ -3988,8 +4428,79 @@ extern "C" fn mkp_gpu_channel_id() -> i32 {
     chid.unwrap_or_else(|errno| errno)
 }
 
+/// Returns 1 when a booted NVIDIA GPU with an NVENC hardware encoder class is available.
+extern "C" fn mkp_nvenc_available() -> i32 {
+    let guard = bridge();
+    let Some(st) = guard.as_ref() else { return 0 };
+    if st.dev.info().nvenc_class.is_some() && st.dev.fault_va().is_none() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Encodes one `w x h` RGBX frame (`0x00RRGGBB`) via the hardware NVENC engine on channel 0
+/// into caller buffer `out[..out_cap]`. Returns bytes written (`>= 0`) or negative errno.
+extern "C" fn mkp_nvenc_encode_frame(
+    rgbx: *const u32,
+    w: u32,
+    h: u32,
+    force_key: u32,
+    out: *mut u8,
+    out_cap: usize,
+    out_is_key: *mut u32,
+) -> i64 {
+    if rgbx.is_null() || out.is_null() || out_is_key.is_null() || out_cap == 0 {
+        return i64::from(-EINVAL);
+    }
+    let Some(px_count) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0) else {
+        return i64::from(-EINVAL);
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(rgbx, px_count) };
+    let mut guard = bridge();
+    let Some(st) = guard.as_mut() else {
+        return i64::from(-ENODEV);
+    };
+    if st.dev.info().nvenc_class.is_none() {
+        return i64::from(-ENODEV);
+    }
+    let need_recreate = st
+        .nvenc_sess
+        .as_ref()
+        .is_none_or(|s| s.config.width != w || s.config.height != h);
+    if need_recreate {
+        if let Some(old) = st.nvenc_sess.take() {
+            let _ = st.dev.destroy_nvenc_session(old);
+        }
+        match st.dev.create_nvenc_session(NvencConfig::h264_default(w, h)) {
+            Ok(sess) => st.nvenc_sess = Some(sess),
+            Err(err) => return i64::from(nv_errno(err)),
+        }
+    }
+    let mut sess = match st.nvenc_sess.take() {
+        Some(s) => s,
+        None => return i64::from(-ENODEV),
+    };
+    let mut bitstream = Vec::new();
+    let res = st.dev.nvenc_encode_rgbx(&mut sess, pixels, force_key != 0, &mut bitstream);
+    st.nvenc_sess = Some(sess);
+    match res {
+        Ok(frame) => {
+            if bitstream.len() > out_cap {
+                return i64::from(-ENOSPC);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bitstream.as_ptr(), out, bitstream.len());
+                out_is_key.write_unaligned(u32::from(frame.is_idr));
+            }
+            bitstream.len() as i64
+        }
+        Err(err) => i64::from(nv_errno(err)),
+    }
+}
+
 pub(crate) fn register_gpu_symbols() -> Result<(), String> {
-    let symbols: [(&'static str, usize); 12] = [
+    let symbols: [(&'static str, usize); 14] = [
         ("mkp_gpu_info", mkp_gpu_info as *const () as usize),
         ("mkp_gpu_alloc", mkp_gpu_alloc as *const () as usize),
         ("mkp_gpu_free", mkp_gpu_free as *const () as usize),
@@ -4002,6 +4513,8 @@ pub(crate) fn register_gpu_symbols() -> Result<(), String> {
         ("mkp_gpu_present_vram_to_fb", mkp_gpu_present_vram_to_fb as *const () as usize),
         ("mkp_gpu_domain_bytes", mkp_gpu_domain_bytes as *const () as usize),
         ("mkp_gpu_channel_id", mkp_gpu_channel_id as *const () as usize),
+        ("mkp_nvenc_available", mkp_nvenc_available as *const () as usize),
+        ("mkp_nvenc_encode_frame", mkp_nvenc_encode_frame as *const () as usize),
     ];
     for (name, addr) in symbols {
         if !shim::register_host_symbol(name, addr) {
@@ -5521,6 +6034,14 @@ pub(crate) mod display_gate {
         (reg(MOCK_DISP_DIAG_SCAN_FROM_VRAM) != 0, hash)
     }
 
+    pub(crate) fn scan_count() -> u32 {
+        reg(MOCK_DISP_DIAG_SCAN_COUNT)
+    }
+
+    pub(crate) fn scan_at(index: u32) -> (bool, u64) {
+        scan(index)
+    }
+
     fn latest(expected: (bool, u64)) -> Result<(), String> {
         until("the host's scanned frame hash", || {
             let count = reg(MOCK_DISP_DIAG_SCAN_COUNT);
@@ -5714,12 +6235,389 @@ pub(crate) mod display_gate {
         Ok(format!("{case}: both completed reference frames reached the display"))
     }
 
+    fn draw_owner_solid(
+        owner: u64,
+        win: makepad_hal::Id,
+        swap: u32,
+        frame: u8,
+        wait_done: bool,
+    ) -> Result<u64, String> {
+        let surface = until("owner swap back buffer", || {
+            with_bridge(|st| st.acquire_window_target(owner, win, swap).map_err(errno("acquire")))
+        })?;
+        let fence = until("owner 3D submit", || {
+            with_bridge(|st| {
+                let mut pb = PushBuf::new();
+                let mut p = Push3d::new(&mut pb);
+                p.init_state();
+                p.set_targets(&[&surface], None);
+                p.set_raster(&s6a_raster(&surface, None));
+                p.clear(Some((0, rgb_f32(colour(frame)))), None);
+                let Some(f) = st.hal_submit(owner, &pb).map_err(errno("submit"))? else { return Ok(None) };
+                ensure(st.commit_window_target(owner, win, swap, surface, f).map_err(e)?, || "commit_window_target returned false".into())?;
+                Ok(Some(f))
+            })
+        })?;
+        if wait_done {
+            until("owner render completion", || {
+                with_bridge(|st| {
+                    Ok(st.hal_poll(owner).is_some_and(|(done, fault)| fault.is_none() && done >= fence).then_some(()))
+                })
+            })?;
+        }
+        Ok(fence)
+    }
+
+    fn alloc_owner_scratch(owner: u64, w: u32, h: u32, fmt: SurfaceFormat) -> Result<u32, String> {
+        let HalOut::Alloc(h, _) = crate::hal_nv::checked_op(
+            "transfer scratch",
+            HalOp::Alloc { owner, bytes: Surface3d::color_bytes(w, h, fmt), kind: AllocKind::Buffer },
+        )? else {
+            return Err("Alloc returned no handle".into());
+        };
+        Ok(h)
+    }
+
+    fn assert_monotonic_scans(start_scan: u32, expected_order: &[u64]) -> Result<(), String> {
+        let end_scan = scan_count();
+        let mut pos = 0usize;
+        let mut saw_last = false;
+        for idx in start_scan..end_scan {
+            let (from_vram, hash) = scan(idx);
+            ensure(from_vram, || format!("scan {idx} reverted to firmware GOP"))?;
+            let mut matched = false;
+            for (k, &want) in expected_order.iter().enumerate().skip(pos) {
+                if hash == want {
+                    pos = k;
+                    matched = true;
+                    if k + 1 == expected_order.len() {
+                        saw_last = true;
+                    }
+                    break;
+                }
+            }
+            ensure(matched, || format!("scan {idx} had unexpected/out-of-order hash {hash:#x} (allowed={expected_order:x?}, pos={pos})"))?;
+        }
+        ensure(saw_last, || format!("scan history never reached final expected hash {:x}", expected_order.last().copied().unwrap_or(0)))
+    }
+
+    /// Gate #2: `transfer_screen_window_with_scratch` transitions `H_boot -> H_app` directly with
+    /// zero intermediate compositor/black flip, `s.handback.is_none()`, `F0` released, and zero waits.
+    pub(crate) fn nv_transfer_screen_window_zero_intermediate_compositor_flip(pal: &KernelPalTable) -> Result<(), String> {
+        let (boot_owner, app_owner) = (0x6D10_0000_0000_0001u64, 0x6D10_0000_0000_0002u64);
+        let win = makepad_hal::Id::new(0, 1);
+        let baseline = s6c_live()?;
+        let waits_before = WAITS_UNDER_BRIDGE.load(Ordering::Relaxed);
+        ensure(open_screen()?.is_none(), || "expected GPU screen presenter".into())?;
+        let run = (|| -> Result<(), String> {
+            let (w, h, fmt) = with_bridge(|st| st.screen_mode().ok_or_else(|| "screen not live".to_string()))?;
+            crate::hal_nv::checked_op("open boot", HalOp::Open { owner: boot_owner })?;
+            crate::hal_nv::checked_op("open app", HalOp::Open { owner: app_owner })?;
+            let HalOut::Swap(boot_swap) = crate::hal_nv::checked_op("boot swap", HalOp::Swap { owner: boot_owner, w, h })? else { return Err("no boot swap".into()) };
+            let HalOut::Swap(app_swap) = crate::hal_nv::checked_op("app swap", HalOp::Swap { owner: app_owner, w, h })? else { return Err("no app swap".into()) };
+            let boot_scratch = alloc_owner_scratch(boot_owner, w, h, fmt)?;
+            let app_scratch = alloc_owner_scratch(app_owner, w, h, fmt)?;
+            with_bridge(|st| st.select_screen_window_with_scratch(boot_owner, win, None, boot_scratch, 16_666_667).map_err(e))?;
+
+            draw_owner_solid(boot_owner, win, boot_swap, 11, true)?;
+            until("boot F0 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let s = st.screen.as_ref().unwrap();
+                let ok = s.window.as_ref().is_some_and(|dw| dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(ok.then_some(()))
+            }))?;
+            let h_boot = picture_hash(&reference(pal, 11));
+            latest((true, h_boot))?;
+            let f0_handle = with_bridge(|st| Ok(st.screen.as_ref().unwrap().window.as_ref().unwrap().frames[0].handle))?;
+
+            draw_owner_solid(app_owner, win, app_swap, 22, true)?;
+            let h_app = picture_hash(&reference(pal, 22));
+            let start_scan = scan_count();
+
+            with_bridge(|st| {
+                let before = st.dev.fence_waits();
+                st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), app_scratch, 16_666_667).map_err(e)?;
+                ensure(st.dev.fence_waits() == before, || "transfer waited under GPU_BRIDGE".into())?;
+                ensure(st.screen.as_ref().unwrap().handback.is_none(), || "transfer started WindowHandback".into())
+            })?;
+
+            until("app A0 latches and handoff retires", || with_bridge(|st| {
+                st.advance_window_scanout(app_owner).map_err(e)?;
+                let s = st.screen.as_ref().unwrap();
+                let done = s.window.as_ref().is_some_and(|dw| dw.owner == app_owner && dw.handoff.is_none()
+                    && dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(done.then_some(()))
+            }))?;
+            latest((true, h_app))?;
+            assert_monotonic_scans(start_scan, &[h_boot, h_app])?;
+            with_bridge(|st| {
+                ensure(st.screen.as_ref().unwrap().handback.is_none(), || "handback not None after transfer".into())?;
+                ensure(st.hal_allocs.get(&f0_handle).is_none_or(|a| !a.display_held), || "F0 still display_held after A0 latched".into())
+            })?;
+            ensure(WAITS_UNDER_BRIDGE.load(Ordering::Relaxed) == waits_before, || "WAITS_UNDER_BRIDGE increased".into())?;
+            Ok(())
+        })();
+        let c1 = crate::hal_nv::checked_op("close boot", HalOp::Close { owner: boot_owner });
+        let c2 = crate::hal_nv::checked_op("close app", HalOp::Close { owner: app_owner });
+        let hb = check_compositor_handback(pal);
+        let cs = close_screen();
+        run.and(c1.map(|_| ())).and(c2.map(|_| ())).and(hb).and(cs)?;
+        let after = s6c_live()?;
+        ensure(after == baseline, || format!("gate #2 leaked: baseline={baseline:?} after={after:?}"))
+    }
+
+    /// Gate #3: closing `boot_owner` BEFORE `A0` latches preserves `app_owner` scanout and frees
+    /// `F0` + `boot_scratch` cleanly on the latch vblank with 0 leaks.
+    pub(crate) fn nv_transfer_boot_close_before_app_latch_preserves_scanout_and_frees_after_latch(pal: &KernelPalTable) -> Result<(), String> {
+        let (boot_owner, app_owner) = (0x6D10_0000_0000_0003u64, 0x6D10_0000_0000_0004u64);
+        let win = makepad_hal::Id::new(0, 1);
+        let baseline = s6c_live()?;
+        ensure(open_screen()?.is_none(), || "expected GPU screen presenter".into())?;
+        let run = (|| -> Result<(), String> {
+            let (w, h, fmt) = with_bridge(|st| st.screen_mode().ok_or_else(|| "screen not live".to_string()))?;
+            crate::hal_nv::checked_op("open boot", HalOp::Open { owner: boot_owner })?;
+            crate::hal_nv::checked_op("open app", HalOp::Open { owner: app_owner })?;
+            let HalOut::Swap(boot_swap) = crate::hal_nv::checked_op("boot swap", HalOp::Swap { owner: boot_owner, w, h })? else { return Err("no boot swap".into()) };
+            let HalOut::Swap(app_swap) = crate::hal_nv::checked_op("app swap", HalOp::Swap { owner: app_owner, w, h })? else { return Err("no app swap".into()) };
+            let boot_scratch = alloc_owner_scratch(boot_owner, w, h, fmt)?;
+            let app_scratch = alloc_owner_scratch(app_owner, w, h, fmt)?;
+            with_bridge(|st| st.select_screen_window_with_scratch(boot_owner, win, None, boot_scratch, 16_666_667).map_err(e))?;
+
+            draw_owner_solid(boot_owner, win, boot_swap, 13, true)?;
+            until("boot F0 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let ok = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(ok.then_some(()))
+            }))?;
+            let h_boot = picture_hash(&reference(pal, 13));
+            let f0_handle = with_bridge(|st| Ok(st.screen.as_ref().unwrap().window.as_ref().unwrap().frames[0].handle))?;
+
+            draw_owner_solid(app_owner, win, app_swap, 24, true)?;
+            let h_app = picture_hash(&reference(pal, 24));
+            let start_scan = scan_count();
+
+            // Transfer WITHOUT waiting for A0 latch, then close boot_owner immediately!
+            with_bridge(|st| st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), app_scratch, 16_666_667).map_err(e))?;
+            crate::hal_nv::checked_op("close boot pre-latch", HalOp::Close { owner: boot_owner })?;
+
+            with_bridge(|st| {
+                let s = st.screen.as_ref().unwrap();
+                ensure(s.window.as_ref().is_some_and(|dw| dw.owner == app_owner), || "boot close deselected app_owner".into())?;
+                ensure(s.handback.is_none(), || "boot close started WindowHandback".into())?;
+                if s.window.as_ref().unwrap().handoff.is_some() {
+                    ensure(st.hal_allocs.get(&f0_handle).is_some_and(|a| a.display_held && !a.owned), || "F0 not retained as display_held while scanning".into())?;
+                }
+                Ok(())
+            })?;
+
+            until("A0 latches and frees F0", || with_bridge(|st| {
+                st.advance_window_scanout(app_owner).map_err(e)?;
+                let done = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.handoff.is_none())
+                    && !st.hal_allocs.contains_key(&f0_handle);
+                Ok(done.then_some(()))
+            }))?;
+            latest((true, h_app))?;
+            assert_monotonic_scans(start_scan, &[h_boot, h_app])?;
+            Ok(())
+        })();
+        let _ = crate::hal_nv::checked_op("close boot cleanup", HalOp::Close { owner: boot_owner });
+        let c2 = crate::hal_nv::checked_op("close app", HalOp::Close { owner: app_owner });
+        let hb = check_compositor_handback(pal);
+        let cs = close_screen();
+        run.and(c2.map(|_| ())).and(hb).and(cs)?;
+        let after = s6c_live()?;
+        ensure(after == baseline, || format!("gate #3 leaked: baseline={baseline:?} after={after:?}"))
+    }
+
+    /// Gate #4: transferring while `boot_owner` has both `F0` (latched) and `F1` (submitted, unlatched)
+    /// succeeds with 0 waits, holds both `F0` and `F1`, scans `H_boot0 -> H_boot1 -> H_app`, and releases
+    /// both only after `A0` latches.
+    pub(crate) fn nv_transfer_with_in_flight_boot_flip_waits_for_next_vsync_without_wait(pal: &KernelPalTable) -> Result<(), String> {
+        let (boot_owner, app_owner) = (0x6D10_0000_0000_0005u64, 0x6D10_0000_0000_0006u64);
+        let win = makepad_hal::Id::new(0, 1);
+        let baseline = s6c_live()?;
+        ensure(open_screen()?.is_none(), || "expected GPU screen presenter".into())?;
+        let run = (|| -> Result<(), String> {
+            let (w, h, fmt) = with_bridge(|st| st.screen_mode().ok_or_else(|| "screen not live".to_string()))?;
+            crate::hal_nv::checked_op("open boot", HalOp::Open { owner: boot_owner })?;
+            crate::hal_nv::checked_op("open app", HalOp::Open { owner: app_owner })?;
+            let HalOut::Swap(boot_swap) = crate::hal_nv::checked_op("boot swap", HalOp::Swap { owner: boot_owner, w, h })? else { return Err("no boot swap".into()) };
+            let HalOut::Swap(app_swap) = crate::hal_nv::checked_op("app swap", HalOp::Swap { owner: app_owner, w, h })? else { return Err("no app swap".into()) };
+            let boot_scratch = alloc_owner_scratch(boot_owner, w, h, fmt)?;
+            let app_scratch = alloc_owner_scratch(app_owner, w, h, fmt)?;
+            with_bridge(|st| st.select_screen_window_with_scratch(boot_owner, win, None, boot_scratch, 16_666_667).map_err(e))?;
+
+            // Latch F0 first, pre-render A0, then submit F1 and immediately transfer before F1 latches.
+            draw_owner_solid(boot_owner, win, boot_swap, 15, true)?;
+            until("boot F0 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let ok = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(ok.then_some(()))
+            }))?;
+            let h_boot0 = picture_hash(&reference(pal, 15));
+            draw_owner_solid(app_owner, win, app_swap, 26, true)?;
+            let h_app = picture_hash(&reference(pal, 26));
+            let start_scan = scan_count();
+
+            draw_owner_solid(boot_owner, win, boot_swap, 16, true)?;
+            let h_boot1 = picture_hash(&reference(pal, 16));
+            let (held_count, latch_seq_initial) = with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let before = st.dev.fence_waits();
+                st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), app_scratch, 16_666_667).map_err(e)?;
+                ensure(st.dev.fence_waits() == before, || "transfer with in-flight flip waited".into())?;
+                let ho = st.screen.as_ref().unwrap().window.as_ref().unwrap().handoff.as_ref().ok_or("missing handoff")?;
+                Ok((ho.held.len(), ho.latch_seq))
+            })?;
+            ensure(held_count >= 1, || "handoff held no prior boot surface".into())?;
+            if held_count == 2 {
+                ensure(latch_seq_initial.is_none(), || "latch_seq was set before in-flight F1 finished".into())?;
+            }
+
+            until("A0 latches after F1 and handoff clears", || with_bridge(|st| {
+                st.advance_window_scanout(app_owner).map_err(e)?;
+                let done = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.handoff.is_none()
+                    && dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(done.then_some(()))
+            }))?;
+            latest((true, h_app))?;
+            assert_monotonic_scans(start_scan, &[h_boot0, h_boot1, h_app])?;
+            Ok(())
+        })();
+        let c1 = crate::hal_nv::checked_op("close boot", HalOp::Close { owner: boot_owner });
+        let c2 = crate::hal_nv::checked_op("close app", HalOp::Close { owner: app_owner });
+        let hb = check_compositor_handback(pal);
+        let cs = close_screen();
+        run.and(c1.map(|_| ())).and(c2.map(|_| ())).and(hb).and(cs)?;
+        let after = s6c_live()?;
+        ensure(after == baseline, || format!("gate #4 leaked: baseline={baseline:?} after={after:?}"))
+    }
+
+    /// Gate #5: closing `boot_owner` then immediately closing `app_owner` BEFORE `A0` latches moves
+    /// `F0` and both scratches into `WindowHandback`, hands back to compositor cleanly, zero leak.
+    pub(crate) fn nv_transfer_app_close_before_first_latch_falls_back_cleanly_zero_leak(pal: &KernelPalTable) -> Result<(), String> {
+        let (boot_owner, app_owner) = (0x6D10_0000_0000_0007u64, 0x6D10_0000_0000_0008u64);
+        let win = makepad_hal::Id::new(0, 1);
+        let baseline = s6c_live()?;
+        ensure(open_screen()?.is_none(), || "expected GPU screen presenter".into())?;
+        let run = (|| -> Result<(), String> {
+            let (w, h, fmt) = with_bridge(|st| st.screen_mode().ok_or_else(|| "screen not live".to_string()))?;
+            crate::hal_nv::checked_op("open boot", HalOp::Open { owner: boot_owner })?;
+            crate::hal_nv::checked_op("open app", HalOp::Open { owner: app_owner })?;
+            let HalOut::Swap(boot_swap) = crate::hal_nv::checked_op("boot swap", HalOp::Swap { owner: boot_owner, w, h })? else { return Err("no boot swap".into()) };
+            let HalOut::Swap(app_swap) = crate::hal_nv::checked_op("app swap", HalOp::Swap { owner: app_owner, w, h })? else { return Err("no app swap".into()) };
+            let boot_scratch = alloc_owner_scratch(boot_owner, w, h, fmt)?;
+            let app_scratch = alloc_owner_scratch(app_owner, w, h, fmt)?;
+            with_bridge(|st| st.select_screen_window_with_scratch(boot_owner, win, None, boot_scratch, 16_666_667).map_err(e))?;
+
+            draw_owner_solid(boot_owner, win, boot_swap, 17, true)?;
+            until("boot F0 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let ok = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(ok.then_some(()))
+            }))?;
+            draw_owner_solid(app_owner, win, app_swap, 28, true)?;
+
+            with_bridge(|st| st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), app_scratch, 16_666_667).map_err(e))?;
+            crate::hal_nv::checked_op("close boot", HalOp::Close { owner: boot_owner })?;
+            crate::hal_nv::checked_op("close app pre-latch", HalOp::Close { owner: app_owner })?;
+            check_compositor_handback(pal)
+        })();
+        let _ = crate::hal_nv::checked_op("close boot cleanup", HalOp::Close { owner: boot_owner });
+        let _ = crate::hal_nv::checked_op("close app cleanup", HalOp::Close { owner: app_owner });
+        let cs = close_screen();
+        run.and(cs)?;
+        let after = s6c_live()?;
+        ensure(after == baseline, || format!("gate #5 leaked: baseline={baseline:?} after={after:?}"))
+    }
+
+    /// Gate #6: invalid transfers (wrong dimensions, same owner, foreign swap, swap-aliasing scratch,
+    /// unzeroed scratch) all return `Err(NvError::InvalidArg(_))` without mutating `boot_owner`.
+    pub(crate) fn nv_transfer_rejects_mismatched_size_or_unzeroed_scratch_without_mutating_boot(pal: &KernelPalTable) -> Result<(), String> {
+        let (boot_owner, app_owner) = (0x6D10_0000_0000_0009u64, 0x6D10_0000_0000_000Au64);
+        let win = makepad_hal::Id::new(0, 1);
+        let baseline = s6c_live()?;
+        ensure(open_screen()?.is_none(), || "expected GPU screen presenter".into())?;
+        let run = (|| -> Result<(), String> {
+            let (w, h, fmt) = with_bridge(|st| st.screen_mode().ok_or_else(|| "screen not live".to_string()))?;
+            crate::hal_nv::checked_op("open boot", HalOp::Open { owner: boot_owner })?;
+            crate::hal_nv::checked_op("open app", HalOp::Open { owner: app_owner })?;
+            let HalOut::Swap(boot_swap) = crate::hal_nv::checked_op("boot swap", HalOp::Swap { owner: boot_owner, w, h })? else { return Err("no boot swap".into()) };
+            let HalOut::Swap(small_swap) = crate::hal_nv::checked_op("small swap", HalOp::Swap { owner: app_owner, w: (w / 2).max(1), h: (h / 2).max(1) })? else { return Err("no small swap".into()) };
+            let HalOut::Swap(app_swap) = crate::hal_nv::checked_op("app swap", HalOp::Swap { owner: app_owner, w, h })? else { return Err("no app swap".into()) };
+            let boot_scratch = alloc_owner_scratch(boot_owner, w, h, fmt)?;
+            let app_scratch = alloc_owner_scratch(app_owner, w, h, fmt)?;
+            with_bridge(|st| st.select_screen_window_with_scratch(boot_owner, win, None, boot_scratch, 16_666_667).map_err(e))?;
+
+            draw_owner_solid(boot_owner, win, boot_swap, 19, true)?;
+            until("boot F0 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                let ok = st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.frames.front().and_then(|f| f.sequence).is_some_and(|n| st.dev.flip_completed() >= n));
+                Ok(ok.then_some(()))
+            }))?;
+            draw_owner_solid(app_owner, win, small_swap, 29, true)?;
+            draw_owner_solid(app_owner, win, app_swap, 30, true)?;
+
+            with_bridge(|st| {
+                // (a) Mismatched dimensions
+                ensure(matches!(st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(small_swap), app_scratch, 16_666_667), Err(NvError::InvalidArg(_))), || "(a) wrong swap size accepted".into())?;
+                // (b) Same owner
+                ensure(matches!(st.transfer_screen_window_with_scratch(boot_owner, boot_owner, win, Some(boot_swap), boot_scratch, 16_666_667), Err(NvError::InvalidArg(_))), || "(b) same owner accepted".into())?;
+                // (c) Swap owned by wrong session
+                ensure(matches!(st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(boot_swap), app_scratch, 16_666_667), Err(NvError::InvalidArg(_))), || "(c) foreign swap accepted".into())?;
+                // (d) Scratch aliasing a swap buffer
+                let swap_buf_h = st.swaps[&app_swap].bufs[0];
+                ensure(matches!(st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), swap_buf_h, 16_666_667), Err(NvError::InvalidArg(_))), || "(d) swap-aliasing scratch accepted".into())?;
+                // (e) Unzeroed scratch (kernel_fence above completed_fence)
+                let saved_fence = st.hal_allocs[&app_scratch].kernel_fence;
+                st.hal_allocs.get_mut(&app_scratch).unwrap().kernel_fence = u64::MAX;
+                let unzeroed = st.transfer_screen_window_with_scratch(boot_owner, app_owner, win, Some(app_swap), app_scratch, 16_666_667);
+                st.hal_allocs.get_mut(&app_scratch).unwrap().kernel_fence = saved_fence;
+                ensure(matches!(unzeroed, Err(NvError::InvalidArg(_))), || "(e) unzeroed scratch accepted".into())?;
+                ensure(st.screen_window_owner() == Some(boot_owner), || "failed transfer mutated boot_owner".into())
+            })?;
+
+            // Boot owner continues flipping cleanly after all rejected attempts.
+            draw_owner_solid(boot_owner, win, boot_swap, 20, true)?;
+            until("boot F2 latches", || with_bridge(|st| {
+                st.advance_window_scanout(boot_owner).map_err(e)?;
+                Ok((st.screen.as_ref().unwrap().window.as_ref().is_some_and(|dw| dw.submitted >= 2)).then_some(()))
+            }))?;
+            latest((true, picture_hash(&reference(pal, 20))))?;
+            Ok(())
+        })();
+        let c1 = crate::hal_nv::checked_op("close boot", HalOp::Close { owner: boot_owner });
+        let c2 = crate::hal_nv::checked_op("close app", HalOp::Close { owner: app_owner });
+        let hb = check_compositor_handback(pal);
+        let cs = close_screen();
+        run.and(c1.map(|_| ())).and(c2.map(|_| ())).and(hb).and(cs)?;
+        let after = s6c_live()?;
+        ensure(after == baseline, || format!("gate #6 leaked: baseline={baseline:?} after={after:?}"))
+    }
+
+    fn transfer_suite(pal: &'static KernelPalTable) -> Result<(), String> {
+        let run_case = |name: &str, f: fn(&KernelPalTable) -> Result<(), String>| -> Result<(), String> {
+            f(pal)?;
+            println!("[PASS] {name}");
+            Ok(())
+        };
+        run_case("nv_transfer_screen_window_zero_intermediate_compositor_flip", nv_transfer_screen_window_zero_intermediate_compositor_flip)?;
+        run_case("nv_transfer_boot_close_before_app_latch_preserves_scanout_and_frees_after_latch", nv_transfer_boot_close_before_app_latch_preserves_scanout_and_frees_after_latch)?;
+        run_case("nv_transfer_with_in_flight_boot_flip_waits_for_next_vsync_without_wait", nv_transfer_with_in_flight_boot_flip_waits_for_next_vsync_without_wait)?;
+        run_case("nv_transfer_app_close_before_first_latch_falls_back_cleanly_zero_leak", nv_transfer_app_close_before_first_latch_falls_back_cleanly_zero_leak)?;
+        run_case("nv_transfer_rejects_mismatched_size_or_unzeroed_scratch_without_mutating_boot", nv_transfer_rejects_mismatched_size_or_unzeroed_scratch_without_mutating_boot)?;
+        crate::hal_nv::hal_nv_resolve_blend_matrix_and_additive_boot_handoff(pal)?;
+        println!("[PASS] hal_nv_resolve_blend_matrix_and_additive_boot_handoff");
+        Ok(())
+    }
+
     pub(super) fn run(pal: &'static KernelPalTable, case: &str) -> Result<(), String> {
         s6c_boot(pal)?;
         if !step("s6d_firmware_scanout_before_takeover_ok", AssertUnwindSafe(|| boot_picture(pal))) { return Err("firmware scanout".into()) }
         match case {
             "firmware" => Ok(()),
             "normal" => live(pal),
+            "transfer" => transfer_suite(pal),
             _ => {
                 let name = match case {
                     "no-class" => "s6d_no_display_class_falls_back_ok",

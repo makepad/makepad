@@ -5,6 +5,7 @@ workspace.members = [
     "tools/private_check",
     # === app ===
     "apps/browser",
+    "apps/makepados_installer",
     "apps/browser_host",
     "apps/terminal",
     "apps/wm",
@@ -167,8 +168,18 @@ workspace.members = [
     "libs/model",
     # === MakepadOS Web Browser ===
     "libs/web/types",
+    "libs/web/crypto",
+    "libs/web/audio",
+    "libs/web/rtc",
+    "libs/web/media_host",
+    "libs/web/gpu_shader",
+    "libs/web/gpu_core",
+    "libs/web/webgl",
+    "libs/web/webgpu",
     "libs/web/js",
     "libs/web/net",
+    "libs/web/idb",
+    "libs/web/wasm",
     "libs/web/dom",
     "libs/web/css",
     "libs/web/layout",
@@ -321,6 +332,7 @@ workspace.members = [
     "libs/mp4_index",
     "libs/mp4_write",
     "libs/mp4_session",
+    "libs/webm_demux",
     # === necessary tools ===
     "platform/video",
     "tools/cargo_makepad",
@@ -414,21 +426,47 @@ workspace.members = [
     "widgets/families/fab",
     # === MakepadOS (host-tested core; boot, kernel and kvm_run are standalone) ===
     "os/makepad_os/core",
+    "os/makepad_os/apple_installer",
     "os/makepad_os/net",
     "os/makepad_os/wm",
     "os/makepad_os/desklink",
+    "os/makepad_os/video_codec",
+    "os/makepad_os/vmm",
+    "os/makepad_os/drivers/intel_hda",
     # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
     "os/makepad_os/drivers/rk3399_pcie_xdma",
     "os/makepad_os/drivers/dho900_fpga",
     "os/makepad_os/drivers/rk3399_display",
     "os/makepad_os/drivers/dho900_input",
     "os/makepad_os/drivers/rk3399_net_usb",
+    "os/makepad_os/drivers/usb_hid",
+    "os/makepad_os/drivers/usb_midi",
+    "os/makepad_os/drivers/usb_cdc_acm",
+    "os/makepad_os/drivers/usb_msc",
+    "os/makepad_os/drivers/usb_cdc_net",
     # Source drivers of Apple Silicon M1..M5 (no_std + alloc, host-tested with mock hardware)
     "os/makepad_os/drivers/apple_dart",
+    "os/makepad_os/drivers/apple_bcm57762",
     "os/makepad_os/drivers/apple_rtkit",
     "os/makepad_os/drivers/apple_smc",
     "os/makepad_os/drivers/apple_ans_nvme",
     "os/makepad_os/drivers/apple_hid_display",
+    "os/makepad_os/drivers/apple_pcie",
+    # Source drivers of x86_64 PC motherboards (no_std, host-tested with mock hardware)
+    "os/makepad_os/drivers/intel_nic",
+    # Intel iwlwifi Wi-Fi and USB Bluetooth for workstations and laptops (no_std + alloc, host-tested with mock hardware)
+    "os/makepad_os/drivers/wireless",
+    # On-demand JIT USB filesystem foundation crates (no_std + alloc, #![forbid(unsafe_code)])
+    "os/makepad_os/drivers/fs_common",
+    "os/makepad_os/drivers/fs_part",
+    "os/makepad_os/drivers/fs_fat",
+    "os/makepad_os/drivers/fs_exfat",
+    "os/makepad_os/drivers/fs_ext",
+    "os/makepad_os/drivers/fs_iso9660",
+    "os/makepad_os/drivers/fs_ntfs",
+    # Class-compliant USB Audio (UAC 1.0/2.0) and Video (UVC 1.1/1.5) drivers (no_std + alloc, #![forbid(unsafe_code)])
+    "os/makepad_os/drivers/usb_audio",
+    "os/makepad_os/drivers/usb_video",
     # === private app repositories ===
     # Every app directory with a `src/`: the public apps above, and a private
     # repository cloned into apps/<name> whose root Cargo.toml is a package

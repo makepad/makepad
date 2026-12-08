@@ -11,6 +11,7 @@ pub mod apple_boot;
 pub mod apple_uart;
 mod dho900_display;
 mod dho900_hw;
+mod dwc3_usb;
 pub mod entry;
 mod gmac_safe;
 pub mod irq;

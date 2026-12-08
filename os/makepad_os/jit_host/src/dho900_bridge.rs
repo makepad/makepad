@@ -11,15 +11,19 @@ use dho900_fpga::acq_tpu_wpu::{
     self as acq, CaptureConfig, CaptureError, FrameError, FrameSource, Levels, Timebase, Trigger,
     HEADER_WORDS,
 };
-use dho900_fpga::adc_spu::reg::{
-    ADC_CTRL, DDR_STATUS, FRAME_CTRL, SCU_CTRL, SCU_MODE, SPU_CTRL,
+use dho900_fpga::adc_spu::{
+    self,
+    reg::{
+        ADC_CTRL, ADC_GAIN, CORE_ALIGN, DDR_STATUS, FRAME_CTRL, SCU_CTRL, SCU_MODE, SPU_CTRL,
+    },
+    AdcRegs,
 };
 use dho900_fpga::bus::{Fpga, MmioFpga};
 use dho900_fpga::fpga_boot::{REG_VERSION, VERSION_MAIN};
 use dho900_input::uart::{Dw8250, UART0_BASE};
 use dho900_input::UartBus;
 use makepad_os_core::abi::{KernelPalTable, PciDeviceDesc, DMA_FLAG_BELOW_4G};
-use makepad_os_core::drv::DmaMem;
+use makepad_os_core::drv::{Clock, DmaMem};
 use makepad_os_std_shim as shim;
 use rk3399_pcie_xdma::pcie_rc::{XDMA_DEVICE, XDMA_VENDOR};
 use rk3399_pcie_xdma::xdma::{Bar1Bus, Completion, DmaRing, Xdma};
@@ -156,6 +160,7 @@ struct AcqBridge {
     ch_mask: u8,
     points: u32,
     auto_trig: bool,
+    timebase_ps: u64,
     captures: i64,
 }
 
@@ -232,11 +237,8 @@ pub fn init(pal: &'static KernelPalTable) {
     let bar1 = Bar1Bus::new(PalMmio::from_va(bar1_va));
     let ver = bar1.rd(REG_VERSION);
     let ddr_st = bar1.rd(DDR_STATUS);
-    let spu_c = bar1.rd(SPU_CTRL);
-    let frm_c = bar1.rd(FRAME_CTRL);
     let adc_c = bar1.rd(ADC_CTRL);
-    let scu_c = bar1.rd(SCU_CTRL);
-    let scu_m = bar1.rd(SCU_MODE);
+    let core_align_live = bar1.rd(CORE_ALIGN);
 
     if ver != VERSION_MAIN || (ddr_st & (1 << 29)) == 0 {
         println!("[dho900-bridge] FPGA not in MAIN/DDR-ready state (ver={ver:#x}, ddr={ddr_st:#x})");
@@ -257,16 +259,45 @@ pub fn init(pal: &'static KernelPalTable) {
     };
 
     let mut fpga = Fpga::new(MmioFpga(Bar1Bus::new(PalMmio::from_va(bar1_va))));
-    // Seed write-only register shadows from live FPGA registers to preserve boot calibration.
-    fpga.sh.set(SPU_CTRL, spu_c);
-    fpga.sh.set(FRAME_CTRL, frm_c | 0x2000_0000);
-    fpga.sh.set(ADC_CTRL, adc_c);
-    fpga.sh.set(SCU_CTRL, scu_c);
-    let scu_mode_init = (scu_m & !((1 << 26) | (1 << 24))) | (1 << 23);
-    fpga.sh.set(SCU_MODE, scu_mode_init);
-    fpga.wr(SCU_MODE, scu_mode_init);
-
     let clock = PalClock::new(pal);
+
+    // SPU_CTRL (0x1000) and FRAME_CTRL (0x1010) are write-only on Zynq silicon (reads return
+    // stale BAR1 bus data from DDR_STATUS); seed them and ADC_GAIN/SCU registers to their clean
+    // post-cold-boot idle values so RMW calls never re-assert SPU_ADC_SYNC or leave segmented /
+    // high-MEMSEL state behind from a prior OS boot.
+    fpga.sh.set(SPU_CTRL, 0);
+    fpga.wr(SPU_CTRL, 0);
+    fpga.sh.set(FRAME_CTRL, 0x2000_0000);
+    fpga.wr(FRAME_CTRL, 0x2000_0000);
+    let adc_ctrl_init = (adc_c & 0xff0f_ffff) | (0xf << 20) | 1;
+    fpga.sh.set(ADC_CTRL, adc_ctrl_init);
+    fpga.wr(ADC_CTRL, adc_ctrl_init);
+    fpga.sh.set(ADC_GAIN, 0x5555_5555);
+    fpga.wr(ADC_GAIN, 0x5555_5555);
+    fpga.sh.set(CORE_ALIGN, core_align_live);
+    fpga.sh.set(SCU_CTRL, 0);
+    fpga.wr(SCU_CTRL, 0);
+    fpga.sh.set(SCU_MODE, 1 << 23);
+    fpga.wr(SCU_MODE, 1 << 23);
+    fpga.sh.set(acq::scu::REC, 0);
+    fpga.wr(acq::scu::REC, 0);
+    fpga.wr(acq::scu::SCAN, 0);
+    for lane in 0..4 {
+        fpga.wr(acq::wpu::GAIN[lane], 1024);
+        fpga.wr(acq::wpu::OFFSET[lane], 0);
+    }
+
+    // Align ADC core preambles once so 4-channel pairs always unpack in [CH1, CH2, CH3, CH4]
+    // order across reboots/kexecs, preserving the boot sync-delay in ADC reg 0x06 and restoring
+    // ADC_CTRL bit range afterwards (matching `adc_spu::cold_boot` steps 16 & 18).
+    let mut adc = AdcRegs::new();
+    adc.r[0x06] = adc_spu::adc_read(&mut fpga, &clock, 0x06);
+    let pre0 = adc_spu::core_alignment(&mut fpga, &clock, &mut adc);
+    fpga.rmw(ADC_CTRL, |s| (s & 0xff0f_ffff) | (0xf << 20) | 1);
+    clock.wait(1_000_000);
+
+    acq::stop(&mut fpga, &clock);
+    acq::set_segment(&mut fpga, 0, 1000);
     acq::set_timebase(
         &mut fpga,
         &clock,
@@ -282,7 +313,8 @@ pub fn init(pal: &'static KernelPalTable) {
 
     let (h2c, c2h) = xdma.channels();
     println!(
-        "[dho900-bridge] LIVE XDMA (h2c={h2c}, c2h={c2h}) + Zynq FPGA ver={ver:#x} ddr={ddr_st:#x}"
+        "[dho900-bridge] LIVE XDMA (h2c={h2c}, c2h={c2h}) + Zynq FPGA ver={ver:#x} ddr={ddr_st:#x} align={:#x} pre0={pre0:#x}",
+        fpga.rd(CORE_ALIGN)
     );
     *acq_guard = Some(AcqBridge {
         pal,
@@ -293,6 +325,7 @@ pub fn init(pal: &'static KernelPalTable) {
         ch_mask: 0x1,
         points: 1000,
         auto_trig: true,
+        timebase_ps: 100_000_000,
         captures: 0,
     });
 }
@@ -315,8 +348,9 @@ pub extern "C" fn __mkp_dho900_configure(
     };
 
     let mask = if ch_mask & 0x0f == 0 { 0x01 } else { ch_mask & 0x0f };
+    let ratio = acq::ratio_for_mask(mask);
     let depth = points.clamp(64, 1_000_000);
-    let rate = rate_hz.max(1_000);
+    let rate = rate_hz.clamp(1_000, acq::max_rate_hz(ratio));
     let vpd = if volts_per_div.is_finite() && volts_per_div > 0.0 {
         volts_per_div
     } else {
@@ -332,6 +366,8 @@ pub extern "C" fn __mkp_dho900_configure(
     let auto_on = auto_trig != 0;
 
     let clock = PalClock::new(eng.pal);
+    acq::stop(&mut eng.fpga, &clock);
+    acq::set_segment(&mut eng.fpga, 0, depth);
     acq::set_timebase(
         &mut eng.fpga,
         &clock,
@@ -355,6 +391,7 @@ pub extern "C" fn __mkp_dho900_configure(
     eng.ch_mask = mask;
     eng.points = depth;
     eng.auto_trig = auto_on;
+    eng.timebase_ps = timebase_ps;
     0
 }
 
@@ -395,7 +432,7 @@ pub extern "C" fn __mkp_dho900_capture(
         first: 0,
         points: pts,
         timeout_ns: 120_000_000,
-        force_after_ns: eng.auto_trig.then_some(30_000_000),
+        force_after_ns: eng.auto_trig.then(|| acq::adaptive_force_after_ns(eng.timebase_ps)),
     };
     let mut src = XdmaFrameSource {
         xdma: &mut eng.xdma,
@@ -406,6 +443,7 @@ pub extern "C" fn __mkp_dho900_capture(
 
     match acq::capture(&mut eng.fpga, &clock, &mut src, &cfg) {
         Ok(cap) => {
+            crate::perf_telemetry::note_acq_frame((eng.pal.monotonic_ns)(), cap.forced);
             eng.captures = eng.captures.saturating_add(1).max(1);
             let unpacked = acq::unpack(&cap.frame, eff_mask, HEADER_WORDS);
             let cap_usize = cap_per_ch as usize;
