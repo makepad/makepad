@@ -9,10 +9,10 @@ work = "1d81118b6a3044f4ab20a6020a3dcf2f91feb3e5"
 
 [app.macos]
 capture = ""
-date = "2026-12-02"
-digest = "1a99a2701b2c8276b20120454043f3c00c176fe60e9d29a15f436eeb52dde8f2"
-main = "709a1081640385f9e28588fc3bf5c5932437758a"
-work = "54d657c3b061bfd9cdd840bebdf9e02a3f6e5f64"
+date = "2026-12-08"
+digest = "b180b78c3cdfed552ff003f61f2f0034b327bfafd5737c45db71725580f5fa5f"
+main = "af4dc241cd101e8ebbe1919efcbc90a11cb213b4"
+work = "a34c6fccb3f7f865a7f029bf57ae5d66aad77c49"
 
 [app.windows]
 capture = ""

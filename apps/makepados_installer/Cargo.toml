@@ -1,0 +1,45 @@
+# MakepadOS Installer: the native desktop installer and USB-C companion for
+# MakepadOS on Apple Silicon Macs. All disk, staging and USB logic lives in
+# os/makepad_os/apple_installer; this crate is the UI and its two workers.
+
+[package]
+name = "makepad-app-makepados-installer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+default-run = "makepad-app-makepados-installer"
+description = "Native MakepadOS installer and USB-C companion for Apple Silicon Macs"
+
+[package.metadata.makepad]
+platforms = ["desktop"]
+
+[package.metadata.makepad.desktop]
+name = "MakepadOS Installer"
+identifier = "nl.makepad.makepados-installer"
+icon = "resources/app-icon.png"
+
+[lib]
+name = "makepad_app_makepados_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-app-makepados-installer"
+path = "src/main.rs"
+
+[features]
+default = ["tweaker"]
+# The design overlay (Shift+F10 with the dev overlays on). Release bundles
+# build without it (--no-default-features).
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
+makepad-os-core = { path = "../../os/makepad_os/core" }
+makepad-os-apple-installer = { path = "../../os/makepad_os/apple_installer" }
+makepad-qr = { path = "../../libs/qr" }
+
+[lints.rust]
+# app_main! selects its MakepadOS entry with cfg(makepad_os).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_os)"] }
