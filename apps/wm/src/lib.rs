@@ -4524,6 +4524,7 @@ impl App {
         }
         if target=="start.documents" {self.launch_app(cx,"files");return;}
         if target=="start.power" {let seg=self.active_bar_segment();self.toggle_shell_panel(cx,seg,BarModule::Power);return;}
+        if target=="start.settings" || target=="system.settings" { self.close_shell_menu(cx); self.toggle_settings_panel(cx); return; }
         if let Some(name) = target.strip_prefix("desktop.") {
             if let Some(entry) = desktop_style::find(name) {
                 // The appearance toggle owns dark or light; a style pick
@@ -4665,6 +4666,15 @@ impl App {
     /// `seg` is the bar segment it was pressed in, so the flyout opens on
     /// that screen; pressed on another segment while its flyout is up, it
     /// moves there.
+    fn toggle_settings_panel(&mut self, cx: &mut Cx) {
+        let panel = self.ui.widget(cx, ids!(shell_panel));
+        if let Some(mut p) = panel.borrow_mut::<shell::panels::ShellPanel>() {
+            p.toggle(cx, shell::panels::PanelKind::Settings, Rect::default());
+            self.shell_panel_open = p.open.map(|k| k.module());
+        }
+        self.update_bar(cx);
+    }
+
     fn toggle_shell_panel(&mut self, cx: &mut Cx, seg: usize, module: BarModule) {
         let Some(kind) = shell::panels::PanelKind::for_module(module) else {
             return;
@@ -7429,6 +7439,10 @@ impl AppMain for App {
         // The Wi-Fi password prompt owns the keyboard, the typed text and
         // the clipboard/IME queries while it is up (shell/panels.rs): taken
         // before the WM's own binds, the AI pane and any hosted child.
+        if self.state.is_some() && self.ui.widget(cx, ids!(shell_panel)).borrow_mut::<shell::panels::ShellPanel>().is_some_and(|mut p| p.settings_input(cx, event)) {
+            self.redraw_all(cx);
+            return;
+        }
         if self.state.is_some() && self.shell_panel_secret_input(cx, event) {
             return;
         }
@@ -7699,6 +7713,11 @@ impl AppMain for App {
                 // F10 is the assistant, everywhere (aicontrol decision 8):
                 // under the WM the bare key opens the pane for whatever is
                 // focused, before the keymap and before any tile.
+                if e.key_code == KeyCode::Comma && super_chord(&e.modifiers) {
+                    self.alt_armed = false;
+                    self.toggle_settings_panel(cx);
+                    return;
+                }
                 if e.key_code == KeyCode::F10 && bare_key(&e.modifiers) {
                     self.alt_armed = false;
                     self.do_action(cx, WmAction::ToggleAi);

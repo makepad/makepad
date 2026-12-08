@@ -78,11 +78,11 @@ makepad-civil-time = { path = "../../libs/civil_time" }
 makepad-fast-inflate = { path = "../../libs/fast_inflate" }
 # Head poses, display optics and reprojection, shared with the HAL's XR backends.
 makepad-xr-core = { path = "../../libs/xr_core" }
+makepad-qr = { path = "../../libs/qr" }
+makepad-os-core = { path = "../../os/makepad_os/core" }
 
 # Foreign Wayland windows (src/wayland_host): the WM serves the protocol itself.
 [target.'cfg(target_os = "linux")'.dependencies]
-# The Wi-Fi panel's join code.
-makepad-qr = { path = "../../libs/qr" }
 makepad-wayland-server = { path = "../../libs/wayland_server" }
 makepad-xkb-keymap = { path = "../../libs/xkb_keymap" }
 

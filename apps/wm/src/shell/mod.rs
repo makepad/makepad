@@ -34,6 +34,7 @@ pub mod menu;
 pub mod notifications;
 pub mod osd;
 pub mod panels;
+pub mod settings;
 /// The temperature tray's sensors, history and warning (read on Linux).
 pub mod temps;
 /// The Wi-Fi dropdown's iwd backend: Linux desktop only;
@@ -68,6 +69,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     osd::script_mod(vm);
     notifications::script_mod(vm);
     panels::script_mod(vm);
+    settings::script_mod(vm);
     gallery::script_mod(vm);
     file_picker::script_mod(vm);
 }

@@ -170,6 +170,7 @@ pub enum PanelKind {
     DeskLink,
     /// The temperature graphs (the thermometer tray item).
     Temps,
+    Settings,
 }
 
 impl PanelKind {
@@ -201,6 +202,7 @@ impl PanelKind {
             PanelKind::Tray(i) => BarModule::Tray(i),
             PanelKind::DeskLink => BarModule::DeskLink,
             PanelKind::Temps => BarModule::Temps,
+            PanelKind::Settings => BarModule::Menu,
         }
     }
 
@@ -208,6 +210,7 @@ impl PanelKind {
     /// diagram), 520 for the temperature graphs, 300 for a tray menu, 380 for the rest.
     pub fn content_width(self) -> f64 {
         match self {
+            PanelKind::Settings => 780.0,
             PanelKind::Clock | PanelKind::Monitor => 560.0,
             PanelKind::Temps => 520.0,
             PanelKind::Tray(_) => 300.0,
@@ -521,6 +524,8 @@ pub struct ShellPanel {
     pub temps: Temps,
     #[rust]
     temps_view: TempsView,
+    #[rust]
+    pub settings: super::settings::SettingsView,
     #[rust]
     pub data: PanelData,
     /// Where the owning bar module sits, so the card can center on it.
@@ -872,6 +877,7 @@ impl ShellPanel {
         if was_open == Some(PanelKind::Network) && self.open != Some(PanelKind::Network) {
             self.wifi.on_close();
         }
+        if was_open == Some(PanelKind::Settings) && self.open != Some(PanelKind::Settings) { self.settings.on_close(); }
         let _ = was_open;
     }
 
@@ -1019,6 +1025,7 @@ impl ShellPanel {
             PanelKind::Tray(_) => self.tray_menu_height(),
             PanelKind::DeskLink => 52.0 + makepad_desk_link_panel::VIEWER_ROW * self.data.desk_link.len().max(1) as f64,
             PanelKind::Temps => self.temps_height(),
+            PanelKind::Settings => 520.0,
         } + pad * 2.0;
         // The body is inset by the padding AND the popup border. The
         // Display panel's plan is sized to the body, so its card asks for
@@ -1072,6 +1079,7 @@ impl ShellPanel {
             PanelKind::Tray(_) => self.draw_tray_menu(cx, body),
             PanelKind::DeskLink => self.draw_desk_link(cx, body),
             PanelKind::Temps => self.draw_temps(cx, body),
+            PanelKind::Settings => self.settings.draw(cx, &mut self.d, &tok, body, (crate::host::now() * 1000.0) as u64),
             PanelKind::Gamepad => self.draw_game_controllers(cx, body),
             PanelKind::Bluetooth => {
                 let (hero, rest) = cut_top(body, 40.0);
@@ -2570,7 +2578,7 @@ impl ShellPanel {
     /// The network list scrolls with the wheel once it is longer than the
     /// dropdown shows.
     pub fn wants_scroll(&self, p: Vec2d) -> bool {
-        (self.open == Some(PanelKind::Temps) && contains(self.card, p))
+        (matches!(self.open, Some(PanelKind::Temps | PanelKind::Settings)) && contains(self.card, p))
             || (self.open == Some(PanelKind::Audio) && self.device_picker.is_some() && contains(self.card, p))
             || (self.open == Some(PanelKind::Gamepad) && contains(self.card, p))
             || (self.open == Some(PanelKind::Monitor) && self.gpu_picker && self.gpu_overflow && contains(self.card, p))
@@ -2599,7 +2607,17 @@ impl ShellPanel {
     }
 
     pub fn wants_scroll(&self, p: Vec2d) -> bool {
-        self.open == Some(PanelKind::Temps) && contains(self.card, p)
+        matches!(self.open, Some(PanelKind::Temps | PanelKind::Settings)) && contains(self.card, p)
+    }
+}
+
+impl ShellPanel {
+    pub fn settings_input(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        self.open == Some(PanelKind::Settings) && match self.settings.handle_key_overlay(event, (crate::host::now() * 1000.0) as u64) {
+            Some(true) => { self.close(cx); cx.widget_action(self.uid, ShellPanelAction::Close); true }
+            Some(false) => { self.redraw(cx); true }
+            None => false,
+        }
     }
 }
 
@@ -2615,6 +2633,12 @@ impl Widget for ShellPanel {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if self.inert || self.open.is_none() {
+            return;
+        }
+        if self.open == Some(PanelKind::Settings) {
+            if let Some(close) = self.settings.handle_panel_event(cx, self.card, event) {
+                if close { self.close(cx); cx.widget_action(self.uid, ShellPanelAction::Close); } else { self.redraw(cx); }
+            }
             return;
         }
         if self.open == Some(PanelKind::Temps) {
