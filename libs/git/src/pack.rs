@@ -621,6 +621,71 @@ mod tests {
         assert_eq!(obj.kind, ObjectKind::Blob);
         assert_eq!(obj.data, b"packed content\n");
     }
+
+    #[test]
+    fn build_pack_and_index_ofs_delta_roundtrip_and_git_verify() {
+        let base_src: Vec<u8> = (0..120)
+            .map(|i| format!("pub fn kernel_helper_{i}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let mut edited_src = base_src.clone();
+        edited_src.extend_from_slice(b"pub fn kernel_helper_extra() -> u64 { 42 }\n");
+        let mut edited_src2 = edited_src.clone();
+        edited_src2.splice(0..40, b"// patched header comment line 00000001\n".iter().copied());
+
+        let inputs = vec![
+            PackInputObject {
+                kind: ObjectKind::Blob,
+                data: base_src.clone(),
+                path_hint: Some("os/makepad_os/kernel/src/main.rs".into()),
+            },
+            PackInputObject {
+                kind: ObjectKind::Blob,
+                data: edited_src.clone(),
+                path_hint: Some("os/makepad_os/kernel/src/main_v2.rs".into()),
+            },
+            PackInputObject {
+                kind: ObjectKind::Blob,
+                data: edited_src2.clone(),
+                path_hint: Some("os/makepad_os/kernel/src/main_v3.rs".into()),
+            },
+        ];
+
+        let built = build_pack_and_index(&inputs, PackBuildOptions::default()).unwrap();
+        assert_eq!(built.object_count, 3);
+        assert!(built.ofs_delta_count >= 1, "similar files should produce OFS_DELTA entries");
+
+        // Verify via our own verify_and_index_thin_pack and PackIndex reader.
+        let verified = verify_and_index_thin_pack(&built.pack, |_| None).unwrap();
+        assert!(!verified.is_thin);
+        assert_eq!(verified.pack_sha1, built.pack_sha1);
+        assert_eq!(verified.idx, built.idx);
+
+        let dir = crate::test_support::tempdir().unwrap();
+        let hex = ObjectId::from_bytes(built.pack_sha1).to_hex();
+        let pack_path = dir.path().join(format!("pack-{hex}.pack"));
+        let idx_path = dir.path().join(format!("pack-{hex}.idx"));
+        fs::write(&pack_path, &built.pack).unwrap();
+        fs::write(&idx_path, &built.idx).unwrap();
+
+        let idx = read_pack_index(&idx_path).unwrap();
+        for inp in &inputs {
+            let oid = crate::oid::hash_object(inp.kind.as_str(), &inp.data);
+            let off = idx.find_offset(&oid).expect("oid present in idx");
+            let obj = idx.read_object(off).unwrap();
+            assert_eq!(obj.kind, inp.kind);
+            assert_eq!(obj.data, inp.data);
+        }
+
+        // Standard git verification if git CLI is installed.
+        if let Ok(status) = std::process::Command::new("git")
+            .args(["verify-pack", "-v"])
+            .arg(&idx_path)
+            .status()
+        {
+            assert!(status.success(), "git verify-pack must accept built PACK+idx");
+        }
+    }
 }
 
 /// Save a verified, self-contained incoming pack and its standard v2 index.
@@ -632,32 +697,7 @@ pub(crate) fn write_imported_pack(
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let checksum = &data[data.len() - 20..];
     let name = ObjectId::from_slice(checksum)?.to_hex();
-    let mut sorted = entries.to_vec();
-    sorted.sort_unstable_by_key(|e| *e.0.as_bytes());
-    let mut index = Vec::with_capacity(1072 + entries.len() * 28);
-    index.extend_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
-    index.extend_from_slice(&2u32.to_be_bytes());
-    let mut fanout = [0u32; 256];
-    for entry in &sorted { fanout[entry.0.as_bytes()[0] as usize] += 1; }
-    let mut total = 0u32;
-    for count in fanout { total += count; index.extend_from_slice(&total.to_be_bytes()); }
-    for entry in &sorted { index.extend_from_slice(entry.0.as_bytes()); }
-    for (_, start, end) in &sorted {
-        let packed = data.get(*start as usize..*end as usize).ok_or_else(|| GitError::CorruptPack("invalid indexed object range".into()))?;
-        index.extend_from_slice(&makepad_fast_inflate::crc32(packed).to_be_bytes());
-    }
-    let mut large = Vec::new();
-    for (_, offset, _) in &sorted {
-        let offset = if *offset < 0x80000000 { *offset as u32 } else {
-            let entry = 0x80000000 | large.len() as u32;
-            large.push(*offset); entry
-        };
-        index.extend_from_slice(&offset.to_be_bytes());
-    }
-    for offset in large { index.extend_from_slice(&offset.to_be_bytes()); }
-    index.extend_from_slice(checksum);
-    let mut hash = crate::sha1::Sha1::new(); hash.update(&index);
-    index.extend_from_slice(&hash.finalize());
+    let index = build_pack_index_v2(data, entries)?;
     let dir = git_dir.join("objects/pack");
     fs::create_dir_all(&dir)?;
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -677,4 +717,549 @@ pub(crate) fn write_imported_pack(
         result?;
     }
     Ok(())
+}
+
+/// Apply a standard Git delta stream to `base`, returning the reconstructed object bytes.
+pub fn apply_delta_bytes(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
+    apply_delta(base, delta)
+}
+
+/// Build a standard Git `.idx` v2 table over `pack_data` from `(oid, start_offset, end_offset)`.
+pub fn build_pack_index_v2(
+    pack_data: &[u8],
+    entries: &[(ObjectId, u64, u64)],
+) -> Result<Vec<u8>, GitError> {
+    if pack_data.len() < 32 {
+        return Err(GitError::CorruptPack("pack too small for index".into()));
+    }
+    let checksum = &pack_data[pack_data.len() - 20..];
+    let mut sorted = entries.to_vec();
+    sorted.sort_unstable_by_key(|e| *e.0.as_bytes());
+    let mut index = Vec::with_capacity(1072 + sorted.len() * 28);
+    index.extend_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
+    index.extend_from_slice(&2u32.to_be_bytes());
+    let mut fanout = [0u32; 256];
+    for entry in &sorted {
+        fanout[entry.0.as_bytes()[0] as usize] += 1;
+    }
+    let mut total = 0u32;
+    for count in fanout {
+        total += count;
+        index.extend_from_slice(&total.to_be_bytes());
+    }
+    for entry in &sorted {
+        index.extend_from_slice(entry.0.as_bytes());
+    }
+    for (_, start, end) in &sorted {
+        let packed = pack_data
+            .get(*start as usize..*end as usize)
+            .ok_or_else(|| GitError::CorruptPack("invalid indexed object range".into()))?;
+        index.extend_from_slice(&makepad_fast_inflate::crc32(packed).to_be_bytes());
+    }
+    let mut large = Vec::new();
+    for (_, offset, _) in &sorted {
+        let off = if *offset < 0x8000_0000 {
+            *offset as u32
+        } else {
+            let entry = 0x8000_0000 | large.len() as u32;
+            large.push(*offset);
+            entry
+        };
+        index.extend_from_slice(&off.to_be_bytes());
+    }
+    for offset in large {
+        index.extend_from_slice(&offset.to_be_bytes());
+    }
+    index.extend_from_slice(checksum);
+    let mut hash = crate::sha1::Sha1::new();
+    hash.update(&index);
+    index.extend_from_slice(&hash.finalize());
+    Ok(index)
+}
+
+/// One Git object to pack into a PACK v2 stream.
+#[derive(Clone, Debug)]
+pub struct PackInputObject {
+    pub kind: ObjectKind,
+    pub data: Vec<u8>,
+    /// Optional repo-relative path hint used only for Git's classic delta-window sort heuristic.
+    pub path_hint: Option<String>,
+}
+
+/// Parameters controlling in-memory PACK v2 + `.idx` v2 generation.
+#[derive(Clone, Copy, Debug)]
+pub struct PackBuildOptions {
+    pub window: usize,
+    pub max_depth: usize,
+    pub zlib_level: u32,
+    pub use_ofs_delta: bool,
+}
+
+impl Default for PackBuildOptions {
+    fn default() -> Self {
+        Self {
+            window: 32,
+            max_depth: 50,
+            zlib_level: 6,
+            use_ofs_delta: true,
+        }
+    }
+}
+
+/// Complete standard Git PACK v2 stream + standard `.idx` v2 built in memory.
+#[derive(Clone, Debug)]
+pub struct BuiltPack {
+    pub pack: Vec<u8>,
+    pub idx: Vec<u8>,
+    pub pack_sha1: [u8; 20],
+    pub object_count: u32,
+    pub ofs_delta_count: u32,
+}
+
+/// A verified incoming thin or complete packfile together with its `.idx` v2, ready to be
+/// persisted as an overlay extent without exploding into loose objects.
+#[derive(Clone, Debug)]
+pub struct VerifiedOverlayPack {
+    pub pack: Vec<u8>,
+    pub idx: Vec<u8>,
+    pub pack_sha1: [u8; 20],
+    pub object_count: u32,
+    pub is_thin: bool,
+    pub objects: Vec<(ObjectId, ObjectKind)>,
+}
+
+fn kind_to_pack_type(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    }
+}
+
+fn write_pack_obj_header(out: &mut Vec<u8>, type_num: u8, mut size: usize) {
+    let mut byte = (type_num << 4) | (size & 0x0f) as u8;
+    size >>= 4;
+    while size > 0 {
+        out.push(byte | 0x80);
+        byte = (size & 0x7f) as u8;
+        size >>= 7;
+    }
+    out.push(byte);
+}
+
+fn write_ofs_delta_distance(out: &mut Vec<u8>, mut distance: u64) {
+    let mut buf = [0u8; 10];
+    let mut n = 0;
+    buf[n] = (distance & 0x7f) as u8;
+    n += 1;
+    distance >>= 7;
+    while distance > 0 {
+        distance -= 1;
+        buf[n] = 0x80 | (distance & 0x7f) as u8;
+        n += 1;
+        distance >>= 7;
+    }
+    while n > 0 {
+        n -= 1;
+        out.push(buf[n]);
+    }
+}
+
+fn write_delta_varint(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn emit_delta_copy(out: &mut Vec<u8>, mut offset: usize, mut size: usize) {
+    while size > 0 {
+        let chunk = size.min(0x1_0000);
+        let enc_size = if chunk == 0x1_0000 { 0u32 } else { chunk as u32 };
+        let enc_off = offset as u32;
+        let mut cmd = 0x80u8;
+        let start_len = out.len();
+        out.push(0);
+        for (i, b) in enc_off.to_le_bytes().iter().enumerate() {
+            if *b != 0 {
+                cmd |= 1 << i;
+                out.push(*b);
+            }
+        }
+        for (i, b) in enc_size.to_le_bytes().iter().take(3).enumerate() {
+            if *b != 0 {
+                cmd |= 0x10 << i;
+                out.push(*b);
+            }
+        }
+        out[start_len] = cmd;
+        offset += chunk;
+        size -= chunk;
+    }
+}
+
+fn emit_delta_insert(out: &mut Vec<u8>, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let take = bytes.len().min(127);
+        out.push(take as u8);
+        out.extend_from_slice(&bytes[..take]);
+        bytes = &bytes[take..];
+    }
+}
+
+fn chunk_hash16(b: &[u8]) -> u64 {
+    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    lo.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hi.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+struct DeltaIndex {
+    buckets: Vec<u32>,
+    next: Vec<u32>,
+    mask: usize,
+    step: usize,
+}
+
+impl DeltaIndex {
+    fn build(base: &[u8]) -> Self {
+        let step = if base.len() <= 16 * 1024 { 8 } else { 16 };
+        let count = base.len().saturating_sub(15) / step;
+        let table_size = (count * 2).next_power_of_two().clamp(64, 1 << 16);
+        let mask = table_size - 1;
+        let mut buckets = vec![u32::MAX; table_size];
+        let mut next = vec![u32::MAX; count];
+        for i in 0..count {
+            let off = i * step;
+            let h = chunk_hash16(&base[off..off + 16]);
+            let slot = (h as usize) & mask;
+            next[i] = buckets[slot];
+            buckets[slot] = i as u32;
+        }
+        Self { buckets, next, mask, step }
+    }
+}
+
+fn object_bloom(data: &[u8]) -> u64 {
+    let step = if data.len() <= 16 * 1024 { 8 } else { 16 };
+    let mut bloom = 0u64;
+    let mut off = 0;
+    while off + 16 <= data.len() {
+        let h = chunk_hash16(&data[off..off + 16]);
+        bloom |= 1u64 << ((h >> 58) as u32);
+        off += step;
+    }
+    bloom
+}
+
+/// Compute a Git binary delta transforming `base` into `target`, or `None` if no compact delta
+/// exists (`delta.len() >= max_delta_len`).
+pub fn make_delta_bytes(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    let idx = DeltaIndex::build(base);
+    make_delta_with_index(base, &idx, target, target.len() * 3 / 4)
+}
+
+fn make_delta_with_index(
+    base: &[u8],
+    index: &DeltaIndex,
+    target: &[u8],
+    max_delta_len: usize,
+) -> Option<Vec<u8>> {
+    if base.len() < 16 || target.len() < 16 || max_delta_len < 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(max_delta_len.min(target.len() / 2 + 32));
+    write_delta_varint(&mut out, base.len());
+    write_delta_varint(&mut out, target.len());
+
+    let mut pos = 0usize;
+    let mut lit_start = 0usize;
+    while pos + 16 <= target.len() {
+        let h = chunk_hash16(&target[pos..pos + 16]);
+        let mut cur = index.buckets[(h as usize) & index.mask];
+        let mut best_off = 0usize;
+        let mut best_len = 0usize;
+        let mut probes = 0usize;
+        while cur != u32::MAX && probes < 8 {
+            probes += 1;
+            let base_off = (cur as usize) * index.step;
+            if base[base_off..base_off + 16] == target[pos..pos + 16] {
+                // Extend backward into pending literals if possible, and forward.
+                let mut back = 0usize;
+                while back < (pos - lit_start)
+                    && back < base_off
+                    && base[base_off - back - 1] == target[pos - back - 1]
+                {
+                    back += 1;
+                }
+                let mut fwd = 16usize;
+                let max_fwd = (base.len() - base_off).min(target.len() - pos);
+                while fwd + 8 <= max_fwd
+                    && base[base_off + fwd..base_off + fwd + 8] == target[pos + fwd..pos + fwd + 8]
+                {
+                    fwd += 8;
+                }
+                while fwd < max_fwd && base[base_off + fwd] == target[pos + fwd] {
+                    fwd += 1;
+                }
+                let total = back + fwd;
+                if total > best_len {
+                    best_len = total;
+                    best_off = base_off - back;
+                    if total >= 256 {
+                        break;
+                    }
+                }
+            }
+            cur = index.next[cur as usize];
+        }
+        if best_len >= 16 {
+            // Reconstruct how far backward best_off extended from pos.
+            let back = {
+                let mut b = 0usize;
+                let max_b = (pos - lit_start).min(best_len);
+                while b < max_b && base[best_off + b] == target[pos - max_b + b] {
+                    b += 1;
+                }
+                // Exact alignment: find exact split where base[best_off..best_off+best_len] == target[pos-back..]
+                let mut exact_back = 0usize;
+                for try_b in (0..=max_b).rev() {
+                    let start = pos - try_b;
+                    if start + best_len <= target.len()
+                        && base[best_off..best_off + best_len] == target[start..start + best_len]
+                    {
+                        exact_back = try_b;
+                        break;
+                    }
+                }
+                let _ = b;
+                exact_back
+            };
+            let match_start = pos - back;
+            if match_start > lit_start {
+                emit_delta_insert(&mut out, &target[lit_start..match_start]);
+            }
+            emit_delta_copy(&mut out, best_off, best_len);
+            pos = match_start + best_len;
+            lit_start = pos;
+            if out.len() >= max_delta_len {
+                return None;
+            }
+        } else {
+            pos += 1;
+            if out.len() + (pos - lit_start) >= max_delta_len {
+                return None;
+            }
+        }
+    }
+    if lit_start < target.len() {
+        emit_delta_insert(&mut out, &target[lit_start..]);
+    }
+    if out.len() >= max_delta_len {
+        return None;
+    }
+    Some(out)
+}
+
+/// Build an in-memory standard Git PACK v2 stream and `.idx` v2 table with sliding-window
+/// `OFS_DELTA` compression and zlib compression via `makepad-fast-inflate`.
+pub fn build_pack_and_index(
+    objects: &[PackInputObject],
+    opts: PackBuildOptions,
+) -> Result<BuiltPack, GitError> {
+    use std::cmp::Reverse;
+    use std::collections::{HashMap, VecDeque};
+
+    // Deduplicate by exact Git OID while retaining the first path hint seen.
+    let mut dedup: HashMap<ObjectId, (ObjectKind, &[u8], &str)> = HashMap::with_capacity(objects.len());
+    for obj in objects {
+        let oid = crate::oid::hash_object(obj.kind.as_str(), &obj.data);
+        let hint = obj.path_hint.as_deref().unwrap_or("");
+        dedup.entry(oid).or_insert((obj.kind, obj.data.as_slice(), hint));
+    }
+
+    let mut ordered: Vec<(ObjectId, ObjectKind, &[u8], &str)> = dedup
+        .into_iter()
+        .map(|(oid, (kind, data, hint))| (oid, kind, data, hint))
+        .collect();
+
+    // Git's classic heuristic: group by kind, then extension, basename, descending size, OID.
+    ordered.sort_unstable_by(|a, b| {
+        let kind_rank = |k: ObjectKind| match k {
+            ObjectKind::Commit => 0u8,
+            ObjectKind::Tag => 1,
+            ObjectKind::Tree => 2,
+            ObjectKind::Blob => 3,
+        };
+        fn split_hint(p: &str) -> (&str, &str) {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            (ext, base)
+        }
+        let (ae, ab) = split_hint(a.3);
+        let (be, bb) = split_hint(b.3);
+        (kind_rank(a.1), ae, ab, Reverse(a.2.len()), *a.0.as_bytes()).cmp(&(
+            kind_rank(b.1),
+            be,
+            bb,
+            Reverse(b.2.len()),
+            *b.0.as_bytes(),
+        ))
+    });
+
+    let mut pack = Vec::with_capacity(ordered.iter().map(|o| o.2.len() / 3 + 32).sum::<usize>() + 64);
+    pack.extend_from_slice(b"PACK");
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&(ordered.len() as u32).to_be_bytes());
+
+    struct WindowEntry<'a> {
+        kind: ObjectKind,
+        offset: u64,
+        depth: usize,
+        data: &'a [u8],
+        bloom: u64,
+        index: Option<DeltaIndex>,
+    }
+
+    let mut window: VecDeque<WindowEntry<'_>> = VecDeque::with_capacity(opts.window + 1);
+    let mut idx_entries: Vec<(ObjectId, u64, u64)> = Vec::with_capacity(ordered.len());
+    let mut ofs_delta_count = 0u32;
+
+    for (oid, kind, data, _) in ordered {
+        let offset = pack.len() as u64;
+        let bloom = if opts.use_ofs_delta && data.len() >= 32 && data.len() <= 4 * 1024 * 1024 {
+            object_bloom(data)
+        } else {
+            0
+        };
+
+        let mut best: Option<(u64, usize, Vec<u8>)> = None;
+        if opts.use_ofs_delta && opts.window > 0 && data.len() >= 32 && data.len() <= 4 * 1024 * 1024 {
+            let mut max_len = data.len() * 3 / 4;
+            for cand in window.iter_mut().rev() {
+                if cand.kind != kind || cand.depth >= opts.max_depth {
+                    continue;
+                }
+                if cand.data.len() < 16 || cand.data.len() > data.len().saturating_mul(4) || data.len() > cand.data.len().saturating_mul(4) {
+                    continue;
+                }
+                let shared = (bloom & cand.bloom).count_ones();
+                if bloom != 0 && shared < (bloom.count_ones() / 5).max(1) {
+                    continue;
+                }
+                let index = cand.index.get_or_insert_with(|| DeltaIndex::build(cand.data));
+                if let Some(delta) = make_delta_with_index(cand.data, index, data, max_len) {
+                    max_len = delta.len();
+                    best = Some((cand.offset, cand.depth + 1, delta));
+                }
+            }
+        }
+
+        let depth = if let Some((base_offset, delta_depth, delta)) = best {
+            let compressed_delta = makepad_fast_inflate::zlib_compress(&delta, opts.zlib_level);
+            let compressed_full = if delta.len() * 2 > data.len() {
+                Some(makepad_fast_inflate::zlib_compress(data, opts.zlib_level))
+            } else {
+                None
+            };
+            if compressed_full.as_ref().is_some_and(|full| full.len() <= compressed_delta.len() + 8) {
+                write_pack_obj_header(&mut pack, kind_to_pack_type(kind), data.len());
+                pack.extend_from_slice(compressed_full.as_ref().unwrap());
+                0
+            } else {
+                write_pack_obj_header(&mut pack, 6, delta.len());
+                write_ofs_delta_distance(&mut pack, offset - base_offset);
+                pack.extend_from_slice(&compressed_delta);
+                ofs_delta_count += 1;
+                delta_depth
+            }
+        } else {
+            write_pack_obj_header(&mut pack, kind_to_pack_type(kind), data.len());
+            pack.extend_from_slice(&makepad_fast_inflate::zlib_compress(data, opts.zlib_level));
+            0
+        };
+
+        let end = pack.len() as u64;
+        idx_entries.push((oid, offset, end));
+
+        if opts.window > 0 && data.len() >= 16 && data.len() <= 4 * 1024 * 1024 {
+            if window.len() == opts.window {
+                window.pop_front();
+            }
+            window.push_back(WindowEntry {
+                kind,
+                offset,
+                depth,
+                data,
+                bloom,
+                index: None,
+            });
+        }
+    }
+
+    let mut hasher = crate::sha1::Sha1::new();
+    hasher.update(&pack);
+    let pack_sha1 = hasher.finalize();
+    pack.extend_from_slice(&pack_sha1);
+
+    let idx = build_pack_index_v2(&pack, &idx_entries)?;
+    Ok(BuiltPack {
+        pack,
+        idx,
+        pack_sha1,
+        object_count: idx_entries.len() as u32,
+        ofs_delta_count,
+    })
+}
+
+/// Verify an incoming thin or self-contained Git PACK v2 stream (SHA-1 trailer, every object
+/// zlib stream, every `OFS_DELTA` and `REF_DELTA` resolved against `base_lookup`, commit/tree
+/// syntax, and every resolved OID) and build a standard `.idx` v2 over its entries WITHOUT
+/// exploding it into loose files.
+pub fn verify_and_index_thin_pack(
+    pack_bytes: &[u8],
+    mut base_lookup: impl FnMut(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>,
+) -> Result<VerifiedOverlayPack, GitError> {
+    let mut external = |oid: &ObjectId| {
+        base_lookup(oid).map(|(kind, data)| Object { kind, data })
+    };
+    let resolved = crate::http_sync::parse_and_resolve_pack(pack_bytes, &mut external)?;
+    let mut idx_entries = Vec::with_capacity(resolved.offsets.len());
+    let mut objects = Vec::with_capacity(resolved.offsets.len());
+
+    for (i, &offset) in resolved.offsets.iter().enumerate() {
+        let end = resolved.offsets.get(i + 1).copied().unwrap_or(resolved.checksum_at as u64);
+        let obj = &resolved.by_offset[&offset];
+        // Structurally verify commits and trees so malformed metadata cannot enter an overlay.
+        match obj.kind {
+            ObjectKind::Commit => {
+                crate::commit::parse_commit(&obj.data)?;
+            }
+            ObjectKind::Tree => {
+                crate::tree::parse_tree(&obj.data)?;
+            }
+            ObjectKind::Blob | ObjectKind::Tag => {}
+        }
+        idx_entries.push((obj.oid, offset, end));
+        objects.push((obj.oid, obj.kind));
+    }
+
+    let pack_sha1: [u8; 20] = pack_bytes[resolved.checksum_at..]
+        .try_into()
+        .map_err(|_| GitError::CorruptPack("invalid pack trailer".into()))?;
+    let idx = build_pack_index_v2(pack_bytes, &idx_entries)?;
+
+    Ok(VerifiedOverlayPack {
+        pack: pack_bytes.to_vec(),
+        idx,
+        pack_sha1,
+        object_count: objects.len() as u32,
+        is_thin: resolved.used_external,
+        objects,
+    })
 }
