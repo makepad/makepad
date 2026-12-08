@@ -779,6 +779,19 @@ impl Strokes {
         self.applied().filter(|(_, s)| s.op.is_paint()).map(|(_, s)| s.radius).fold(None, |a, r| Some(a.map_or(r, |a: f64| a.min(r))))
     }
 
+    /// Rebuild this stroke log with every applied stroke's points transformed by `map`
+    /// (preserving palette, stroke order, radii, strengths, colors, finishes, and brick spatial index).
+    pub fn mapped(&self, mut map: impl FnMut(P3) -> P3) -> Strokes {
+        let mut out = Strokes::new();
+        out.palette = self.palette.clone();
+        for (i, stroke) in self.applied() {
+            let pts: Vec<P3> = self.stroke_points(i).iter().map(|&p| map(p)).collect();
+            out.begin_styled(stroke.op, stroke.radius, stroke.strength, stroke.gesture_plane, stroke.anchor_id, stroke.color, stroke.finish);
+            out.extend(&pts);
+        }
+        out
+    }
+
     /// Quantise a polyline: points on the unit lattice, a segment longer than an i16 delta
     /// split along itself.
     fn quantise(points: &[P3]) -> Vec<[i32; 3]> {

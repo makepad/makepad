@@ -61,6 +61,8 @@ pub enum Seg {
     Tangent(P2),
     /// A smooth curve through these points (Catmull-Rom), ending at the last.
     Spline(Vec<P2>),
+    /// A cubic Bezier curve from the current point with control points `c1`, `c2` to `to`.
+    Cubic { c1: P2, c2: P2, to: P2 },
     /// Round the corner at the current point with this radius.
     Fillet(f64),
     /// Cut the corner at the current point back by this distance on each side.
@@ -114,6 +116,7 @@ impl Sketch {
             Seg::ArcRadius { to, r, large } => Seg::ArcRadius { to: p(to), r: r * f, large: *large },
             Seg::Tangent(a) => Seg::Tangent(p(a)),
             Seg::Spline(points) => Seg::Spline(points.iter().map(p).collect()),
+            Seg::Cubic { c1, c2, to } => Seg::Cubic { c1: p(c1), c2: p(c2), to: p(to) },
             Seg::Fillet(r) => Seg::Fillet(r * f),
             Seg::Chamfer(d) => Seg::Chamfer(d * f),
         };
@@ -491,6 +494,15 @@ fn path_loop(start: P2, segs: &[Seg], tol: &Tolerance) -> Result<Loop, String> {
                 }
                 pts.extend(samples.into_iter().skip(1));
             }
+            Seg::Cubic { c1, c2, to } => {
+                let samples = cubic_bezier(cur, *c1, *c2, *to, tol);
+                if samples.len() >= 2 {
+                    let (a, b) = (samples[samples.len() - 2], samples[samples.len() - 1]);
+                    let l = dist(a, b).max(1e-12);
+                    dir = Some([(b[0] - a[0]) / l, (b[1] - a[1]) / l]);
+                }
+                pts.extend(samples.into_iter().skip(1));
+            }
             Seg::Fillet(r) => corners.push((pts.len() - 1, true, *r)),
             Seg::Chamfer(d) => corners.push((pts.len() - 1, false, *d)),
         }
@@ -558,6 +570,43 @@ fn arc_end_dir(center: P2, end: P2, ccw: bool) -> P2 {
     } else {
         [r[1] / l, -r[0] / l]
     }
+}
+
+/// A cubic Bezier curve from `p0` to `p3` with control points `p1`, `p2`, adaptively flattened
+/// to `tol.chord` via de Casteljau subdivision.
+fn cubic_bezier(p0: P2, p1: P2, p2: P2, p3: P2, tol: &Tolerance) -> Vec<P2> {
+    fn mid(a: P2, b: P2) -> P2 {
+        [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
+    }
+    fn point_line_dist(p: P2, a: P2, b: P2) -> f64 {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let l = dx.hypot(dy);
+        if l < 1e-12 {
+            dist(p, a)
+        } else {
+            ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs() / l
+        }
+    }
+    fn subdiv(p0: P2, p1: P2, p2: P2, p3: P2, chord: f64, depth: u32, out: &mut Vec<P2>) {
+        let flat = point_line_dist(p1, p0, p3).max(point_line_dist(p2, p0, p3));
+        if depth >= 8 || flat <= chord {
+            out.push(p3);
+            return;
+        }
+        let m01 = mid(p0, p1);
+        let m12 = mid(p1, p2);
+        let m23 = mid(p2, p3);
+        let m012 = mid(m01, m12);
+        let m123 = mid(m12, m23);
+        let m0123 = mid(m012, m123);
+        subdiv(p0, m01, m012, m0123, chord, depth + 1, out);
+        subdiv(m0123, m123, m23, p3, chord, depth + 1, out);
+    }
+    let chord = tol.chord.max(1e-4);
+    let mut out = vec![p0];
+    subdiv(p0, p1, p2, p3, chord, 0, &mut out);
+    out
 }
 
 /// A Catmull-Rom curve through `pts` (ends clamped), flattened.
