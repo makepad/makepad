@@ -250,6 +250,47 @@ fn the_four_ops_work_through_the_global_hal() {
     assert_eq!(Hal::global().with_world(|w| w.session(info.session).unwrap().stats.bad_bufs), 1);
 }
 
+#[test]
+fn pump_hal_events_delivers_buffer_leases_without_hal_handle() {
+    let info = hal_open(&OpenReq {
+        backend: backend_id::HEADLESS,
+        app_key: 0,
+        flags: open_flags::AUXILIARY,
+        dpi_hint: 0.0,
+        parent: 0,
+    });
+    assert_ne!(info.session, 0);
+    let sid = info.session;
+    let buf = Id::new(1, 1);
+    let payload: Vec<u8> = (10u8..26).collect();
+
+    let mut w = CmdWriter::new(sid);
+    w.buffer_create(buf, buffer_kind::STORAGE, payload.len() as u64, Attr::default());
+    w.buffer_update_owned(buf, 0, payload.clone());
+    w.read_buffers(11, &[BufferReadRange { id: buf, offset: 0, len: payload.len() as u64 }]);
+    hal_submit(&w.buf());
+
+    let mut store = EventStore::new(sid, 16, 4096);
+    let mut got = None;
+    loop {
+        let n = store.pump_hal_events(0, |_, ev, held| {
+            if let crate::events::HalEvent::BufferLeases { req: 11, status, .. } = ev {
+                assert_eq!(status, readback::OK);
+                got = Some(held[0].to_vec());
+            }
+        });
+        if got.is_some() || n == 0 {
+            break;
+        }
+    }
+    assert_eq!(got.expect("BufferLeases event via pump_hal_events"), payload);
+
+    let mut qw = CmdWriter::new(sid);
+    qw.quit();
+    hal_submit(&qw.buf());
+    assert!(Hal::global().with_world(|w| w.session(sid).is_none()));
+}
+
 /// A backend made outside the crate: an open that names its id makes it once, with the open's
 /// flags, and the session runs on it; an id nobody registered, or a factory that fails, is refused.
 #[test]

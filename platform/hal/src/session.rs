@@ -719,6 +719,8 @@ pub struct Session {
     pub parent: u32,
     /// may use the domain control commands (set by the host at creation, never by a command)
     pub privileged: bool,
+    /// secondary offscreen GPU session (cannot create/adopt windows or cancel app quit)
+    pub auxiliary: bool,
     /// holds the keyboard / IME / cursor / clipboard of its parent's window
     pub focused: bool,
     /// the app has opened it (a domain session exists from its `DomainStart` on)
@@ -741,6 +743,7 @@ impl Session {
             app_key,
             parent: 0,
             privileged: false,
+            auxiliary: false,
             focused: false,
             dpi: 1.0,
             attached: true,

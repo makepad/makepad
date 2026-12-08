@@ -667,7 +667,7 @@ impl Backend for Metal {
         // an app session's compiled pipelines wait for the next session (a restart in place makes
         // the same ones again); what the session before left and this one did not take goes
         let pipes = self.pipe.take_session(sid);
-        if sid != HOST {
+        if sid != HOST && !world.session(sid).is_some_and(|s| s.auxiliary) {
             self.kept = pipes.iter().filter_map(|(_, p)| p.state.compiled(&p.desc)).collect();
             self.kept_ns = crate::clock_ns();
         }

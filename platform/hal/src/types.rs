@@ -264,6 +264,10 @@ pub mod open_flags {
     /// The process is a window manager: it hosts other apps' windows and never looks for
     /// another makepad WM to host its own (Linux backend discovery, `wm_socket`).
     pub const WINDOW_MANAGER: u32 = 16;
+    /// Secondary offscreen GPU session (WebGL/WebGPU/compute worker) owned by an existing app:
+    /// implies `OFFSCREEN_WINDOWS`, never adopts `LAUNCH` or `CAPS`, never attaches an automation
+    /// runner or held AppKit termination, and cannot create/adopt windows or cancel app quit.
+    pub const AUXILIARY: u32 = 32;
 }
 
 /// `HalInfo::flags` bits.

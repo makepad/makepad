@@ -990,6 +990,12 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
             return;
         }
         HalCmd::WindowCreate { id, kind, parent, geom, adopt } => {
+            if let Some(s) = world.session_mut(sid) {
+                if s.auxiliary {
+                    s.stats.denied += 1;
+                    return;
+                }
+            }
             if kind & 0xff == window_kind::HOSTED {
                 let Some(s) = world.session_mut(sid) else { return };
                 if s.windows.insert(sid, id, sid, WindowObj { kind, parent, geom, ..Default::default() }).is_err() {
@@ -1557,8 +1563,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         }
         HalCmd::Quit {} => s.quit = true,
         HalCmd::QuitCancel {} => {
-            #[cfg(target_os = "macos")]
-            crate::backend::apple::appkit::cancel_terminate();
+            if !s.auxiliary {
+                #[cfg(target_os = "macos")]
+                crate::backend::apple::appkit::cancel_terminate();
+            }
         }
         HalCmd::TimerStart { timer, interval_ns, repeat } => {
             s.timers.insert(timer, TimerObj { interval_ns, repeat, due_ns: now + interval_ns });

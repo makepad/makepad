@@ -1612,6 +1612,73 @@ impl EventStore {
     pub fn reader(&self, n: u32, arena_len: u32) -> EventReader<'_> {
         EventReader { events: &self.events[..(n as usize).min(self.events.len())], arena: &self.arena[..(arena_len as usize).min(self.arena.len())], at: 0 }
     }
+
+    /// Pumps events from the process-wide HAL (`hal_pump`) and yields each decoded event with its
+    /// owned readback leases (`Readback` -> 0..=1 [`crate::lease::Held`], `BufferLeases` -> 0..=N
+    /// [`crate::lease::Held`]). Safe for `#![forbid(unsafe_code)]` callers and JIT-compiled code.
+    pub fn pump_hal_events(
+        &mut self,
+        timeout_ns: u64,
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        // SAFETY: `crate::hal_pump` writes only events and lease records minted by the HAL
+        // in this process for `self.session`.
+        unsafe { self.pump_with(|t, buf| crate::hal_pump(t, buf), timeout_ns, on_event) }
+    }
+
+    /// # Safety
+    /// `pump` must write into `EventBuf` only events and lease records minted by the HAL in this
+    /// process for `self.session`.
+    unsafe fn pump_with(
+        &mut self,
+        mut pump: impl FnMut(u64, &mut EventBuf) -> u32,
+        timeout_ns: u64,
+        mut on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+    ) -> u32 {
+        let mut buf = self.buf();
+        let mut n = pump(timeout_ns, &mut buf);
+        let mut arena_len = buf.arena_len;
+        if n == 1 {
+            if let Some(HalEvent::PayloadSize { bytes }) = self.events[0].decode(&self.arena[..0]) {
+                let target = (bytes as usize).min(128 << 20);
+                if target > self.arena.len() {
+                    self.arena.resize(target, 0);
+                    let mut buf2 = self.buf();
+                    n = pump(0, &mut buf2);
+                    arena_len = buf2.arena_len;
+                }
+            }
+        }
+        let count = (n as usize).min(self.events.len());
+        let arena = &self.arena[..(arena_len as usize).min(self.arena.len())];
+        for raw in &self.events[..count] {
+            let Some(ev) = raw.decode(arena) else { continue };
+            let mut held = Vec::new();
+            match ev {
+                HalEvent::Readback { lease, .. } => {
+                    if lease.len() == crate::lease::Record::SIZE {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(lease) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                HalEvent::BufferLeases { records, .. } => {
+                    for chunk in records.chunks_exact(crate::lease::Record::SIZE) {
+                        // SAFETY: `raw` and `arena` were just written by `pump` for this session
+                        // and each record is taken exactly once here.
+                        if let Some(h) = unsafe { crate::lease::Held::from_payload(chunk) } {
+                            held.push(h);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            on_event(raw.time_ns, ev, held);
+        }
+        n
+    }
 }
 
 #[relax_api::relax_api]
@@ -1625,51 +1692,10 @@ impl EventStore {
         &mut self,
         hal: &crate::Hal,
         timeout_ns: u64,
-        mut on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
+        on_event: impl FnMut(u64, HalEvent<'_>, Vec<crate::lease::Held>),
     ) -> u32 {
-        let mut buf = self.buf();
-        let mut n = hal.pump(timeout_ns, &mut buf);
-        let mut arena_len = buf.arena_len;
-        if n == 1 {
-            if let Some(HalEvent::PayloadSize { bytes }) = self.events[0].decode(&self.arena[..0]) {
-                let target = (bytes as usize).min(128 << 20);
-                if target > self.arena.len() {
-                    self.arena.resize(target, 0);
-                    let mut buf2 = self.buf();
-                    n = hal.pump(0, &mut buf2);
-                    arena_len = buf2.arena_len;
-                }
-            }
-        }
-        let count = (n as usize).min(self.events.len());
-        let arena = &self.arena[..(arena_len as usize).min(self.arena.len())];
-        for raw in &self.events[..count] {
-            let Some(ev) = raw.decode(arena) else { continue };
-            let mut held = Vec::new();
-            match ev {
-                HalEvent::Readback { lease, .. } => {
-                    if lease.len() == crate::lease::Record::SIZE {
-                        // SAFETY: `raw` and `arena` were just written by `hal.pump` for this session
-                        // and each record is taken exactly once here.
-                        if let Some(h) = unsafe { crate::lease::Held::from_payload(lease) } {
-                            held.push(h);
-                        }
-                    }
-                }
-                HalEvent::BufferLeases { records, .. } => {
-                    for chunk in records.chunks_exact(crate::lease::Record::SIZE) {
-                        // SAFETY: `raw` and `arena` were just written by `hal.pump` for this session
-                        // and each record is taken exactly once here.
-                        if let Some(h) = unsafe { crate::lease::Held::from_payload(chunk) } {
-                            held.push(h);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            on_event(raw.time_ns, ev, held);
-        }
-        n
+        // SAFETY: `hal.pump` writes only events and lease records minted by this HAL for `self.session`.
+        unsafe { self.pump_with(|t, buf| hal.pump(t, buf), timeout_ns, on_event) }
     }
 }
 

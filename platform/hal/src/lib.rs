@@ -700,6 +700,15 @@ impl Hal {
     fn open_as(&self, req: &OpenReq, caps: Caps, trusted: bool, host_session: bool) -> HalInfo {
         #[cfg(all(target_os = "linux", not(makepad_os)))]
         backend::linux::atspi::start();
+        let mut req_val = *req;
+        let auxiliary = !host_session && req_val.flags & open_flags::AUXILIARY != 0;
+        if auxiliary {
+            req_val.parent = 0;
+            req_val.app_key = 0;
+            req_val.flags |= open_flags::OFFSCREEN_WINDOWS;
+        }
+        let req = &req_val;
+        let caps = if auxiliary { Caps::default() } else { caps };
         let refused = HalInfo { backend: backend_id::NONE, ..Default::default() };
         let mut guard = lock(&self.state);
         let st = &mut *guard;
@@ -858,6 +867,7 @@ impl Hal {
         };
         if let Some(s) = st.world.session_mut(id) {
             s.privileged = caps.privileged;
+            s.auxiliary = auxiliary;
         }
         let backend = &mut st.backend.as_mut().expect("backend").1;
         backend.session_opened(&mut st.world, id);
@@ -871,10 +881,12 @@ impl Hal {
         if req.parent != 0 { info.flags |= info_flags::EMBEDDED; }
         if let Some(s) = st.world.session_mut(id) {
             s.dpi = info.dpi;
-            s.events.startup();
-            #[cfg(any(makepad_os, test))]
-            if let Some(host) = audio_host::registered() {
-                s.events.audio_devices(&media::pack_audio_devices(&host.list_devices()));
+            if !auxiliary {
+                s.events.startup();
+                #[cfg(any(makepad_os, test))]
+                if let Some(host) = audio_host::registered() {
+                    s.events.audio_devices(&media::pack_audio_devices(&host.list_devices()));
+                }
             }
         }
         self.finish(guard, &[id]);
@@ -1692,9 +1704,14 @@ pub fn with_launch<R>(launch: &DomainLaunch, f: impl FnOnce() -> R) -> R {
 pub fn hal_open(req: &OpenReq) -> HalInfo {
     let hal = Hal::global();
     // a domain's app opens with the parent and key its host launched it with (`with_launch`),
-    // so the app itself never names a parent
+    // so the app itself never names a parent; auxiliary GPU sessions never adopt LAUNCH or CAPS
     let mut req = *req;
-    if req.parent == 0 {
+    let auxiliary = req.flags & open_flags::AUXILIARY != 0;
+    if auxiliary {
+        req.parent = 0;
+        req.app_key = 0;
+        req.flags |= open_flags::OFFSCREEN_WINDOWS;
+    } else if req.parent == 0 {
         if let Some((parent, app_key)) = LAUNCH.with(|l| l.get()) {
             req.parent = parent;
             req.app_key = app_key;
@@ -1703,21 +1720,26 @@ pub fn hal_open(req: &OpenReq) -> HalInfo {
     let req = &req;
     // `MAKEPAD_HAL_SCRIPT=<file>`: the HAL runs the automation script next to the app (native
     // and under relax alike); a script that does not parse ends the process with status 2
-    let script = std::env::var_os("MAKEPAD_HAL_SCRIPT").map(|path| match automation::Script::load(path.as_ref()) {
-        Ok(script) => script,
-        Err(error) => {
-            println!("{{\"summary\":true,\"ok\":false,\"error\":{}}}", automation::json(&error));
-            makepad_core_util::process_end::end(2);
-        }
-    });
-    let info = hal.open_as(req, CAPS.with(|c| c.get()), false, false);
+    let script = if auxiliary {
+        None
+    } else {
+        std::env::var_os("MAKEPAD_HAL_SCRIPT").map(|path| match automation::Script::load(path.as_ref()) {
+            Ok(script) => script,
+            Err(error) => {
+                println!("{{\"summary\":true,\"ok\":false,\"error\":{}}}", automation::json(&error));
+                makepad_core_util::process_end::end(2);
+            }
+        })
+    };
+    let caps = if auxiliary { Caps::default() } else { CAPS.with(|c| c.get()) };
+    let info = hal.open_as(req, caps, false, false);
     // a quit AppKit still waits on from a run that ended in place goes to the new run's app
     #[cfg(target_os = "macos")]
-    if info.session != 0 && req.parent == 0 {
+    if !auxiliary && info.session != 0 && req.parent == 0 {
         backend::apple::appkit::ask_if_quit_held(info.session);
     }
     // (the script drives the app the process runs; the domains it starts are driven through it)
-    if let (Some(script), true) = (script, info.session != 0 && req.parent == 0) {
+    if let (Some(script), true) = (script, !auxiliary && info.session != 0 && req.parent == 0) {
         let mut cfg = automation::Config::new(info.session, info.dpi);
         cfg.snapshot_dir = std::env::var_os("MAKEPAD_HAL_SNAPSHOTS").map(Into::into);
         lock(&hal.runners).insert(info.session, automation::Running::start(hal, script, cfg));

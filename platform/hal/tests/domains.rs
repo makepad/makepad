@@ -927,3 +927,89 @@ fn child_scale_follows_the_parent_window_and_child_geom() {
     check_events(1.0, (300, 150));
     assert!(hal.close(parent));
 }
+
+#[test]
+fn auxiliary_open_ignores_launch_caps_and_blocks_windows() {
+    let launch = DomainLaunch {
+        domain: 0,
+        parent: 0,
+        req: 0,
+        app: String::new(),
+        args: String::new(),
+        app_key: 0x00ab_cdef_1234_5678,
+    };
+    let (sid_app, sid_aux, sid_aux_under_wm) = with_caps(Caps { privileged: true }, || {
+        with_launch(&launch, || {
+            let app = hal_open(&OpenReq {
+                backend: backend_id::HEADLESS,
+                app_key: 0,
+                flags: 0,
+                dpi_hint: 0.0,
+                parent: 0,
+            });
+            assert_ne!(app.session, 0);
+            assert_ne!(app.flags & info_flags::PRIVILEGED, 0);
+
+            let aux = hal_open(&OpenReq {
+                backend: backend_id::AUTO,
+                app_key: 0x9999,
+                flags: open_flags::AUXILIARY,
+                dpi_hint: 0.0,
+                parent: 0,
+            });
+            assert_ne!(aux.session, 0);
+            assert_ne!(aux.session, app.session);
+            assert_eq!(aux.flags & (info_flags::PRIVILEGED | info_flags::EMBEDDED), 0);
+
+            // Also verify under a WM-like child launch (`parent != 0`): auxiliary open still succeeds.
+            let wm_launch = DomainLaunch { parent: app.session, app_key: 0x7777, ..launch.clone() };
+            let aux_wm = with_launch(&wm_launch, || {
+                hal_open(&OpenReq {
+                    backend: backend_id::AUTO,
+                    app_key: 0,
+                    flags: open_flags::AUXILIARY,
+                    dpi_hint: 0.0,
+                    parent: 0,
+                })
+            });
+            assert_ne!(aux_wm.session, 0);
+            assert_ne!(aux_wm.session, app.session);
+            (app.session, aux.session, aux_wm.session)
+        })
+    });
+
+    // Primary app session stayed alive and auxiliary session ignored LAUNCH/CAPS.
+    Hal::global().with_world(|w| {
+        assert!(w.session(sid_app).is_some(), "primary app session must remain open");
+        let s = w.session(sid_aux).expect("auxiliary session open");
+        assert_eq!((s.parent, s.app_key, s.privileged, s.auxiliary), (0, 0, false, true));
+        let s2 = w.session(sid_aux_under_wm).expect("wm auxiliary session open");
+        assert_eq!((s2.parent, s2.app_key, s2.privileged, s2.auxiliary), (0, 0, false, true));
+    });
+
+    // WindowCreate on an auxiliary session is denied and creates zero windows.
+    let mut w = CmdWriter::new(sid_aux);
+    w.window_create(WIN, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 200.0, 200.0], false);
+    hal_submit(&w.buf());
+    Hal::global().with_world(|w| {
+        let s = w.session(sid_aux).expect("auxiliary session open");
+        assert_eq!(s.stats.denied, 1);
+        assert_eq!(s.windows.len(), 0);
+    });
+
+    // Quit closes only the auxiliary sessions; primary app session stays alive.
+    for sid in [sid_aux, sid_aux_under_wm] {
+        let mut qw = CmdWriter::new(sid);
+        qw.quit();
+        hal_submit(&qw.buf());
+    }
+    Hal::global().with_world(|w| {
+        assert!(w.session(sid_aux).is_none());
+        assert!(w.session(sid_aux_under_wm).is_none());
+        assert!(w.session(sid_app).is_some(), "closing auxiliary session must not close primary");
+    });
+
+    let mut qw = CmdWriter::new(sid_app);
+    qw.quit();
+    hal_submit(&qw.buf());
+}
