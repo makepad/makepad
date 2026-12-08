@@ -91,20 +91,37 @@ pub struct AotObject {
     pub relocs: Vec<rir::RelocAt>,
 }
 
-/// Emits O3 code into ordinary memory. The caller owns placement and symbol resolution.
+/// Normalizes target C ABI and verifies freestanding bare-metal kernel invariants.
+///
+/// Relax AOT kernel emission is strictly scoped to bare-metal MakepadOS kernels
+/// (`aarch64-unknown-none` and `x86_64-unknown-none`) and refuses host desktop targets.
 #[cfg(feature = "cross-backends")]
-pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotArch) -> Result<AotObject, String> {
+fn prepare_aot_kernel_func(
+    o: &relax_session::Options,
+    f: &mut rir::Func,
+    arch: AotArch,
+) -> Result<relax_session::Options, String> {
     if o.no_codegen {
         return Err("code generation is disabled".into());
+    }
+    let expected_target = match arch {
+        AotArch::Aarch64 => "aarch64-unknown-none",
+        AotArch::X86_64 => "x86_64-unknown-none",
+    };
+    if o.target != expected_target {
+        return Err(format!(
+            "Relax AOT kernel emission only supports bare-metal target `{expected_target}`, refusing `{}`",
+            o.target
+        ));
     }
     f.verify().map_err(|why| format!("{} before O3: {why}", f.name))?;
     let mut options = o.clone();
     options.opt.clear();
     options.cpu = Default::default();
-    options.target = match arch {
-        AotArch::Aarch64 => "aarch64-unknown-none",
-        AotArch::X86_64 => "x86_64-unknown-none",
-    }.into();
+    options.live = false;
+    options.unwind = false;
+    options.no_vectorize = arch == AotArch::X86_64;
+    options.target = expected_target.into();
     let target_conv = match arch {
         AotArch::Aarch64 => rir::CConv::Aapcs64,
         AotArch::X86_64 => rir::CConv::SysV64,
@@ -137,7 +154,22 @@ pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotAr
     }
     f.baseline = false;
     f.full = true;
-    optimise(&options, f, Passes::Kernel);
+    Ok(options)
+}
+
+/// Emits machine code for an already-O3-optimized freestanding bare-metal kernel function
+/// (`aarch64-unknown-none` or `x86_64-unknown-none`). Does NOT re-run `Passes::Kernel`.
+/// When `near == true`, emits direct PC-relative `bl` (`A64Branch26`) / `call rel32` (`X64Branch32`)
+/// for intra-kernel `Callee::Host`/`CHost` calls (e.g., `memcpy`, `memset`, `extern "C"` asm).
+#[cfg(feature = "cross-backends")]
+pub fn emit_optimized_kernel_for(
+    o: &relax_session::Options,
+    f: &mut rir::Func,
+    arch: AotArch,
+    freqs: Option<&[f32]>,
+    near: bool,
+) -> Result<AotObject, String> {
+    let options = prepare_aot_kernel_func(o, f, arch)?;
     f.verify().map_err(|why| format!("{} after O3: {why}", f.name))?;
     for inst in f.blocks.iter().flat_map(|b| &b.insts) {
         if matches!(inst, rir::Inst::TlsAddr(..) | rir::Inst::TlsStatic(..) | rir::Inst::Coverage { .. }) {
@@ -149,8 +181,8 @@ pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotAr
         return Err(format!("{} requires soft-float lowering on the integer-only x86_64 kernel target", f.name));
     }
     let mut compiled = match arch {
-        AotArch::Aarch64 => crate::arm64::compile(&options, f, &crate::arm64::Env::standalone(true))?,
-        AotArch::X86_64 => crate::x64::compile(&options, f, &crate::x64::Env::standalone(true))?,
+        AotArch::Aarch64 => crate::arm64::compile_freq(&options, f, &crate::arm64::Env { near, ..crate::arm64::Env::standalone(true) }, freqs)?,
+        AotArch::X86_64 => crate::x64::compile_freq(&options, f, &crate::x64::Env { near, ..crate::x64::Env::standalone(true) }, freqs)?,
     };
     if !compiled.part_calls.is_empty() {
         return Err(format!("{} has an unresolved outlined call", f.name));
@@ -159,6 +191,19 @@ pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotAr
     let len = rir::split_unwind_info(&compiled.code).code_len;
     compiled.code.truncate(len);
     Ok(AotObject { code: compiled.code, text_len: compiled.text_len, relocs: compiled.relocs })
+}
+
+/// Emits O3 code into ordinary memory. The caller owns placement and symbol resolution.
+#[cfg(feature = "cross-backends")]
+pub fn compile_o3_for(o: &relax_session::Options, f: &mut rir::Func, arch: AotArch) -> Result<AotObject, String> {
+    let mut kernel_opts = o.clone();
+    kernel_opts.target = match arch {
+        AotArch::Aarch64 => "aarch64-unknown-none",
+        AotArch::X86_64 => "x86_64-unknown-none",
+    }.into();
+    let options = prepare_aot_kernel_func(&kernel_opts, f, arch)?;
+    optimise(&options, f, Passes::Kernel);
+    emit_optimized_kernel_for(&options, f, arch, None, false)
 }
 
 #[cfg(all(test, feature = "cross-backends"))]
@@ -221,6 +266,243 @@ fn freestanding_atomics_and_copies_use_baseline_instructions() {
     assert!(object.code[..object.text_len as usize].chunks_exact(4).any(|word|
         u32::from_le_bytes(word.try_into().unwrap()) & 0xffff_fc00 == 0xc85f_fc00),
         "an ARMv8.0 fetch_add must use an exclusive load");
+}
+
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn x64_none_clz_no_lzcnt_and_inline_stack_probe() {
+    use rir::{BitOp, Cls, Func, Inst, Mem, Term};
+
+    // 1. Clz on x86_64-unknown-none MUST emit baseline bsr + cmovz 127 + xor 63 (NEVER F3 0F BD lzcnt!).
+    let mut f = Func::new("clz_u64".into(), 0);
+    f.block();
+    let x = f.vreg(Cls::I);
+    let r = f.vreg(Cls::I);
+    f.params.push(x);
+    f.rets.push(Cls::I);
+    f.blocks[0].insts.push(Inst::IBit(BitOp::Clz, r, x));
+    f.blocks[0].pos.push(0);
+    f.blocks[0].term = Term::Ret(vec![r]);
+    let obj = compile_o3_for(&Default::default(), &mut f, AotArch::X86_64).unwrap();
+    let text = &obj.code[..obj.text_len as usize];
+    assert!(!text.windows(4).any(|w| w[0] == 0xf3 && (w[1] & 0xf0) == 0x40 && w[2] == 0x0f && w[3] == 0xbd),
+        "x86_64-unknown-none Clz must not emit LZCNT (F3 REX 0F BD): {text:02x?}");
+    assert!(text.windows(3).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x0f && w[2] == 0xbd),
+        "x86_64-unknown-none Clz must emit baseline BSR (REX.W 0F BD): {text:02x?}");
+    assert!(text.windows(3).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x0f && w[2] == 0x44),
+        "x86_64-unknown-none Clz must emit zero-input CMOVE/CMOVZ (REX.W 0F 44): {text:02x?}");
+    assert!(text.windows(4).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x83 && (w[2] & 0xf8) == 0xf0 && w[3] == 63),
+        "x86_64-unknown-none Clz must emit XOR r64, 63: {text:02x?}");
+
+    // Also verify Ctz emits baseline bsf + cmovz 64 (NEVER F3 0F BC tzcnt!).
+    let mut fc = Func::new("ctz_u64".into(), 0);
+    fc.block();
+    let x = fc.vreg(Cls::I);
+    let r = fc.vreg(Cls::I);
+    fc.params.push(x);
+    fc.rets.push(Cls::I);
+    fc.blocks[0].insts.push(Inst::IBit(BitOp::Ctz, r, x));
+    fc.blocks[0].pos.push(0);
+    fc.blocks[0].term = Term::Ret(vec![r]);
+    let objc = compile_o3_for(&Default::default(), &mut fc, AotArch::X86_64).unwrap();
+    let textc = &objc.code[..objc.text_len as usize];
+    assert!(!textc.windows(4).any(|w| w[0] == 0xf3 && (w[1] & 0xf0) == 0x40 && w[2] == 0x0f && w[3] == 0xbc),
+        "x86_64-unknown-none Ctz must not emit TZCNT (F3 REX 0F BC): {textc:02x?}");
+    assert!(textc.windows(3).any(|w| (w[0] & 0xf8) == 0x48 && w[1] == 0x0f && w[2] == 0xbc),
+        "x86_64-unknown-none Ctz must emit baseline BSF (REX.W 0F BC): {textc:02x?}");
+
+    // 2. Large (>4 KiB) stack frame MUST emit inline page probes with ZERO external relocations (__rust_probestack).
+    let mut fp = Func::new("big_frame".into(), 0);
+    fp.block();
+    let slot = fp.slot(12 * 1024, 16);
+    let addr = fp.vreg(Cls::I);
+    let idx = fp.vreg(Cls::I);
+    let ptr = fp.vreg(Cls::I);
+    let val = fp.vreg(Cls::I);
+    let out = fp.vreg(Cls::I);
+    fp.params.extend([idx, val]);
+    fp.rets.push(Cls::I);
+    fp.blocks[0].insts.push(Inst::SlotAddr(addr, slot));
+    fp.blocks[0].pos.push(0);
+    fp.blocks[0].insts.push(Inst::IBin(rir::IOp::Add, rir::I64, ptr, addr, idx));
+    fp.blocks[0].pos.push(0);
+    fp.blocks[0].insts.push(Inst::Store(Mem::Int(8, false), ptr, 0, val));
+    fp.blocks[0].pos.push(0);
+    fp.blocks[0].insts.push(Inst::Load(Mem::Int(8, false), out, addr, 0));
+    fp.blocks[0].pos.push(0);
+    fp.blocks[0].term = Term::Ret(vec![out]);
+    let objp = compile_o3_for(&Default::default(), &mut fp, AotArch::X86_64).unwrap();
+    let textp = &objp.code[..objp.text_len as usize];
+    assert!(objp.relocs.iter().all(|r| r.kind == rir::RelocKind::Note),
+        "inline stack probe must not emit external __rust_probestack call relocations: {:?}", objp.relocs);
+    // stack_probe emits `sub r11, 4096` (49 81 eb 00 10 00 00) + `or byte [r11], 0` (41 80 0b 00).
+    let probe_seq = [0x49, 0x81, 0xeb, 0x00, 0x10, 0x00, 0x00, 0x41, 0x80, 0x0b, 0x00];
+    let probe_hits = textp.windows(probe_seq.len()).filter(|w| *w == probe_seq).count();
+    assert!(probe_hits >= 3, "expected at least 3 inline 4 KiB page probes for 12 KiB frame, got {probe_hits}");
+}
+
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn emit_optimized_kernel_near_emits_direct_branch_relocs() {
+    use rir::{CArg, CConv, CSig, Callee, Cls, Func, Inst, Mem, Reloc, RelocKind, Sym, Term};
+
+    let sym_host = Sym::new(42);
+    let sym_chost = Sym::new(43);
+    let make_fn = || {
+        let sig = CSig {
+            conv: CConv::Host,
+            args: vec![CArg::Scalar(Mem::Int(8, false))],
+            ret: None,
+            n_fixed: u32::MAX,
+            ret_narrow: None,
+            unwinds: false,
+            math: false,
+        };
+        let mut f = Func::new("near_calls".into(), 0);
+        f.block();
+        let p = f.vreg(Cls::I);
+        let r1 = f.vreg(Cls::I);
+        let r2 = f.vreg(Cls::I);
+        f.params.push(p);
+        f.rets.push(Cls::I);
+        f.blocks[0].insts.push(Inst::Call(Callee::Host(sym_host), vec![p], vec![r1]));
+        f.blocks[0].pos.push(0);
+        f.blocks[0].insts.push(Inst::Call(Callee::CHost(sym_chost, Box::new(sig)), vec![r1], vec![r2]));
+        f.blocks[0].pos.push(0);
+        f.blocks[0].term = Term::Ret(vec![r2]);
+        f
+    };
+
+    for (arch, target, expected_kind) in [
+        (AotArch::Aarch64, "aarch64-unknown-none", RelocKind::A64Branch26),
+        (AotArch::X86_64, "x86_64-unknown-none", RelocKind::X64Branch32),
+    ] {
+        let mut opts = relax_session::Options::default();
+        opts.target = target.into();
+
+        let mut f_near = make_fn();
+        let obj = emit_optimized_kernel_for(&opts, &mut f_near, arch, None, true).unwrap();
+        for sym in [sym_host, sym_chost] {
+            let rel = obj.relocs.iter().find(|r| r.target == Reloc::Sym(sym) && r.kind == expected_kind)
+                .unwrap_or_else(|| panic!("{arch:?}: expected {expected_kind:?} for {sym:?}, got {:?}", obj.relocs));
+            assert!(rel.at < obj.text_len, "{arch:?}: branch reloc must lie in text");
+            match arch {
+                AotArch::Aarch64 => {
+                    let word = u32::from_le_bytes(obj.code[rel.at as usize..rel.at as usize + 4].try_into().unwrap());
+                    assert_eq!(word >> 26, 0b100101, "ARM64 near call must emit direct `bl`");
+                }
+                AotArch::X86_64 => {
+                    assert_eq!(obj.code[rel.at as usize - 1], 0xe8, "x86_64 near call must emit direct `call rel32` (0xe8)");
+                }
+            }
+            assert!(!obj.relocs.iter().any(|r| r.target == Reloc::Sym(sym) && r.kind == RelocKind::Pool64),
+                "{arch:?}: near call for {sym:?} must not emit Pool64");
+        }
+
+        // Contrast: near == false must NOT emit direct branch relocs for Host/CHost.
+        let mut f_far = make_fn();
+        let obj_far = emit_optimized_kernel_for(&opts, &mut f_far, arch, None, false).unwrap();
+        for sym in [sym_host, sym_chost] {
+            assert!(!obj_far.relocs.iter().any(|r| r.target == Reloc::Sym(sym) && r.kind == expected_kind),
+                "{arch:?}: near=false should not emit {expected_kind:?} for {sym:?}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cross-backends"))]
+#[test]
+fn emit_optimized_kernel_rejects_x64_vector_and_tls() {
+    use rir::{Cls, Func, Inst, Sym, Term};
+
+    let mut x64_opts = relax_session::Options::default();
+    x64_opts.target = "x86_64-unknown-none".into();
+    let mut a64_opts = relax_session::Options::default();
+    a64_opts.target = "aarch64-unknown-none".into();
+
+    // 1. Reject V128 on x86_64-unknown-none.
+    let mut f_vec = Func::new("vec_fn".into(), 0);
+    f_vec.block();
+    let v = f_vec.vreg(Cls::V128);
+    f_vec.blocks[0].insts.push(Inst::VConst(v, 0));
+    f_vec.blocks[0].pos.push(0);
+    f_vec.blocks[0].term = Term::Ret(vec![]);
+    let err = emit_optimized_kernel_for(&x64_opts, &mut f_vec, AotArch::X86_64, None, true).err()
+        .expect("x86_64 kernel must reject Cls::V128");
+    assert!(err.contains("integer-only"), "{err}");
+
+    // 2. Reject F64 on x86_64-unknown-none.
+    let mut f_flt = Func::new("flt_fn".into(), 0);
+    f_flt.block();
+    let d = f_flt.vreg(Cls::F64);
+    f_flt.rets.push(Cls::F64);
+    f_flt.blocks[0].insts.push(Inst::Fconst(d, 0, true));
+    f_flt.blocks[0].pos.push(0);
+    f_flt.blocks[0].term = Term::Ret(vec![d]);
+    let err = emit_optimized_kernel_for(&x64_opts, &mut f_flt, AotArch::X86_64, None, true).err()
+        .expect("x86_64 kernel must reject Cls::F64");
+    assert!(err.contains("integer-only"), "{err}");
+
+    // 3. Reject FpEnv on x86_64-unknown-none.
+    let mut f_fpenv = Func::new("fpenv_fn".into(), 0);
+    f_fpenv.block();
+    let r = f_fpenv.vreg(Cls::I);
+    f_fpenv.rets.push(Cls::I);
+    f_fpenv.blocks[0].insts.push(Inst::FpEnv(false, r));
+    f_fpenv.blocks[0].pos.push(0);
+    f_fpenv.blocks[0].term = Term::Ret(vec![r]);
+    let err = emit_optimized_kernel_for(&x64_opts, &mut f_fpenv, AotArch::X86_64, None, true).err()
+        .expect("x86_64 kernel must reject Inst::FpEnv");
+    assert!(err.contains("integer-only"), "{err}");
+
+    // 4. Reject TlsAddr, TlsStatic, and Coverage on both bare-metal targets.
+    for (arch, opts) in [(AotArch::X86_64, &x64_opts), (AotArch::Aarch64, &a64_opts)] {
+        for inst_kind in 0..3 {
+            let mut f_tls = Func::new("tls_fn".into(), 0);
+            f_tls.block();
+            let r = f_tls.vreg(Cls::I);
+            f_tls.rets.push(Cls::I);
+            let inst = match inst_kind {
+                0 => Inst::TlsAddr(r, Sym::new(1)),
+                1 => Inst::TlsStatic(r, Sym::new(1)),
+                _ => {
+                    f_tls.blocks[0].insts.push(Inst::Coverage { word: 0, mask: 1, disabled: Sym::new(1) });
+                    f_tls.blocks[0].pos.push(0);
+                    Inst::Iconst(r, 0)
+                }
+            };
+            f_tls.blocks[0].insts.push(inst);
+            f_tls.blocks[0].pos.push(0);
+            f_tls.blocks[0].term = Term::Ret(vec![r]);
+            let err = emit_optimized_kernel_for(opts, &mut f_tls, arch, None, true).err()
+                .expect("kernel emitter must reject TLS / coverage");
+            assert!(err.contains("thread-local storage") || err.contains("profiling"), "{err}");
+        }
+    }
+
+    // 5. Scope guard: strictly refuse host desktop target triples and mismatched bare-metal triples.
+    for (arch, bad_target) in [
+        (AotArch::X86_64, "x86_64-unknown-linux-gnu"),
+        (AotArch::X86_64, "x86_64-apple-darwin"),
+        (AotArch::X86_64, "x86_64-pc-windows-msvc"),
+        (AotArch::X86_64, "aarch64-unknown-none"),
+        (AotArch::Aarch64, "aarch64-apple-darwin"),
+        (AotArch::Aarch64, "aarch64-unknown-linux-gnu"),
+        (AotArch::Aarch64, "x86_64-unknown-none"),
+        (AotArch::Aarch64, ""),
+    ] {
+        let mut bad_opts = relax_session::Options::default();
+        bad_opts.target = bad_target.into();
+        let mut f_ok = Func::new("ret_zero".into(), 0);
+        f_ok.block();
+        let r = f_ok.vreg(Cls::I);
+        f_ok.rets.push(Cls::I);
+        f_ok.blocks[0].insts.push(Inst::Iconst(r, 0));
+        f_ok.blocks[0].pos.push(0);
+        f_ok.blocks[0].term = Term::Ret(vec![r]);
+        let err = emit_optimized_kernel_for(&bad_opts, &mut f_ok, arch, None, true).err()
+            .unwrap_or_else(|| panic!("must refuse non-bare-metal/mismatched target `{bad_target}` for {arch:?}"));
+        assert!(err.contains("bare-metal target"), "{err}");
+    }
 }
 
 /// Standalone code and the layout information kept after linking.

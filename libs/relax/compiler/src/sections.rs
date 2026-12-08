@@ -108,7 +108,7 @@ impl Unit {
     /// The output section static `d` is placed in (`None` with it), or foreign static `d` bounds
     /// (`Some(end)`). A wasm32 program has none: its link sections are custom sections, not memory.
     pub(crate) fn section_place(&self, d: DefId) -> Option<(String, Option<bool>)> {
-        if self.prog.ptr_bytes == 4 {
+        if self.prog.ptr_bytes == 4 || self.aot_target {
             return None;
         }
         let def = self.prog.def(d);

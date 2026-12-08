@@ -204,25 +204,27 @@ pub(crate) fn select(base: u64) -> u64 {
     }
 }
 
-/// An initializer borrows the compiler thread. Its scope owns only a registration it added.
-pub(crate) fn enter_initializer(base: u64, previous: u64) -> impl Drop {
-    struct Initializer {
-        base: u64,
-        previous: u64,
-        token: u64,
-        _thread: std::marker::PhantomData<*mut ()>,
-    }
-    impl Drop for Initializer {
-        fn drop(&mut self) {
-            if current() != self.previous { select(self.previous); }
-            if self.token != 0 {
-                let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
-                t.registrations.retain(|&r| r != (self.base, self.token));
-                thread_finished(self.base, self.token);
-            }
+struct ThreadRegistration {
+    base: u64,
+    previous: u64,
+    token: u64,
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for ThreadRegistration {
+    fn drop(&mut self) {
+        if current() != self.previous { select(self.previous); }
+        if self.token != 0 {
+            let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
+            t.registrations.retain(|&r| r != (self.base, self.token));
+            thread_finished(self.base, self.token);
         }
     }
-    let scope = Initializer { base, previous, token: register_current(base), _thread: std::marker::PhantomData };
+}
+
+/// An initializer borrows the compiler thread. Its scope owns only a registration it added.
+pub(crate) fn enter_initializer(base: u64, previous: u64) -> impl Drop {
+    let scope = ThreadRegistration { base, previous, token: register_current(base), _thread: std::marker::PhantomData };
     if base != previous { select(base); }
     scope
 }
@@ -1029,19 +1031,107 @@ fn set_state(id: DomainId, st: DomainState) {
     notify_state(id, &st);
 }
 
-/// A non-HAL `makepad run` booted `package` in the unit's own domain: domain 0.
-pub(crate) fn register_boot(package: &str, base: u64) {
-    domains().push(Domain {
+fn boot_domain(package: &str, base: u64, unit: usize) -> Domain {
+    Domain {
         info: DomainInfo { id: 0, package: package.to_string(), parent: None, state: DomainState::Running, base, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
         started: std::time::Instant::now(),
         args: Vec::new(),
         thread_done: false,
         main: 0,
         main_held: false,
-        compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0, threads: Vec::new(), heap: None,
-    });
+        compiling: false, reclaiming: false, cancel: false, reported: false, unit, threads: Vec::new(), heap: None,
+    }
+}
+
+/// A non-HAL `makepad run` booted `package` in the unit's own domain: domain 0.
+pub(crate) fn register_boot(package: &str, base: u64) {
+    domains().push(boot_domain(package, base, 0));
     let token = relax_domain_reserve(base);
     relax_domain_enter(base, token);
+}
+
+/// Collects pending query diagnostics before a boot host publishes or enters its unit.
+pub fn boot_unit_errors(unit: &mut Unit) -> &[String] {
+    unit.flush_query_errors(false);
+    &unit.errors
+}
+
+/// Runs a single-app boot's constructors and main on a guarded program stack. Domain zero and
+/// its callback scope remain live for detached threads after main returns or panics.
+///
+/// # Safety
+/// `up` must point to a permanently live unit. The caller must own the boot main thread, and
+/// `entry` must be the entry of `main_def` in `root_crate` of that unit.
+pub unsafe fn run_boot_entry(
+    up: *mut Unit,
+    package: &str,
+    root_crate: u32,
+    main_def: crate::program::DefId,
+    entry: u64,
+) -> Result<(), String> {
+    let base = (&*up).syms.dom0();
+    {
+        let mut ds = domains();
+        if let Some(d) = ds.iter_mut().find(|d| d.info.id == 0) {
+            if d.info.base != base {
+                return Err(format!("domain 0 already belongs to {} at {:#x}", d.info.package, d.info.base));
+            }
+            d.unit = up as usize;
+            d.info.state = DomainState::Running;
+            d.thread_done = false;
+        } else {
+            ds.push(boot_domain(package, base, up as usize));
+        }
+    }
+    let token = relax_domain_reserve(base);
+    let registration = ThreadRegistration { base, previous: current(), token, _thread: std::marker::PhantomData };
+    if let Some(d) = domains().iter_mut().find(|d| d.info.id == 0) {
+        d.main = token;
+        if let Some(t) = d.threads.iter_mut().find(|t| t.token == token) {
+            t.name = format!("boot-main-{package}");
+        }
+    }
+    relax_domain_enter(base, token);
+    RUN_SCOPE.store(foreign_scope_of(base), std::sync::atomic::Ordering::Release);
+    crate::jit::ensure_altstack();
+    crate::jit::MAIN_TID.store(crate::jit::current_thread_id(), std::sync::atomic::Ordering::Relaxed);
+    let program = crate::os::program_thread();
+
+    let prepared = crate::owner::call(crate::owner::Class::Program, || {
+        let errs = boot_unit_errors(&mut *up);
+        if let Some(first) = errs.first() {
+            for e in errs { eprintln!("[FAIL] jit-boot: {package} unit error: {e}"); }
+            return Err(format!("{package} has {} unit error(s): {first}", errs.len()));
+        }
+        crate::run::main_call(&mut *up, main_def, entry).inspect_err(|e| eprintln!("[FAIL] jit-boot: {package} main: {e}"))
+    });
+    let run = |target, arg| {
+        crate::sections::run_constructors(up, root_crate, Some(base))
+            .inspect_err(|e| eprintln!("[FAIL] jit-boot: {package}: {e}"))?;
+        match crate::jit::call_jit_in(up, base, target, arg) {
+            Ok(_) => { end(0, DomainState::Exited(0)); Ok(()) }
+            Err(p) if p.kind == EXIT_KIND => Ok(()),
+            Err(p) => {
+                let report = crate::owner::call(crate::owner::Class::Job, || (&*up).report(&p));
+                let errs = crate::owner::call(crate::owner::Class::Program, || boot_unit_errors(&mut *up).to_vec());
+                eprintln!("[FAIL] jit-boot: {package} main {}: {}\n{report}", p.kind, p.message);
+                for e in errs { eprintln!("[FAIL] jit-boot: {package} compile error: {e}"); }
+                end(0, DomainState::Crashed(format!("{}: {}", p.kind, p.message)));
+                Err(format!("{package} panicked: {} ({})", p.message, p.kind))
+            }
+        }
+    };
+    let result = prepared.and_then(|(target, arg)| {
+        let mut result = Ok(());
+        crate::stack::on_program_stack(crate::jit::program_stack_changed, || result = run(target, arg));
+        result
+    });
+    // Preparation and constructor errors also end the main thread. end keeps its first reason.
+    if let Err(e) = &result { end(0, DomainState::Crashed(e.clone())); }
+    if let Some(d) = domains().iter_mut().find(|d| d.info.id == 0) { d.thread_done = true; }
+    drop(registration);
+    program.end_with_thread();
+    result
 }
 
 /// The domain running on the calling thread presented its first frame (jit.rs `relax_first_present`).
@@ -2334,6 +2424,101 @@ mod tests {
     use super::*;
     use crate::jit::FnKey;
     use crate::program::DefId;
+
+    fn boot_fixture(source: &str) -> (*mut Unit, u32, DefId, u64) {
+        std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        let path = std::env::temp_dir().join(format!("relax-boot-{}.rs", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let sess = std::sync::Arc::new(crate::Session::default());
+        let (prog, core, root) = crate::load_with_std(&sess, path.to_str().unwrap(), "boot_fixture", false).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let main = crate::run::find_main(&prog, root).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        let unit = Box::leak(Unit::new(prog, tcx, core));
+        let up = unit as *mut Unit;
+        unsafe { crate::jit::set_runtime_unit(up); }
+        let entry = crate::owner::call(crate::owner::Class::Program, || unit.entry(unit.fn_id(FnKey::Inst(main, vec![]))));
+        (up, root, main, entry)
+    }
+
+    #[test]
+    fn boot_entry_keeps_dom0_mapped_for_detached_child_threads() {
+        isolated_test!(boot_entry_keeps_dom0_mapped_for_detached_child_threads);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (up, root, main, entry) = boot_fixture(r#"
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static MARK: AtomicU64 = AtomicU64::new(0);
+            fn main() {
+                let before = MARK.load(Ordering::Acquire);
+                std::thread::Builder::new().name("makepad-log".into()).spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    while MARK.load(Ordering::Acquire) == before { std::thread::yield_now(); }
+                    assert_eq!(std::thread::current().name(), Some("makepad-log"));
+                    MARK.fetch_add(1, Ordering::Release);
+                }).unwrap();
+                if before == 0 { panic!("early boot panic"); }
+            }
+        "#);
+        let base = unsafe { (&*up).syms.dom0() };
+        let marker = crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &mut *up;
+            let def = (0..u.prog.defs.len() as u32).map(DefId)
+                .find(|&d| u.prog.def(d).krate == root && u.prog.name(d) == "MARK").unwrap();
+            &*(u.static_addr(def) as *const AtomicU64)
+        });
+        for before in [0, 2] {
+            let unit = up as usize;
+            let result = std::thread::spawn(move || unsafe {
+                let result = run_boot_entry(unit as *mut Unit, "fixture", root, main, entry);
+                let ds = domains();
+                let d = ds.iter().find(|d| d.info.id == 0).unwrap();
+                assert!(d.thread_done && d.threads.iter().all(|t| t.token != d.main), "boot main kept a reservation");
+                result
+            }).join().unwrap();
+            let info = list().into_iter().find(|d| d.id == 0).unwrap();
+            if before == 0 {
+                assert!(result.unwrap_err().contains("early boot panic"));
+                assert!(matches!(info.state, DomainState::Crashed(ref why) if why.contains("early boot panic")));
+            } else {
+                result.unwrap();
+                assert_eq!(info.state, DomainState::Exited(0));
+            }
+            assert_eq!(info.base, base, "main left its unit's static block mapped");
+            assert_ne!(run_scope(), 0, "native callbacks have a boot scope");
+            // Release the child only after the runner has returned. Wait through its TLS
+            // destructors so a fault there also fails the isolated process.
+            marker.store(before + 1, Ordering::Release);
+            let mut ds = domains();
+            while !ds.iter().find(|d| d.info.id == 0).unwrap().threads.is_empty() { ds = ds.wait(); }
+            assert_eq!(marker.load(Ordering::Acquire), before + 2, "detached child completed its static write");
+        }
+    }
+
+    #[test]
+    fn boot_entry_runs_constructors_and_main_result() {
+        isolated_test!(boot_entry_runs_constructors_and_main_result);
+        let section = if cfg!(target_vendor = "apple") { "__DATA,__mod_init_func" } else if cfg!(windows) { ".CRT$XCU" } else { ".init_array" };
+        let (up, root, main, entry) = boot_fixture(&format!(r#"
+            static mut COUNT: u64 = 0;
+            extern "C" fn init() {{ unsafe {{ COUNT += 1; }} }}
+            #[used]
+            #[link_section = "{section}"]
+            static CTOR: extern "C" fn() = init;
+            fn main() -> std::process::ExitCode {{
+                assert_eq!(unsafe {{ COUNT }}, 1);
+                std::process::ExitCode::SUCCESS
+            }}
+        "#));
+        unsafe { run_boot_entry(up, "fixture", root, main, entry) }.unwrap();
+        let base = unsafe { (&*up).syms.dom0() };
+        assert_eq!(run_scope(), foreign_scope_of(base));
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &mut *up;
+            let slot = crate::run::lang_start_slot(u, main).unwrap().unwrap();
+            assert!(u.fns[slot as usize].compiled, "boot executed the Termination wrapper for main");
+        });
+    }
 
     /// A host worker's call into a domain (Callback::call, jit::domain_callback) runs on a block
     /// and a registration of its own; after it the worker is back in the domain it was in, with

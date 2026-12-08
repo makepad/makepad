@@ -1217,6 +1217,7 @@ impl StartupCompile {
         Self { foreground: false }
     }
     pub(super) fn foreground() -> Self {
+        DEMAND_TOTAL.fetch_add(1, Ordering::Relaxed);
         if DEMAND_COMPILES.fetch_add(1, Ordering::SeqCst) == 0 {
             DEMAND_SINCE.store(wall_ns(), Ordering::Relaxed);
         }

@@ -910,6 +910,7 @@ impl Unit {
             f.patch_gen = prev.3;
             f.rir = None;
             crate::inspect::patches::replaced(id as u32, None);
+            f.o3_baseline.store(false, Ordering::Relaxed);
             // SPEC-V: the previous code is what ran before the group (its own status is rebuilt with it)
             f.unverified.store(false, Ordering::Relaxed);
             f.version += 1;
@@ -927,6 +928,24 @@ impl Unit {
                 }
             } else {
                 self.stub_if_invalidated(id as u32);
+            }
+            if self.tier1.is_some() {
+                let rec = tier_rec(&self.slots, id as u32);
+                let prev_st = unsafe {
+                    // Invalidate any live token BEFORE updating rec[1] so no racing recount
+                    // can pair restored `prev.0` with the rolled-back `new_stub`.
+                    let prev_st = (*rec.add(3)).swap(0, Ordering::SeqCst);
+                    if prev_st == T_FINAL || is_unfinal_tok(prev_st) {
+                        FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    (*rec.add(2)).store(0, Ordering::SeqCst);
+                    (*rec.add(1)).store(self.fns[id].code, Ordering::SeqCst);
+                    prev_st
+                };
+                if prev_st != 0 {
+                    COUNTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id as u32);
+                    bail_done(self as *mut Unit, id as u32);
+                }
             }
             if matches!(self.fns[id].key, FnKey::Plain(_)) {
                 self.follow_twin(id as u32);

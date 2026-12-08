@@ -458,3 +458,80 @@ fn two_iteration_conditional_keeps_arm_and_tail() {
         }
     }
 }
+
+#[test]
+fn unroll_lockstep_zip_array_8_eliminates_slot_via_sroa() {
+    let mut f = Func::new("zip_state".into(), 0);
+    let [state, seed, words, end, cursor, index, done, other_done, old, scale, addr, word,
+         sum, value, next_index] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [wrapped, byte, next_wrapped] = std::array::from_fn(|_| f.vreg(Cls::I));
+    f.params.extend([state, seed]);
+    f.rets.push(Cls::I);
+    let slot = f.slot(88, 8);
+    for _ in 0..6 { f.block(); }
+    push(&mut f, 0, Inst::SlotAddr(words, slot));
+    for n in 0..8 {
+        push(&mut f, 0, Inst::IBinI(IOp::Add, U64, value, seed, n));
+        push(&mut f, 0, Inst::Store(Mem::Int(4, false), words, 16 + 4*n as i32, value));
+    }
+    push(&mut f, 0, Inst::Mov(cursor, state));
+    push(&mut f, 0, Inst::IBinI(IOp::Add, U64, end, state, 32));
+    push(&mut f, 0, Inst::Iconst(index, 0));
+    push(&mut f, 0, Inst::Iconst(sum, 0));
+    push(&mut f, 0, Inst::Iconst(wrapped, 255));
+    f.blocks[0].term = Term::Jump(1);
+    push(&mut f, 1, Inst::ICmp(Cond::Eq, false, done, cursor, end));
+    f.blocks[1].term = Term::Branch(done, 4, 2);
+    push(&mut f, 2, Inst::Mov(old, cursor));
+    push(&mut f, 2, Inst::IBinI(IOp::Add, U64, cursor, cursor, 4));
+    push(&mut f, 2, Inst::ICmpI(Cond::Eq, false, other_done, index, 8));
+    f.blocks[2].term = Term::Branch(other_done, 5, 3);
+    push(&mut f, 3, Inst::IBinI(IOp::Shl, U64, scale, index, 2));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, addr, words, scale));
+    push(&mut f, 3, Inst::Load(Mem::Int(4, false), word, addr, 16));
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, next_index, index, 1));
+    push(&mut f, 3, Inst::Mov(index, next_index));
+    push(&mut f, 3, Inst::Store(Mem::Int(4, false), old, 0, word));
+    push(&mut f, 3, Inst::IBinI(IOp::Mul, U64, sum, sum, 31));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, sum, sum, word));
+    // This looks like a second +1 recurrence, but the add reads only the low byte.
+    push(&mut f, 3, Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed: false }), byte, wrapped));
+    push(&mut f, 3, Inst::IBinI(IOp::Add, U64, next_wrapped, byte, 1));
+    push(&mut f, 3, Inst::Mov(wrapped, next_wrapped));
+    push(&mut f, 3, Inst::IBin(IOp::Add, U64, sum, sum, wrapped));
+    f.blocks[3].term = Term::Jump(1);
+    f.blocks[4].term = Term::Ret(vec![sum]);
+    f.blocks[5].term = Term::Ret(vec![seed]);
+    f.verify().unwrap();
+    let o = relax_session::Options::default();
+    let mut g = f.clone();
+    assert!(relax_codegen::loops::unroll_const_loops(&o, &mut g), "zip unrolls");
+    relax_backend::passes::simplify(&o, &mut g, None, true, true);
+    assert_eq!(loops_left(&g), 0);
+    relax_codegen::loops::clear_unreachable(&mut g);
+    relax_backend::passes::sroa(&mut g);
+    relax_backend::passes::simplify(&o, &mut g, None, true, true);
+    g.verify().unwrap();
+    assert!(g.blocks.iter().zip(reachable(&g)).filter(|(_, r)| *r).flat_map(|(b, _)| &b.insts)
+        .all(|i| !matches!(i, Inst::SlotAddr(..) | Inst::LoadX(..) | Inst::Load(..))), "{}", g.dump());
+    relax_codegen::opt::compact_slots(&mut g);
+    assert!(g.slots.is_empty(), "the 88-byte iterator slot occupies no frame space");
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    for body in [&f, &g] {
+        use relax_backend::standalone::{emit, Alloc};
+        let code = emit(&o, body, Alloc::Thorough, &|_| None).unwrap();
+        let run: relax_backend::host_fn_ptr!(fn(*mut u32, u64) -> u64) =
+            unsafe { std::mem::transmute(code.code.ptr()) };
+        for seed in [0u64, 0x1234, u64::MAX] {
+            let words: [u32; 8] = std::array::from_fn(|i| seed.wrapping_add(i as u64) as u32);
+            let want = words.iter().zip([256u64, 1, 2, 3, 4, 5, 6, 7]).fold(0u64,
+                |a, (&w, n)| a.wrapping_mul(31).wrapping_add(u64::from(w)).wrapping_add(n));
+            let mut state = [42; 8];
+            assert_eq!(unsafe { run(state.as_mut_ptr(), seed) }, want);
+            assert_eq!(state, words, "every output word, seed {seed}");
+        }
+    }
+    let mut off = o;
+    off.opt.push("-unrolllockstep".into());
+    assert!(!relax_codegen::loops::unroll_const_loops(&off, &mut f));
+}

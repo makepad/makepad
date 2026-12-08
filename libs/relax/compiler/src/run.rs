@@ -1178,6 +1178,48 @@ pub(crate) fn resolve_package(
     Ok(Resolved { units, g, order, cfgs, live_inputs, scripts: stream, pending_script_crates, host_checks, profile_checks, app_roots })
 }
 
+/// The preload recipe in load order, and the recipe index of each application crate.
+/// `pre` starts with std's recipe. `cfgs` is indexed by crate, and `order` is topological.
+pub fn boot_crate_recipe(
+    mut pre: Vec<crate::preload::PreCrate>, crates: &[crate::crates::CrateUnit],
+    cfgs: &[crate::cfg::CfgSet], order: &[usize],
+) -> (Vec<crate::preload::PreCrate>, Vec<usize>) {
+    let std_count = pre.len();
+    let std_names: Vec<_> = pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
+    let mut index = vec![usize::MAX; crates.len()];
+    for &ci in order {
+        let c = &crates[ci];
+        let deps: Vec<_> = c.deps.iter().map(|(d, alias)| (alias.clone(), crates[*d].name.clone())).collect();
+        let mut image_dep_names = std_names.clone();
+        image_dep_names.extend(deps.iter().cloned());
+        let mut image_deps: Vec<_> = (0..std_count).collect();
+        image_deps.extend(c.deps.iter().map(|(d, _)| index[*d]));
+        index[ci] = pre.len();
+        pre.push(crate::preload::PreCrate {
+            name: c.name.clone(), root: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(),
+            is_bin: c.bin, harness: c.harness, proc_macro: c.proc_macro, deps, image_dep_names, image_deps,
+        });
+    }
+    (pre, index)
+}
+
+/// Restore a complete, current front end for an embedded boot. Open a fresh handle so the
+/// graph, its files and late inputs are validated for this boot. A miss returns to the host
+/// before any suffix preload or source parse starts.
+pub fn restore_boot_front(
+    sess: &std::sync::Arc<crate::Session>, root: &std::path::Path, pre: &[crate::preload::PreCrate],
+) -> Result<(crate::program::Program, crate::tcx::Tcx, crate::cache::CollectedCache), String> {
+    let images = crate::cache::FrontImages::open_in(root, false).ok_or("front cache unavailable")?;
+    if !images.certified(pre) {
+        return Err("front graph missing or its source inputs changed".into());
+    }
+    let (prog, tcx, proof) = warm_front(&images, sess, pre, false)?;
+    if prog.crates.len() != pre.len() {
+        return Err("incomplete collected image".into());
+    }
+    Ok((prog, tcx, proof.ok_or("missing collected cache proof")?))
+}
+
 /// The warm front end: the program and type context restored from this launch's collected
 /// image, and the proof the cache opens with. None: no usable image (the caller loads the sources;
 /// restore_collected's trace names the check that refused it).
@@ -2034,20 +2076,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         prog.std_simd = crate::std_simd_wanted(g.crates.iter().map(|c| c.src_path.as_str()));
         // the program's checks are its root crate's (its profile's, above): std is compiled for them
         prog.std_overflow_checks = cfgs.get(subject_ci).is_some_and(|c| c.holds("overflow_checks"));
-        let mut pre = crate::std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
-        let std_count = pre.len();
-        let std_names: Vec<_> = pre.iter().map(|c| (c.name.clone(), c.name.clone())).collect();
-        let mut pre_index = vec![usize::MAX; g.crates.len()];
-        for &ci in &order {
-            let c = &g.crates[ci];
-            let deps: Vec<_> = c.deps.iter().filter_map(|(d, e)| g.crates.get(*d).map(|x| (e.clone(), x.name.clone()))).collect();
-            let mut image_dep_names = std_names.clone();
-            image_dep_names.extend(deps.iter().cloned());
-            let mut image_deps: Vec<_> = (0..std_count).collect();
-            image_deps.extend(c.deps.iter().map(|(d, _)| pre_index[*d]));
-            pre_index[ci] = pre.len();
-            pre.push(crate::preload::PreCrate { is_bin: c.bin, harness: c.harness, name: c.name.clone(), root: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(), deps,  proc_macro: c.proc_macro, image_deps, image_dep_names });
-        }
+        let std = crate::std_pre_crates(sess, prog.std_simd, prog.std_overflow_checks);
+        let std_count = std.len();
+        let (mut pre, mut pre_index) = boot_crate_recipe(std, &g.crates, &cfgs, &order);
         let front_images = crate::cache::FrontImages::open(options);
         // `makepad check` of an app (not a watch or warm session, a selftest or a workspace check):
         // the crates it checks load again, every crate before them comes from the collected image
@@ -4925,6 +4956,7 @@ fn settle_sweep_due(now_ns: u64, last_drop_ns: u64, current: bool, requested: bo
 /// Disk IO and allocator relief run off the monitor and never hold the unit/front locks.
 /// False: a checker held FRONT_RW (the type side was not retired; nothing is trimmed).
 fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
+    let _active = jit::SettleSweepGuard::enter();
     let up = unsafe { RUN_UNIT };
     if up.is_null() { return false; }
     // The type side is retired under a front write. In a big app the readers (type checks ahead,
@@ -5256,6 +5288,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     && settle_sweep_due(now_ns, last_drop_ns, reclaimed == Some(n), reclaim_requested && !deferred()) {
                     last_drop_ns = now_ns;
                     let _s = crate::inspect::timeline::span("run-monitor settle sweep");
+                    let _active = jit::SettleSweepGuard::enter();
                     let mut sweep = jit::SettleSweep::default();
                     while !crate::owner::call(crate::owner::Class::Program, || unsafe { sweep.step(RUN_UNIT, jit::SETTLE_STEP) }) {}
                     Some(sweep.drops)

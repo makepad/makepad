@@ -1024,6 +1024,7 @@ impl Unit {
         f.compiled = false;
         f.rir = None;
         f.o3.store(false, Ordering::Relaxed);
+        f.o3_baseline.store(false, Ordering::Relaxed);
         f.version += 1;
         SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
         self.detach_all_aliases_of(id);
@@ -1072,6 +1073,7 @@ impl Unit {
             f.normal_rir = None;
             f.lowering = None;
             f.o3.store(false, Ordering::Relaxed);
+            f.o3_baseline.store(false, Ordering::Relaxed);
             f.version += 1;
             SlotWord::of(&self.slots, id).store(stub, Ordering::SeqCst);
             if matches!(f.key, FnKey::Plain(_)) {
@@ -1226,9 +1228,45 @@ impl Unit {
         Some(s)
     }
 
+    /// A target-only symbolic foreign reference in AOT kernel mode (never calls host dlsym).
+    pub(crate) fn aot_foreign_sym(&self, d: DefId) -> relax_backend::rir::Sym {
+        let name = crate::global_asm::foreign_link_name(&self.prog, d);
+        self.syms.intern(crate::syms::SymKind::Foreign(name), 0)
+    }
+
+    /// Unique sentinel address representing a foreign symbol inside AOT CTFE data values.
+    pub(crate) fn aot_foreign_addr(&self, d: DefId) -> u64 {
+        let name = crate::global_asm::foreign_link_name(&self.prog, d);
+        let sym = self.syms.intern(crate::syms::SymKind::Foreign(name.clone()), 0);
+        let addr = 0xEE00_0000_0000_0000u64 | u64::from(sym.id);
+        self.aot_foreign_addrs.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, name);
+        addr
+    }
+
+    /// Resolves a sentinel address emitted by `aot_foreign_addr` back to its `SymKind::Foreign`.
+    pub(crate) fn aot_foreign_sym_at(&self, addr: u64) -> Option<relax_backend::rir::Sym> {
+        if (addr & 0xFF00_0000_0000_0000) != 0xEE00_0000_0000_0000 {
+            return None;
+        }
+        let name = self.aot_foreign_addrs.lock().unwrap_or_else(|e| e.into_inner()).get(&addr)?.clone();
+        Some(self.syms.intern(crate::syms::SymKind::Foreign(name), 0))
+    }
+
+    /// True if `addr` falls within any host-side memory owned by this unit (so an unresolved
+    /// pointer there in AOT data capture is a missing relocation, not a literal target address).
+    pub(crate) fn is_host_unit_addr(&self, addr: u64) -> bool {
+        (addr >= self.ro_base && addr < self.data_end)
+            || self.in_rw(addr, 1)
+            || (self.exec_size != 0 && addr >= self.exec_base && addr < self.exec_base + self.exec_size)
+            || (addr & 0xFF00_0000_0000_0000) == 0xEE00_0000_0000_0000
+    }
+
     /// A C symbol (function or foreign static) as a symbol; a fn this host lacks is its
     /// panicking stand-in.
     pub fn foreign_sym(&self, d: DefId) -> Option<relax_backend::rir::Sym> {
+        if self.aot_target {
+            return Some(self.aot_foreign_sym(d));
+        }
         let a = self.foreign_addr(d)?;
         let name = self.link_name(d);
         let missing = self.missing_stubs.lock().unwrap_or_else(|e| e.into_inner()).get(&name) == Some(&a);

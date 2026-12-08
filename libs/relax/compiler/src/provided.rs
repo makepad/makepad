@@ -672,6 +672,15 @@ pub fn read_identity_files(pkgs: &[crate::srchash::SrcPkg]) {
     }
 }
 
+/// Every registered crate's `(name, binding)` (`ProvidedCrate::binding`), sorted by name: what
+/// JIT code sees of the loader's provided crates, readable before any program is loaded (a boot
+/// cache probe keys its host ABI on it; `take_for` needs a loaded program).
+pub fn binding_identities() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.name.clone(), p.binding)).collect();
+    out.sort();
+    out
+}
+
 /// The names of every crate the loader registered (`makepad_script`).
 pub(crate) fn registered_names() -> Vec<String> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.name.clone()).collect()

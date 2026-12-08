@@ -1570,6 +1570,17 @@ pub(super) fn tier_position(id: u32) -> Option<(TierEntry, usize, usize)> {
         _ => None,
     })
 }
+/// Is this slot already queued or running at profiled O3?
+pub(super) fn has_o3(unit: usize, id: u32) -> bool {
+    if FORKED.load(Ordering::Relaxed) || (COUNTS[2].load(Ordering::Relaxed) == 0 && RUNNING[2].load(Ordering::Relaxed) == 0) {
+        return false;
+    }
+    let q = lock();
+    let slot = (unit, id);
+    q.by_slot.get(&slot).is_some_and(|ss| ss.iter().any(|s| matches!(q.entries[q.indices[&s]].job, Job::O3(_))))
+        || q.running.iter().any(|r| r.tier == 2 && r.slot == Some(slot))
+}
+
 /// Slot `id` of unit `unit` has an O3 job queued that will be taken soon: queued from its counted
 /// window (Q_PROFILED), or less than `max_wait_ns` ago (a starved one past it gets its O2 build
 /// meanwhile: o2_offer_hottest). Its O2 build would be dropped or replaced (o2_superseded). No

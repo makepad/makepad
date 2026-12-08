@@ -38,7 +38,7 @@ impl FnEntry {
     }
 
     fn new_slot(key: FnKey, name: Box<str>, file: u32, stub_addr: u64, stub_len: u32, entry_ref: bool) -> Self {
-        FnEntry { key, name, code: stub_addr, first_code_ns: AtomicU64::new(0), first_by_call: AtomicBool::new(false), code_len: stub_len, pc_map: PcMap::default(), file, history: None, compiled: false, patch_gen: 0, rir: None, refs: u32::from(entry_ref), rir_refs: Box::default(), entry_ref: AtomicBool::new(entry_ref), entry_ref_counted: entry_ref, building: false, build_err: None, build_ns: 0, cg_ns: 0, version: 0, inflight: AtomicBool::new(false), spec: None, spec_state: 0, spec_depth: u8::MAX, baseline_hint: AtomicBool::new(false), hot_hint: AtomicBool::new(false), cached_o2: AtomicBool::new(false), o3: AtomicBool::new(false), base_code: AtomicBool::new(false), unverified: AtomicBool::new(false), d3_lowered: AtomicBool::new(false), ran_before: AtomicBool::new(false), twin_ran: AtomicBool::new(false), patched: AtomicBool::new(false), borrowed: false, rir_from: RIR_OWN, normal_rir: None, lowering: None, calls: Box::default(), alias_of: None }
+        FnEntry { key, name, code: stub_addr, first_code_ns: AtomicU64::new(0), first_by_call: AtomicBool::new(false), code_len: stub_len, pc_map: PcMap::default(), file, history: None, compiled: false, patch_gen: 0, rir: None, refs: u32::from(entry_ref), rir_refs: Box::default(), entry_ref: AtomicBool::new(entry_ref), entry_ref_counted: entry_ref, building: false, build_err: None, build_ns: 0, cg_ns: 0, version: 0, inflight: AtomicBool::new(false), spec: None, spec_state: 0, spec_depth: u8::MAX, baseline_hint: AtomicBool::new(false), hot_hint: AtomicBool::new(false), cached_o2: AtomicBool::new(false), o3: AtomicBool::new(false), o3_baseline: AtomicBool::new(false), base_code: AtomicBool::new(false), unverified: AtomicBool::new(false), d3_lowered: AtomicBool::new(false), ran_before: AtomicBool::new(false), twin_ran: AtomicBool::new(false), patched: AtomicBool::new(false), borrowed: false, rir_from: RIR_OWN, normal_rir: None, lowering: None, calls: Box::default(), alias_of: None }
     }
 }
 
@@ -446,6 +446,12 @@ impl Unit {
             errors: Vec::new(),
             core_crate,
             web_target,
+            aot_target: false,
+            aot_root_crate: None,
+            aot_builtins_crate: None,
+            aot_panic_handler: None,
+            aot_alloc_error_handler: None,
+            aot_foreign_addrs: Default::default(),
             exec_base,
             exec_size,
             slots,
@@ -1052,6 +1058,9 @@ impl Unit {
     /// root crate and the program's definition count (a crate or file loaded later adds
     /// definitions); an edited program (reload PROGRAM_EDITS) always scans again.
     pub fn global_allocator_static(&self) -> Option<DefId> {
+        if let Some(root) = self.aot_root_crate {
+            return global_allocator_linked_by(&self.prog, root);
+        }
         if self.aux { return None; }
         if crate::reload::program_edits() != 0 {
             return global_allocator_static_of(&self.prog, self.aux);
@@ -1077,6 +1086,14 @@ impl Unit {
     }
 
     /// Deferred diagnostic items and Relax runtime helpers, not language-item identities.
+    /// Look up a top-level function in the AOT target `compiler_builtins` crate.
+    pub fn aot_builtins_fn(&self, name: &str) -> Option<DefId> {
+        let krate = self.aot_builtins_crate?;
+        let sym = self.prog.syms.get(name)?;
+        let root_def = self.prog.mods[self.prog.crates[krate as usize].root_mod as usize].def;
+        self.prog.lookup_in_container(root_def, sym, false)
+    }
+
     pub fn core_path(&self, path: &[&str]) -> Option<DefId> {
         let key = path.join("::");
         if let Some(x) = self.core_path_cache.get(&key) {

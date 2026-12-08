@@ -16,6 +16,9 @@ pub struct RegConfig {
     pub int_caller: Vec<u8>,
     /// allocatable callee-saved integer registers (saved once in the prologue)
     pub int_callee: Vec<u8>,
+    /// Integer argument and result registers in ABI order, for soft placement preferences.
+    pub abi_arg_int: &'static [u8],
+    pub abi_ret_int: &'static [u8],
     pub flt_caller: Vec<u8>,
     pub flt_callee: Vec<u8>,
     /// indexed accesses ([base + idx << k + disp]) take a stack-slot base for free (x64 [rbp + ..]);
@@ -1381,12 +1384,32 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
     }
     // call_res: (call position, a result of the call)
     let mut use_count = vec![0u32; nv as usize];
+    let hint_abi = thorough && !crate::stats::opt_off(options, "-abihint");
+    let mut abi_pref = if hint_abi { vec![u8::MAX; nv as usize] } else { Vec::new() };
+    let mut hint = |vals: &[VReg], regs: &[u8]| {
+        let ints = vals.iter().filter(|v| f.vregs[v.0 as usize] == Cls::I);
+        for (v, &reg) in ints.zip(regs) {
+            let pref = &mut abi_pref[v.0 as usize];
+            if *pref == u8::MAX {
+                *pref = reg;
+            }
+        }
+    };
+    if hint_abi {
+        hint(&f.params, cfg.abi_arg_int);
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         if !reach[bi] {
             continue;
         }
         let k0 = tab.first[bi] as usize;
         for (ii, i) in b.insts.iter().enumerate() {
+            if hint_abi {
+                if let Inst::Call(Callee::Fn(_) | Callee::Host(_) | Callee::Indirect(_) | Callee::CFn(..) | Callee::CHost(..), args, rets) = i {
+                    hint(rets, cfg.abi_ret_int);
+                    hint(args, cfg.abi_arg_int);
+                }
+            }
             for &u in tab.uses(k0 + ii) {
                 use_count[u as usize] += 1;
             }
@@ -1399,6 +1422,11 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                 for &d in tab.defs(k0 + ii) {
                     call_res.push((p, d));
                 }
+            }
+        }
+        if hint_abi {
+            if let Term::Ret(vals) = &b.term {
+                hint(vals, cfg.abi_ret_int);
             }
         }
         for &u in tab.uses(k0 + b.insts.len()) {
@@ -1629,10 +1657,34 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
     let half_entry = 0.5 * entry_w;
     let c_first = call_pos.first().copied().unwrap_or(u32::MAX);
     let c_last = call_pos.last().copied().unwrap_or(0);
-    // returns (crosses_any_call, cold_cross) in a single pass with O(1) bounds fast-path
-    let cross_info = |r: &[(u32, u32)]| -> (bool, bool) {
+    let remat_cross = !crate::stats::opt_off(options, "-rematcross");
+    let mut remat_use_w = vec![0.0f32; if remat_cross { nv as usize } else { 0 }];
+    if remat_cross && remat.iter().any(|r| r.is_some()) {
+        let mut tuses = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !reach[bi] {
+                continue;
+            }
+            let w = wts[bi];
+            for i in &b.insts {
+                for_uses(i, |u| {
+                    if remat[u.0 as usize].is_some() {
+                        remat_use_w[u.0 as usize] += w;
+                    }
+                });
+            }
+            term_uses(&b.term, &mut tuses);
+            for &u in &tuses {
+                if remat[u.0 as usize].is_some() {
+                    remat_use_w[u.0 as usize] += w;
+                }
+            }
+        }
+    }
+    // returns (crosses_any_call, cold_cross, cross_w) in a single pass with O(1) bounds fast-path
+    let cross_info = |r: &[(u32, u32)], exact: bool| -> (bool, bool, f32) {
         if call_pos.is_empty() || r.is_empty() || r.last().unwrap().1 <= c_first || r[0].0 >= c_last {
-            return (false, false);
+            return (false, false, 0.0);
         }
         let mut crossed = false;
         let mut w = 0.0f32;
@@ -1646,12 +1698,12 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                 crossed = true;
                 w += call_w[ci];
                 ci += 1;
-                if w >= half_entry {
-                    return (true, false);
+                if !exact && w >= half_entry {
+                    return (true, false, w);
                 }
             }
         }
-        (crossed, crossed && w < half_entry)
+        (crossed, crossed && w < half_entry, w)
     };
     // occupied ranges per physical register (ints 0..32, floats 32..64): disjoint,
     // one bit per position (allocated on a register's first use)
@@ -1712,15 +1764,25 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
         };
         let r = rng(v, &dissolved);
         let is_int = f.vregs[v as usize] == Cls::I;
-        let (crossing, cold_cross) = cross_info(r);
+        let mv = unit_members(v, &dissolved);
+        let is_remat = remat[v as usize].is_some();
+        let rcost = if is_remat { (cfg.remat_cost)(&remat[v as usize]) } else { 0 };
+        let cheap_remat = is_remat && rcost <= 1;
+        let single_remat = remat_cross && is_remat && mv.is_empty();
+        let (crossing, cold_cross, cross_w) = cross_info(r, single_remat);
+        let use_w = if single_remat { remat_use_w[v as usize] } else { 0.0 };
         // a recomputed value never pays for a call: no callee-saved register (push / pop on
         // every entry) and no saves around calls; it is recomputed after them instead
-        let cheap_remat = remat[v as usize].is_some() && (cfg.remat_cost)(&remat[v as usize]) <= 1;
         if crossing && cheap_remat {
             loc[v as usize] = Loc::None;
-            for &u in unit_members(v, &dissolved) {
+            for &u in mv {
                 loc[u as usize] = Loc::None;
             }
+            continue;
+        }
+        // Cold-use remat constant crossing hot calls: avoid wasting even a callee-saved register.
+        if crossing && single_remat && rcost <= 4 && (rcost as f32) * use_w < 0.5 * cross_w {
+            loc[v as usize] = Loc::None;
             continue;
         }
         let (caller, callee, callee_mask) = if is_int { (&cfg.int_caller, &cfg.int_callee, int_callee_mask) } else { (&cfg.flt_caller, &cfg.flt_callee, flt_callee_mask) };
@@ -1733,7 +1795,6 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
         // registers of already allocated copy partners first (strongest affinity first): the
         // copies between them then vanish
         let mut n_aff = 0;
-        let mv = unit_members(v, &dissolved);
         let plist = if is_cold(v) {
             &[][..]
         } else if mv.is_empty() {
@@ -1800,6 +1861,14 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                 cands.insert(0, c);
             }
         }
+        // A hint only changes the order of the caller pool. Check the entire unit's hull
+        // against occupied registers (including instruction clobbers) before preferring it.
+        if hint_abi && is_int && !crossing && !is_cold(v) {
+            let pref = abi_pref[v as usize];
+            if caller.contains(&pref) && !occ.overlaps_range(pref as usize, r[0].0, r[r.len() - 1].1) {
+                cands.insert(0, pref);
+            }
+        }
         let mut chosen = None;
         let mut callee_free_cache: Option<bool> = None;
         for (k, &c) in cands.iter().enumerate() {
@@ -1837,6 +1906,13 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                 continue;
             }
         }
+        // Remat beats caller-saved call save/reload when recomputing at uses is no costlier than crossing calls.
+        if let Some(c) = chosen {
+            if crossing && single_remat && rcost <= 4 && (callee_mask & (1u32 << c)) == 0 && (rcost as f32) * use_w <= cross_w {
+                loc[v as usize] = Loc::None;
+                continue;
+            }
+        }
         let l = match chosen {
             Some(c) => {
                 occ.insert_ranges(base + c as usize, r);
@@ -1860,8 +1936,9 @@ fn place_vregs<'a>(options: &relax_session::Options, f: &'a Func, cfg: &RegConfi
                     Loc::Flt(c)
                 }
             }
-            // a dear recomputation (several instructions per use) spills instead: one load per use
-            None if cheap_remat => Loc::None,
+            // a dear recomputation (several instructions per use) spills instead: one load per use;
+            // a 2-insn ALU remat beats a stack spill + reload (zero frame bytes, zero L1D load port).
+            None if cheap_remat || (single_remat && rcost <= 2) => Loc::None,
             None => {
                 // vectors: 16-aligned offsets (backends address slots downwards)
                 spill_bytes = grow_spill(spill_bytes, f.vregs[v as usize]);

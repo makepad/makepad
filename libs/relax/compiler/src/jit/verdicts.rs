@@ -152,18 +152,31 @@ pub(super) unsafe fn tier_why<'a>(rec: *const AtomicU64) -> &'a std::sync::atomi
     &*((rec.add(6) as *const std::sync::atomic::AtomicU32).add(1))
 }
 
-/// Puts slot `id` (just moved T_COUNTING -> T_QUEUED by the caller) on TIER_INBOX with its reason
-/// and rate (published by the push's release); a pool worker moves it into the common queue.
-/// Atomics only: program threads call it (rt_hot, rt_loop_hot).
+/// Bit 31 of `tier_why(rec)` (`rec[6]` high 32 bits): `1` while slot `id` owns its intrusive
+/// `TIER_INBOX` link (`tier_link(rec)`, `rec[6]` low 32 bits) until `drain_tier_inbox` has read
+/// `tier_link(rec)` in `IdStack::walk` and released bit 31. Prevents duplicate `IdStack::push`
+/// cycles even if a live patch or recount resets `T_QUEUED` before a drain runs.
+pub(super) const INBOX_QUEUED: u32 = 1 << 31;
+pub(super) const INBOX_WHY_MASK: u32 = 0xff;
+
 pub(super) unsafe fn tier_inbox_push(rec: *const AtomicU64, id: u32, why: u8, rate: u64) {
     (*rec.add(7)).store(rate, Ordering::Relaxed);
-    tier_why(rec).store(why as u32, Ordering::Relaxed);
-    TIER_INBOX.push(id, tier_link(rec));
+    let why_word = tier_why(rec);
+    let mut cur = why_word.load(Ordering::Acquire);
+    let claimed = loop {
+        let next = INBOX_QUEUED | (why as u32);
+        match why_word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break (cur & INBOX_QUEUED) == 0,
+            Err(actual) => cur = actual,
+        }
+    };
+    if claimed {
+        TIER_INBOX.push(id, tier_link(rec));
+    }
     tier_wake();
 }
 
 pub(super) fn drain_tier_inbox() {
-
     if TIER_INBOX.is_empty() {
         return;
     }
@@ -173,16 +186,25 @@ pub(super) fn drain_tier_inbox() {
         return;
     }
     let slots = unsafe { &(&*up).slots };
-    let mut ids = Vec::new();
-    crate::lockfree::IdStack::walk(token, |id| unsafe { tier_link(tier_rec(slots, id)).load(Ordering::Relaxed) }, |id| ids.push(id));
+    let mut items = Vec::new();
+    crate::lockfree::IdStack::walk(
+        token,
+        |id| unsafe { tier_link(tier_rec(slots, id)).load(Ordering::Relaxed) },
+        |id| unsafe {
+            let rec = tier_rec(slots, id);
+            // `IdStack::walk` already loaded `tier_link(rec)` before invoking this callback.
+            // Releasing `INBOX_QUEUED` via `swap(0, AcqRel)` guarantees any later producer's
+            // `0 -> 1` CAS happens-after our load of `tier_link(rec)`.
+            let rate = (*rec.add(7)).load(Ordering::Relaxed);
+            let why = (tier_why(rec).swap(0, Ordering::AcqRel) & INBOX_WHY_MASK) as u8;
+            items.push((id, why, rate));
+        },
+    );
     let now = wall_ns();
     let fns = unsafe { &(&*up).fns };
     let mut verdicts = Vec::new();
-    for &id in ids.iter().rev() {
+    for &(id, why, rate) in items.iter().rev() {
         churn_queued(id);
-        let rec = tier_rec(slots, id);
-        let rate = unsafe { (*rec.add(7)).load(Ordering::Relaxed) };
-        let why = unsafe { tier_why(rec).load(Ordering::Relaxed) } as u8;
         tier_push_locked(id, why, rate, now);
         // (a slot's key never changes, its flag is an atomic: read off the owner)
         if (id as usize) < fns.len() && (fns[id as usize].unverified.load(Ordering::Relaxed) || matches!(fns[id as usize].key, FnKey::Plain(_))) {
@@ -1547,34 +1569,63 @@ pub(super) unsafe fn count_again_now(up: *mut Unit, id: u32) {
         return;
     }
     let rec = tier_rec(&u.slots, id);
-    if (*rec.add(3)).load(Ordering::Acquire) != T_QUEUED {
+    let tok = next_queue_tok();
+    if (*rec.add(3)).compare_exchange(T_QUEUED, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
-    // (other code in the slot -- its O3 code, a patch's -- fails the exchange: it stays)
-    let (code, stub) = ((*rec.add(1)).load(Ordering::Relaxed), (*rec.add(2)).load(Ordering::Relaxed));
-    let s = SlotWord::of(&u.slots, id);
-    if stub == 0 || s.load(Ordering::SeqCst) != stub && s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    let (code, stub) = ((*rec.add(1)).load(Ordering::Acquire), (*rec.add(2)).load(Ordering::Acquire));
+    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
         return;
     }
     let (now, wall) = tier_clocks();
     let (cost, _) = tier_cost_now(rec, threshold, now);
-    count_again(rec, threshold, cost, now, wall, true);
+    // (other code in the slot -- its O3 code, a patch's -- fails the exchange: it stays)
+    let s = SlotWord::of(&u.slots, id);
+    let installed_stub = if code == 0 || stub == 0 {
+        let _ = (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst);
+        return;
+    } else if s.load(Ordering::SeqCst) == stub {
+        false
+    } else if s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        true
+    } else {
+        let _ = (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst);
+        return;
+    };
+    if (*rec.add(3)).load(Ordering::SeqCst) != tok {
+        if installed_stub {
+            let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        return;
+    }
+    count_again_fields(rec, threshold, cost, now, wall, true);
+    if (*rec.add(3)).compare_exchange(tok, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if installed_stub {
+            let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        return;
+    }
     crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_LEFT, code);
     if tier1_trace() {
         eprintln!("O3q @{:.3} #{} counts again after its take gave way: cost {} of {}", wall_ns() as f64 / 1e9, id, cost, threshold);
     }
 }
 
-/// A queued slot whose entry left at its pick counts again in its count stub, from the cost it has
-/// now: code that still runs queues itself again soon. `recount`: it left to be counted again (a
-/// calls entry), and its next pick builds it (PICK_RECOUNTED).
-pub(super) unsafe fn count_again(rec: *const AtomicU64, threshold: u64, cost: u64, now: u64, wall: u64, recount: bool) {
+pub(super) unsafe fn count_again_fields(rec: *const AtomicU64, threshold: u64, cost: u64, now: u64, wall: u64, recount: bool) {
     tier_record_check(rec, threshold, cost, now, wall);
     (*rec.add(5)).fetch_and(!(LOOP_CHARGED | LOOP_HOT_AT | PICK_RECOUNTED), Ordering::Relaxed);
     if recount {
         (*rec.add(5)).fetch_or(PICK_RECOUNTED, Ordering::Relaxed);
     }
-    (*rec.add(3)).store(T_COUNTING, Ordering::Release);
+}
+
+/// A queued slot whose entry left at its pick counts again in its count stub, from the cost it has
+/// now: code that still runs queues itself again soon. `recount`: it left to be counted again (a
+/// calls entry), and its next pick builds it (PICK_RECOUNTED).
+#[cfg(test)]
+pub(super) unsafe fn count_again(rec: *const AtomicU64, threshold: u64, cost: u64, now: u64, wall: u64, recount: bool) {
+    count_again_fields(rec, threshold, cost, now, wall, recount);
+    (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
 }
 
 /// What an O3 pick does with a queued slot's entry (o3_pick_cold).
@@ -1725,16 +1776,49 @@ pub(super) fn o3_pick_cold(entry: (u32, u8, u64, u64)) -> bool {
                 return false;
             }
         } else {
-            let code = (*rec.add(1)).load(Ordering::Relaxed);
-            let stub = (*rec.add(2)).load(Ordering::Relaxed);
-            let s = SlotWord::of(&u.slots, id);
-            // other code went into the slot (a patch): its record says nothing about it, and it
-            // is built
-            if stub == 0 || (s.load(Ordering::SeqCst) != stub && s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_err()) {
+            let tok = next_queue_tok();
+            if (*rec.add(3)).compare_exchange(T_QUEUED, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
                 return false;
             }
-            count_again(rec, threshold, cost, now, wall, recount);
+            let code = (*rec.add(1)).load(Ordering::Acquire);
+            let stub = (*rec.add(2)).load(Ordering::Acquire);
+            if (*rec.add(3)).load(Ordering::SeqCst) != tok {
+                return true;
+            }
+            let s = SlotWord::of(&u.slots, id);
+            // other code went into the slot (a patch): its record says nothing about it, and it
+            // is built
+            let installed_stub = if code == 0 || stub == 0 {
+                if (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return true;
+                }
+                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
+                return false;
+            } else if s.load(Ordering::SeqCst) == stub {
+                false
+            } else if s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                true
+            } else {
+                if (*rec.add(3)).compare_exchange(tok, T_QUEUED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return true;
+                }
+                crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::KEPT, 0, waited, 0);
+                return false;
+            };
+            if (*rec.add(3)).load(Ordering::SeqCst) != tok {
+                if installed_stub {
+                    let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
+                }
+                return true;
+            }
+            count_again_fields(rec, threshold, cost, now, wall, recount);
+            if (*rec.add(3)).compare_exchange(tok, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                if installed_stub {
+                    let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
+                }
+                return true;
+            }
             crate::inspect::tierlog::note_arm(id, crate::inspect::tierlog::ARM_LEFT, code);
         }
         crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::LEFT, why, waited, cost);

@@ -100,6 +100,8 @@ pub struct FnEntry {
     cached_o2: AtomicBool,
     /// O3 code is installed (built or linked): O2 builds must not replace it
     pub o3: AtomicBool,
+    /// An installed non-profiled O3 body that may still graduate through PGO.
+    pub(crate) o3_baseline: AtomicBool,
     /// its installed code is baseline code (note_base) that has not kept running yet (base_running)
     pub base_code: AtomicBool,
     /// SPEC-V: the body was built (and may run) without a clean borrow-check verdict: baseline code,
@@ -691,6 +693,19 @@ pub struct Unit {
     /// This unit's std cfg, not the session target: proc macros share the session
     /// but compile native core/std and must keep the native runtime helpers.
     pub(crate) web_target: bool,
+    /// Bare-metal AOT kernel target: strictly target-only CTFE (never executes host JIT
+    /// initializers), symbolic foreign symbols, target allocator and panic handler.
+    pub(crate) aot_target: bool,
+    /// Root crate of an AOT kernel build (for locating `#[global_allocator]` / `#[panic_handler]`).
+    pub(crate) aot_root_crate: Option<u32>,
+    /// Auto-loaded `#![no_std]` integer-only `compiler_builtins` crate for AOT kernels.
+    pub(crate) aot_builtins_crate: Option<u32>,
+    /// Target `#[panic_handler]` function definition for AOT kernels.
+    pub(crate) aot_panic_handler: Option<DefId>,
+    /// Optional target `#[alloc_error_handler]` function definition for AOT kernels.
+    pub(crate) aot_alloc_error_handler: Option<DefId>,
+    /// Synthetic non-zero sentinel addresses for `ForeignFn` / `ForeignStatic` in AOT CTFE.
+    pub(crate) aot_foreign_addrs: relax_session::sync::Mutex<crate::fxhash::HashMap<u64, String>>,
     // memory
     exec_base: u64,
     pub(crate) exec_size: u64,
@@ -2552,6 +2567,9 @@ static TIER_ACTIVE: relax_session::sync::Mutex<Vec<u32>> = relax_session::sync::
 /// rt_hot's queue (rule I-CALL: atomics only): a Treiber stack of slots through their tier records'
 /// link words; the T_COUNTING -> T_QUEUED CAS puts a slot in it at most once.
 static TIER_INBOX: crate::lockfree::IdStack = crate::lockfree::IdStack::new();
+/// Monotonic even generator (`>= T_TRANSIENT_MIN`) for unique off-owner transient tokens in
+/// `tier_rec[3]` (even: queue/recount, odd `| 1`: unfinal). Eliminates ABA across live patches.
+static TIER_TOK: AtomicU64 = AtomicU64::new(T_TRANSIENT_MIN);
 
 /// Queue activity generation, sampled by periodic housekeeping to detect idle work.
 static TIER_GEN: AtomicU64 = AtomicU64::new(0);
@@ -2827,6 +2845,22 @@ static STARTUP_COMPILES: AtomicU64 = AtomicU64::new(0);
 // present +23% with three). Admission follows demand, not speculative work.
 // A speculative tail can keep COMPILE_LAST fresh long after the hot loop starts: no O3 build,
 // missing-RIR reconstruction included, waits for it.
+pub(crate) static DEMAND_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SETTLE_SWEEP_ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct SettleSweepGuard;
+
+impl SettleSweepGuard {
+    pub(crate) fn enter() -> Self {
+        SETTLE_SWEEP_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SettleSweepGuard {
+    fn drop(&mut self) { SETTLE_SWEEP_ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+}
+
 static DEMAND_COMPILES: AtomicU64 = AtomicU64::new(0);
 
 static DEMAND_LAST: AtomicU64 = AtomicU64::new(0);
@@ -4074,6 +4108,7 @@ pub(crate) unsafe fn reset_statics() {
     reset(&TIER_UNIT, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
     reset(&TIER_ACTIVE, relax_session::sync::Mutex::new(Vec::new()));
     reset(&TIER_INBOX, crate::lockfree::IdStack::new());
+    reset(&TIER_TOK, AtomicU64::new(T_TRANSIENT_MIN));
     reset(&AWAIT_VERDICT, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SWEPT, AtomicU64::new(u64::MAX));
     reset(&SWEEP_STATE, relax_session::sync::Mutex::new(SweepState { unit: 0, patches: 0, epoch: 0, flagged: Vec::new(), cleared: Vec::new() }));
@@ -4114,6 +4149,9 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SAMPLER_ACTIVITY, std::sync::Mutex::new(None));
     reset(&TIER1_STATS, relax_session::sync::Mutex::new(None));
     reset(&STARTUP_COMPILES, AtomicU64::new(0));
+    reset(&SETTLE_SWEEP_ACTIVE, AtomicU32::new(0));
+    reset(&DEMAND_TOTAL, AtomicU64::new(0));
+    o3_baseline::reset_statics();
     reset(&DEMAND_COMPILES, AtomicU64::new(0));
     reset(&W0_IDLING, AtomicBool::new(false));
     reset(&TIER_QUEUED, AtomicU64::new(0));
@@ -4232,6 +4270,14 @@ pub(crate) unsafe fn reset_statics() {
 // The implementation, by concern. After the macros above, which these modules use. Statics stay
 // here, at the paths tools/run/fixture/process_statics.tsv names and `reset_statics` restores.
 mod ahead;
+pub mod o3_baseline;
+pub use o3_baseline::{O3BaselineConfig, o3_baseline_counts, set_o3_baseline_config, set_o3_baseline_probes};
+
+pub(crate) fn live_tier_queues() -> ([usize; 2], [usize; 2]) {
+    let queued = queue::counts();
+    let active = queue::running();
+    ([queued[1], queued[2]], [active[1], active[2]])
+}
 pub use ahead::*;
 mod code_mem;
 pub use code_mem::*;

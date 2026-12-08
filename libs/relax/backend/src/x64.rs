@@ -380,6 +380,27 @@ impl Asm {
         self.byte(op);
         self.modrm_rr(d, a);
     }
+    /// REX.W 0F op /r: baseline bsf (bc) or bsr (bd) -- sets ZF=1 iff a==0.
+    fn bsf_bsr(&mut self, op: u8, d: u8, a: u8) {
+        self.rex(true, d, 0, a, false);
+        self.byte(0x0f);
+        self.byte(op);
+        self.modrm_rr(d, a);
+    }
+    /// REX.W 0F (40+cc) /r: cmovcc d, a
+    fn cmov_rr(&mut self, cc: u8, d: u8, a: u8) {
+        self.rex(true, d, 0, a, false);
+        self.byte(0x0f);
+        self.byte(0x40 + cc);
+        self.modrm_rr(d, a);
+    }
+    /// REX.W 83 /6 imm8: xor d, sign_extend(imm8)
+    fn xor_ri8(&mut self, d: u8, imm: u8) {
+        self.rex(true, 0, 0, d, false);
+        self.byte(0x83);
+        self.modrm_rr(6, d);
+        self.byte(imm);
+    }
     fn bswap(&mut self, r: u8) {
         self.rex(true, 0, 0, r, false);
         self.byte(0x0f);
@@ -994,17 +1015,29 @@ fn direct_float_op(op: VX) -> bool {
         | VX::FSqrt(VW::S | VW::D, NanBits::Host | NanBits::Intel) | VX::Splat(VW::D))
 }
 
-/// The instructions whose emitter arms (and the helpers they call) never name rax, which is then
-/// allocatable over them (Gen::compile adds it last to the caller-saved registers; C ABI bodies
-/// keep it out). Scratch registers there are r10 / r11 only: a spilled LoadX / StoreX index loads
-/// into r10, the aliased two-address IBin works in r10. Checked against `Gen::inst` arm by arm
-/// (rax: div / rem / mulhi, shifts without BMI2, int <-> float conversions, copies, atomics,
-/// calls, TLS reads, vector index operands, cpuid); anything not listed clobbers rax. The
-/// terminators leave it alone except Ret (a parallel move into it) and Switch works in r10 / r11.
+/// C calls that stage aggregate arguments or results through rax in Gen::copy_bytes.
+fn c_call_uses_copy_bytes(sig: &CSig) -> bool {
+    if sig.ret.is_none() && sig.args.iter().all(|a| matches!(a, CArg::Scalar(_))) {
+        return false;
+    }
+    let plan = cabi::plan(sig, sig.conv.target());
+    matches!(plan.ret, RetPlan::Parts(_)) || plan.args.iter().any(|a| matches!(a, ArgPlan::Parts(_) | ArgPlan::Stack(..)))
+}
+
+/// Whether rax can hold an operand, result, or live value at this instruction. Ordinary calls
+/// save live values before staging arguments and restore them after the result moves.
 fn keeps_rax(options: &relax_session::Options, f: &Func, i: &Inst) -> bool {
     match i {
         Inst::Iconst(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::ICmp(..) | Inst::IBit(..) | Inst::INeg(..) | Inst::INot(..) => true,
+        Inst::IBin(IOp::Shl | IOp::Shr | IOp::Rotl, ..) if !crate::stats::opt_off(options, "-x64clobber") => true,
         Inst::IBin(op, ..) => matches!(op, IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor | IOp::Mul) || (matches!(op, IOp::Shl | IOp::Shr) && host_bmi2(options)),
+        Inst::Addr(..) | Inst::AtomicLoad(..) => !crate::stats::opt_off(options, "-x64clobber"),
+        Inst::AtomicStore(_, ord, ..) => *ord != AtomOrd::SeqCst && !crate::stats::opt_off(options, "-x64clobber"),
+        Inst::Call(c, ..) if !crate::stats::opt_off(options, "-x64clobber") => match c {
+            Callee::Fn(_) | Callee::Part(_) | Callee::Indirect(_) | Callee::Host(_) => true,
+            Callee::CFn(_, sig) | Callee::CHost(_, sig) | Callee::CIndirect(_, sig) => !c_call_uses_copy_bytes(sig),
+            Callee::Asm(_) => false,
+        },
         Inst::SlotAddr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
         Inst::Conv(Conv::IntToInt(_), ..) | Inst::Sel(..) | Inst::SelCmp(..) => true,
         // scalar float arithmetic (Gen::inst arms and Gen::fma): float registers, r10 / r11 only;
@@ -1050,6 +1083,8 @@ fn keeps_xmm01(options: &relax_session::Options, f: &Func, i: &Inst) -> bool {
 fn x64_int_clobbers(options: &relax_session::Options, i: &Inst) -> u64 {
     match i {
         Inst::IBin(IOp::Shl | IOp::Shr | IOp::Bzhi, _, _, _, _) if host_bmi2(options) => 0,
+        Inst::IBin(IOp::Shl | IOp::Shr | IOp::Rotl | IOp::Bzhi, ..) if !crate::stats::opt_off(options, "-x64clobber") => 1 << RCX,
+        Inst::IBin(IOp::Div | IOp::Rem | IOp::MulHi, ..) if !crate::stats::opt_off(options, "-x64clobber") => 1 << RDX,
         // of the conversions only u64 -> float works in rcx / rdx (halve with a sticky bit); a
         // movzx / movsx clobbering them pushed byte casts out of rcx / rdx and into spill slots
         Inst::Conv(Conv::IntToF(from, _), _, _) if from.bits == 64 && !from.signed => (1 << RCX) | (1 << RDX),
@@ -1069,7 +1104,7 @@ fn check_windows(options: &relax_session::Options) -> bool {
 }
 
 pub fn host_bmi2(options: &relax_session::Options) -> bool {
-    options.cpu.bmi2
+    options.cpu.bmi2 && options.target != "x86_64-unknown-none"
 }
 
 pub fn reg_config(options: &relax_session::Options) -> RegConfig {
@@ -1095,7 +1130,29 @@ pub fn reg_config(options: &relax_session::Options) -> RegConfig {
         int_caller.push(RCX);
         int_caller.push(RDX);
     }
-    RegConfig { int_caller, int_callee: CALLEE_SAVED.to_vec(), flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0, store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers: if options.cpu.movbe && !crate::stats::opt_off(options, "-movbe") { x64_defers_movbe } else { x64_defers } }
+    let defers = match (options.cpu.movbe && !crate::stats::opt_off(options, "-movbe"), x64_bmi1_andn_on(options)) {
+        (false, false) => x64_defers,
+        (true, false) => x64_defers_movbe,
+        (false, true) => x64_defers_bmi1,
+        (true, true) => x64_defers_movbe_bmi1,
+    };
+    RegConfig {
+        int_caller, int_callee: CALLEE_SAVED.to_vec(), abi_arg_int: &INT_ARGS, abi_ret_int: &[RAX, RDX],
+        flt_caller: flt, flt_callee: Vec::new(), slot_index_free: true, clobbers: Some(x64_clobbers), sym_class: 0,
+        store_imm: |k| k == k as i32 as i64, fconst_remat: false, remat_cost: |_| 1, float_windows: false, defers,
+    }
+}
+
+/// Allocatable registers for a body. c_ret stages integer aggregate parts in rax/rdx.
+pub fn reg_config_for_func(options: &relax_session::Options, f: &Func) -> RegConfig {
+    let mut cfg = reg_config(options);
+    let has_c_int_parts_ret = f.cabi.as_ref().is_some_and(|s| {
+        matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(ref parts) if parts.iter().any(|p| matches!(p.loc, PLoc::Int(_))))
+    });
+    if !has_c_int_parts_ret && !crate::stats::opt_off(options, "-rax") {
+        cfg.int_caller.push(RAX);
+    }
+    cfg
 }
 
 /// RegConfig::defers: the instructions the block loop emits at the next one's position -- a
@@ -1196,9 +1253,42 @@ fn movbe_load(b: &Block, k: usize, uses: &[u32]) -> Option<(u8, VReg)> {
     }
 }
 
+/// BMI1 `andn` is enabled ONLY on non-kernel targets (strict no-VEX invariant on `x86_64-unknown-none`).
+fn x64_bmi1_andn_on(options: &relax_session::Options) -> bool {
+    options.cpu.bmi1 && options.target != "x86_64-unknown-none" && !crate::stats::opt_off(options, "-bmi1")
+}
+
+/// `t = !a; d = other & t` (`t` used once, 64-bit or unsigned 32-bit) as BMI1 `andn`.
+/// Returns `(type, dest, negated_operand, other_operand)`.
+fn x64_bmi1_andn_pair(first: &Inst, next: &Inst, uses: &[u32]) -> Option<(IntTy, VReg, VReg, VReg)> {
+    let Inst::INot(it, t, a) = *first else { return None };
+    if !(it.bits == 64 || it == U32) || a == t || uses[t.0 as usize] != 1 {
+        return None;
+    }
+    let Inst::IBin(IOp::And, n, d, x, y) = *next else { return None };
+    let width_ok = if it.bits == 64 { n.bits == 64 } else { n == U32 };
+    if !width_ok || (x == t) == (y == t) {
+        return None;
+    }
+    let other = if x == t { y } else { x };
+    Some((it, d, a, other))
+}
+
 /// RegConfig::defers with `movbe`: a byte-swapped load reads its address at the swap.
 fn x64_defers_movbe(b: &Block, k: usize, uses: &[u32]) -> bool {
     movbe_load(b, k, uses).is_some() || x64_defers(b, k, uses)
+}
+
+/// RegConfig::defers with BMI1 `andn`.
+fn x64_defers_bmi1(b: &Block, k: usize, uses: &[u32]) -> bool {
+    (k + 1 < b.insts.len() && x64_bmi1_andn_pair(&b.insts[k], &b.insts[k + 1], uses).is_some()) || x64_defers(b, k, uses)
+}
+
+/// RegConfig::defers with both `movbe` and BMI1 `andn`.
+fn x64_defers_movbe_bmi1(b: &Block, k: usize, uses: &[u32]) -> bool {
+    movbe_load(b, k, uses).is_some()
+        || (k + 1 < b.insts.len() && x64_bmi1_andn_pair(&b.insts[k], &b.insts[k + 1], uses).is_some())
+        || x64_defers(b, k, uses)
 }
 
 /// `h = mulhi(a, b)` and then `l = a * b` (either operand order) on 64 bits, h no operand of the
@@ -1536,6 +1626,8 @@ struct Gen<'a> {
     memconst: bool,
     /// AVX: three-operand VEX forms of scalar float ops (and memory-operand constants)
     avx: bool,
+    /// Bare-metal integer-only `x86_64-unknown-none` kernel target: zero SIMD/AVX, zero trailing pools/inline jump tables in `.text`.
+    none_kernel: bool,
     lane_moves: bool,
     /// Values whose bytes are all 0x00 / 0xff, so VSel can use a byte blend.
     byte_masks: Vec<bool>,
@@ -2433,6 +2525,7 @@ impl<'a> Gen<'a> {
             self.sel_flags = None;
             let mut widened_at = None;
             let mut lane_at = None;
+            let mut andn_at = None;
             for (ii, inst) in b.insts.iter().enumerate().take(ne) {
                 self.pc_map.push((self.a.pos() as u32, b.pos[ii]));
                 if self.rir_map_on {
@@ -2519,6 +2612,19 @@ impl<'a> Gen<'a> {
                     let rd = self.def_i(d, R10);
                     self.a.mov_rr(rd, rx);
                     self.fin_i(d, rd);
+                    continue;
+                }
+                if let Some(at) = andn_at.take() {
+                    let (it, d, a, other) = x64_bmi1_andn_pair(&b.insts[at], inst, &self.al.uses).expect("a deferred bmi1 andn pair");
+                    let ra = self.use_i(options, a, R10);
+                    let r_other = self.use_i(options, other, R11);
+                    let rd = self.def_i(d, R10);
+                    self.a.vex_rr(0, 2, it.bits == 64, 0xf2, rd, ra, r_other);
+                    self.fin_i(d, rd);
+                    continue;
+                }
+                if x64_bmi1_andn_on(options) && ii + 1 < ne && x64_bmi1_andn_pair(inst, &b.insts[ii + 1], &self.al.uses).is_some() {
+                    andn_at = Some(ii);
                     continue;
                 }
                 // The one-use load and its widening occupy adjacent positions. Read the
@@ -2728,17 +2834,25 @@ impl<'a> Gen<'a> {
         }
         self.tls_cold_stubs();
         // asm! branches to symbols: one veneer per distinct symbol, jmp qword ptr [rip + pool]
+        // (or direct jmp rel32 on x86_64-unknown-none so .text stays pure instructions)
         let mut veneers: Vec<(Sym, usize)> = Vec::new();
         for (at, s) in std::mem::take(&mut self.asm_veneers) {
             let v = match veneers.iter().find(|x| x.0 == s) {
                 Some(x) => x.1,
                 None => {
                     let v = self.a.pos();
-                    self.a.byte(0xff);
-                    self.a.byte(0x25);
-                    let p = self.a.pos();
-                    self.a.u32(0);
-                    self.apool.push((p, Reloc::Sym(s)));
+                    if self.none_kernel {
+                        self.a.byte(0xe9);
+                        let p = self.a.pos();
+                        self.a.u32(0);
+                        self.relocs.push(RelocAt { at: p as u32, kind: RelocKind::X64Branch32, target: Reloc::Sym(s) });
+                    } else {
+                        self.a.byte(0xff);
+                        self.a.byte(0x25);
+                        let p = self.a.pos();
+                        self.a.u32(0);
+                        self.apool.push((p, Reloc::Sym(s)));
+                    }
                     veneers.push((s, v));
                     v
                 }
@@ -2746,6 +2860,10 @@ impl<'a> Gen<'a> {
             self.a.patch(at, v);
         }
         self.text_len = self.a.pos() as u32;
+        if self.none_kernel {
+            debug_assert!(self.fpool.is_empty() && self.apool.is_empty() && self.vpool.is_empty() && self.jt_fix.is_empty(),
+                "x86_64-unknown-none emitted non-instruction pool/table data in .text");
+        }
         // float constant pool
         if !self.fpool.is_empty() {
             while self.a.pos() % 8 != 0 {
@@ -3632,8 +3750,18 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `mov rd, [rip + pool]`: a relocated value from the address pool after the code.
+    /// `mov rd, [rip + pool]`: a relocated value from the address pool after the code
+    /// (or `lea rd, [rip + disp32]` on `x86_64-unknown-none` so `.text` holds zero pool data).
     fn mov_reloc(&mut self, rd: u8, r: Reloc) {
+        if self.none_kernel {
+            self.a.rex(true, rd, 0, 0, false);
+            self.a.byte(0x8d);
+            self.a.byte(((rd & 7) << 3) | 5);
+            let at = self.a.pos();
+            self.a.u32(0);
+            self.relocs.push(RelocAt { at: at as u32, kind: RelocKind::X64Rel32, target: r });
+            return;
+        }
         self.a.rex(true, rd, 0, 0, false);
         self.a.byte(0x8b);
         self.a.byte(((rd & 7) << 3) | 5);
@@ -4391,6 +4519,24 @@ impl<'a> Gen<'a> {
                     self.a.u32(tab.targets.len() as u32 - 1);
                     self.jcc_to(CC_A, tab.default);
                 }
+                if self.none_kernel {
+                    // Keep x86_64-unknown-none .text pure instructions (no inline jump-table bytes).
+                    if let Some((&last_t, init)) = tab.targets.split_last() {
+                        for (idx, &t) in init.iter().enumerate() {
+                            if idx <= 127 {
+                                self.a.b.extend_from_slice(&[0x49, 0x83, 0xfa, idx as u8]);
+                            } else {
+                                self.a.b.extend_from_slice(&[0x49, 0x81, 0xfa]);
+                                self.a.u32(idx as u32);
+                            }
+                            self.jcc_to(CC_E, t);
+                        }
+                        self.jump_to(last_t, bi);
+                    } else {
+                        self.jump_to(tab.default, bi);
+                    }
+                    return;
+                }
                 // lea r11, [rip + table]
                 self.a.byte(0x4c);
                 self.a.byte(0x8d);
@@ -4575,8 +4721,23 @@ impl<'a> Gen<'a> {
             Inst::IBit(o, d, a) => {
                 let ra = self.use_i(options, *a, R10);
                 let rd = self.def_i(*d, R10);
+                let baseline_none = options.target == "x86_64-unknown-none";
                 match o {
                     BitOp::Popcnt => self.a.f3_rr(0xb8, rd, ra),
+                    BitOp::Ctz if baseline_none => {
+                        // Universal x86_64 baseline (no BMI1 tzcnt): bsf + zero-input cmov 64.
+                        self.a.bsf_bsr(0xbc, rd, ra);
+                        self.a.mov_ri(R11, 64);
+                        self.a.cmov_rr(CC_E, rd, R11);
+                    }
+                    BitOp::Clz if baseline_none => {
+                        // Universal x86_64 baseline (no ABM lzcnt): bsr + cmovz 127 + xor 63.
+                        // Zero input: 127 ^ 63 == 64; nonzero input: bit_index ^ 63 == 63 - bit_index.
+                        self.a.bsf_bsr(0xbd, rd, ra);
+                        self.a.mov_ri(R11, 127);
+                        self.a.cmov_rr(CC_E, rd, R11);
+                        self.a.xor_ri8(rd, 63);
+                    }
                     BitOp::Ctz => self.a.f3_rr(0xbc, rd, ra),
                     BitOp::Clz => self.a.f3_rr(0xbd, rd, ra),
                     // bit reverse is expanded before allocation (no x86 instruction)
@@ -7053,6 +7214,30 @@ impl<'a> Gen<'a> {
             self.fin_i(d, rd);
             return;
         }
+        if op == IOp::Rotl || (matches!(op, IOp::Shl | IOp::Shr) && !host_bmi2(options)) {
+            // Legacy variable shifts take the count in cl. Preserve the value first, including
+            // when it comes from rcx or shares the result's eventual register.
+            self.a.mov_rr(R10, ra);
+            let rb = self.use_i(options, b, R11);
+            self.a.mov_rr(RCX, rb);
+            if op == IOp::Rotl {
+                self.a.rol(it.bits, R10, None);
+            } else if it == U32 {
+                self.a.rex(false, 0, 0, R10, false);
+                self.a.byte(0xd3);
+                self.a.modrm_rr(if op == IOp::Shl { 4 } else { 5 }, R10);
+            } else {
+                let ext = if op == IOp::Shl { 4 } else if it.signed { 7 } else { 5 };
+                self.a.shift_cl(ext, R10);
+            }
+            if it.bits < 64 && it != U32 {
+                self.a.extend(R10, it.bits, it.signed);
+            }
+            let rd = self.def_i(d, R10);
+            self.a.mov_rr(rd, R10);
+            self.fin_i(d, rd);
+            return;
+        }
         let rb = self.use_i(options, b, R11);
         let rd = self.def_i(d, R10);
         if let Some((bits, _)) = op.crc32() {
@@ -7128,55 +7313,13 @@ impl<'a> Gen<'a> {
                 return;
             }
             IOp::Bzhi => {
-                // rax = !(-1 << (b mod 64)) & a (a kept in r11: it may sit in rcx)
-                self.a.mov_rr(R11, ra);
+                // rax = !(-1 << (b mod 64)) & a. A spilled count already occupies r11.
+                self.a.mov_rr(R10, ra);
                 self.a.mov_rr(RCX, rb);
                 self.a.mov_ri(RAX, -1);
                 self.a.shift_cl(4, RAX);
                 self.a.grp3(2, RAX);
-                self.a.alu_rr(0x21, RAX, R11);
-                self.a.mov_rr(rd, RAX);
-                self.fin_i(d, rd);
-                return;
-            }
-            IOp::Rotl => {
-                // rol by cl in the type's width (passes::rotl), then the canonical extension
-                self.a.mov_rr(RCX, rb);
-                self.a.mov_rr(RAX, ra);
-                self.a.rol(it.bits, RAX, None);
-                if it.bits < 64 && it != U32 {
-                    self.a.extend(RAX, it.bits, it.signed);
-                }
-                self.a.mov_rr(rd, RAX);
-                self.fin_i(d, rd);
-                return;
-            }
-            IOp::Shl | IOp::Shr if it == U32 => {
-                // 32-bit shift by cl: zero-extends, count mod 32 (callers mask it)
-                self.a.mov_rr(RCX, rb);
-                self.a.mov_rr(RAX, ra);
-                self.a.rex(false, 0, 0, RAX, false);
-                self.a.byte(0xd3);
-                self.a.modrm_rr(if op == IOp::Shl { 4 } else { 5 }, RAX);
-                self.a.mov_rr(rd, RAX);
-                self.fin_i(d, rd);
-                return;
-            }
-            IOp::Shl | IOp::Shr => {
-                self.a.mov_rr(RCX, rb);
-                self.a.mov_rr(RAX, ra);
-                let ext = match op {
-                    IOp::Shl => 4,
-                    _ => {
-                        if it.signed {
-                            7
-                        } else {
-                            5
-                        }
-                    }
-                };
-                self.a.shift_cl(ext, RAX);
-                self.a.extend(RAX, it.bits, it.signed);
+                self.a.alu_rr(0x21, RAX, R10);
                 self.a.mov_rr(rd, RAX);
                 self.fin_i(d, rd);
                 return;
@@ -8175,10 +8318,11 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
     crate::probe::size(&cur);
     if cur.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IBit(..)))) {
         let (pc, lz, tz) = host_bits(options);
+        let baseline_none = options.target == "x86_64-unknown-none";
         crate::bitops::expand_bit_ops(cur.to_mut(), &|o| match o {
             BitOp::Popcnt => pc,
-            BitOp::Clz => lz,
-            BitOp::Ctz => tz,
+            BitOp::Clz => lz || baseline_none,
+            BitOp::Ctz => tz || baseline_none,
             BitOp::Bswap => true,
             BitOp::Rev => false,
         });
@@ -8210,9 +8354,12 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
             }
         }
     }
+    let none_kernel = options.target == "x86_64-unknown-none";
     // chains of compares of one value against constants: jump tables, bit tests, binary search
+    // (on x86_64-unknown-none, disable jump tables so .text holds pure instructions while keeping binary search + bit tests)
     let mut freq_owned: Option<Vec<f32>> = None;
-    if let Some((g, origin)) = crate::switch::lower_switches(options, &cur, crate::switch::MIN_TABLE_CLUSTERS) {
+    let min_table = if none_kernel { usize::MAX } else { crate::switch::MIN_TABLE_CLUSTERS };
+    if let Some((g, origin)) = crate::switch::lower_switches(options, &cur, min_table) {
         cur = std::borrow::Cow::Owned(g);
         if let Some(fr) = freq {
             freq_owned = Some(origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect());
@@ -8254,13 +8401,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
     }
     // the backend-internal rewrites above run after the last pipeline verify
     cur.verify_after("x64 backend rewrites (legalize/pair256/switch/hoist/sink)")?;
-    let mut cfg = reg_config(options);
-    cfg.sym_class = env.sym_class;
-    // rax: allocatable over the instructions that keep it (keeps_rax), last of the caller-saved
-    // registers; not in C ABI bodies (their prologue / epilogue use it). RELAX_OPT=-rax: off
-    if cur.cabi.is_none() && !crate::stats::opt_off(options, "-rax") {
-        cfg.int_caller.push(RAX);
-    }
+    let cfg = RegConfig { sym_class: env.sym_class, ..reg_config_for_func(options, &cur) };
     let _cost_ra = crate::probe::phase(9);
     let t_ra = crate::stats::pass_clock();
     let (split, al, split_freq) = regalloc::allocate_split(options, &cur, &cfg, thorough, freq);
@@ -8314,7 +8455,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
     let sc = EmitScratch::take();
     let mut g = Gen {
         b_spare: sc.b_spare,
-        lane_moves: avx_f64vec(options) && !crate::stats::opt_off(options, "-lanemov"),
+        lane_moves: !none_kernel && avx_f64vec(options) && !crate::stats::opt_off(options, "-lanemov"),
         a: Asm { b: sc.b, sib: None, flags: None },
         f,
         al,
@@ -8382,8 +8523,9 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
         },
         // off: pinned on a pool node it costs 12% on the parity test and nothing elsewhere; code/pool
         // cache-line separation does not change that (tested). Cause not proven.
-        memconst: host_avx(options),
-        avx: host_avx(options),
+        memconst: !none_kernel && host_avx(options),
+        avx: !none_kernel && host_avx(options),
+        none_kernel,
         byte_masks: if has_vec { crate::bitops::vector_byte_masks(f) } else { Vec::new() },
         sel_cmp: None,
         sel_flags: None,
@@ -8417,7 +8559,7 @@ fn compile_freq_with(options: &relax_session::Options, f: &Func, env: &Env, freq
         cret_ptr: 0,
         stage: 0,
         last_call_ret: 0,
-        ymm: f.vregs.contains(&Cls::V256) || (host_avx(options) && options.cpu.avx2 && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Copy(_, _, 32..=512))))),
+        ymm: !none_kernel && (f.vregs.contains(&Cls::V256) || (host_avx(options) && options.cpu.avx2 && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Copy(_, _, 32..=512)))))),
         ymm_exact: false,
         ymm_in_dirty: Vec::new(),
         ymm_clear_end: Vec::new(),

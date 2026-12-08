@@ -20,6 +20,7 @@ pub const VERTICES: Id = Id::new(0, 1);
 pub const INDICES: Id = Id::new(1, 1);
 
 /// One retained buffer per draw site. Several sites can draw the same pipeline in one packet.
+#[cfg(feature = "desktop")]
 pub enum DrawSite {
     PausedApp, ViewBand, ViewIcon, ViewGlyphs,
     Ring, Tooltip, TooltipGlyphs,
@@ -27,8 +28,10 @@ pub enum DrawSite {
     BlurredApp, CaptionApp, SharpApp, FieldButtons, FieldGlyphs, Lattice,
 }
 
+#[cfg(feature = "desktop")]
 pub struct InstanceBuffers([InstanceBuffer; DrawSite::Lattice as usize + 1]);
 
+#[cfg(feature = "desktop")]
 impl InstanceBuffers {
     pub fn new() -> Self {
         // Buffer slots 0 and 1 hold the quad, and field.rs owns slots 2 through 22.
@@ -66,8 +69,24 @@ pub struct InstanceBuffer {
 }
 
 impl InstanceBuffer {
+    pub(crate) fn new(id: Id) -> Self {
+        Self {
+            id,
+            capacity: 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn release(&mut self, writer: &mut CmdWriter) {
+        if self.capacity != 0 {
+            writer.buffer_destroy(self.id);
+            self.capacity = 0;
+            self.bytes.clear();
+        }
+    }
+
     fn write(&mut self, writer: &mut CmdWriter, data: &[f32], stride: usize) -> u32 {
-        if data.is_empty() {
+        if data.is_empty() || stride == 0 {
             return 0;
         }
         let size = std::mem::size_of_val(data) as u64;
@@ -145,10 +164,17 @@ pub struct Pipeline {
     /// the 2D textures the shader samples, in the order it declares them (a draw binds its
     /// texture ids in this order)
     pub textures: Vec<LiveId>,
+    opaque: bool,
     blob: Vec<u8>,
 }
 
+#[cfg(feature = "desktop")]
 pub fn number(value: ScriptValue) -> Option<f64> {
+    value.as_number()
+}
+
+#[cfg(not(feature = "desktop"))]
+fn number(value: ScriptValue) -> Option<f64> {
     value.as_number()
 }
 
@@ -178,6 +204,7 @@ fn floats(heap: &ScriptHeap, mut value: ScriptValue, slots: usize) -> Vec<f32> {
     vec![0.0; slots]
 }
 
+#[cfg(feature = "desktop")]
 pub fn color(heap: &ScriptHeap, value: ScriptValue) -> [f32; 4] {
     floats(heap, value, 4)
         .try_into()
@@ -191,21 +218,60 @@ impl Pipeline {
         dialect: u32,
         id: Id,
     ) -> Result<Self, String> {
+        Self::compile_with(vm, shader, dialect, id, true)
+    }
+
+    /// Compile a lean bare-metal boot shader (does not require a `rect: instance(vec4)` field,
+    /// allowing fullscreen quads and custom instanced star layouts such as `boot_stars`).
+    pub fn compile_baremetal(
+        vm: &mut ScriptVm,
+        shader: ScriptObject,
+        dialect: u32,
+        id: Id,
+    ) -> Result<Self, String> {
+        Self::compile_with(vm, shader, dialect, id, false)
+    }
+
+    fn compile_with(
+        vm: &mut ScriptVm,
+        shader: ScriptObject,
+        dialect: u32,
+        id: Id,
+        require_rect: bool,
+    ) -> Result<Self, String> {
+        let mut custom_slot = 0u64;
         let (backend, packing) = match dialect {
             dialect::MSL => (ShaderBackend::Metal, UniformPacking::Metal),
             dialect::SPIRV | dialect::GLSL => (ShaderBackend::Glsl, UniformPacking::Std140),
             // the packing the app's HAL client compiles D3D11 shaders with
             dialect::HLSL => (ShaderBackend::Hlsl, UniformPacking::Std140),
-            other => return Err(format!("Unsupported HAL boot shader dialect {other}")),
+            other => {
+                let slot = makepad_script::shader_compile::global_draw_dialect_slot(other);
+                if slot == 0 {
+                    return Err(format!("Unsupported HAL boot shader dialect {other}"));
+                }
+                custom_slot = slot;
+                (ShaderBackend::Metal, UniformPacking::Std140)
+            }
         };
         let mut options =
             ShaderCompileOptions::new(backend, false, dialect == dialect::SPIRV, false, false);
         options.uniform_packing = packing;
+        options.emit_source = custom_slot == 0;
         // GLES links the complete stages the compiler emits (as the app's HAL client asks)
         options.gles_complete = dialect == dialect::GLSL;
-        let output = compile_shader(vm, shader, &options);
+        let mut output = compile_shader(vm, shader, &options);
         if output.has_errors() {
             return Err(output.error_report().into());
+        }
+        if custom_slot != 0 {
+            output.build_dialect(vm, custom_slot);
+            if output.dialect_code().is_none() {
+                return Err(format!(
+                    "Boot shader dialect {dialect} compile failed: {}",
+                    output.dialect_error()
+                ));
+            }
         }
         let desc = DrawShaderDesc::from_output(vm.heap(), &output);
         let heap = vm.heap();
@@ -330,14 +396,12 @@ impl Pipeline {
                 _ => return Err(format!("Unsupported boot shader IO {}", io.name())),
             }
         }
-        if !geometry
-            || !vertex
-            || outputs & 1 == 0
-            || !instances
+        let missing_rect = require_rect
+            && !instances
                 .fields
                 .iter()
-                .any(|f| f.name == id!(rect) && f.slots == 4)
-        {
+                .any(|f| f.name == id!(rect) && f.slots == 4);
+        if !geometry || !vertex || outputs & 1 == 0 || missing_rect {
             return Err("Boot shader must provide a unit quad, rect: instance(vec4), vertex and fragment output".into());
         }
         for field in desc.scope_uniforms() {
@@ -371,7 +435,12 @@ impl Pipeline {
             .scope_uniform_buffer_index()
             .map_or(binding::NONE, |i| i as u32);
         bindings[binding::TEXTURES] = textures.len() as u32;
-        let code = if dialect == dialect::SPIRV {
+        let code = if custom_slot != 0 {
+            output
+                .dialect_code()
+                .ok_or("Shader dialect compiler returned no code")?
+                .to_vec()
+        } else if dialect == dialect::SPIRV {
             let result = output.spirv().ok_or("Shader compiler returned no SPIR-V")?;
             if let Some(error) = result.error() {
                 return Err(error.into());
@@ -543,9 +612,12 @@ impl Pipeline {
         let raw = declared(id!(color_format)).is_some();
         let blend = match declared(id!(blend_op)) {
             None => 0,
+            Some(b) if b == id!(Premul) => 0,
+            Some(b) if b == id!(Opaque) => pipeline_blend::RAW,
             Some(b) if b == id!(Add) => pipeline_blend::ADD,
-            Some(b) => return Err(format!("Boot shader blend_op {b} is not supported (over or @Add)")),
+            Some(b) => return Err(format!("Boot shader blend_op {b} is not supported (@Premul, @Opaque, or @Add)")),
         } | if !raw || declared(id!(blend_op)).is_some() { 0 } else { pipeline_blend::RAW };
+        let opaque = blend & pipeline_blend::RAW != 0;
         let blob = CmdWriter::pipeline_blob(
             PipelineDesc {
                 color_formats: std::array::from_fn(|i| if outputs & (1 << i) != 0 { color_format } else { 0 }),
@@ -566,6 +638,7 @@ impl Pipeline {
             uniforms,
             scope: scope.defaults,
             textures,
+            opaque,
             blob,
         })
     }
@@ -574,7 +647,27 @@ impl Pipeline {
         writer.pipeline_create(self.id, dialect, Attr::default(), &self.blob);
     }
 
+    /// One draw of a single non-instanced quad (`Inst::none(1)`).
+    pub fn draw_quad(&self, writer: &mut CmdWriter, uniforms: &[f32], textures: &[Id], scissor: [f32; 4]) {
+        let tex = self.bind(writer, textures);
+        let uniforms = [Default::default(), Default::default(), writer.put_uniform(uniforms), writer.put_uniform(&self.scope)];
+        writer.draw(Draw {
+            pipeline: self.id,
+            vb: VERTICES,
+            ib: INDICES,
+            index: [0, 6],
+            inst: Inst::none(1),
+            uniforms,
+            tex,
+            scissor,
+            bounds: [f32::NAN; 4],
+            flags: if self.opaque { Draw::INDEX_U32 } else { Draw::BLEND | Draw::INDEX_U32 },
+            ..Default::default()
+        });
+    }
+
     /// One draw of `count` instances of the retained instance buffer `buffer`.
+    #[cfg(feature = "desktop")]
     pub fn draw_buffer(&self, writer: &mut CmdWriter, buffer: Id, count: u32, uniforms: &[f32], textures: &[Id], scissor: [f32; 4]) {
         self.draw_range(writer, buffer, 0, count, uniforms, textures, scissor);
     }
@@ -597,7 +690,7 @@ impl Pipeline {
             tex,
             scissor,
             bounds: [f32::NAN; 4],
-            flags: Draw::BLEND | Draw::INDEX_U32,
+            flags: if self.opaque { Draw::INDEX_U32 } else { Draw::BLEND | Draw::INDEX_U32 },
             ..Default::default()
         });
     }

@@ -162,6 +162,9 @@ impl<'a> Lcx<'a> {
     /// prices the body without it (`Func::guard_size`): a fn that makes a boxed closure inlines
     /// where it did before the cells.
     pub(super) fn note_made(&mut self, vt: u64) {
+        if self.u.aot_target {
+            return;
+        }
         let (cell, b, one) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I), self.f.vreg(Cls::I));
         let vt_sym = self.u.data_sym(vt);
         let sym = self.u.syms.made_sym(vt_sym);

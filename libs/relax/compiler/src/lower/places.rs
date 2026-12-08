@@ -202,7 +202,19 @@ impl<'a> Lcx<'a> {
                 return r.clone();
             }
         }
-        SmallVRegs::single(self.place_addr(p, t))
+        SmallVRegs::single(self.ref_place_addr(p, t))
+    }
+
+    /// Only a fresh projection used for a reference carries the in-bounds promise.
+    pub(super) fn ref_place_addr(&mut self, p: &Place, t: TyId) -> VReg {
+        match p {
+            Place::Mem(b, o) if *o != 0 => {
+                let d = self.addr_add(*b, *o);
+                self.f.nonnull.push(d);
+                d
+            }
+            _ => self.place_addr(p, t),
+        }
     }
 
     /// Address of a place (spilling register places to a fresh slot).
@@ -979,6 +991,7 @@ impl<'a> Lcx<'a> {
                 self.emit(Inst::IBin(IOp::Mul, pt, off, iv[0], s));
                 let addr = self.f.vreg(Cls::I);
                 self.emit(Inst::IBin(IOp::Add, pt, addr, base, off));
+                self.f.nonnull.push(addr);
                 (Place::Mem(addr, 0), elem)
             }
             _ => {
@@ -1207,6 +1220,7 @@ impl<'a> Lcx<'a> {
         self.emit(Inst::IBin(IOp::Mul, U64, off, lo, es));
         let p = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Add, U64, p, base, off));
+        self.f.nonnull.push(p);
         let n = self.f.vreg(Cls::I);
         self.emit(Inst::IBin(IOp::Sub, U64, n, hi, lo));
         let _ = t;

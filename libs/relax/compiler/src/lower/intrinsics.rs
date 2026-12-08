@@ -1107,6 +1107,10 @@ impl<'a> Lcx<'a> {
                 self.u.fn_id(FnKey::Inst(shim, vec![a]))
             }
             None => {
+                if self.u.aot_target {
+                    self.err(self.pos, format!("kernel uses allocator `{op}` without a #[global_allocator] static"));
+                    return self.dummy_val(t);
+                }
                 let Some(default) = self.u.core_path(&["heap", &format!("__rdl_{op}")]) else {
                     self.err(self.pos, format!("core has no heap::__rdl_{op} (the default allocator)"));
                     return self.dummy_val(t);
@@ -1221,8 +1225,8 @@ impl<'a> Lcx<'a> {
                 Some(self.unit())
             }
             "panic_impl" | "abort" => {
-                if self.u.web_target {
-                    // core::panicking has already formatted the message and run the hook.
+                if self.u.web_target || self.u.aot_target {
+                    // core::panicking has already formatted the message and run the hook / target panic handler.
                     self.term(Term::Unreachable);
                     self.dead();
                     return Some(self.unit());

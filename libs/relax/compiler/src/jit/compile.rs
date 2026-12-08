@@ -271,6 +271,7 @@ pub(super) unsafe fn compile_slot_on_stack_rt(up: *mut Unit, id: u32) -> u64 {
     // every program thread's lazy compile is recorded while the flight recorder runs: a long one
     // is named there with where its time went (an app lock held across a first call is held that
     // long, and the UI waiting for that lock waits for the compile)
+    let _label = on_main.then(|| crate::postframe::ActiveLabelGuard::enter(3, &(&*up).fns[id as usize].name));
     let recorded = on_main || !owner::is_owner() && crate::inspect::flightrec::on();
     if recorded {
         let mut rec = MainCompile { start: wall_ns(), slot: id, how: u8::MAX, ..Default::default() };

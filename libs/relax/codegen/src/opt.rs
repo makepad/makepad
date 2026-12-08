@@ -307,6 +307,8 @@ impl OptCfg {
 pub const INLINE_MAX_INSTS: usize = 40;
 /// callees this small inline outside the per-caller budget
 pub const INLINE_FREE_INSTS: usize = 24;
+/// Leaf bodies at hot or repeated sites have their own O3 allowance.
+pub const INLINE_TINY_LOOP_INSTS: usize = 12;
 /// size limit for #[inline] callees (leaf or not)
 pub const INLINE_HINT_INSTS: usize = 60;
 pub const INLINE_MAX_BLOCKS: usize = 8;
@@ -516,6 +518,8 @@ pub struct InlineLimits {
     pub hint_insts: usize,
     /// rule 4: core instances made for a closure / fn item
     pub chain_insts: usize,
+    /// A closure visitor at its only caller, at a hot or repeated site.
+    pub chain_single_insts: usize,
     /// #[inline(always)]
     pub always_insts: usize,
     /// any callee up to INLINE_FREE_INSTS instructions inlines (attributes or not)
@@ -542,21 +546,21 @@ impl InlineLimits {
     /// O1 ("obviously inline"); RELAX_INLINE_LEAF=insts,blocks overrides the leaf rule
     pub fn tier0(options: &relax_session::Options) -> InlineLimits {
         let (leaf_insts, leaf_blocks) = leaf_budget(options);
-        InlineLimits { budget: INLINE_BUDGET, leaf_insts, leaf_blocks, hint_insts: INLINE_HINT_INSTS, chain_insts: INLINE_CHAIN_INSTS, always_insts: 200, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
+        InlineLimits { budget: INLINE_BUDGET, leaf_insts, leaf_blocks, hint_insts: INLINE_HINT_INSTS, chain_insts: INLINE_CHAIN_INSTS, chain_single_insts: 0, always_insts: 200, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
     }
     /// O1 (startup code, no opt pipeline): only Relax core callees whose optimised
     /// body is about as small as the call that reaches them (accessors, index, len, next, the
     /// checked/wrapping integer helpers); jit.rs base_inline_wanted picks the candidates
     pub fn baseline() -> InlineLimits {
-        InlineLimits { budget: 400, leaf_insts: 16, leaf_blocks: 3, hint_insts: 24, chain_insts: 0, always_insts: 24, free_any: true, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
+        InlineLimits { budget: 400, leaf_insts: 16, leaf_blocks: 3, hint_insts: 24, chain_insts: 0, chain_single_insts: 0, always_insts: 24, free_any: true, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
     }
     /// Raw baseline wrappers and their small, call-free callees.
     pub fn baseline_leaf() -> InlineLimits {
-        InlineLimits { budget: 300, leaf_insts: INLINE_FREE_INSTS, leaf_blocks: 6, hint_insts: 0, chain_insts: 0, always_insts: 0, free_any: true, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
+        InlineLimits { budget: 300, leaf_insts: INLINE_FREE_INSTS, leaf_blocks: 6, hint_insts: 0, chain_insts: 0, chain_single_insts: 0, always_insts: 0, free_any: true, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::disabled() }
     }
     /// O3 (hot functions): rustc --release-like reach
     pub fn tier1() -> InlineLimits {
-        InlineLimits { budget: 4000, leaf_insts: 150, leaf_blocks: 24, hint_insts: 250, chain_insts: 300, always_insts: 600, free_any: true, ordered: true, hot_insts: 80, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::tier1_default() }
+        InlineLimits { budget: 4000, leaf_insts: 150, leaf_blocks: 24, hint_insts: 250, chain_insts: 300, chain_single_insts: 800, always_insts: 600, free_any: true, ordered: true, hot_insts: 80, growth_limit: None, cold_tiny: false, lto: false, xcrate: XCratePolicy::tier1_default() }
     }
 }
 
@@ -581,7 +585,7 @@ pub fn max_admitted_insts_for(lim: &InlineLimits, attrs: u8, caller_has_pgo: boo
     let mut n = lim.leaf_insts.max(lim.hot_insts);
     if attrs & ATTR_ALWAYS != 0 { n = n.max(lim.always_insts); }
     if attrs & ATTR_HINT != 0 { n = n.max(lim.hint_insts); }
-    if attrs & ATTR_CHAIN != 0 { n = n.max(lim.chain_insts); }
+    if attrs & ATTR_CHAIN != 0 { n = n.max(lim.chain_insts).max(lim.chain_single_insts); }
     n
 }
 
@@ -646,14 +650,19 @@ fn inline_calls_inner(options: &relax_session::Options, f: &mut Func, self_id: u
     // of arm64 code whose conditional branches no longer reached their targets)
     let mut free_budget = if opt_off(options, "-freecap") { usize::MAX } else { lim.budget };
     let mut block_depth = if hop1_zero_call { vec![0u8; f.blocks.len()] } else { Vec::new() };
+    let use_coldpad = !opt_off(options, "-coldpad");
+    let mut cold_blk = if use_coldpad {
+        inline_cold_blocks(f)
+    } else {
+        f.blocks.iter().map(|b| matches!(b.term, Term::Unreachable | Term::Resume)).collect()
+    };
     let mut bi = 0;
     while bi < f.blocks.len() {
         let depth = if hop1_zero_call { block_depth[bi] } else { 0 };
         if depth >= 2 { bi += 1; continue; }
         let mut ii = 0;
-        // a block that ends in Unreachable is a panic path, one that ends in Resume a cleanup
-        // pad: their calls stay calls
-        let cold = matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume);
+        // a block on a panic path or reachable only via Invoke unwind edges keeps its calls
+        let cold = cold_blk[bi];
         while ii < f.blocks[bi].insts.len() && !cold {
             let (id, args, rets) = match &f.blocks[bi].insts[ii] {
                 Inst::Call(Callee::Fn(id), a, r) if *id != self_id && !f.guard_call(bi, ii) => (*id, a, r),
@@ -698,8 +707,11 @@ fn inline_calls_inner(options: &relax_session::Options, f: &mut Func, self_id: u
             // Most baseline callees stay calls. Copy operands only after admission,
             // when rewriting the caller actually needs to own them.
             let (args, rets) = (args.clone(), rets.clone());
+            let start = f.blocks.len();
             let tracker = arg_slots.get_or_insert_with(|| ArgSlotTracker::new(f));
             guards.extend(inline_site_with_tracker(f, bi, ii, callee, &args, &rets, nounwind, false, Some(tracker)));
+            let callee_cold = (use_coldpad && !cold_blk[bi] && callee_has_cold_terms(callee)).then(|| inline_cold_blocks(callee));
+            extend_cold_blocks(f, &mut cold_blk, bi, start, callee.blocks.len(), callee_cold.as_deref(), use_coldpad);
             if hop1_zero_call {
                 // The first appended block continues the caller. All others belong to the splice.
                 block_depth.push(depth);
@@ -1054,7 +1066,7 @@ impl InlineLimits {
     }
 }
 
-fn site_rule(options: &relax_session::Options, callee: &Func, id: u32, nargs: usize, nrets: usize, attrs: u8, hot: bool, in_loop: bool, unsampled: bool, single: bool, depth: usize, multi_depth: usize, lim: &InlineLimits, n: usize) -> Option<usize> {
+fn site_rule(options: &relax_session::Options, callee: &Func, id: u32, nargs: usize, nrets: usize, attrs: u8, hot: bool, in_loop: bool, unsampled: bool, single: bool, depth: usize, multi_depth: usize, large_caller: bool, lim: &InlineLimits, n: usize) -> Option<usize> {
     // Unlike the leaf heuristic, recursion on a panic path still forbids inlining.
     if callee.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(c), _, _) if *c == id)))
         || !callee.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))) {
@@ -1082,7 +1094,12 @@ fn site_rule(options: &relax_session::Options, callee: &Func, id: u32, nargs: us
         let unwinds = callee.blocks.iter().enumerate().any(|(bi, b)| !guards.as_ref().is_some_and(|g| g[bi]) && matches!(b.term, Term::Resume | Term::Invoke(..)));
         return (leaf && !unwinds && n <= XCRATE_LEAF_INSTS && inline_block_count(callee) <= lim.leaf_blocks).then_some(RULE_SMALL_LEAF);
     }
-    if !opt_off(options, "-costmodel") && depth < HISTORY_DEPTH_LIMIT {
+    if attrs & ATTR_CHAIN != 0 && single && (hot || in_loop) && n <= lim.chain_single_insts
+        && !opt_off(options, "-chainsingle") && work_per_size(callee).unwrap_or(1.0) <= PGO_LOOP_WORK {
+        return Some(RULE_CHAIN);
+    }
+    let skip_cost = large_caller && !hot && !in_loop && n > INLINE_TINY_LOOP_INSTS;
+    if !skip_cost && !opt_off(options, "-costmodel") && depth < HISTORY_DEPTH_LIMIT {
         let past_depth = multi_depth > TOP_DOWN_DEPTH_LIMIT;
         let threshold = if past_depth { 30 } else { rustc_inline_threshold(callee, attrs) };
         if (!past_depth || inline_block_count(callee) == 1) && rustc_inline_cost(callee, id) <= threshold {
@@ -1245,11 +1262,68 @@ impl AncestryTree {
     }
 }
 
-#[derive(Clone, Copy)]
 struct CalleeMeta {
     inst_count: usize,
     has_loop: bool,
     has_direct_calls: bool,
+    cold_blocks: Option<Vec<bool>>,
+}
+
+/// Blocks on panic paths (`dom::cold_blocks`) or reachable only via `Term::Invoke` unwind edges.
+fn inline_cold_blocks(f: &Func) -> Vec<bool> {
+    let n = f.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let reach = reachable(f);
+    let panic = relax_backend::dom::cold_blocks(f, &reach);
+    let mut normal = vec![false; n];
+    let mut st = vec![0u32];
+    while let Some(b) = st.pop() {
+        if normal[b as usize] {
+            continue;
+        }
+        normal[b as usize] = true;
+        match f.blocks[b as usize].term {
+            Term::Invoke(t, _) => st.push(t),
+            ref t => st.extend(t.succs()),
+        }
+    }
+    (0..n).map(|bi| if bi == 0 { panic[0] } else { panic[bi] || !normal[bi] }).collect()
+}
+
+fn callee_has_cold_terms(f: &Func) -> bool {
+    f.blocks.iter().any(|b| matches!(b.term, Term::Invoke(..) | Term::Resume | Term::Unreachable))
+}
+
+fn extend_cold_blocks(f: &Func, cold_blk: &mut Vec<bool>, bi: usize, start: usize, callee_blocks: usize, callee_cold: Option<&[bool]>, use_coldpad: bool) {
+    let parent_cold = cold_blk[bi];
+    cold_blk.resize(f.blocks.len(), parent_cold);
+    if use_coldpad {
+        if !parent_cold {
+            if let Some(cc) = callee_cold {
+                for (cb, &c) in cc.iter().enumerate() {
+                    cold_blk[start + 1 + cb] = c;
+                }
+                let extra_start = start + 1 + callee_blocks;
+                if extra_start < f.blocks.len() {
+                    for b in start + 1..f.blocks.len() {
+                        if cold_blk[b] {
+                            if let Term::Invoke(t, _) = f.blocks[b].term {
+                                if (t as usize) >= extra_start {
+                                    cold_blk[t as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for b in start..f.blocks.len() {
+            cold_blk[b] = matches!(f.blocks[b].term, Term::Unreachable | Term::Resume);
+        }
+    }
 }
 
 // Check reachable cycles before computing natural loop depths. Keep the successor
@@ -1282,11 +1356,12 @@ fn has_back_edge(f: &Func) -> bool {
 // The snapshot, prepared bodies and boxed specializations are pinned for this round.
 type CalleeMetas = FxHashMap<*const Func, CalleeMeta>;
 
-fn meta_of(metas: &mut CalleeMetas, f: &Func) -> CalleeMeta {
-    *metas.entry(f).or_insert_with(|| CalleeMeta {
+fn meta_of<'a>(metas: &'a mut CalleeMetas, f: &Func) -> &'a CalleeMeta {
+    metas.entry(f).or_insert_with(|| CalleeMeta {
         inst_count: inline_inst_count(f),
         has_loop: has_back_edge(f) && relax_backend::regalloc::loop_depths(f, &reachable(f)).iter().any(|&d| d != 0),
         has_direct_calls: f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(_), ..)))),
+        cold_blocks: callee_has_cold_terms(f).then(|| inline_cold_blocks(f)),
     })
 }
 
@@ -1387,6 +1462,9 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
     let mut free_budget = if opt_off(options, "-freecap") { usize::MAX } else { InlineLimits::tier1().budget };
     // A non-tiny cost-model inline cannot spend the allowance for tiny bodies.
     let mut tiny_budget = free_budget;
+    let mut tiny_loop_budget = 8 * InlineLimits::tier1().budget;
+    let tiny_loops = !opt_off(options, "-tinyloop");
+    let big_cost_gate = !opt_off(options, "-bigcostgate");
     // the instructions XCratePolicy's lifted sites brought in (hottest sites first: the queue's order)
     let mut xcrate_budget_used: usize = 0;
     let mut inlined = Vec::new();
@@ -1414,9 +1492,16 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
     let mut metas = CalleeMetas::default();
     let mut loop_chains = FxHashMap::default();
     let mut chains = FxHashMap::default();
-    let mut enqueue = |f: &Func, start: usize, split: &Option<(Vec<bool>, Vec<bool>)>, priorities: &[(u32, bool, bool)], loop_sites: &[bool], ancestry: &AncestryTree, metas: &mut CalleeMetas, queue: &mut BinaryHeap<_>| {
+    let use_coldpad = !opt_off(options, "-coldpad");
+    let use_colddepth = !opt_off(options, "-colddepth");
+    let mut cold_blk = if use_coldpad {
+        inline_cold_blocks(f)
+    } else {
+        f.blocks.iter().map(|b| matches!(b.term, Term::Unreachable | Term::Resume)).collect()
+    };
+    let mut enqueue = |f: &Func, start: usize, split: &Option<(Vec<bool>, Vec<bool>)>, cold_blk: &[bool], priorities: &[(u32, bool, bool)], loop_sites: &[bool], ancestry: &AncestryTree, metas: &mut CalleeMetas, queue: &mut BinaryHeap<_>| {
         for bi in start..f.blocks.len() {
-            if matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume) { continue; }
+            if cold_blk[bi] { continue; }
             let in_patched = split.as_ref().is_some_and(|(block_patched, _)| block_patched[bi]);
             for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
                 let Inst::Call(Callee::Fn(id), _, _) = inst else { continue };
@@ -1446,7 +1531,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             }
         }
     };
-    enqueue(f, 0, &split, &priorities, &loop_sites, &ancestry, &mut metas, &mut queue);
+    enqueue(f, 0, &split, &cold_blk, &priorities, &loop_sites, &ancestry, &mut metas, &mut queue);
     // f's registers: (definitions, the constant of a single definition) -- a site's constant
     // arguments price its callee in context (specialize_for_args); kept current as bodies move in
     let mut kdef: Vec<(u32, Option<i64>)> = vec![(0, None); f.vregs.len()];
@@ -1523,12 +1608,17 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             k += 1;
             let (callee, shape) = unsafe { (&*body, &*shape) };
             if !compatible_float_policy(f, callee) { continue; }
-            let meta = meta_of(&mut metas, shape);
-            let size = meta.inst_count;
+            let (size, has_loop) = {
+                let meta = meta_of(&mut metas, shape);
+                (meta.inst_count, meta.has_loop)
+            };
             let cost = size.saturating_sub(args.len() + rets.len() + 3);
             // Preserve the raw-size R13 free cap; the paid budget charges net growth.
             let tiny = size <= INLINE_FREE_INSTS;
-            let free = tiny && size <= tiny_budget;
+            let nested_cold = use_colddepth && !priorities[bi].1 && !loop_sites[bi] && ancestry.depth(bi) >= 2;
+            let loop_free = tiny_loops && size <= INLINE_TINY_LOOP_INSTS && size <= tiny_loop_budget
+                && (priorities[bi].1 || loop_sites[bi]) && inline_block_count(shape) <= 2 && callee_shape(shape, id).0;
+            let free = loop_free || tiny && !nested_cold && size <= tiny_budget;
             // A tiny body (no bigger than the call's own argument/return moves, or within the free
             // size) is admitted whatever the caller has grown to: refusing it keeps a call that costs
             // more than the body (a game on a pool node: encode_cascades left core::mem::drop x130,
@@ -1537,16 +1627,16 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             // ... and one no bigger than the call itself costs nothing: no allowance at all.
             let no_growth = cost == 0;
             let attrs = found.unwrap().1;
-            let lim_b = pgo_site_limits(lim, counted, priorities[bi].0, shape, meta.has_loop);
-            let mut rule = site_rule(options, shape, id, args.len(), rets.len(), attrs, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), id), ancestry.depth(bi), multi_depths[bi], &lim_b, meta.inst_count);
+            let lim_b = pgo_site_limits(lim, counted, priorities[bi].0, shape, has_loop);
+            let mut rule = site_rule(options, shape, id, args.len(), rets.len(), attrs, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), id), ancestry.depth(bi), multi_depths[bi], big_cost_gate && inst_count >= 3000, &lim_b, size);
             // PGO: a cross-crate body the wall kept out comes in where the counts say the call
             // is paid for (XCratePolicy): it then decides as an #[inline] same-crate body does
             if attrs & ATTR_XCRATE != 0 && !lim.lto && rule.is_none()
-                && eval_xcrate_lift_with_loop(&lim.xcrate, shape, attrs, counted, f32::from_bits(priorities[bi].0), loop_sites[bi], raw_insts, in_context.then_some(size), xcrate_budget_used, || meta.has_loop) != XCrateLift::KeepWall {
+                && eval_xcrate_lift_with_loop(&lim.xcrate, shape, attrs, counted, f32::from_bits(priorities[bi].0), loop_sites[bi], raw_insts, in_context.then_some(size), xcrate_budget_used, || has_loop) != XCrateLift::KeepWall {
                 let mut site_lim = lim_b;
                 site_lim.hot_insts = lim_b.hot_insts.max(lim.xcrate.max_hot_insts);
                 site_lim.hint_insts = lim_b.hint_insts.max(lim.xcrate.max_hot_insts);
-                rule = site_rule(options, shape, id, args.len(), rets.len(), (attrs & !ATTR_XCRATE) | ATTR_HINT, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), id), ancestry.depth(bi), multi_depths[bi], &site_lim, size).map(|_| RULE_XCRATE_PGO);
+                rule = site_rule(options, shape, id, args.len(), rets.len(), (attrs & !ATTR_XCRATE) | ATTR_HINT, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), id), ancestry.depth(bi), multi_depths[bi], big_cost_gate && inst_count >= 3000, &site_lim, size).map(|_| RULE_XCRATE_PGO);
             }
             // New admissions respect the actual growth ceiling, including ABI moves.
             let growth = size.saturating_add(args.len()).saturating_add(
@@ -1555,20 +1645,20 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             let cold_site = lim.cold_tiny && !priorities[bi].1 && !loop_sites[bi] && !tiny && !no_growth && rule != Some(RULE_SINGLE);
             let uncovered = no_exit(callee);
             kept_for_exit |= uncovered;
-            let refused = uncovered || matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume)
+            let refused = uncovered || cold_blk[bi]
                 || recursive || rule.is_none() || cold_site
                 || attrs & ATTR_COLD != 0 && !free && rule != Some(RULE_COST)
                 || attrs & ATTR_COLD_SRC != 0 && !free
                 || callee.params.len() != args.len() || callee.rets.len() != rets.len()
                 || match rule.unwrap() {
                     _ if no_growth => false,
-                    RULE_COST if tiny => size > tiny_budget,
+                    RULE_COST if tiny && !nested_cold => !free,
                     RULE_COST => size > free_budget || priced.saturating_add(growth) > growth_limit,
                     RULE_SINGLE => !lim.lto && priced.saturating_add(growth) > growth_limit,
-                    _ => !free && (cost > budget || !tiny && priced > growth_limit),
+                    _ => !free && (cost > budget || (!tiny || nested_cold) && priced > growth_limit),
                 };
             if !refused {
-                pick = Some((callee, rule.unwrap(), growth, size, cost, free, no_growth, in_context));
+                pick = Some((callee, rule.unwrap(), growth, size, cost, free, loop_free, no_growth, in_context));
                 break;
             }
             if want_why && why.is_none() {
@@ -1587,7 +1677,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                     mk(WHY_COLD_SITE, 0, 0)
                 } else {
                     match rule.unwrap() {
-                        RULE_COST if tiny => mk(WHY_FREE_SPENT, tiny_budget, 0),
+                        RULE_COST if tiny && !nested_cold => mk(WHY_FREE_SPENT, tiny_budget, 0),
                         RULE_COST if size > free_budget => mk(WHY_FREE_SPENT, free_budget, 0),
                         RULE_COST | RULE_SINGLE => mk(WHY_GROWTH, priced.saturating_add(growth), growth_limit),
                         _ if cost > budget => mk(WHY_BUDGET, cost, budget),
@@ -1609,7 +1699,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                     if !no_exit(callee) && callee.params.len() == args.len() && callee.rets.len() == rets.len() && callee.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))) {
                         let size = meta_of(&mut metas, callee).inst_count;
                         let growth = size.saturating_add(args.len()).saturating_sub(1);
-                        pick = Some((callee, RULE_ALWAYS, growth, size, size.saturating_sub(args.len() + rets.len() + 3), false, true, false));
+                        pick = Some((callee, RULE_ALWAYS, growth, size, size.saturating_sub(args.len() + rets.len() + 3), false, false, true, false));
                     }
                 }
             }
@@ -1629,11 +1719,11 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             let fq = f32::from_bits(priorities[bi].0);
             let name = found.map_or_else(|| format!("fn#{}", id), |(p, _)| unsafe { &*p }.name.clone());
             match &pick {
-                Some((c, r, g, sz, cost, free, _, ic)) => eprintln!("inline-trace {}: take {} freq {:.2} rule {} size {} (body {}) growth {} cost {} free {} ctx {} | budget {} priced {} limit {}", f.name, name, fq, r, sz, meta_of(&mut metas, c).inst_count, g, cost, free, ic, budget, priced, growth_limit),
+                Some((c, r, g, sz, cost, free, _, _, ic)) => eprintln!("inline-trace {}: take {} freq {:.2} rule {} size {} (body {}) growth {} cost {} free {} ctx {} | budget {} priced {} limit {}", f.name, name, fq, r, sz, meta_of(&mut metas, c).inst_count, g, cost, free, ic, budget, priced, growth_limit),
                 None => eprintln!("inline-trace {}: left {} freq {:.2} tries {} work/size {:?} | budget {} priced {} limit {}{}", f.name, name, fq, tries.len(), found.and_then(|(p, _)| work_per_size(unsafe { &*p })), budget, priced, growth_limit, if kept_for_exit { " | no exit covers the site" } else { "" }),
             }
         }
-        let Some((callee, rule, growth, size, cost, free, no_growth, in_context)) = pick else { continue };
+        let Some((callee, rule, growth, size, cost, free, loop_free, no_growth, in_context)) = pick else { continue };
         if rule == RULE_XCRATE_PGO {
             xcrate_budget_used += size;
             if let Some(s) = stats.as_deref_mut() { s.xcrate_insts += size; }
@@ -1649,7 +1739,8 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             // sizes only, and 47 pop_stack_resolved calls stayed calls on the growth ceiling)
             RULE_SINGLE => growth_limit = growth_limit.saturating_add(growth).saturating_add(single_room(options, size)),
             _ if no_growth => {}
-            RULE_COST if size <= INLINE_FREE_INSTS => tiny_budget -= size,
+            _ if loop_free => tiny_loop_budget -= size,
+            RULE_COST if free => tiny_budget -= size,
             RULE_COST => free_budget -= size,
             _ if free => tiny_budget -= size,
             _ => budget -= cost,
@@ -1712,7 +1803,9 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
         if inline_call_count(callee.unwrap()) > 1 {
             for depth in &mut multi_depths[start + 1..] { *depth += 1; }
         }
-        enqueue(f, start, &split, &priorities, &loop_sites, &ancestry, &mut metas, &mut queue);
+        let callee_cold = use_coldpad.then(|| meta_of(&mut metas, callee.unwrap()).cold_blocks.as_deref()).flatten();
+        extend_cold_blocks(f, &mut cold_blk, bi, start, callee.unwrap().blocks.len(), callee_cold, use_coldpad);
+        enqueue(f, start, &split, &cold_blk, &priorities, &loop_sites, &ancestry, &mut metas, &mut queue);
     }
     unguard_prefix(f, guards);
     share_copy_ver_reads(options, f);
@@ -1732,19 +1825,23 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                 if f.guard_call(bi, ii) {
                     continue;
                 }
-                s.hot_left += usize::from(priorities[bi].1 && !matches!(block.term, Term::Unreachable | Term::Resume));
+                s.hot_left += usize::from(priorities[bi].1 && !cold_blk[bi]);
                 let found = get(*id);
                 let callee = found.map(|(p, _)| unsafe { &*p });
-                let reason = if matches!(block.term, Term::Unreachable | Term::Resume) {
+                let reason = if cold_blk[bi] {
                     0
                 } else if let Some((_, attrs)) = found {
                     let c = callee.unwrap();
-                    let meta = meta_of(&mut metas, c);
-                    let lim_b = pgo_site_limits(lim, counted, priorities[bi].0, c, meta.has_loop);
-                    let rule = site_rule(options, c, *id, args.len(), rets.len(), attrs, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), *id), ancestry.depth(bi), multi_depths[bi], &lim_b, meta.inst_count);
+                    let (callee_insts, has_loop) = {
+                        let meta = meta_of(&mut metas, c);
+                        (meta.inst_count, meta.has_loop)
+                    };
+                    let lim_b = pgo_site_limits(lim, counted, priorities[bi].0, c, has_loop);
+                    let rule = site_rule(options, c, *id, args.len(), rets.len(), attrs, priorities[bi].1, loop_sites[bi], priorities[bi].2, single(ancestry.owner(bi), *id), ancestry.depth(bi), multi_depths[bi], big_cost_gate && inst_count >= 3000, &lim_b, callee_insts);
+                    let nested_cold = use_colddepth && !priorities[bi].1 && !loop_sites[bi] && ancestry.depth(bi) >= 2;
                     if ancestry.contains(bi, *id) || rule.is_none() {
                         2
-                    } else if (attrs & ATTR_COLD != 0 && rule != Some(RULE_COST) || attrs & ATTR_COLD_SRC != 0) && !(meta.inst_count <= INLINE_FREE_INSTS && meta.inst_count <= tiny_budget) {
+                    } else if (attrs & ATTR_COLD != 0 && rule != Some(RULE_COST) || attrs & ATTR_COLD_SRC != 0) && !(callee_insts <= INLINE_FREE_INSTS && !nested_cold && callee_insts <= tiny_budget) {
                         0
                     } else if c.params.len() != args.len() || c.rets.len() != rets.len() {
                         4
@@ -9291,6 +9388,100 @@ mod inline_priority_tests {
         assert!(inline_inst_count(&f) < n + 2 * 40);
     }
 
+    #[test]
+    fn inline_cold_unwind_pad_chain_skips_inlining() {
+        let options = &relax_session::Options::default();
+        let drop_helper = callee(6);
+        let dealloc_helper = callee(6);
+        let get = |id: u32| match id {
+            2 => Some((&drop_helper as *const Func, ATTR_HINT)),
+            3 => Some((&dealloc_helper as *const Func, ATTR_HINT)),
+            _ => None,
+        };
+        let build = || {
+            let mut f = Func::new("caller_unwind".into(), 0);
+            for _ in 0..4 { f.block(); }
+            f.blocks[0].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+            f.blocks[0].pos = vec![0];
+            f.blocks[0].term = Term::Invoke(1, 2);
+            f.blocks[1].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+            f.blocks[1].pos = vec![0];
+            f.blocks[1].term = Term::Ret(vec![]);
+            f.blocks[2].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+            f.blocks[2].pos = vec![0];
+            f.blocks[2].term = Term::Jump(3);
+            f.blocks[3].insts = vec![Inst::Call(Callee::Fn(3), vec![], vec![])];
+            f.blocks[3].pos = vec![0];
+            f.blocks[3].term = Term::Resume;
+            f
+        };
+        // Tier 1 (inline_calls_ordered): ok inlines drop_helper, neither pad1 nor pad2 inlines.
+        let mut f = build();
+        let took = inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), None, None);
+        f.verify().unwrap();
+        assert_eq!(took.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![2]);
+        assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(2), ..))));
+        assert!(f.blocks[2].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(2), ..))));
+        assert!(f.blocks[3].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(3), ..))));
+
+        // Tier 0 (inline_calls_inner): same cold-pad chain guard.
+        let mut f0 = build();
+        let took0 = inline_calls(options, &mut f0, 0, &get, &|_| false, &InlineLimits::tier0(options));
+        f0.verify().unwrap();
+        assert_eq!(took0.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![2]);
+        assert!(f0.blocks[2].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(2), ..))));
+        assert!(f0.blocks[3].insts.iter().any(|i| matches!(i, Inst::Call(Callee::Fn(3), ..))));
+    }
+
+    #[test]
+    fn inline_nested_cold_site_respects_growth_limit() {
+        let options = &relax_session::Options::default();
+        let make_link = |next_id: Option<u32>| {
+            let mut f = callee(if next_id.is_some() { 11 } else { 12 });
+            if let Some(nid) = next_id {
+                f.blocks[0].insts.push(Inst::Call(Callee::Fn(nid), vec![], vec![]));
+                f.blocks[0].pos.push(0);
+            }
+            assert!(inline_inst_count(&f) <= INLINE_FREE_INSTS);
+            f
+        };
+        let c1 = make_link(Some(2));
+        let c2 = make_link(Some(3));
+        let c3 = make_link(None);
+        let get = |id: u32| match id {
+            1 => Some((&c1 as *const Func, ATTR_HINT)),
+            2 => Some((&c2 as *const Func, ATTR_HINT)),
+            3 => Some((&c3 as *const Func, ATTR_HINT)),
+            _ => None,
+        };
+        let mut lim = InlineLimits::tier1();
+        lim.growth_limit = Some(20);
+
+        // Non-hot, non-loop caller: depth 0 (c1) and depth 1 (c2) expand; depth 2 (c3) stops on growth_limit.
+        let mut cold_caller = Func::new("cold_caller".into(), 0);
+        cold_caller.block();
+        cold_caller.blocks[0].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+        cold_caller.blocks[0].pos = vec![0];
+        cold_caller.blocks[0].term = Term::Ret(vec![]);
+        let took_cold = inline_calls_ordered(options, &mut cold_caller, 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, None, None);
+        cold_caller.verify().unwrap();
+        assert_eq!(took_cold.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![1, 2]);
+
+        // Loop caller with identical growth_limit: all 3 expand because loop_sites[bi] is true.
+        let mut loop_caller = Func::new("loop_caller".into(), 0);
+        let cond = loop_caller.vreg(Cls::I);
+        loop_caller.params.push(cond);
+        for _ in 0..3 { loop_caller.block(); }
+        loop_caller.blocks[0].term = Term::Jump(1);
+        loop_caller.blocks[1].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+        loop_caller.blocks[1].pos = vec![0];
+        loop_caller.blocks[1].term = Term::Branch(cond, 1, 2);
+        loop_caller.blocks[2].term = Term::Ret(vec![]);
+        let took_loop = inline_calls_ordered(options, &mut loop_caller, 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, None, None);
+        loop_caller.verify().unwrap();
+        assert_eq!(took_loop.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
     /// `fn(len) { let mut i = 0; while i + 16 <= len { <work>; i += 16 } if len - i >= 8 { <tail> } }`
     fn counted_loop(work: usize) -> Func {
         let mut f = Func::new("counted".into(), 0);
@@ -10138,10 +10329,62 @@ mod inline_priority_tests {
         let mut lim = InlineLimits::tier1();
         lim.budget = 0;
         lim.growth_limit = Some(10000);
-        assert_eq!(inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, None, None), vec![(1, RULE_COST); 4]);
+        // Keep the site hot as the caller grows past the cold-site size gate.
+        assert_eq!(inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, Some(&[1.0]), None), vec![(1, RULE_COST); 4]);
         f.verify().unwrap();
         lim.growth_limit = Some(999);
         assert!(inline_calls_ordered(options, &mut one_call(1), 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, None, None).is_empty());
+    }
+
+    #[test]
+    fn user_attr_chain_single_caller_inlines_switch_visitor() {
+        let mut visitor = callee(548);
+        let tag = visitor.vreg(Cls::I);
+        visitor.params.push(tag);
+        for _ in 0..3 { visitor.block(); }
+        visitor.blocks[0].term = Term::Branch(tag, 1, 2);
+        // At this pipeline stage a match has branch arms. Each arm invokes
+        // the monomorphized callback on a different operand.
+        fill(&mut visitor, 1, vec![Inst::Call(Callee::Fn(7), vec![VReg(0)], vec![])], Term::Jump(3));
+        fill(&mut visitor, 2, vec![Inst::Call(Callee::Fn(7), vec![tag], vec![])], Term::Jump(3));
+        visitor.blocks[3].term = Term::Ret(vec![]);
+        let get = |id| (id == 2).then_some((&visitor as *const Func, ATTR_HINT | ATTR_CHAIN));
+        for (single, expected) in [(true, vec![(2, RULE_CHAIN)]), (false, vec![])] {
+            let mut f = caller();
+            f.blocks[1].insts[0] = Inst::Call(Callee::Fn(2), vec![f.params[0]], vec![]);
+            let took = inline_calls_ordered(&relax_session::Options::default(), &mut f, 0, &get,
+                &|_| None, &|_, _| single, &|_| false, &InlineLimits::tier1(), None, None);
+            assert_eq!(took, expected, "single caller = {single}");
+            let callbacks = f.blocks.iter().flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, Inst::Call(Callee::Fn(7), ..))).count();
+            assert_eq!(callbacks, if single { 2 } else { 0 });
+            f.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn tiny_hot_leaf_unstarved_in_large_caller() {
+        let filler = cheap_callee(20);
+        let next = cheap_callee(8);
+        let cold = cheap_callee(200);
+        let get = |id| Some((match id { 1 => &filler, 2 => &next, _ => &cold } as *const Func, 0));
+        let mut original = caller();
+        let pad = original.vreg(Cls::I);
+        let mut first = vec![Inst::Iconst(pad, 0); 3800];
+        first.extend(vec![Inst::Call(Callee::Fn(1), vec![], vec![]); 200]);
+        fill(&mut original, 0, first, Term::Jump(1));
+        fill(&mut original, 2, vec![Inst::Call(Callee::Fn(3), vec![], vec![])], Term::Ret(vec![]));
+        for (flag, take_next, take_cold) in [("", true, false), ("-tinyloop", false, false), ("-bigcostgate", true, true)] {
+            let mut options = relax_session::Options::default();
+            if !flag.is_empty() { options.opt.push(flag.into()); }
+            let mut f = original.clone();
+            let lim = InlineLimits { budget: 0, growth_limit: Some(12_000), ..InlineLimits::tier1() };
+            let took = inline_calls_ordered(&options, &mut f, 0, &get, &|_| None, &|_, _| false,
+                &|_| false, &lim, Some(&[2.0, 1.0, 0.01]), None);
+            assert_eq!(took.iter().filter(|(id, _)| *id == 1).count(), 200, "ordinary allowance exhausted");
+            assert_eq!(took.contains(&(2, RULE_COST)), take_next, "{flag}: eight-instruction hot leaf");
+            assert_eq!(took.contains(&(3, RULE_COST)), take_cold, "{flag}: cold cost-model site");
+        }
     }
 
     #[test]
@@ -10149,7 +10392,7 @@ mod inline_priority_tests {
         let options = &relax_session::Options::default();
         let mut c = cheap_callee(30); // too large for the unsampled free rule
         let lim = InlineLimits::tier1();
-        let rule = |c: &Func, depth, multi_depth| site_rule(options, c, 1, 0, 0, 0, false, false, true, false, depth, multi_depth, &lim, inline_inst_count(c));
+        let rule = |c: &Func, depth, multi_depth| site_rule(options, c, 1, 0, 0, 0, false, false, true, false, depth, multi_depth, false, &lim, inline_inst_count(c));
         assert_eq!(rule(&c, HISTORY_DEPTH_LIMIT - 1, 0), Some(RULE_COST));
         assert_eq!(rule(&c, HISTORY_DEPTH_LIMIT, 0), None);
         c.blocks[0].insts.extend(vec![Inst::IBinI(IOp::Add, I64, VReg(0), VReg(0), 1); 6]);
@@ -10172,12 +10415,12 @@ mod inline_priority_tests {
         c.blocks[0].insts.push(Inst::Call(Callee::Fn(3), vec![], vec![]));
         c.blocks[0].pos.push(0);
         let lim = InlineLimits::tier1();
-        let rule = |single| site_rule(options, &c, 1, 0, 0, ATTR_XCRATE, true, true, false, single, 0, 0, &lim, inline_inst_count(&c));
+        let rule = |single| site_rule(options, &c, 1, 0, 0, ATTR_XCRATE, true, true, false, single, 0, 0, false, &lim, inline_inst_count(&c));
         assert_eq!(rule(false), None);
         assert!(rule(true).is_some());
         // the same body under the A/B switch stays a call
         let off = &{ let mut o = relax_session::Options::default(); o.opt.push("-xcrate-single".into()); o };
-        assert_eq!(site_rule(off, &c, 1, 0, 0, ATTR_XCRATE, true, true, false, true, 0, 0, &lim, inline_inst_count(&c)), None);
+        assert_eq!(site_rule(off, &c, 1, 0, 0, ATTR_XCRATE, true, true, false, true, 0, 0, false, &lim, inline_inst_count(&c)), None);
     }
 
     /// A cross-crate callee that is no leaf: `size` instructions, the last a call.

@@ -3,10 +3,10 @@
 //! thread was serving meanwhile), its other owner requests, real-time threads' lazy compiles -- and
 //! the gaps between presented frames. A main-thread compile of STALL_LOG_NS or more and a frame
 //! gap of FRAME_GAP_NS or more are logged when they happen; the window's sums once it has passed
-//! (and in the run summary). Counters only: nothing here waits or takes a lock.
+//! (and in the run summary). Counter and HUD reads use atomics. Label writers serialize.
 
 use crate::jit::{wall_ns, MainCompile, FIRST_PRESENT_NS};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub const WINDOW_NS: u64 = 10_000_000_000;
 pub(crate) const STALL_LOG_NS: u64 = 5_000_000;
@@ -286,6 +286,190 @@ impl Activity {
     }
 }
 
+/// A bounded, atomic sample for the GPU HUD. Times are nanoseconds.
+#[derive(Clone, Copy)]
+pub struct LiveJitSnapshot {
+    pub ui_waiting: bool,
+    pub ui_wait_ns: u64,
+    pub ui_stall_ns: u64,
+    pub owner_wait_ns: u64,
+    pub installed_fns: u32,
+    pub demand_compiles: u64,
+    pub o3_done: u32,
+    pub o3_queued: u32,
+    pub o3_active: u32,
+    pub o2_done: u32,
+    pub o2_queued: u32,
+    pub o2_active: u32,
+    pub o3b_done: u32,
+    pub o3b_eligible: u32,
+    pub o3b_active: u8,
+    pub settle_active: bool,
+    pub label: [u8; 40],
+    pub label_len: u8,
+}
+
+impl Default for LiveJitSnapshot {
+    fn default() -> Self {
+        Self {
+            ui_waiting: false,
+            ui_wait_ns: 0,
+            ui_stall_ns: 0,
+            owner_wait_ns: 0,
+            installed_fns: 0,
+            demand_compiles: 0,
+            o3_done: 0,
+            o3_queued: 0,
+            o3_active: 0,
+            o2_done: 0,
+            o2_queued: 0,
+            o2_active: 0,
+            o3b_done: 0,
+            o3b_eligible: 0,
+            o3b_active: 0,
+            settle_active: false,
+            label: [0; 40],
+            label_len: 0,
+        }
+    }
+}
+
+static LABEL_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LABEL_SEQ: AtomicU64 = AtomicU64::new(0);
+static LABEL_WORDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LABEL_TOKEN: AtomicU32 = AtomicU32::new(1);
+
+/// Drop generics and retain the last two path segments. Measure first so the suffix
+/// of a long name can be copied straight to the output, including a complete UTF-8 scalar.
+fn short_fn_into(name: &str, out: &mut [u8; 40]) -> u8 {
+    let (path, note) = name.split_at(name.find(" [").unwrap_or(name.len()));
+    let (mut receiver, mut rest) = ("", path);
+    if let Some(inner) = path.strip_prefix('<') {
+        let mut depth = 1i32;
+        if let Some((end, _)) = inner.char_indices().find(|&(_, ch)| {
+            depth += i32::from(ch == '<') - i32::from(ch == '>');
+            depth == 0
+        }) {
+            receiver = inner[..end].split(" as ").next().unwrap_or("").trim_start_matches('<');
+            rest = &inner[end + 1..];
+        }
+    }
+    let flat = || {
+        let mut depth = 0usize;
+        receiver.chars().chain(rest.chars()).filter(move |&ch| match ch {
+            '<' => { depth += 1; false }
+            '>' => { depth = depth.saturating_sub(1); false }
+            _ => depth == 0,
+        })
+    };
+    let (mut prev, mut last) = (0, 0);
+    let mut colon = false;
+    for (i, ch) in flat().enumerate() {
+        if colon && ch == ':' {
+            prev = last;
+            last = i + 1;
+            colon = false;
+        } else {
+            colon = ch == ':';
+        }
+    }
+    let chars = || flat().skip(prev).chain(note.chars());
+    let bytes: usize = chars().map(char::len_utf8).sum();
+    let mut skip = 0;
+    let mut n = 0;
+    if bytes > out.len() {
+        out[..2].copy_from_slice(b"..");
+        n = 2;
+        skip = bytes - (out.len() - n);
+    }
+    for ch in chars() {
+        if skip > 0 {
+            skip = skip.saturating_sub(ch.len_utf8());
+        } else {
+            n += ch.encode_utf8(&mut out[n..]).len();
+        }
+    }
+    n as u8
+}
+
+// Word five holds the length, priority and generation in little-endian order.
+// The odd sequence is held only across the atomic payload stores.
+fn update_label(update: impl FnOnce([u8; 8]) -> Option<[u8; 48]>) -> bool {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let _writer = LABEL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = LABEL_SEQ.load(Relaxed);
+    let bytes = update(LABEL_WORDS[5].load(Relaxed).to_le_bytes());
+    if let Some(bytes) = bytes {
+        LABEL_SEQ.store(seq.wrapping_add(1), Release);
+        std::sync::atomic::fence(Release);
+        for (word, chunk) in LABEL_WORDS.iter().zip(bytes.chunks_exact(8)) {
+            word.store(u64::from_le_bytes(chunk.try_into().unwrap()), Relaxed);
+        }
+        LABEL_SEQ.store(seq.wrapping_add(2), Release);
+    }
+    bytes.is_some()
+}
+
+pub(crate) struct ActiveLabelGuard(u32);
+impl ActiveLabelGuard {
+    pub(crate) fn enter(prio: u8, name: &str) -> Self {
+        let mut label = [0; 40];
+        let len = short_fn_into(name, &mut label);
+        let token = loop {
+            let t = LABEL_TOKEN.fetch_add(1, Relaxed);
+            if t != 0 { break t; }
+        };
+        let mut bytes = [0; 48];
+        bytes[..40].copy_from_slice(&label);
+        bytes[40] = len;
+        bytes[41] = prio;
+        bytes[42..46].copy_from_slice(&token.to_le_bytes());
+        Self(if update_label(|old| (old[1] <= prio).then_some(bytes)) { token } else { 0 })
+    }
+}
+impl Drop for ActiveLabelGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            update_label(|old| (old[2..6] == self.0.to_le_bytes()).then_some([0; 48]));
+        }
+    }
+}
+
+/// Samples counters without acquiring the owner or compile queue. If all eight label
+/// reads overlap a writer, this sample has an empty label.
+pub fn live_snapshot() -> LiveJitSnapshot {
+    use std::sync::atomic::Ordering::Acquire;
+    let (queued, active) = crate::jit::live_tier_queues();
+    let (o3b_done, o3b_eligible, o3b_active) = crate::jit::o3_baseline_counts();
+    let mut snap = LiveJitSnapshot {
+        ui_waiting: UI_WAITING.load(Relaxed) != 0,
+        ui_wait_ns: ui_wait_ns(),
+        ui_stall_ns: ui_stall_ns(),
+        owner_wait_ns: crate::owner::MAIN_ACC[1].load(Relaxed),
+        installed_fns: crate::boot_stats::installs(),
+        demand_compiles: crate::jit::DEMAND_TOTAL.load(Relaxed),
+        o3_done: crate::jit::TIER1_INSTALLS.load(Relaxed) as u32,
+        o3_queued: queued[1] as u32, o3_active: active[1] as u32,
+        o2_done: crate::jit::O2_STATS[0].load(Relaxed) as u32,
+        o2_queued: queued[0] as u32, o2_active: active[0] as u32,
+        o3b_done, o3b_eligible, o3b_active,
+        settle_active: crate::jit::settle_rebuild::running() || crate::jit::SETTLE_SWEEP_ACTIVE.load(Relaxed) > 0,
+        label: [0; 40], label_len: 0,
+    };
+    for _ in 0..8 {
+        let seq = LABEL_SEQ.load(Acquire);
+        if seq & 1 != 0 { continue; }
+        let words = LABEL_WORDS.each_ref().map(|w| w.load(Relaxed).to_le_bytes());
+        std::sync::atomic::fence(Acquire);
+        if LABEL_SEQ.load(Relaxed) == seq {
+            for (dst, src) in snap.label.chunks_exact_mut(8).zip(&words) { dst.copy_from_slice(src); }
+            snap.label_len = words[5][0].min(40);
+            break;
+        }
+    }
+    snap
+}
+
 /// A fn's path for one line: its last two segments without generics (`<T as Tr>::f` -> `T::f`),
 /// a trailing ` [..]` note kept, at most 40 chars.
 pub(crate) fn short_fn(name: &str) -> String {
@@ -358,6 +542,162 @@ mod tests {
         assert!(in_episode(0, end, frame, end + GAP - 1), "a wait that just ended, no frame since, goes on");
         assert!(!in_episode(0, end, frame, end + GAP), "a gap of EPISODE_GAP_NS ends it");
         assert!(!in_episode(0, end, end + 1, end + 2), "a frame since the last wait ends it at once");
+    }
+
+    #[test]
+    fn update_label_contended_never_spins_forever() {
+        isolated_test!(update_label_contended_never_spins_forever);
+        use super::{live_snapshot, ActiveLabelGuard, LABEL_WRITER};
+        use std::{sync::{mpsc, Barrier}, time::Duration};
+
+        let label = ActiveLabelGuard::enter(1, "boot::initial");
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let held = LABEL_WRITER.lock().unwrap();
+            for name in ["jit::foreground", "jit::background"] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let _label = ActiveLabelGuard::enter(2, name);
+                });
+            }
+            start.wait();
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || tx.send(live_snapshot()).unwrap());
+            let snap = rx.recv_timeout(Duration::from_secs(5)).expect("reader blocked behind a label writer");
+            assert_eq!(&snap.label[..snap.label_len as usize], b"boot::initial");
+            drop(held);
+        });
+        drop(label);
+        assert_eq!(live_snapshot().label_len, 0);
+    }
+
+    #[test]
+    fn live_snapshot_lock_free_seqlock_consistent() {
+        isolated_test!(live_snapshot_lock_free_seqlock_consistent);
+        use super::{ActiveLabelGuard, live_snapshot, short_fn_into};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let snap_str = |s: &super::LiveJitSnapshot| -> String {
+            assert!(s.label_len <= 40, "label_len {} > 40", s.label_len);
+            std::str::from_utf8(&s.label[..s.label_len as usize])
+                .expect("snapshot label must always be valid UTF-8")
+                .to_owned()
+        };
+
+        // 1. Priority ordering (UI 3 > O3 2 > O3Baseline 1) and token-guarded drop.
+        assert_eq!(snap_str(&live_snapshot()), "");
+        let g1 = ActiveLabelGuard::enter(1, "app::mod_a::baseline_fn");
+        assert_eq!(snap_str(&live_snapshot()), "mod_a::baseline_fn");
+        let g2 = ActiveLabelGuard::enter(2, "app::mod_b::pgo_hot_fn");
+        assert_eq!(snap_str(&live_snapshot()), "mod_b::pgo_hot_fn");
+        let g1_suppressed = ActiveLabelGuard::enter(1, "app::mod_c::suppressed_fn");
+        assert_eq!(snap_str(&live_snapshot()), "mod_b::pgo_hot_fn");
+        drop(g1_suppressed);
+        assert_eq!(snap_str(&live_snapshot()), "mod_b::pgo_hot_fn");
+        drop(g1);
+        assert_eq!(snap_str(&live_snapshot()), "mod_b::pgo_hot_fn");
+        let g3 = ActiveLabelGuard::enter(3, "app::ui::demand_ui_fn");
+        assert_eq!(snap_str(&live_snapshot()), "ui::demand_ui_fn");
+        drop(g2);
+        assert_eq!(snap_str(&live_snapshot()), "ui::demand_ui_fn");
+        drop(g3);
+        assert_eq!(snap_str(&live_snapshot()), "");
+
+        // 2. Multi-byte UTF-8 and long-path truncation always stay <= 40 bytes on char boundaries.
+        for sample in [
+            "a::b::very_long_type_name_exceeding_forty_bytes::very_long_method_name_12345",
+            "<a::Foo<u8> as core::Bar>::baz [unverified]",
+            "crate_x::αβγδεζηθικλμνξοπρστυφχψω::😀🎉🚀✨😀🎉🚀✨😀🎉🚀✨",
+            "x::😀😀😀😀😀😀😀😀😀😀😀😀",
+            "a::😀😀😀😀😀😀😀😀😀😀",
+        ] {
+            let mut buf = [0u8; 40];
+            let len = short_fn_into(sample, &mut buf);
+            assert!(len <= 40);
+            let s = std::str::from_utf8(&buf[..len as usize]).expect("valid UTF-8");
+            let g = ActiveLabelGuard::enter(2, sample);
+            assert_eq!(snap_str(&live_snapshot()), s);
+            drop(g);
+        }
+        assert_eq!(snap_str(&live_snapshot()), "");
+
+        // 3. Lock-free counter visibility.
+        let previous_installs = crate::boot_stats::installs();
+        crate::boot_stats::fn_installed(0, false, 16);
+        super::UI_WAIT_SUM.store(123_456, Ordering::Relaxed);
+        crate::jit::DEMAND_TOTAL.store(7, Ordering::Relaxed);
+        crate::jit::TIER1_INSTALLS.store(11, Ordering::Relaxed);
+        crate::jit::O2_STATS[0].store(5, Ordering::Relaxed);
+        {
+            let _settle = crate::jit::SettleSweepGuard::enter();
+            let s = live_snapshot();
+            assert_eq!(s.installed_fns, previous_installs + 1);
+            assert_eq!(s.ui_wait_ns, 123_456);
+            assert_eq!(s.demand_compiles, 7);
+            assert_eq!(s.o3_done, 11);
+            assert_eq!(s.o2_done, 5);
+            assert!(s.settle_active);
+        }
+        assert!(!live_snapshot().settle_active);
+
+        // 4. Multi-thread seqlock stress: zero torn or invalid-UTF-8 labels.
+        let inputs: &[(u8, &str)] = &[
+            (1, "app::wave_one::alpha_baseline_worker_fn_11111111111111111111"),
+            (2, "app::pgo_tier::beta_profiled_o3_worker_αβγδεζηθικλμνξοπρστυ"),
+            (3, "app::ui_main::gamma_demand_compile_😀🎉🚀✨😀🎉🚀✨😀🎉🚀✨"),
+        ];
+        let allowed: Vec<String> = inputs
+            .iter()
+            .map(|&(_, name)| {
+                let mut buf = [0u8; 40];
+                let len = short_fn_into(name, &mut buf);
+                std::str::from_utf8(&buf[..len as usize]).unwrap().to_owned()
+            })
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = inputs
+            .iter()
+            .copied()
+            .map(|(prio, name)| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut i = 0u32;
+                    while !stop.load(Ordering::Relaxed) || i < 200 {
+                        let _g = ActiveLabelGuard::enter(prio, name);
+                        if i & 7 == 0 { std::thread::yield_now(); }
+                        i = i.wrapping_add(1);
+                    }
+                })
+            })
+            .collect();
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let allowed = allowed.clone();
+                std::thread::spawn(move || {
+                    let mut saw_non_empty = 0usize;
+                    for _ in 0..20_000 {
+                        let s = live_snapshot();
+                        assert!(s.label_len <= 40);
+                        let text = std::str::from_utf8(&s.label[..s.label_len as usize])
+                            .expect("seqlock must never expose invalid UTF-8");
+                        if !text.is_empty() {
+                            saw_non_empty += 1;
+                            assert!(
+                                allowed.iter().any(|a| a == text),
+                                "seqlock exposed torn label: {text:?} (allowed: {allowed:?})"
+                            );
+                        }
+                    }
+                    saw_non_empty
+                })
+            })
+            .collect();
+        let total_non_empty: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        stop.store(true, Ordering::Relaxed);
+        for w in writers { w.join().unwrap(); }
+        assert!(total_non_empty > 0, "readers should observe active labels under contention");
+        assert_eq!(live_snapshot().label_len, 0, "label must be cleared once all writers drop");
     }
 }
 
@@ -662,7 +1002,7 @@ pub(crate) extern "C" fn relax_frame_patch(patches: u64) {
 
 /// The program presented a frame (makepad-platform calls the loader symbol `relax_frame_done`
 /// after each frame the HAL finished; on the thread that handles the HAL's events).
-pub(crate) extern "C" fn relax_frame_done() {
+pub extern "C" fn relax_frame_done() {
     FRAMES.fetch_add(1, Relaxed);
     let now = wall_ns();
     let fp = present_ns();
@@ -805,6 +1145,9 @@ pub(crate) unsafe fn reset_statics() {
     reset(&UI_WAITING, AtomicU64::new(0));
     reset(&UI_WAIT_START, AtomicU64::new(0));
     reset(&UI_WAIT_END, AtomicU64::new(0));
+    reset(&LABEL_SEQ, AtomicU64::new(0));
+    reset(&LABEL_WORDS, [const { AtomicU64::new(0) }; 6]);
+    reset(&LABEL_TOKEN, AtomicU32::new(1));
     reset(&UI_WAIT_SUM, AtomicU64::new(0));
     reset(&AHEAD_DONE, AtomicU64::new(0));
     reset(&EP_SUM, AtomicU64::new(0));

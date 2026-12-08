@@ -61,6 +61,32 @@ enum Opnd {
     K(i64),
 }
 
+/// An unsigned register sum or difference, modulo 2^bits. When exact, the
+/// equation also holds over the full register values as natural numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Arithmetic {
+    result: u32,
+    lhs: u32,
+    rhs: u32,
+    bits: u8,
+    exact: bool,
+}
+
+impl Arithmetic {
+    fn record(self, facts: &mut Vec<Self>) {
+        // Joins intersect these lists. Forgetting the oldest equation only
+        // leaves its bounds check in place.
+        if facts.len() == 64 { facts.remove(0); }
+        facts.push(self);
+    }
+
+    fn other_addend(&self, aliases: &[u32]) -> Option<u32> {
+        if aliases.contains(&self.lhs) { Some(self.rhs) }
+        else if aliases.contains(&self.rhs) { Some(self.lhs) }
+        else { None }
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
     /// known intervals
@@ -73,6 +99,8 @@ struct State {
     rel: Vec<(Cond, bool, u32, Opnd)>,
     /// d <= x (signed?, d, x): d is a select of two values and a compare of them, `min(x, y)`
     le: Vec<(bool, u32, u32)>,
+    sums: Vec<Arithmetic>,
+    diffs: Vec<Arithmetic>,
 }
 
 impl State {
@@ -113,6 +141,11 @@ impl State {
                 *e = (e.0, sub(e.1), sub(e.2));
             }
             self.le.retain(|e| e.1 != e.2);
+            for f in self.sums.iter_mut().chain(&mut self.diffs) {
+                f.result = sub(f.result);
+                f.lhs = sub(f.lhs);
+                f.rhs = sub(f.rhs);
+            }
             for e in self.cmp.iter_mut() {
                 if e.0 != v {
                     *e = (e.0, e.1, e.2, sub(e.3), subo(e.4));
@@ -127,6 +160,9 @@ impl State {
         self.lin.retain(|(d, x, _, _)| *d != v && *x != v);
         self.rel.retain(|(_, _, x, y)| *x != v && *y != Opnd::V(v));
         self.le.retain(|(_, d, x)| *d != v && *x != v);
+        let survives = |f: &Arithmetic| f.result != v && f.lhs != v && f.rhs != v;
+        self.sums.retain(survives);
+        self.diffs.retain(survives);
     }
     fn get(&self, v: u32) -> Option<R> {
         self.rng.get(&v).copied()
@@ -156,6 +192,8 @@ impl State {
             lin: self.lin.iter().filter(|x| o.lin.contains(x)).copied().collect(),
             rel: self.rel.iter().filter(|x| o.rel.contains(x)).copied().collect(),
             le: self.le.iter().filter(|x| o.le.contains(x)).copied().collect(),
+            sums: self.sums.iter().filter(|x| o.sums.contains(x)).copied().collect(),
+            diffs: self.diffs.iter().filter(|x| o.diffs.contains(x)).copied().collect(),
         }
     }
     /// only facts on vregs outside `defd` (a loop's header: the facts its body cannot change)
@@ -170,6 +208,9 @@ impl State {
         self.lin.retain(|(d, x, _, _)| out(*d) && out(*x));
         self.rel.retain(|(_, _, x, y)| out(*x) && opo(y));
         self.le.retain(|(_, d, x)| out(*d) && out(*x));
+        let invariant = |f: &Arithmetic| out(f.result) && out(f.lhs) && out(f.rhs);
+        self.sums.retain(invariant);
+        self.diffs.retain(invariant);
     }
 }
 
@@ -335,7 +376,7 @@ fn bound_with(c: Cond, signed: bool, k: i64, have: Option<R>) -> Option<R> {
 }
 
 /// Facts that hold on the edge where `c != 0` is `taken`.
-fn refine(st: &mut State, c: u32, taken: bool) {
+fn refine(st: &mut State, c: u32, taken: bool, rangemath: bool) {
     let Some(&(_, cond, signed, x, y)) = st.cmp.iter().find(|f| f.0 == c) else { return };
     let cond = if taken { cond } else { negate(cond) };
     push_capped(&mut st.rel, (cond, signed, x, y));
@@ -346,6 +387,15 @@ fn refine(st: &mut State, c: u32, taken: bool) {
             }
         }
         Opnd::V(yv) => {
+            if rangemath && !signed {
+                if matches!(cond, Cond::Ge | Cond::Gt) {
+                    let swapped = if cond == Cond::Ge { Cond::Le } else { Cond::Lt };
+                    push_capped(&mut st.rel, (swapped, false, yv, Opnd::V(x)));
+                }
+                if let Some((lo, hi)) = ordered_pair(cond, x, yv) {
+                    refine_sum(st, lo, hi);
+                }
+            }
             // x < y: x below y's top, y above x's bottom (unsigned, or both natural)
             let (ax, ay) = (st.get(x), st.get(yv));
             let nat = |r: Option<R>| r.map_or(false, |r| r.hi <= i64::MAX as u64);
@@ -372,6 +422,24 @@ fn refine(st: &mut State, c: u32, taken: bool) {
                 }
             }
         }
+    }
+}
+
+/// On the edge `addend <= sum`, a wrapped unsigned sum would be strictly
+/// smaller than its addend. At a narrow width, the other *register* must
+/// also fit: (1u8 + 256) as u8 >= 1 says nothing about 256 <= 1.
+fn refine_sum(st: &mut State, lo: u32, hi: u32) {
+    if st.sums.is_empty() { return; }
+    let lows = same_as(st, lo);
+    let highs = same_as(st, hi);
+    for sum in &mut st.sums {
+        if sum.exact || !highs.contains(&sum.result) { continue; }
+        let Some(other) = sum.other_addend(&lows) else { continue };
+        if sum.bits < 64 && !lows.contains(&other) &&
+            !st.rng.get(&other).is_some_and(|r| r.hi < (1u64 << sum.bits)) { continue; }
+        sum.exact = true;
+        push_capped(&mut st.rel, (Cond::Le, false, sum.lhs, Opnd::V(sum.result)));
+        push_capped(&mut st.rel, (Cond::Le, false, sum.rhs, Opnd::V(sum.result)));
     }
 }
 
@@ -510,7 +578,7 @@ fn flip(c: Cond) -> Option<Cond> {
     }
 }
 
-fn decide_rel(st: &State, c: Cond, signed: bool, x: u32, y: Opnd) -> Option<bool> {
+fn basic_relation(st: &State, c: Cond, signed: bool, x: u32, y: Opnd) -> Option<bool> {
     let xs = same_as(st, x);
     let ys: Vec<Opnd> = match y {
         Opnd::V(v) => same_as(st, v).into_iter().map(Opnd::V).collect(),
@@ -615,7 +683,7 @@ fn decide_rel(st: &State, c: Cond, signed: bool, x: u32, y: Opnd) -> Option<bool
             continue;
         }
         // compare x with x + k (lhs_is_x: y = x + k) or x + k with x
-        let diff = if lhs_is_x { k } else { -k }; // y - x
+        let diff = if lhs_is_x { i128::from(k) } else { -i128::from(k) }; // y - x
         let t = match c {
             Cond::Lt => diff > 0,
             Cond::Le => diff >= 0,
@@ -637,6 +705,70 @@ fn decide_rel(st: &State, c: Cond, signed: bool, x: u32, y: Opnd) -> Option<bool
         }
         if f {
             return Some(false);
+        }
+    }
+    None
+}
+
+/// The ordered pair (smaller, larger) of a true comparison.
+fn ordered_pair(c: Cond, x: u32, y: u32) -> Option<(u32, u32)> {
+    match c {
+        Cond::Lt | Cond::Le => Some((x, y)),
+        Cond::Gt | Cond::Ge => Some((y, x)),
+        _ => None,
+    }
+}
+
+/// Establish a <= b without using another sum/difference proof. In
+/// particular, the select for min(remaining, offset) establishes a bound
+/// even if neither operand has a useful numerical interval.
+fn proves_le(st: &State, a: u32, b: u32) -> bool {
+    if a == b || st.get(a).zip(st.get(b)).is_some_and(|(x, y)| x.hi <= y.lo) { return true; }
+    if st.le.is_empty() && st.lin.is_empty() && st.rel.is_empty() { return false; }
+    let left = same_as(st, a);
+    let right = same_as(st, b);
+    if left.iter().any(|x| right.contains(x) ||
+        (!st.le.is_empty() && above(st, false, *x).iter().any(|v| right.contains(v)))) {
+        return true;
+    }
+    // A direct order, or two orders joined by one intermediate (possibly copied).
+    let mut after_a = Vec::new();
+    let mut before_b = Vec::new();
+    for &(cc, signed, x, rhs) in &st.rel {
+        let Opnd::V(y) = rhs else { continue };
+        let Some((lo, hi)) = ordered_pair(cc, x, y) else { continue };
+        if signed { continue; }
+        if left.contains(&lo) {
+            if right.contains(&hi) { return true; }
+            after_a.push(hi);
+        }
+        if right.contains(&hi) { before_b.push(lo); }
+    }
+    if !before_b.is_empty() && after_a.iter().any(|&v|
+        same_as(st, v).iter().any(|x| before_b.contains(x))) { return true; }
+    basic_relation(st, Cond::Le, false, a, Opnd::V(b)) == Some(true)
+}
+
+/// If start + len did not wrap and fits in limit, start <= limit - len.
+/// The same premises imply len <= limit even if the subtraction was seen
+/// before its no-borrow proof.
+fn decide_rel(st: &State, c: Cond, signed: bool, x: u32, y: Opnd, rangemath: bool) -> Option<bool> {
+    if let Some(t) = basic_relation(st, c, signed, x, y) { return Some(t); }
+    if !rangemath || signed || st.sums.is_empty() || st.diffs.is_empty() { return None; }
+    let Opnd::V(y) = y else { return None };
+    let (start, room, answer) = match c {
+        Cond::Le | Cond::Gt => (x, y, c == Cond::Le),
+        Cond::Ge | Cond::Lt => (y, x, c == Cond::Ge),
+        _ => return None,
+    };
+    let rooms = same_as(st, room);
+    let starts = same_as(st, start);
+    for diff in st.diffs.iter().filter(|d| d.bits == 64 && rooms.contains(&d.result)) {
+        let lengths = same_as(st, diff.rhs);
+        if st.sums.iter().any(|sum| sum.exact && sum.bits == 64 &&
+            sum.other_addend(&starts).is_some_and(|len| lengths.contains(&len)) &&
+            proves_le(st, sum.result, diff.lhs)) {
+            return Some(answer);
         }
     }
     None
@@ -670,10 +802,11 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     // the return ranges of the direct callees (`Func::call_summaries`; RELAX_OPT=-ipsummary: none)
     let sums: Vec<(u32, IpSummary)> = if relax_backend::stats::opt_off(options, "-ipsummary") { Vec::new() } else { f.call_summaries.iter().copied().filter(|x| x.1.return_range().is_some()).collect() };
     let sums = &sums[..];
+    let rangemath = !relax_backend::stats::opt_off(options, "-rangemath");
     if !any_iv || iv_off(options) {
         let mut ed = Edges::default();
-        let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums);
-        return thread_decided(f, &ed) | ch;
+        let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums, rangemath);
+        return thread_decided(f, &ed, rangemath) | ch;
     }
     // hypotheses found not to hold, per (header, vreg): left out of the next round
     let mut off: HashMap<(u32, u32), u8> = HashMap::default();
@@ -681,13 +814,13 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
         let mut g = f.clone();
         res.clear();
         let mut ed = Edges::default();
-        let ch = run(&mut g, &off, true, &mut res, Some(&mut ed), sums);
+        let ch = run(&mut g, &off, true, &mut res, Some(&mut ed), sums, rangemath);
         if iv_trace() {
             eprintln!("iv: round {} hyps {} failed {}", round, res.len(), res.iter().filter(|r| !r.1).count());
         }
         if res.iter().all(|r| r.1) {
             *f = g;
-            return thread_decided(f, &ed) | ch;
+            return thread_decided(f, &ed, rangemath) | ch;
         }
         let mut weaker = false;
         for (key, ok) in &res {
@@ -704,8 +837,8 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     }
     res.clear();
     let mut ed = Edges::default();
-    let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums);
-    thread_decided(f, &ed) | ch
+    let ch = run(f, &HashMap::default(), false, &mut res, Some(&mut ed), sums, rangemath);
+    thread_decided(f, &ed, rangemath) | ch
 }
 
 fn iv_trace() -> bool {
@@ -721,7 +854,7 @@ fn iv_off(options: &relax_session::Options) -> bool {
 /// reported in `res` as ((header, vreg), holds on every back edge).
 /// `out`: the states on the edges and the blocks' reverse-postorder numbers (thread_decided).
 /// `sums`: the direct callees whose result has a known range (sorted by slot).
-fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u32, u32), bool)>, out: Option<&mut Edges>, sums: &[(u32, IpSummary)]) -> bool {
+fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u32, u32), bool)>, out: Option<&mut Edges>, sums: &[(u32, IpSummary)], rangemath: bool) -> bool {
     let n = f.blocks.len();
     let reach = reachable(f);
     let idom = relax_backend::dom::idoms(f);
@@ -981,16 +1114,16 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                     let p = blk.pos.get(k).copied().unwrap_or(0) & !POS_PATCHED;
                     guard_calls.iter().any(|&(q, s)| q == p && s == *id)
                 });
-            changed |= step(&mut st, &mut blk.insts[k], &marks, if guarded { &[] } else { sums });
+            changed |= step(&mut st, &mut blk.insts[k], &marks, if guarded { &[] } else { sums }, rangemath);
         }
         // out-edges
         match blk.term {
             Term::Branch(c, t, e) if t != e => {
                 let mut a = st.clone();
-                refine(&mut a, c.0, true);
+                refine(&mut a, c.0, true, rangemath);
                 edge.insert((b, t), a);
                 let mut z = st;
-                refine(&mut z, c.0, false);
+                refine(&mut z, c.0, false, rangemath);
                 edge.insert((b, e), z);
             }
             _ => {
@@ -1037,7 +1170,7 @@ const THREAD_INSTS: usize = 8;
 /// once against a byte the decoder just loaded -- both decided on their edges, joined at the test.
 /// B is never a loop header (nor entered by irreducible flow): a copy of a header would enter its
 /// loop past it.
-fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
+fn thread_decided(f: &mut Func, ed: &Edges, rangemath: bool) -> bool {
     // RELAX_OPT=-threadedge: off (bisection)
     if relax_backend::stats::opt_env_off("-threadedge") {
         return false;
@@ -1075,7 +1208,7 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
             for i in &blk.insts {
                 let mut j = i.clone();
                 // (no call in a block that small is copied: no summary to read)
-                step(&mut st, &mut j, &ed.marks, &[]);
+                step(&mut st, &mut j, &ed.marks, &[], rangemath);
             }
             if let Some(R { lo, hi }) = st.get(c.0) {
                 if lo == hi {
@@ -1100,10 +1233,63 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
     true
 }
 
+/// (a + b) - a recovers the low bits of b, even if the addition wrapped.
+fn cancelled_addend(st: &State, sum: VReg, sub: VReg, ty: IntTy) -> Option<VReg> {
+    if st.sums.is_empty() { return None; }
+    let sums = same_as(st, sum.0);
+    let subs = same_as(st, sub.0);
+    st.sums.iter().filter(|f| u32::from(f.bits) >= bits(ty) && sums.contains(&f.result))
+        .find_map(|f| f.other_addend(&subs).map(VReg))
+}
+
+/// (limit - offset) + len stays within limit when both the subtraction
+/// and len <= offset are proven, in either operand order.
+fn difference_ceiling(st: &State, a: u32, b: u32, width: u8) -> Option<u32> {
+    if st.diffs.is_empty() { return None; }
+    let left = same_as(st, a);
+    let right = same_as(st, b);
+    for diff in st.diffs.iter().filter(|f| f.exact && f.bits == width) {
+        if (left.contains(&diff.result) && proves_le(st, b, diff.rhs)) ||
+            (right.contains(&diff.result) && proves_le(st, a, diff.rhs)) {
+            return Some(diff.lhs);
+        }
+    }
+    None
+}
+
+fn record_arithmetic(st: &mut State, i: &Inst, result_range: Option<R>) {
+    let Inst::IBin(op @ (IOp::Add | IOp::Sub), ty, VReg(d), VReg(a), VReg(b)) = *i else { return };
+    if ty.signed || d == a || d == b { return; }
+    let width = bits(ty) as u8;
+    let mut fact = Arithmetic { result: d, lhs: a, rhs: b, bits: width, exact: result_range.is_some() };
+    if op == IOp::Add {
+        if let Some(limit) = difference_ceiling(st, a, b, width) {
+            fact.exact = true;
+            let limits = same_as(st, limit);
+            let upper: Vec<_> = st.rel.iter().filter_map(|&(cc, signed, x, y)|
+                (!signed && cc == Cond::Le && limits.contains(&x)).then_some(y)).collect();
+            for y in upper { push_capped(&mut st.rel, (Cond::Le, false, d, y)); }
+            push_capped(&mut st.rel, (Cond::Le, false, d, Opnd::V(limit)));
+        }
+        if fact.exact {
+            push_capped(&mut st.rel, (Cond::Le, false, a, Opnd::V(d)));
+            push_capped(&mut st.rel, (Cond::Le, false, b, Opnd::V(d)));
+        }
+        fact.record(&mut st.sums);
+    } else {
+        // For a narrow subtraction, b <= a alone does not exclude discarded
+        // high bits. A fitting minuend bounds both full-width operands.
+        fact.exact = fact.exact || ((width == 64 || st.get(a).is_some_and(|r| r.hi <= nat_max(ty))) &&
+            proves_le(st, b, a));
+        if fact.exact { push_capped(&mut st.rel, (Cond::Le, false, d, Opnd::V(a))); }
+        fact.record(&mut st.diffs);
+    }
+}
+
 /// One instruction's transfer: decides the compares (and `(b + k) - b`) the state fixes, rewriting
 /// `i` into a constant, then applies its definitions to the state. Returns whether `i` changed.
 /// `sums`: the direct callees whose result has a known range (sorted by slot).
-fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u32, IpSummary)]) -> bool {
+fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u32, IpSummary)], rangemath: bool) -> bool {
     let mut changed = false;
     // A narrowing conversion is an identity when the full source value fits
     // in the nonnegative part of the destination. This includes comparisons
@@ -1112,6 +1298,19 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
         if st.get(src.0).is_some_and(|r| r.hi <= nat_max(to)) {
             *i = Inst::Mov(d, src);
             changed = true;
+        }
+    }
+    if rangemath {
+        if let Inst::IBin(IOp::Sub, ty, d, sum, sub) = *i {
+            if let Some(other) = cancelled_addend(st, sum, sub, ty) {
+                if bits(ty) == 64 || st.get(other.0).is_some_and(|r| r.hi <= nat_max(ty)) {
+                    *i = Inst::Mov(d, other);
+                    if d == other { return true; }
+                } else {
+                    *i = Inst::Conv(Conv::IntToInt(ty), d, other);
+                }
+                changed = true;
+            }
         }
     }
     let division = match *i {
@@ -1136,14 +1335,14 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
     let fold = match &*i {
         Inst::ICmpI(c, s, d, x, k) => {
             let by_rng = st.get(x.0).and_then(|rx| if *s && *k < 0 { if rx.hi <= i64::MAX as u64 { decide_neg(*c) } else { None } } else { decide(*c, *s, rx, konst(*k)) });
-            by_rng.or_else(|| decide_rel(st, *c, *s, x.0, Opnd::K(*k))).map(|t| (*d, t))
+            by_rng.or_else(|| decide_rel(st, *c, *s, x.0, Opnd::K(*k), rangemath)).map(|t| (*d, t))
         }
         Inst::ICmp(c, s, d, x, y) => {
             let by_rng = match (st.get(x.0), st.get(y.0)) {
                 (Some(a), Some(b)) => decide(*c, *s, a, b),
                 _ => None,
             };
-            by_rng.or_else(|| decide_rel(st, *c, *s, x.0, Opnd::V(y.0))).map(|t| (*d, t))
+            by_rng.or_else(|| decide_rel(st, *c, *s, x.0, Opnd::V(y.0), rangemath)).map(|t| (*d, t))
         }
         _ => None,
     };
@@ -1245,6 +1444,7 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>, sums: &[(u3
     for d in &ds {
         st.kill(*d);
     }
+    if rangemath { record_arithmetic(st, i, r); }
     for c in copied {
         push_capped(&mut st.rel, c);
     }
@@ -1342,6 +1542,11 @@ fn decide_neg(c: Cond) -> Option<bool> {
 mod tests {
     use super::*;
 
+    fn transfer(st: &mut State, mut i: Inst) -> Inst {
+        step(st, &mut i, &HashMap::default(), &[], true);
+        i
+    }
+
     #[test]
     fn decide_intervals() {
         let a = R { lo: 0, hi: 32767 };
@@ -1360,9 +1565,67 @@ mod tests {
             let mut state = State::default();
             state.rng.insert(src.0, R { lo: 0, hi });
             let mut i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
-            assert_eq!(step(&mut state, &mut i, &HashMap::default(), &[]), keep_value);
+            assert_eq!(step(&mut state, &mut i, &HashMap::default(), &[], true), keep_value);
             assert_eq!(matches!(i, Inst::Mov(d, s) if d == dst && s == src), keep_value);
         }
+        // (x + y) - x recovers only as many bits as the subtraction keeps.
+        // An in-place conversion must discard y's old facts; a self-move preserves them.
+        let sum = VReg(2);
+        for signed in [false, true] {
+            let ty = IntTy { bits: 8, signed };
+            let mut st = State::default();
+            transfer(&mut st, Inst::Iconst(dst, 255));
+            transfer(&mut st, Inst::IBin(IOp::Add, U64, sum, src, dst));
+            let sub = transfer(&mut st, Inst::IBin(IOp::Sub, ty, dst, sum, src));
+            if signed {
+                assert!(matches!(sub, Inst::Conv(Conv::IntToInt(t), d, s) if t == ty && d == dst && s == dst));
+                assert_eq!(st.get(dst.0), None, "255 becomes -1");
+                assert!(st.sums.is_empty());
+            } else {
+                assert!(matches!(sub, Inst::Mov(d, s) if d == dst && s == dst));
+                assert_eq!(st.get(dst.0), Some(konst(255)));
+                assert_eq!(st.sums.len(), 1);
+            }
+        }
+        let mut st = State::default();
+        let byte = IntTy { bits: 8, signed: false };
+        transfer(&mut st, Inst::Iconst(dst, 256));
+        transfer(&mut st, Inst::IBin(IOp::Add, byte, sum, src, dst));
+        let cmp = VReg(3);
+        transfer(&mut st, Inst::ICmp(Cond::Lt, false, cmp, sum, src));
+        refine(&mut st, cmp.0, false, true);
+        assert!(!st.sums[0].exact, "narrow sum >= src cannot bound the full other addend");
+        let sub = transfer(&mut st, Inst::IBin(IOp::Sub, U64, dst, sum, src));
+        assert!(matches!(sub, Inst::IBin(IOp::Sub, ..)), "the add lost upper bits needed by the sub");
+    }
+
+    #[test]
+    fn copy_within_bounds_through_min_and_register_updates() {
+        let [orig, off, request, limit, cmp, start, len, end, saved] = std::array::from_fn(|i| VReg(i as u32));
+        let mut st = State::default();
+        transfer(&mut st, Inst::ICmp(Cond::Gt, false, cmp, orig, limit));
+        refine(&mut st, cmp.0, false, true);
+        transfer(&mut st, Inst::ICmp(Cond::Lt, false, cmp, orig, off));
+        refine(&mut st, cmp.0, false, true);
+        transfer(&mut st, Inst::IBin(IOp::Sub, U64, start, orig, off));
+        transfer(&mut st, Inst::ICmp(Cond::Lt, false, cmp, request, off));
+        transfer(&mut st, Inst::Sel(len, cmp, request, off));
+        transfer(&mut st, Inst::Mov(saved, off));
+        transfer(&mut st, Inst::Iconst(off, 0));
+        // The saved offset still ties min(request, saved) to orig - saved.
+        transfer(&mut st, Inst::IBin(IOp::Add, U64, end, len, start));
+        for max in [orig, limit] {
+            let folded = transfer(&mut st, Inst::ICmp(Cond::Gt, false, cmp, end, max));
+            assert!(matches!(folded, Inst::Iconst(_, 0)), "end <= {max:?}");
+        }
+        let mut other_edge = st.clone();
+        transfer(&mut other_edge, Inst::Iconst(saved, 7));
+        assert!(st.join(&other_edge).diffs.is_empty(), "old difference is unavailable at the join");
+        let mut defined = vec![false; 9];
+        defined[len.0 as usize] = true;
+        st.keep_outside(&defined);
+        assert!(st.sums.is_empty(), "loop defines an addend");
+        assert_eq!(st.diffs.len(), 1, "the loop-invariant difference survives");
     }
 
     #[test]
@@ -1401,26 +1664,26 @@ mod tests {
         st.rng.insert(1, R { lo: 1, hi: u32::MAX as u64 - 1 });
         st.rel.push((Cond::Lt, false, 1, Opnd::V(2)));
         st.lin.push((3, 1, -1, 32));
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 3, Opnd::V(2)), Some(true));
-        assert_eq!(decide_rel(&st, Cond::Ge, false, 3, Opnd::V(2)), Some(false));
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 3, Opnd::V(2), true), Some(true));
+        assert_eq!(decide_rel(&st, Cond::Ge, false, 3, Opnd::V(2), true), Some(false));
         // i - 2 may wrap when i may be 1: nothing
         st.lin.push((4, 1, -2, 32));
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 4, Opnd::V(2)), None);
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 4, Opnd::V(2), true), None);
         // i <= n only: i - 1 < n, but i itself not
         let mut st = State::default();
         st.rng.insert(1, R { lo: 1, hi: 100 });
         st.rel.push((Cond::Le, false, 1, Opnd::V(2)));
         st.lin.push((3, 1, -1, 64));
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 3, Opnd::V(2)), Some(true));
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 1, Opnd::V(2)), None);
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 3, Opnd::V(2), true), Some(true));
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 1, Opnd::V(2), true), None);
         // x < t, y = t + 1 (no wrap): x < y; with t possibly at the top of its type: nothing
         let mut st = State::default();
         st.rng.insert(5, R { lo: 0, hi: 1000 });
         st.rel.push((Cond::Lt, false, 6, Opnd::V(5)));
         st.lin.push((7, 5, 1, 32));
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7)), Some(true));
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7), true), Some(true));
         st.rng.insert(5, R { lo: 0, hi: u32::MAX as u64 });
-        assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7)), None);
+        assert_eq!(decide_rel(&st, Cond::Lt, false, 6, Opnd::V(7), true), None);
     }
 
     #[test]

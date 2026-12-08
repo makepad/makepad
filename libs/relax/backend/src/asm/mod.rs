@@ -793,11 +793,49 @@ impl Ctx {
         self.cur
     }
 
-    /// Parses an expression at toks[*i..] (LLVM AsmParser::parseExpression precedence: `|`
-    /// < `^` < `&` < `<< >>` < `+ -` < `* / %` < unary). Stops before a token it does not take
-    /// (`,` `]` `)`, a relocation specifier `@`, end).
+    /// Parses an expression at toks[*i..] (LLVM AsmParser::parseExpression precedence: `||`
+    /// < `&&` < `== != <> < <= > >=` < `|` < `^` < `&` < `<< >>` < `+ -` < `* / %` < unary).
+    /// Stops before a token it does not take (`,` `]` `)`, a relocation specifier `@`, end).
     pub fn expr(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
-        self.expr_or(t, i)
+        self.expr_lor(t, i)
+    }
+    fn expr_lor(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_land(t, i)?;
+        while t.get(*i).is_some_and(|x| x.is(b'|')) && t.get(*i + 1).is_some_and(|x| x.is(b'|')) {
+            *i += 2;
+            let b = self.expr_land(t, i)?;
+            a = Self::bin(a, b, |x, y| ((x != 0) || (y != 0)) as i128)?;
+        }
+        Ok(a)
+    }
+    fn expr_land(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_cmp(t, i)?;
+        while t.get(*i).is_some_and(|x| x.is(b'&')) && t.get(*i + 1).is_some_and(|x| x.is(b'&')) {
+            *i += 2;
+            let b = self.expr_cmp(t, i)?;
+            a = Self::bin(a, b, |x, y| ((x != 0) && (y != 0)) as i128)?;
+        }
+        Ok(a)
+    }
+    fn expr_cmp(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
+        let mut a = self.expr_or(t, i)?;
+        loop {
+            let (len, cmp): (usize, fn(i128, i128) -> bool) = match (t.get(*i), t.get(*i + 1)) {
+                (Some(Tok::Punct(b'=')), Some(Tok::Punct(b'='))) => (2, |x, y| x == y),
+                (Some(Tok::Punct(b'!')), Some(Tok::Punct(b'='))) => (2, |x, y| x != y),
+                (Some(Tok::Punct(b'<')), Some(Tok::Punct(b'>'))) => (2, |x, y| x != y),
+                (Some(Tok::Punct(b'<')), Some(Tok::Punct(b'='))) => (2, |x, y| x <= y),
+                (Some(Tok::Punct(b'>')), Some(Tok::Punct(b'='))) => (2, |x, y| x >= y),
+                (Some(Tok::Punct(b'<')), next) if !next.is_some_and(|x| x.is(b'<')) => (1, |x, y| x < y),
+                (Some(Tok::Punct(b'>')), next) if !next.is_some_and(|x| x.is(b'>')) => (1, |x, y| x > y),
+                _ => break,
+            };
+            *i += len;
+            let b = self.expr_or(t, i)?;
+            // GNU as / LLVM MCExpr: comparison evaluates to -1 (all-ones) for true, 0 for false.
+            a = Self::bin(a, b, |x, y| if cmp(x, y) { -1 } else { 0 })?;
+        }
+        Ok(a)
     }
     fn expr_or(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
         let mut a = self.expr_xor(t, i)?;
@@ -819,7 +857,7 @@ impl Ctx {
     }
     fn expr_and(&self, t: &[Tok], i: &mut usize) -> Result<Value, String> {
         let mut a = self.expr_shift(t, i)?;
-        while t.get(*i).is_some_and(|x| x.is(b'&')) {
+        while t.get(*i).is_some_and(|x| x.is(b'&')) && !t.get(*i + 1).is_some_and(|x| x.is(b'&')) {
             *i += 1;
             let b = self.expr_shift(t, i)?;
             a = Self::bin(a, b, |x, y| x & y)?;
@@ -911,7 +949,7 @@ impl Ctx {
             }
             Some(Tok::Punct(b'(')) => {
                 *i += 1;
-                let v = self.expr_or(t, i)?;
+                let v = self.expr(t, i)?;
                 if !t.get(*i).is_some_and(|x| x.is(b')')) {
                     return Err("expression: expected `)`".to_string());
                 }
@@ -1190,6 +1228,37 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                 si = end;
                 macros.insert(mname.clone(), Macro { params, body });
             }
+            ".if" | ".ifeq" | ".ifne" | ".iflt" | ".ifle" | ".ifgt" | ".ifge" | ".ifdef" | ".ifndef" => {
+                let (arms, end) = split_conditional(stmts, line, &d, args, si)?;
+                si = end;
+                for arm in arms {
+                    let take = match arm.kind {
+                        CondKind::Expr(ref expr_toks, cmp) => {
+                            let mut i = 0;
+                            let v = ctx.const_expr(expr_toks, &mut i).map_err(|m| err(arm.line, m))?;
+                            if i != expr_toks.len() {
+                                return Err(err(arm.line, "unexpected tokens in conditional expression"));
+                            }
+                            cmp(v)
+                        }
+                        CondKind::Defined(ref sym_toks, want_defined) => {
+                            let sym = match sym_toks.first() {
+                                Some(Tok::Ident(n)) if sym_toks.len() == 1 => n.as_str(),
+                                _ => return Err(err(arm.line, ".ifdef/.ifndef needs a symbol name")),
+                            };
+                            let is_def = ctx.sets.contains_key(sym)
+                                || ctx.labels.contains_key(&LabelId::Named(sym.to_string()));
+                            is_def == want_defined
+                        }
+                        CondKind::Else => true,
+                    };
+                    if take {
+                        run(ctx, enc, &arm.body, macros, depth + 1)?;
+                        break;
+                    }
+                }
+            }
+            ".elseif" | ".else" | ".endif" => return Err(err(line, format!("unmatched {}", d))),
             ".endr" | ".endm" => return Err(err(line, format!("unmatched {}", d))),
             ".set" | ".equ" => {
                 let parts = split_commas(args);
@@ -1270,7 +1339,7 @@ fn run(ctx: &mut Ctx, enc: &mut dyn Encoder, stmts: &[Stmt], macros: &mut HashMa
                     ".byte" => 1,
                     ".short" | ".hword" | ".2byte" | ".value" => 2,
                     // .word is 4 bytes on arm64 and 2 on x86 (GNU as / LLVM)
-                    ".word" if cfg!(not(target_arch = "aarch64")) => 2,
+                    ".word" if !ctx.arch.is_arm64() => 2,
                     ".word" | ".long" | ".int" | ".4byte" => 4,
                     _ => 8,
                 };
@@ -1573,6 +1642,79 @@ fn object_literal_pools_follow_their_section() {
     assert_eq!(&obj.sections[head].bytes[..4], &[0x41, 0, 0, 0x58]);
     assert_eq!(obj.fixups, vec![Fixup { section: head as u32, at: 8, kind: FixKind::Abs64,
         target: Value::Sym(SymRef::Name("entry".into()), 8) }]);
+}
+
+#[derive(Clone)]
+enum CondKind {
+    Expr(Vec<Tok>, fn(i128) -> bool),
+    Defined(Vec<Tok>, bool),
+    Else,
+}
+
+#[derive(Clone)]
+struct CondArm {
+    line: u32,
+    kind: CondKind,
+    body: Vec<Stmt>,
+}
+
+fn cond_kind(dir: &str, args: &[Tok]) -> CondKind {
+    match dir {
+        ".if" | ".ifne" | ".elseif" => CondKind::Expr(args.to_vec(), |v| v != 0),
+        ".ifeq" => CondKind::Expr(args.to_vec(), |v| v == 0),
+        ".iflt" => CondKind::Expr(args.to_vec(), |v| v < 0),
+        ".ifle" => CondKind::Expr(args.to_vec(), |v| v <= 0),
+        ".ifgt" => CondKind::Expr(args.to_vec(), |v| v > 0),
+        ".ifge" => CondKind::Expr(args.to_vec(), |v| v >= 0),
+        ".ifdef" => CondKind::Defined(args.to_vec(), true),
+        ".ifndef" => CondKind::Defined(args.to_vec(), false),
+        _ => CondKind::Else,
+    }
+}
+
+fn is_cond_open(d: &str) -> bool {
+    matches!(d, ".if" | ".ifeq" | ".ifne" | ".iflt" | ".ifle" | ".ifgt" | ".ifge" | ".ifdef" | ".ifndef")
+}
+
+/// Splits a `.if` / `.ifdef` / `.ifndef` ... `.elseif` ... `.else` ... `.endif` block into
+/// arms without evaluating or parsing skipped branches. Returns the arms and the index past `.endif`.
+fn split_conditional(stmts: &[Stmt], open_line: u32, open_dir: &str, open_args: &[Tok], from: usize) -> Result<(Vec<CondArm>, usize), AsmError> {
+    let mut arms = Vec::new();
+    let mut cur_line = open_line;
+    let mut cur_kind = cond_kind(open_dir, open_args);
+    let mut arm_start = from;
+    let mut seen_else = false;
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < stmts.len() {
+        if let Some(Tok::Ident(n)) = stmts[i].toks.first() {
+            let d = n.to_ascii_lowercase();
+            if is_cond_open(&d) {
+                depth += 1;
+            } else if d == ".endif" {
+                if depth == 0 {
+                    arms.push(CondArm { line: cur_line, kind: cur_kind, body: stmts[arm_start..i].to_vec() });
+                    return Ok((arms, i + 1));
+                }
+                depth -= 1;
+            } else if depth == 0 && (d == ".elseif" || d == ".else") {
+                if seen_else {
+                    return Err(err(stmts[i].line, format!("{} after .else", d)));
+                }
+                arms.push(CondArm { line: cur_line, kind: cur_kind, body: stmts[arm_start..i].to_vec() });
+                cur_line = stmts[i].line;
+                if d == ".else" {
+                    seen_else = true;
+                    cur_kind = CondKind::Else;
+                } else {
+                    cur_kind = cond_kind(".elseif", &stmts[i].toks[1..]);
+                }
+                arm_start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    Err(err(open_line, format!("no .endif for {}", open_dir)))
 }
 
 /// The statements between stmts[from..] and the matching end directive; returns them and the

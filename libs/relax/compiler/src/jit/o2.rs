@@ -291,6 +291,7 @@ pub(super) unsafe fn o2_superseded_at(up: *mut Unit, id: u32, offer_wait_ns: u64
         return false;
     }
     u.fns[id as usize].o3.load(Ordering::Relaxed)
+        || u.fns[id as usize].o3_baseline.load(Ordering::Acquire)
         || TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
         || COUNTING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id && !e.parked)
         || PROFILED_HEAT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.id == id)
@@ -491,24 +492,48 @@ pub(super) fn drain_pending_stub_arms() {
     if up.is_null() { return; }
     let ids: Vec<_> = pending.into_iter().filter_map(|(unit, id)| (unit == up as usize).then_some(id)).collect();
     if ids.is_empty() { return; }
-    owner::publish(|| unsafe {
-        if TIER_UNIT.load(Ordering::Acquire) == up { (&mut *up).materialize_unfinal_stubs(&ids); }
+    let retry = owner::publish(|| unsafe {
+        if TIER_UNIT.load(Ordering::Acquire) == up { (&mut *up).materialize_unfinal_stubs(&ids) } else { Vec::new() }
     });
+    if !retry.is_empty() {
+        let mut pending = PENDING_STUB_ARMS.lock().unwrap_or_else(|e| e.into_inner());
+        for id in retry {
+            let request = (up as usize, id);
+            if !pending.contains(&request) {
+                crate::zone_alloc::kept_with(|| pending.push(request));
+            }
+        }
+    }
 }
 
 impl Unit {
-    unsafe fn materialize_unfinal_stubs(&mut self, ids: &[u32]) {
-        let Some(threshold) = self.tier1.as_ref().map(|t| t.threshold) else { return };
+    pub(super) unsafe fn materialize_unfinal_stubs(&mut self, ids: &[u32]) -> Vec<u32> {
+        let Some(threshold) = self.tier1.as_ref().map(|t| t.threshold) else { return Vec::new() };
+        let mut retry = Vec::new();
         for &id in ids {
             if id as usize >= self.fns.len() { continue; }
             let rec = tier_rec(&self.slots, id);
-            if (*rec.add(5)).load(Ordering::Acquire) & STORED_PARKED == 0
-                && self.ensure_count_stub_for_final(id, false) && settle_unfinal(self, id, threshold) {
+            if (*rec.add(5)).load(Ordering::Acquire) & STORED_PARKED != 0 {
+                continue;
+            }
+            if self.ensure_count_stub_for_final(id, false) && settle_unfinal(self, id, threshold) {
                 self.propagate_aliases(id, SlotWord::of(&self.slots, id).load(Ordering::SeqCst));
                 PGO_LOOP_UNFINALS.fetch_add(1, Ordering::Relaxed);
                 tier_charge(rec, (threshold / LOOP_CHUNK_DIV).max(1));
+                continue;
+            }
+            let f = &self.fns[id as usize];
+            let st = (*rec.add(3)).load(Ordering::Acquire);
+            if f.compiled && f.code != 0 && f.alias_of.is_none()
+                && !matches!(f.key, FnKey::Ctfe(_)) && self.forward_of(id).is_none()
+                && SlotWord::of(&self.slots, id).load(Ordering::SeqCst) == f.code
+                && (st == T_FINAL || is_unfinal_tok(st))
+                && ((*rec.add(2)).load(Ordering::Acquire) == 0 || (*rec.add(1)).load(Ordering::Acquire) != f.code)
+            {
+                retry.push(id);
             }
         }
+        retry
     }
 }
 
@@ -751,6 +776,7 @@ pub(super) fn settle_eager_due(wall: u64) -> bool {
 /// queued, slots made final). Running: a cost rate since the window's checkpoint (or the slot's
 /// last cost check in it) of at least the O3 threshold's rate / settle_div().
 pub(super) unsafe fn settle_sweep(up: *mut Unit) -> (u64, u64, u64) {
+    let _active = SettleSweepGuard::enter();
     let u = &*up;
     let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return (0, 0, 0) };
     let bar = (threshold / settle_div()).max(1);
@@ -811,21 +837,19 @@ pub(super) unsafe fn settle_sweep(up: *mut Unit) -> (u64, u64, u64) {
 /// Unit::alias_word). Unit lock held (owner): the alias index is the owner's.
 pub(super) unsafe fn settle_final(u: &Unit, id: u32) -> bool {
     let rec = tier_rec(&u.slots, id);
-    if (*rec.add(3)).compare_exchange(T_COUNTING, T_FINAL, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if (*rec.add(3)).compare_exchange(T_COUNTING, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
-    // (word 4 is the time of the last loop chunk while final, word 7 the start of its run of close
-    // chunks: rt_loop_hot)
     let now = tier_clock();
     (*rec.add(4)).store(now, Ordering::Relaxed);
     (*rec.add(7)).store(now, Ordering::Relaxed);
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let stub = (*rec.add(2)).load(Ordering::Relaxed);
+    let code = (*rec.add(1)).load(Ordering::Acquire);
+    let stub = (*rec.add(2)).load(Ordering::Acquire);
     let s = SlotWord::of(&u.slots, id);
     let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
-    // (the word as it is now: a racing unfinal's count stub keeps the aliases on the thunk)
-    u.propagate_aliases(id, s.load(Ordering::SeqCst));
     FINAL_SLOTS.fetch_add(1, Ordering::Relaxed);
+    (*rec.add(3)).store(T_FINAL, Ordering::SeqCst);
+    u.propagate_aliases(id, s.load(Ordering::SeqCst));
     true
 }
 
@@ -865,17 +889,39 @@ pub(super) unsafe fn stored_tier_verdict(u: &Unit, id: u32, v: crate::cache::Tie
 /// left to settle_rearm_all, which makes it a stub.
 pub(super) unsafe fn settle_unfinal(u: &Unit, id: u32, threshold: u64) -> bool {
     let rec = tier_rec(&u.slots, id);
-    let stub = (*rec.add(2)).load(Ordering::Acquire);
+    let stub = (*rec.add(2)).load(Ordering::SeqCst);
     if stub == 0 { return false; }
-    if (*rec.add(3)).compare_exchange(T_FINAL, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    let tok = next_unfinal_tok();
+    debug_assert!(is_unfinal_tok(tok));
+    if (*rec.add(3)).compare_exchange(T_FINAL, tok, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return false;
+    }
+    // Re-verify `rec[2]` after claiming `T_FINAL -> tok` (Ruling 3 O3Baseline T_FINAL handoff
+    // and live-patch stale-stub invalidation).
+    if (*rec.add(2)).load(Ordering::SeqCst) != stub {
+        let _ = (*rec.add(3)).compare_exchange(tok, T_FINAL, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
+    let code = (*rec.add(1)).load(Ordering::Acquire);
+    let s = SlotWord::of(&u.slots, id);
+    if s.load(Ordering::SeqCst) != code || (*rec.add(3)).load(Ordering::SeqCst) != tok {
+        let _ = (*rec.add(3)).compare_exchange(tok, T_FINAL, Ordering::SeqCst, Ordering::SeqCst);
         return false;
     }
     let (now, wall) = tier_clocks();
     tier_count_fresh(rec, threshold, now, wall);
+    if s.compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        let _ = (*rec.add(3)).compare_exchange(tok, T_FINAL, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
     (*rec.add(5)).fetch_and(!(STORED_PARKED | STORED_FINAL), Ordering::Relaxed);
+    if (*rec.add(3)).compare_exchange(tok, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        // Owner path (`arm_after_patch` / `rearm_sandbox_counter`) invalidated `tok` after
+        // `s.CAS(code, stub)`; strip our stale `stub` if still present (no-op if overwritten).
+        let _ = s.compare_exchange(stub, code, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
     FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let _ = SlotWord::of(&u.slots, id).compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst);
     true
 }
 
@@ -884,21 +930,20 @@ pub(super) unsafe fn settle_unfinal(u: &Unit, id: u32, threshold: u64) -> bool {
 /// code is in its slot than the code it counted.
 pub(super) unsafe fn settle_recount(u: &Unit, id: u32, threshold: u64, now: u64, wall: u64) -> bool {
     let rec = tier_rec(&u.slots, id);
-    let code = (*rec.add(1)).load(Ordering::Relaxed);
-    let stub = (*rec.add(2)).load(Ordering::Relaxed);
+    let code = (*rec.add(1)).load(Ordering::Acquire);
+    let stub = (*rec.add(2)).load(Ordering::Acquire);
     if stub == 0 || SlotWord::of(&u.slots, id).load(Ordering::SeqCst) != code {
         return false;
     }
-    // (the raised bar before the count: a racing loop chunk never checks it at the threshold)
-    (*rec.add(5)).fetch_or(STORED_RECOUNT, Ordering::Relaxed);
-    if (*rec.add(3)).compare_exchange(T_FINAL, T_COUNTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        (*rec.add(5)).fetch_and(!STORED_RECOUNT, Ordering::Relaxed);
+    if (*rec.add(3)).compare_exchange(T_FINAL, T_REARMING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
+    (*rec.add(5)).fetch_or(STORED_RECOUNT, Ordering::Relaxed);
     tier_count_fresh(rec, threshold, now, wall);
+    let _ = SlotWord::of(&u.slots, id).compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst);
+    (*rec.add(3)).store(T_COUNTING, Ordering::SeqCst);
     FINAL_SLOTS.fetch_sub(1, Ordering::Relaxed);
     RECOUNTS[0].fetch_add(1, Ordering::Relaxed);
-    let _ = SlotWord::of(&u.slots, id).compare_exchange(code, stub, Ordering::SeqCst, Ordering::SeqCst);
     true
 }
 
@@ -922,12 +967,29 @@ pub(super) unsafe fn settle_rearm_all(up: *mut Unit, keep_stored: bool) -> (u64,
     let u = &mut *up;
     let Some(threshold) = u.tier1.as_ref().map(|t| t.threshold) else { return (0, 0, 0) };
     let (mut n, mut recounted, mut kept) = (0, 0, 0);
-    let missing: Vec<_> = (0..u.fns.len() as u32).filter(|&id| {
+    let mut missing_stored = Vec::new();
+    let mut missing_unfinal = Vec::new();
+    for id in 0..u.fns.len() as u32 {
         let rec = tier_rec(&u.slots, id);
-        (*rec.add(3)).load(Ordering::Acquire) == T_FINAL && (*rec.add(2)).load(Ordering::Acquire) == 0
-            && (!keep_stored || (*rec.add(5)).load(Ordering::Relaxed) & STORED_PARKED == 0)
-    }).collect();
-    u.materialize_final_stubs_batch(&missing, keep_stored);
+        if (*rec.add(3)).load(Ordering::Acquire) != T_FINAL {
+            continue;
+        }
+        let w5 = (*rec.add(5)).load(Ordering::Relaxed);
+        let stub = (*rec.add(2)).load(Ordering::Acquire);
+        if keep_stored && w5 & STORED_FINAL != 0 {
+            if w5 & STORED_PARKED == 0 && stub == 0 {
+                missing_stored.push(id);
+            }
+        } else if stub == 0 || (*rec.add(1)).load(Ordering::Acquire) != SlotWord::of(&u.slots, id).load(Ordering::SeqCst) {
+            missing_unfinal.push(id);
+        }
+    }
+    if !missing_stored.is_empty() {
+        u.materialize_final_stubs_batch(&missing_stored, true);
+    }
+    if !missing_unfinal.is_empty() {
+        u.materialize_final_stubs_batch(&missing_unfinal, false);
+    }
     let (now, wall) = tier_clocks();
     for id in 0..u.fns.len() as u32 {
         let rec = tier_rec(&u.slots, id);
@@ -949,12 +1011,6 @@ pub(super) unsafe fn settle_rearm_all(up: *mut Unit, keep_stored: bool) -> (u64,
             continue;
         }
         n += 1;
-        // other code went into the slot while it was final (a patch, an O2 / O1v install): a count
-        // stub for that code
-        let word = SlotWord::of(&u.slots, id).load(Ordering::SeqCst);
-        if word != (*rec.add(2)).load(Ordering::Relaxed) && u.fns[id as usize].compiled && word == u.fns[id as usize].code {
-            u.rearm_counter(id, word);
-        }
         u.propagate_aliases(id, SlotWord::of(&u.slots, id).load(Ordering::SeqCst));
     }
     (n, recounted, kept)
@@ -994,6 +1050,7 @@ pub(super) unsafe fn o2_twin_base(up: *mut Unit, id: u32) -> bool {
 pub(super) unsafe fn o2_base_as(up: *mut Unit, id: u32, kind: queue::O2Kind) -> bool {
     if !queue::takes_jobs() { return false; }
     let u = &*up;
+    if (id as usize) < u.fns.len() && u.fns[id as usize].o3_baseline.load(Ordering::Acquire) { return false; }
     if (id as usize) >= u.fns.len() || matches!(u.fns[id as usize].key, FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_)) || u.cache.is_none() {
         return false;
     }
@@ -1545,6 +1602,11 @@ pub(super) unsafe fn o2_finish(up: *mut Unit, d: O2Done, cut: bool) {
         }
     };
     let u = &*up;
+    if u.fns[id as usize].o3_baseline.load(Ordering::Acquire) {
+        store_done(done);
+        dropped(D_KEPT);
+        return;
+    }
     // (base: a cold slot's verified rebuild made baseline code, o1v_base)
     let (c, base, reached_callees) = match built {
         Ok(Ok((func, inlined, c))) if !stale && !cut && {

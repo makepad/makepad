@@ -58,6 +58,8 @@ impl CfgSet {
             CfgSet::ios_arm64(sess, features)
         } else if cfg!(windows) {
             CfgSet::windows_x64(sess, features)
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            CfgSet::linux_arm64(sess, features)
         } else {
             CfgSet::linux_x64(sess, features)
         }
@@ -183,6 +185,34 @@ impl CfgSet {
         }
         CfgSet { session: sess.clone(), set }
     }
+
+    /// aarch64 Linux, release (no debug_assertions), panic=abort, not test.
+    pub fn linux_arm64(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
+        let mut set = Vec::new();
+        for s in [
+            "unix",
+            "target_os=linux",
+            "target_family=unix",
+            "target_arch=aarch64",
+            "target_pointer_width=64",
+            "target_endian=little",
+            "target_env=gnu",
+            "target_vendor=unknown",
+            "target_has_atomic=8",
+            "target_has_atomic=16",
+            "target_has_atomic=32",
+            "target_has_atomic=64",
+            "target_has_atomic=ptr",
+            "panic=abort",
+            "target_feature=neon",
+        ] {
+            set.push(s.to_string());
+        }
+        for f in features {
+            set.push(format!("feature={}", f));
+        }
+        CfgSet { session: sess.clone(), set }
+    }
     /// x86_64-pc-windows-gnu (`rustc --print cfg --target x86_64-pc-windows-gnu`), release,
     /// panic=abort, not test.
     pub fn windows_x64(sess: &std::sync::Arc<crate::Session>, features: &[String]) -> CfgSet {
@@ -255,6 +285,8 @@ impl CfgSet {
             "aarch64-apple-darwin"
         } else if self.has("target_os=ios") {
             "aarch64-apple-ios"
+        } else if self.has("target_arch=aarch64") {
+            "aarch64-unknown-linux-gnu"
         } else {
             "x86_64-unknown-linux-gnu"
         }

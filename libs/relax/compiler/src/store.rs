@@ -244,8 +244,16 @@ impl Write for PayloadWriter<'_> {
     }
     fn flush(&mut self) -> std::io::Result<()> { self.out.flush() }
 }
+/// Minimum entry payload size (in bytes) considered for `KIND_LZ4` compression.
+/// Under MakepadOS (`feature = "makepados"`), entries >= 256 bytes use LZ4 to stay within
+/// the 160-512 MiB SD store budget.
+#[cfg(feature = "makepados")]
+pub const COMPRESS_MIN_BYTES: usize = 256;
+#[cfg(not(feature = "makepados"))]
+pub const COMPRESS_MIN_BYTES: usize = 128;
+
 fn smaller_frame(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 128 { return None; }
+    if raw.len() < COMPRESS_MIN_BYTES { return None; }
     let frame = relax_base::lz4::compress_framed(raw);
     (frame.len() as u64 * 10 < raw.len() as u64 * 9).then_some(frame)
 }
@@ -540,13 +548,13 @@ fn fresh_epoch() -> Option<u64> {
 }
 
 /// The machine's boot: an identity that changes at every kernel start.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(feature = "makepados", target_os = "linux", target_os = "android"))]
 fn boot_identity() -> Option<Vec<u8>> {
     let b = std::fs::read("/proc/sys/kernel/random/boot_id").ok()?;
     (b.len() >= 32).then_some(b)
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(not(feature = "makepados"), target_vendor = "apple"))]
 fn boot_identity() -> Option<Vec<u8>> {
     // not kern.boottime: it moves when the clock is set
     extern "C" {
@@ -558,7 +566,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     (r == 0 && n >= 32).then(|| b[..n].to_vec())
 }
 
-#[cfg(windows)]
+#[cfg(all(not(feature = "makepados"), windows))]
 fn boot_identity() -> Option<Vec<u8>> {
     // SystemTimeOfDayInformation (3): BootTime, CurrentTime, TimeZoneBias (i64 each), TimeZoneId,
     // a reserved u32, BootTimeBias, SleepTimeBias (u64 each). BootTime is the kernel's start in
@@ -574,7 +582,7 @@ fn boot_identity() -> Option<Vec<u8>> {
     (r >= 0 && b[0] != 0).then(|| b[0].to_le_bytes().to_vec())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+#[cfg(all(not(feature = "makepados"), not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))))]
 fn boot_identity() -> Option<Vec<u8>> {
     None
 }
@@ -2577,6 +2585,193 @@ pub fn delete_checked(p: &Path) -> bool {
     f.try_lock().is_ok() && f.read_exact(&mut magic).is_ok() && &magic == MAGIC && still_at(&f, p) && std::fs::remove_file(p).is_ok()
 }
 
+/// Summary returned by [`prune_to_budget`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub files_removed: usize,
+    pub stale_generations_removed: usize,
+    pub other_build_removed: usize,
+    pub lru_removed: usize,
+}
+
+// A generation-zero name may already be unlinked while a newer generation remains live.
+fn canonical_store_path(p: &Path) -> Option<PathBuf> {
+    Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?))
+}
+
+/// Prune superseded, other-build, then least-recently-used stores. Keep mapped files and
+/// active runs in every pass, and the newest generation of every store in the live boot set.
+pub fn prune_to_budget(dir: &Path, max_bytes: u64) -> PruneReport {
+    struct Entry {
+        path: PathBuf,
+        base: PathBuf,
+        gen_num: u32,
+        len: u64,
+        mtime: std::time::SystemTime,
+    }
+
+    let mut scan_dirs = Vec::new();
+    if dir.is_dir() {
+        scan_dirs.push(dir.to_path_buf());
+    }
+    let nested = dir.join("cache");
+    if nested.is_dir() {
+        scan_dirs.push(nested);
+    }
+
+    let mut files: Vec<Entry> = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for d in &scan_dirs {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !seen_paths.insert(p.clone()) {
+                continue;
+            }
+            let Ok(name) = ent.file_name().into_string() else { continue };
+            if !name_ours(&name) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let (base_name, gen_num) = split_gen(&name);
+            let base = d.join(base_name);
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            files.push(Entry { path: p, base, gen_num, len: meta.len(), mtime });
+        }
+    }
+
+    let bytes_before: u64 = files.iter().map(|e| e.len).sum();
+    let mut report = PruneReport { bytes_before, bytes_after: bytes_before, ..Default::default() };
+    if files.is_empty() {
+        return report;
+    }
+
+    let with_aliases = |mut paths: std::collections::HashSet<PathBuf>| {
+        let canonical: Vec<_> = paths.iter().filter_map(|p| canonical_store_path(p)).collect();
+        paths.extend(canonical);
+        paths
+    };
+    let open = with_aliases(open_files());
+    let live_bases = with_aliases(live());
+    let mut runs = ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let bases: Vec<_> = runs.iter().map(|p| base_path(p)).collect();
+    runs.extend(bases);
+    let active = with_aliases(runs);
+    // Canonicalize each scanned directory once, including when a later pass unlinks gen 0.
+    let dirs: std::collections::HashMap<_, _> = scan_dirs.iter().filter_map(|d|
+        Some((d.as_path(), std::fs::canonicalize(d).ok()?))).collect();
+    let contains = |paths: &std::collections::HashSet<PathBuf>, p: &Path| {
+        paths.contains(p) || p.parent().and_then(|d| dirs.get(d)).zip(p.file_name())
+            .is_some_and(|(d, name)| paths.contains(&d.join(name)))
+    };
+    let pinned = |e: &Entry| contains(&open, &e.path) || contains(&active, &e.path);
+    let protected = |e: &Entry| pinned(e) || contains(&live_bases, &e.base);
+
+    // Pass 1: a live base alone does not pin its superseded generations.
+    let mut newest: std::collections::HashMap<PathBuf, u32> = std::collections::HashMap::new();
+    for e in &files {
+        let slot = newest.entry(e.base.clone()).or_insert(0);
+        *slot = (*slot).max(e.gen_num);
+    }
+    files.retain(|e| {
+        if e.gen_num < newest[&e.base] && !pinned(e) && delete_checked(&e.path) {
+            report.bytes_after = report.bytes_after.saturating_sub(e.len);
+            report.files_removed += 1;
+            report.stale_generations_removed += 1;
+            return false;
+        }
+        true
+    });
+
+    // Pass 2: remove other-build / older-format `.rcs` files first (oldest first).
+    files.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+    let me = this_build();
+    files.retain(|e| {
+        if protected(e) {
+            return true;
+        }
+        let other_build = match build_of(&e.path) {
+            Some(b) => b != me,
+            None => format_of(&e.path).is_some_and(|f| f != FORMAT),
+        };
+        if other_build && delete_checked(&e.path) {
+            report.bytes_after = report.bytes_after.saturating_sub(e.len);
+            report.files_removed += 1;
+            report.other_build_removed += 1;
+            return false;
+        }
+        true
+    });
+
+    // Pass 3: LRU-evict oldest non-open current-build `.rcs` files until total <= max_bytes.
+    if report.bytes_after > max_bytes {
+        files.retain(|e| {
+            if report.bytes_after <= max_bytes || protected(e) {
+                return true;
+            }
+            if delete_checked(&e.path) {
+                report.bytes_after = report.bytes_after.saturating_sub(e.len);
+                report.files_removed += 1;
+                report.lru_removed += 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    if report.files_removed > 0 {
+        let mut guard = GENS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((gens, listed)) = guard.as_mut() {
+            for d in &scan_dirs {
+                gens.retain(|k, _| k.parent() != Some(d.as_path()));
+                listed.remove(d);
+            }
+        }
+    }
+
+    report
+}
+
+/// Fast, zero-mmap probe for whether store `p` (written by `this_build()`) contains a valid
+/// uncompressed entry of `expected_kind` whose payload starts with `expected_prefix`.
+pub(crate) fn has_entry_with_header(p: &Path, expected_kind: u32, expected_prefix: &[u8]) -> bool {
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let Ok(()) = f.lock_shared() else { return false };
+    let found = (|| {
+        let mut hb = [0u8; HEADER];
+        f.read_exact(&mut hb).ok()?;
+        let h = Header::parse(&hb)?;
+        if u64_at(&hb, BUILD_AT) != this_build() {
+            return Some(false);
+        }
+        let len = f.metadata().ok()?.len();
+        let (k, ix) = usable_slot(&mut f, &h, len)?;
+        let end = h.slots[k as usize].end;
+        let mut head = vec![0u8; expected_prefix.len()];
+        for e in ix {
+            if e.kind == expected_kind
+                && (e.len as usize) >= expected_prefix.len()
+                && e.off.checked_add(e.len as u64).is_some_and(|x| x <= end)
+            {
+                f.seek(SeekFrom::Start(e.off)).ok()?;
+                f.read_exact(&mut head).ok()?;
+                if head.as_slice() == expected_prefix {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    })()
+    .unwrap_or(false);
+    let _ = f.unlock();
+    found
+}
+
 /// Tests: the payload reads this thread made since the last call (payload_matches,
 /// Store::verify_at).
 #[cfg(test)]
@@ -3431,6 +3626,142 @@ mod tests {
         assert!(!st.is_active_slot());
         assert!(!st.is_certified_match(&p, snapshot, generation));
         drop(st);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_to_budget_never_evicts_live_front_graph_or_collected_stores() {
+        isolated_test!(prune_to_budget_never_evicts_live_front_graph_or_collected_stores);
+        let d = tmpdir("prune-boot-set");
+        let graph = d.join("front_graph-0000000000000001.rcs");
+        let collected = d.join("collected_graph-0000000000000002.rcs");
+        let entry = |key| vec![NewEntry { key, kind: 1, payload: vec![key as u8; 8] }];
+        append(&graph, entry(1), false).unwrap();
+        append(&graph, entry(2), true).unwrap();
+        append(&collected, entry(3), false).unwrap();
+        let run = RunStore::create(&d, "front_run", 2).unwrap();
+        let newest = gen_path(&graph, 1);
+        let live_paths = [&newest, &collected, &run.path];
+        let before = live_paths.map(|p| std::fs::read(p).unwrap());
+        let stale = ["abandoned-0000000000000003.rcs", "abandoned-0000000000000004.rcs"];
+        for name in stale {
+            let path = d.join(name);
+            std::fs::copy(&collected, &path).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        // Scan through another spelling to exercise matching after the base file disappears.
+        #[cfg(unix)]
+        let scan = {
+            let alias = d.join("alias");
+            std::os::unix::fs::symlink(&d, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let scan = d.clone();
+        let report = prune_to_budget(&scan, 1);
+        assert_eq!(report.bytes_after, before.iter().map(|bytes| bytes.len() as u64).sum::<u64>());
+        assert_eq!(report.stale_generations_removed, 1);
+        assert!(!graph.exists());
+        assert!(stale.iter().all(|name| !d.join(name).exists()));
+        assert_eq!(live_paths.map(|p| std::fs::read(p).unwrap()), before);
+        drop(run);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn store_prune_respects_cow_budget_and_keeps_live_files() {
+        isolated_test!(store_prune_respects_cow_budget_and_keeps_live_files);
+        let d = tmpdir("prune-cow-budget");
+        let chunk = vec![0xABu8; 256 * 1024]; // 256 KiB payload per test store
+
+        // 1. Old-build store (must be removed first before touching current-build stores).
+        let old_build = d.join("oldcrate-0000000000000001.rcs");
+        append(&old_build, vec![NewEntry { key: 1, kind: 1, payload: chunk.clone() }], false).unwrap();
+        set_build_for_test(&old_build, this_build() ^ 0xDEAD_BEEF);
+
+        // 2. Store with 3 generations: gen 0 (stale, NOT open -> deleted), gen 1 (stale, HELD OPEN
+        //    in OPEN_FILES -> preserved!), gen 2 (newest -> kept).
+        let gen_base = d.join("gencrate-0000000000000002.rcs");
+        append(&gen_base, vec![NewEntry { key: 1, kind: 1, payload: vec![1u8; 64 * 1024] }], false).unwrap();
+        // Rewrite to generation 1, then open gen 1 so OPEN_FILES pins it.
+        append(&gen_base, vec![NewEntry { key: 1, kind: 1, payload: vec![2u8; 64 * 1024] }], true).unwrap();
+        let gen1_path = gen_path(&gen_base, 1);
+        assert!(gen1_path.is_file(), "gen 1 must exist");
+        let pinned_gen1 = Store::open(&gen_base).unwrap();
+        assert!(open_files().contains(&gen1_path), "gen 1 must be tracked in OPEN_FILES");
+        // Rewrite again to generation 2 (newest).
+        append(&gen_base, vec![NewEntry { key: 1, kind: 1, payload: vec![3u8; 64 * 1024] }], true).unwrap();
+        let gen2_path = gen_path(&gen_base, 2);
+        assert!(gen2_path.is_file(), "gen 2 must exist");
+
+        // 3. Current-build store held open in OPEN_FILES (must NEVER be evicted even if oldest).
+        let live_open = d.join("liveopen-0000000000000003.rcs");
+        append(&live_open, vec![NewEntry { key: 1, kind: 1, payload: chunk.clone() }], false).unwrap();
+        let pinned_live = Store::open(&live_open).unwrap();
+        assert!(open_files().contains(&live_open));
+
+        // 4. Four closed current-build stores with strictly ordered mtimes (oldest -> newest).
+        let mut closed_paths = Vec::new();
+        let base_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for i in 0..4u64 {
+            let p = d.join(format!("curcrate{i}-00000000000000{:02x}.rcs", 0x10 + i));
+            append(&p, vec![NewEntry { key: i as u128 + 1, kind: 1, payload: chunk.clone() }], false).unwrap();
+            let t = base_time + std::time::Duration::from_secs(i * 60);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+            closed_paths.push(p);
+        }
+        // Make `live_open` have the very oldest mtime to prove OPEN_FILES overrides LRU order.
+        let oldest_t = base_time - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&live_open).unwrap().set_modified(oldest_t).unwrap();
+        // Make `gen2_path` newest so it stays.
+        let newest_t = base_time + std::time::Duration::from_secs(600);
+        std::fs::File::options().write(true).open(&gen2_path).unwrap().set_modified(newest_t).unwrap();
+
+        // Budget allows: pinned_gen1 (~85 KiB) + gen2 (~85 KiB) + pinned_live (~277 KiB) + newest 2 closed (~554 KiB)
+        // Compute exact budget = sum(pinned_gen1 + gen2 + pinned_live + closed[2] + closed[3]) + 16 KiB.
+        let size_of = |p: &Path| std::fs::metadata(p).unwrap().len();
+        let budget_bytes = size_of(&gen1_path)
+            + size_of(&gen2_path)
+            + size_of(&live_open)
+            + size_of(&closed_paths[2])
+            + size_of(&closed_paths[3])
+            + 16 * 1024;
+
+        // These five stores simulate files last used by a previous process.
+        if let Some(paths) = LIVE.lock().unwrap().as_mut() {
+            paths.remove(&old_build);
+            for p in &closed_paths { paths.remove(p); }
+        }
+        let report = prune_to_budget(&d, budget_bytes);
+        assert!(report.bytes_before > budget_bytes, "fixture must initially exceed budget");
+        assert!(report.bytes_after <= budget_bytes, "after prune ({}) must be <= budget ({budget_bytes})", report.bytes_after);
+        assert_eq!(report.stale_generations_removed, 1, "gen 0 (unopened stale gen) removed");
+        assert_eq!(report.other_build_removed, 1, "old-build store removed first");
+        assert_eq!(report.lru_removed, 2, "two oldest closed current-build stores LRU-evicted");
+
+        // Verify exact survivors and removals on disk.
+        assert!(!gen_base.exists(), "superseded unopened gen 0 must be deleted");
+        assert!(gen1_path.is_file(), "superseded gen 1 in OPEN_FILES must be preserved");
+        assert!(gen2_path.is_file(), "newest gen 2 must be preserved");
+        assert!(!old_build.exists(), "other-build .rcs must be deleted");
+        assert!(live_open.is_file(), "live OPEN_FILES store must be preserved despite oldest mtime");
+        assert!(!closed_paths[0].exists(), "oldest closed store must be LRU-evicted");
+        assert!(!closed_paths[1].exists(), "second-oldest closed store must be LRU-evicted");
+        assert!(closed_paths[2].is_file(), "newer closed store must survive");
+        assert!(closed_paths[3].is_file(), "newest closed store must survive");
+
+        let actual_bytes: u64 = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().into_string().ok()?;
+                name_ours(&n).then(|| e.metadata().ok().map(|m| m.len())).flatten()
+            })
+            .sum();
+        assert_eq!(actual_bytes, report.bytes_after);
+        assert!(actual_bytes <= budget_bytes);
+
+        drop((pinned_gen1, pinned_live));
         std::fs::remove_dir_all(d).unwrap();
     }
 }
